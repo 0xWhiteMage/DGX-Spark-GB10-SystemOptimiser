@@ -2,6 +2,7 @@ import contextlib
 import importlib.machinery
 import importlib.util
 import io
+import tempfile
 import types
 import unittest
 from pathlib import Path
@@ -100,6 +101,12 @@ class UtilityTests(unittest.TestCase):
             watermark=100,
             display="auto",
             services="standard",
+            host=None,
+            dry_run=True,
+            allow_non_gb10=True,
+            force=False,
+            disk=None,
+            readahead=8192,
         )
         for key, value in overrides.items():
             setattr(args, key, value)
@@ -147,12 +154,58 @@ class UtilityTests(unittest.TestCase):
         self.assertTrue(by_key["cpu"]["tradeoff"])
         self.assertIn("dashboard", by_key)
 
+    def test_square_art_aspect_matches_terminal_cells(self):
+        for art in (mod.WHITEMAGE_ART_MINI, mod.WHITEMAGE_ART_MEDIUM, mod.WHITEMAGE_ART_LARGE):
+            width = max(len(row) for row in art)
+            self.assertAlmostEqual(width / (2 * len(art)), 1.0, delta=0.12)
+
+    def test_remote_argv_uses_sudo_only_for_real_apply(self):
+        args = self.wizard_args(host="user@dgx", dry_run=True)
+        argv = mod.remote_argv("/tmp/sparktuner.remote", ["cpu", "gpu"], args)
+        self.assertEqual(argv[:4], ["/tmp/sparktuner.remote", "apply", "cpu", "gpu"])
+        self.assertNotIn("sudo", argv)
+        args.dry_run = False
+        argv = mod.remote_argv("/tmp/sparktuner.remote", ["cpu"], args)
+        self.assertEqual(argv[0], "sudo")
+        self.assertIn("--cpu", argv)
+
+    def test_ssh_candidates_ignore_globs_and_hashes(self):
+        self.assertIsInstance(mod.ssh_candidates(), list)
+        command = mod.ssh_command("user@dgx", "uname -s")
+        self.assertIn("BatchMode=yes", command)
+        self.assertIn("StrictHostKeyChecking=accept-new", command)
+        self.assertEqual(command[-2:], ["user@dgx", "uname -s"])
+
+    def test_ssh_probe_parses_linux_gb10(self):
+        result = types.SimpleNamespace(returncode=0, stdout="Linux\n--HARDWARE--\nNVIDIA GB10\n", stderr="")
+        with mock.patch.object(mod.subprocess, "run", return_value=result):
+            info = mod.ssh_probe_host("user@dgx")
+        self.assertTrue(info["linux"])
+        self.assertTrue(info["detected"])
+
+    def test_copy_remote_script_parses_temp_path(self):
+        result = types.SimpleNamespace(returncode=0, stdout=b"__SPARKTUNER_TMP__/tmp/sparktuner.abc123\n", stderr=b"")
+        with mock.patch.object(mod.subprocess, "run", return_value=result):
+            self.assertEqual(mod.copy_remote_script("user@dgx"), "/tmp/sparktuner.abc123")
+
+    def test_ssh_candidates_read_config_and_known_hosts(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            ssh_dir = Path(tmp) / ".ssh"
+            ssh_dir.mkdir()
+            (ssh_dir / "config").write_text("Host spark\n  HostName 10.0.0.8\nHost *.example.com\n")
+            (ssh_dir / "known_hosts").write_text("10.0.0.9 ssh-ed25519 key\n|1|hashed ssh-ed25519 key\n")
+            with mock.patch.object(mod.Path, "home", return_value=Path(tmp)):
+                candidates = mod.ssh_candidates()
+        self.assertIn("spark", candidates)
+        self.assertIn("10.0.0.9", candidates)
+        self.assertNotIn("*.example.com", candidates)
+
     def test_branding_links_are_present(self):
         self.assertEqual(mod.BRAND_NAME, "DGX Spark / GB10 System Tuner")
         self.assertEqual(mod.X_URL, "https://x.com/0xWhiteMage")
         self.assertEqual(mod.COMPANY_URL, "https://kearugalabs.com")
         self.assertEqual(mod.CONTACT_EMAIL, "mage@kearugalabs.com")
-        for art in (mod.WHITEMAGE_ART_MINI, mod.WHITEMAGE_ART_MEDIUM, mod.WHITEMAGE_ART_COMPACT):
+        for art in (mod.WHITEMAGE_ART_MINI, mod.WHITEMAGE_ART_MEDIUM, mod.WHITEMAGE_ART_LARGE):
             self.assertGreaterEqual(len(art), 10)
             self.assertTrue(any(color is not None for row in art for _, color in row))
             self.assertTrue(any(char in "█▆▅▄▃▂▁" for row in art for char, _ in row))

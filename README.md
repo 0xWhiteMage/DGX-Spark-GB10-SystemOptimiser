@@ -16,7 +16,7 @@ Community tooling, not an NVIDIA-supported product. Read the table before runnin
   <img src="docs/screenshots/tui-setup.png" width="88%" alt="centered guided TUI with whitemage terminal art">
 </p>
 <p align="center">
-  <sub>One centered scene: whitemage terminal art, recommendations, baseline, trade-offs, and keys.</sub>
+  <sub>One centered scene: whitemage terminal art, SSH target selection, recommendations, baseline, trade-offs, and keys.</sub>
 </p>
 <details>
 <summary>Compact 80×24 layout</summary>
@@ -39,7 +39,7 @@ sudo ./install.sh
 sudo sparktuner setup
 ```
 
-On a normal terminal, `setup` opens a TUI: use ↑/↓ to move, space to toggle, Enter to apply, and `q` to quit. Each recommendation shows its benefit and trade-off. The low-impact `time` and `storage` baseline is preselected automatically; high-impact choices stay explicit. The selected row explains its benefit and trade-off in place, so there is no separate splash screen or extra confirmation step.
+On a normal terminal, `setup` opens a TUI: use ↑/↓ to move, space to toggle, Enter to apply, `t`/`T` to choose a target, and `q` to quit. Each recommendation shows its benefit and trade-off. The low-impact `time` and `storage` baseline is preselected automatically; high-impact choices stay explicit. The selected row explains its benefit and trade-off in place, so there is no separate splash screen or extra confirmation step.
 
 For automation, every prompt has a flag or `--skip` equivalent:
 
@@ -52,11 +52,23 @@ Small or non-TUI terminals fall back to the same yes/no questions in plain text.
 
 `sparktweak` and `dgxgb10tweak` remain as compatibility aliases, but `sparktuner` is the primary command.
 
+## Linux and SSH targets
+
+The machine being tuned must be Linux. Windows is not a supported tuning target; DGX Spark and GB10 systems run Linux. Remote control uses the controller machine's Python and OpenSSH client, with Linux as the validated controller platform.
+
+```bash
+# Run as your normal user so ssh uses your keys/agent, not root's.
+sparktuner setup --host user@dgx-spark
+sparktuner status --host user@dgx-spark
+```
+
+In the TUI, `t` cycles DGX Spark/GB10 targets discovered from `~/.ssh/config` and unhashed `~/.ssh/known_hosts`; `T` lets you type a host or `local`. Discovery is read-only and uses noninteractive key/agent authentication. Remote mode copies `sparktuner` to a temporary file, runs the selected apply there with `sudo`, then deletes the copy. SSH authentication requires noninteractive keys or an agent; remote `sudo` may prompt during a real apply.
+
 ## Commands
 
 | Command | Meaning |
 | --- | --- |
-| `sparktuner status` | Read-only status report. |
+| `sparktuner status` | Read-only status report; add `--host user@spark` for SSH. |
 | `sudo sparktuner setup` | Open the guided TUI and apply the chosen setup. |
 | `sudo sparktuner apply cpu gpu` | Apply only selected tweaks. |
 | `sudo sparktuner clean` | Drop caches and compact memory once. |
