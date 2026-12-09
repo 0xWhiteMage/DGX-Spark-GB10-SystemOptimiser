@@ -152,8 +152,10 @@ class UtilityTests(unittest.TestCase):
         self.assertEqual(mod.X_URL, "https://x.com/0xWhiteMage")
         self.assertEqual(mod.COMPANY_URL, "https://kearugalabs.com")
         self.assertEqual(mod.CONTACT_EMAIL, "mage@kearugalabs.com")
-        self.assertGreaterEqual(len(mod.WHITEMAGE_ART), 12)
-        self.assertTrue(any("_wMM" in line for line in mod.WHITEMAGE_ART))
+        for art in (mod.WHITEMAGE_ART_MINI, mod.WHITEMAGE_ART_MEDIUM, mod.WHITEMAGE_ART_COMPACT):
+            self.assertGreaterEqual(len(art), 10)
+            self.assertTrue(any(color is not None for row in art for _, color in row))
+            self.assertTrue(any(char in "█▆▅▄▃▂▁" for row in art for char, _ in row))
 
 
 if __name__ == "__main__":

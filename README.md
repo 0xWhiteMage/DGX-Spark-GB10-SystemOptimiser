@@ -13,11 +13,17 @@
 Community tooling, not an NVIDIA-supported product. Read the table before running it; `setup` is intentionally server-oriented.
 
 <p align="center">
-  <img src="docs/screenshots/tui-splash.png" width="72%" alt="whitemage ASCII splash screen">
+  <img src="docs/screenshots/tui-setup.png" width="88%" alt="centered guided TUI with whitemage terminal art">
 </p>
 <p align="center">
-  <img src="docs/screenshots/tui-menu.png" width="88%" alt="guided TUI recommendation screen">
+  <sub>One centered scene: whitemage terminal art, recommendations, baseline, trade-offs, and keys.</sub>
 </p>
+<details>
+<summary>Compact 80×24 layout</summary>
+<p align="center">
+  <img src="docs/screenshots/tui-compact.png" width="82%" alt="compact guided TUI layout">
+</p>
+</details>
 
 ## Install
 
@@ -33,7 +39,7 @@ sudo ./install.sh
 sudo sparktuner setup
 ```
 
-On a normal terminal, `setup` opens a TUI: use ↑/↓ to move, space to toggle, `a` to apply, and `q` to quit. Each recommendation shows its benefit and trade-off. The low-impact `time` and `storage` baseline is preselected automatically; high-impact choices stay explicit.
+On a normal terminal, `setup` opens a TUI: use ↑/↓ to move, space to toggle, Enter to apply, and `q` to quit. Each recommendation shows its benefit and trade-off. The low-impact `time` and `storage` baseline is preselected automatically; high-impact choices stay explicit. The selected row explains its benefit and trade-off in place, so there is no separate splash screen or extra confirmation step.
 
 For automation, every prompt has a flag or `--skip` equivalent:
 
