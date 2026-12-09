@@ -159,13 +159,6 @@ class UtilityTests(unittest.TestCase):
             width = max(len(row) for row in art)
             self.assertAlmostEqual(width / (2 * len(art)), 1.0, delta=0.12)
 
-    def test_ascii_title_banner_uses_compact_block_lettering(self):
-        self.assertLessEqual(max(map(len, mod.TITLE_BANNER_BLOCK)), 56)
-        self.assertEqual(len(mod.TITLE_BANNER_BLOCK), 5)
-        self.assertTrue(any(char in "█▀▄" for line in mod.TITLE_BANNER_BLOCK for char in line))
-        self.assertNotIn("▓", "\n".join(mod.TITLE_BANNER_BLOCK))
-        self.assertIn("", mod.TITLE_BANNER_BLOCK)
-
     def test_ansi_art_preserves_halfblock_background_colors(self):
         rows = mod.parse_ansi_art("\x1b[38;5;254;48;5;236m▄\x1b[0m")
         self.assertEqual(rows[0][0], ("▄", (254, 236)))
@@ -250,10 +243,12 @@ class UtilityTests(unittest.TestCase):
         self.assertEqual(mod.X_URL, "https://x.com/0xWhiteMage")
         self.assertEqual(mod.COMPANY_URL, "https://kearugalabs.com")
         self.assertEqual(mod.CONTACT_EMAIL, "mage@kearugalabs.com")
+        self.assertEqual(mod.VERSION, "0.1")
         for art in (mod.WHITEMAGE_ART_MINI, mod.WHITEMAGE_ART_MEDIUM):
             self.assertGreaterEqual(len(art), 10)
             self.assertTrue(any(color is not None for row in art for _, color in row))
-            self.assertTrue(any(char in "█▆▅▄▃▂▁" for row in art for char, _ in row))
+            self.assertTrue(any(char in "▀▄" for row in art for char, _ in row))
+            self.assertTrue(any(char == " " and color is None for row in art for char, color in row))
 
 
 if __name__ == "__main__":

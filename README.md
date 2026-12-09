@@ -1,6 +1,6 @@
 # DGX Spark / GB10 System Tuner
 
-**by thewhitemage.**
+**by thewhitemage.** · Version 0.1
 
 [X / @0xWhiteMage](https://x.com/0xWhiteMage) · [KearugaLabs](https://kearugalabs.com) · [mage@kearugalabs.com](mailto:mage@kearugalabs.com)
 
@@ -16,7 +16,7 @@ Community tooling, not an NVIDIA-supported product. Read the table before runnin
   <img src="docs/screenshots/tui-setup.png" width="88%" alt="centered guided TUI with whitemage terminal art">
 </p>
 <p align="center">
-  <sub>One centered retro-keygen scene: solid block title lettering, high-detail White Mage terminal art, SSH target selection, recommendations, baseline, trade-offs, and keys.</sub>
+  <sub>One centered modern scene: simple text header with version, transparent-background White Mage terminal art, SSH target selection, recommendations, baseline, trade-offs, and keys.</sub>
 </p>
 <details>
 <summary>Compact 80×24 layout</summary>
