@@ -1,60 +1,116 @@
-# DGX Spark / GB10 System Tweaks
+# DGX Spark / GB10 System Tuner
 
-A small, dependency-free Python utility for NVIDIA DGX Spark and other GB10 systems. It packages the community day-one tuning steps into an idempotent CLI with dry-run output, platform checks, persistent systemd/udev configuration, status reporting, and best-effort rollback.
+**by thewhitemage.**
 
-This is community tooling, not an NVIDIA-supported product. Read [docs/research.md](docs/research.md) before applying changes; several tweaks are based on recent community measurements rather than NVIDIA documentation.
+[X / @0xWhiteMage](https://x.com/0xWhiteMage) · [KearugaLabs](https://kearugalabs.com) · [mage@kearugalabs.com](mailto:mage@kearugalabs.com)
 
-## Quick start
+`sparktweak` is a small, dependency-free Python utility for NVIDIA DGX Spark and other GB10 systems. It applies the community day-one tuning recommendations in one shot, keeps them across reboots, and lets you customize or roll back each piece.
+
+Community tooling, not an NVIDIA-supported product. Read the table before running it; `setup` is intentionally server-oriented.
+
+## Install
 
 ```bash
 git clone https://github.com/0xWhiteMage/DGX-Spark-GB10-SystemTweaks.git
 cd DGX-Spark-GB10-SystemTweaks
 
-# Inspect exactly what would happen. Nothing is written.
-./dgxgb10tweak apply recommended --dry-run --yes
+# See the exact plan first; nothing is written.
+./sparktweak setup --dry-run --yes
 
-# Install the command, then apply the conservative profile.
+# Install and open the guided tuner.
 sudo ./install.sh
-sudo dgxgb10tweak apply recommended --yes
-
-# Verify.
-dgxgb10tweak status
+sudo sparktweak setup
 ```
 
-`recommended` includes only the low-impact baseline:
+On a normal terminal, `setup` opens a TUI: use ↑/↓ to move, space to toggle, `a` to apply, and `q` to quit. Each recommendation shows its benefit and trade-off. The low-impact `time` and `storage` baseline is preselected automatically; high-impact choices stay explicit.
 
-| Tweak | Effect |
+For automation, every prompt has a flag or `--skip` equivalent:
+
+```bash
+sudo sparktweak setup --yes                              # accept recommendations
+sudo sparktweak setup --yes --skip headless,services     # noninteractive customized run
+```
+
+Small or non-TUI terminals fall back to the same yes/no questions in plain text.
+
+`dgxgb10tweak` remains as a compatibility alias, but `sparktweak` is the primary command.
+
+## Commands
+
+| Command | Meaning |
 | --- | --- |
-| `time-sync` | Installs chrony, disables `rtcsync`, and stops `systemd-timesyncd` so the kernel does not periodically write the EFI RTC. |
-| `gpu-clock-cap` | Applies `nvidia-smi -lgc 0,2200` immediately and persists it with a systemd unit. |
-| `readahead` | Sets 8192 KiB read-ahead on the root disk and persists it with a udev rule. |
-| `earlyoom` | Installs earlyoom with SIGTERM at 5% available memory and SIGKILL at 3%, with swap ignored. |
+| `sparktweak status` | Read-only status report. |
+| `sudo sparktweak setup` | Open the guided TUI and apply the chosen setup. |
+| `sudo sparktweak apply cpu gpu` | Apply only selected tweaks. |
+| `sudo sparktweak clean` | Drop caches and compact memory once. |
+| `sudo sparktweak undo` | Best-effort rollback of the setup. |
+| `sudo sparktweak firmware` | Refresh and apply LVFS firmware updates. |
 
-It deliberately excludes firmware updates, headless boot, and service disabling because those have operational trade-offs.
+## The reference table
 
-## Headless systems
+| Tweak | Setup choice | Default | What it does | Customize |
+| --- | --- | --- | --- | --- |
+| `time` | automatic baseline | chrony, no `rtcsync` | Keeps NTP time but stops the kernel's periodic EFI RTC write associated with the GB10 clock-latch investigation. | none |
+| `storage` | automatic baseline | root disk, 8192 KiB | Raises sequential read-ahead and persists it through udev. | `--disk nvme0n1 --readahead 8192` |
+| `cpu` | asked | `3000` MHz, `schedutil` | Caps only Cortex-X925 P-core policies; E-cores are not capped. | `--cpu 3000 --governor schedutil` |
+| `gpu` | asked | `2200` MHz | Applies `nvidia-smi -lgc 0,2200` now and at boot. | `--gpu 2000` |
+| `memory` | asked | 512 MiB floor, watermark 100 | Gives kswapd a larger free-memory reserve for sudden unified-memory GPU allocations. | `--min-free-mb 512 --watermark 100` |
+| `oom` | asked | 5% TERM / 3% KILL | Installs earlyoom as a last-line defense against memory-pressure hangs. | edit `/etc/default/earlyoom` after install |
+| `display` | asked | `auto` | Requests UEFI display memory Auto mode; headless boots can reclaim about 1.5 GiB. Applies at next boot. | `--display auto` |
+| `headless` | asked | `multi-user.target` | Boots without starting the desktop; packages remain installed. | `--keep-desktop` or `--skip headless` |
+| `services` | asked | `standard` | Disables unused desktop/background services. | `--services basic\|standard\|extended`, `--keep-dashboard` |
+| `firmware` | manual only | manual | Runs `fwupdmgr refresh` and `fwupdmgr upgrade`. | run `sudo sparktweak firmware` deliberately |
+| `clean` | manual only | manual | Drops caches and compacts memory once before a large load. | run `sudo sparktweak clean` deliberately |
+
+Service modes:
+
+| Mode | Services disabled when installed |
+| --- | --- |
+| `basic` | Bluetooth, CUPS, cups-browsed, snapd |
+| `standard` | `basic` plus DGX Dashboard and dashboard-admin |
+| `extended` | `standard` plus avahi, ModemManager, apport, multipathd, and rsyslog |
+
+The utility disables services; it does not mask them or purge packages. `extended` is intentionally conservative compared with the most aggressive community debloat lists.
+
+## Common customizations
 
 ```bash
-sudo dgxgb10tweak apply headless --yes
+# Everything, but keep the graphical desktop and DGX Dashboard.
+sudo sparktweak setup --keep-desktop --keep-dashboard
+
+# Everything except memory watermarks and service disabling.
+sudo sparktweak setup --skip memory,services
+
+# Lower-power GPU cap, custom model disk, and explicit CPU cap.
+sudo sparktweak setup --gpu 2000 --cpu 3000 --disk nvme0n1
+
+# Apply or reapply only one thing.
+sudo sparktweak apply cpu
+sudo sparktweak apply gpu --gpu 1800
+
+# Undo one thing.
+sudo sparktweak undo cpu
+sudo sparktweak undo display
+```
+
+Below 2808 MHz, CPU hot threads can migrate to E-cores, so the tool refuses unless you pass `--force`.
+
+## What needs a reboot?
+
+- `display`: UEFI consumes the request and applies it at the next boot.
+- `headless`: takes effect at the next boot.
+- firmware updates: follow the update instructions; usually reboot.
+
+After setup:
+
+```bash
 sudo reboot
+sparktweak status
 ```
-
-The `headless` profile adds:
-
-- `headless`: boot to `multi-user.target`; desktop packages remain installed but GNOME does not start.
-- `idle-services`: disables Bluetooth, CUPS, cups-browsed, and snapd services/sockets when present.
-
-DGX Dashboard is **not** disabled by default because NVIDIA recommends it as the primary DGX Spark update path. If you deliberately manage updates manually, disable it too:
-
-```bash
-sudo dgxgb10tweak apply idle-services --yes --include-dashboard
-```
-
-Do not purge the Ubuntu desktop packages as a substitute for headless boot. Community testing found that dependency cascades can remove Spark platform packages; see the research notes.
 
 ## Firmware and OS updates
 
-For a DGX Spark Founders Edition, NVIDIA's manual update path is:
+NVIDIA's manual DGX Spark Founders Edition path is:
 
 ```bash
 sudo apt update
@@ -64,95 +120,45 @@ sudo fwupdmgr upgrade
 sudo reboot
 ```
 
-The utility exposes only the firmware portion:
+`sudo sparktweak firmware` covers only the two `fwupdmgr` commands. Firmware is never part of `setup`, because OEM GB10 systems may use different channels and firmware rollback is outside this tool's scope. Prefer DGX Dashboard when it is your chosen update path; if you keep the dashboard disabled, update deliberately.
+
+## Cache cleaning
+
+Before loading a very large model:
 
 ```bash
-sudo dgxgb10tweak firmware
+sudo sparktweak clean
 ```
 
-Prefer DGX Dashboard when it is available and appropriate. Partner GB10 systems (ASUS Ascent GX10 and others) may use different firmware channels. Firmware is never included in `recommended`, `headless`, or `all`, and cannot be rolled back by this utility.
-
-## Cache and memory maintenance
-
-Before loading a very large model, request a one-time cache drop and memory compaction:
-
-```bash
-sudo dgxgb10tweak maintain
-```
-
-This performs the equivalent of:
-
-```bash
-sync
-echo 3 > /proc/sys/vm/drop_caches
-echo 1 > /proc/sys/vm/compact_memory
-```
-
-It can stall the host while compaction runs and is intentionally not installed as a recurring timer. Dropping caches also makes the next reads slower until the cache warms again.
-
-## Customization
-
-```bash
-# Use a lower cap for power/thermal efficiency, at a higher prefill cost.
-sudo dgxgb10tweak apply gpu-clock-cap --yes --gpu-max-mhz 2000
-
-# Select a disk explicitly (check `lsblk` first).
-sudo dgxgb10tweak apply readahead --yes --readahead-device nvme0n1 --readahead-kb 8192
-
-# Apply individual tweaks.
-sudo dgxgb10tweak apply time-sync earlyoom --yes
-```
-
-Useful verification commands:
-
-```bash
-chronyc tracking | grep 'Leap status'   # expect Normal after NTP sync
-nvidia-smi                              # inspect clocks, temperature, and power
-lsblk                                   # identify model-storage disks
-systemctl list-dependencies multi-user.target
-```
+This performs `sync`, writes `3` to `drop_caches`, and requests memory compaction. It can stall the machine and is not a recurring timer.
 
 ## Rollback
 
 ```bash
-sudo dgxgb10tweak revert all
+sudo sparktweak undo          # rollback the setup set
+sudo sparktweak undo gpu cpu  # selected pieces
 ```
 
-or selectively:
+Rollback is best-effort. First-observed values are recorded in `/var/lib/dgxgb10tweak/state.json` with owner-only permissions. Packages installed by apt are left installed. In particular, time rollback restores the chrony configuration but does not reinstall `systemd-timesyncd` if the chrony package transaction removed it. Firmware cannot be rolled back by this utility.
 
-```bash
-sudo dgxgb10tweak revert gpu-clock-cap readahead headless
-```
+If a machine is already in the GB10 low-clock/EC latched state, the chrony tweak does not clear it. Shut down, remove AC power for one to five minutes, boot, then apply `time`.
 
-Rollback is best-effort. The utility records first-observed values in `/var/lib/dgxgb10tweak/state.json`, removes its own systemd/udev files, resets the GPU clock lock, and restores prior service states where possible. Apt packages installed by the utility are intentionally left installed because removing them can cascade into unrelated dependencies. In particular, time-sync rollback restores the pre-existing chrony configuration but does not reinstall `systemd-timesyncd` if the chrony package transaction removed it. Firmware updates cannot be rolled back here.
+## Important caveats
 
-If the machine is already in the GB10 low-clock/embedded-controller latched state, the chrony workaround will not clear it. Shut down, remove AC power for one to five minutes, boot, and then apply the time-sync workaround before the next write can occur.
-
-## Non-GB10 systems
-
-The utility refuses to apply changes unless it detects GB10/DGX Spark-like hardware. For lab testing on another Linux machine, inspect the plan with:
-
-```bash
-./dgxgb10tweak apply recommended --dry-run --yes --allow-non-gb10
-```
-
-Do not use that override to tune production non-GB10 hardware without understanding each command.
-
-## What this utility intentionally does not do
-
-- It does not remove the desktop or large package sets.
-- It does not mask update-related infrastructure such as fwupd.
-- It does not autotune clocks by benchmarking your workload.
-- It does not implement a full unified-memory watchdog. earlyoom is useful but imperfect on GB10 because NVIDIA driver allocations can distort `MemAvailable`; see the research notes before relying on it.
-- It does not change model-runtime flags. Depending on engine and version, mmap-free loading such as llama.cpp `--no-mmap` or vLLM eager safetensors loading may matter more than read-ahead, but those flags have memory-use trade-offs and belong in the workload configuration.
+- `setup` is server-oriented and includes `headless` plus service disabling. Use `--keep-desktop` or `--skip` if that is not what you want.
+- The 2200 MHz GPU default is the balanced community point. Lower caps can save more power but cost more prefill/compute time.
+- The 3000 MHz CPU default is the community P-core efficiency point. E-cores are deliberately not capped.
+- earlyoom is not a complete unified-memory watchdog; NVIDIA driver allocations can distort the memory accounting it uses.
+- Larger read-ahead helps sequential eager/no-mmap model loads. It does not fix mmap page-fault overhead.
+- Do not purge the desktop as a substitute for headless boot; package dependency cascades can remove Spark platform packages.
+- Firmware/OTA updates can re-enable disabled services; run `sparktweak status` after major updates.
 
 ## Development
 
-No dependencies beyond Python 3.10+ and the target system tools.
-
 ```bash
-python3 -m py_compile dgxgb10tweak
+python3 -m py_compile sparktweak
 python3 -m unittest discover -s tests -v
+./sparktweak setup --dry-run --yes --allow-non-gb10
 ```
 
-The detailed evidence, caveats, and source links are in [docs/research.md](docs/research.md).
+Evidence, measurements, exclusions, and source links: [docs/research.md](docs/research.md).
