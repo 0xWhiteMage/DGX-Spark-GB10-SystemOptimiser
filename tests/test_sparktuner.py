@@ -159,6 +159,13 @@ class UtilityTests(unittest.TestCase):
             width = max(len(row) for row in art)
             self.assertAlmostEqual(width / (2 * len(art)), 1.0, delta=0.12)
 
+    def test_ascii_title_banners_fit_responsive_layouts(self):
+        self.assertLessEqual(max(map(len, mod.TITLE_BANNER_MINI)), 72)
+        self.assertLessEqual(max(map(len, mod.TITLE_BANNER_STACKED)), 72)
+        self.assertEqual(len(mod.TITLE_BANNER_MINI), 3)
+        self.assertEqual(len(mod.TITLE_BANNER_STACKED), 8)
+        self.assertTrue(any(char in "|_/\\" for line in mod.TITLE_BANNER_MINI for char in line))
+
     def test_remote_argv_uses_sudo_only_for_real_apply(self):
         args = self.wizard_args(host="user@dgx", dry_run=True)
         argv = mod.remote_argv("/tmp/sparktuner.remote", ["cpu", "gpu"], args)

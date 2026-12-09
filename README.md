@@ -16,7 +16,7 @@ Community tooling, not an NVIDIA-supported product. Read the table before runnin
   <img src="docs/screenshots/tui-setup.png" width="88%" alt="centered guided TUI with whitemage terminal art">
 </p>
 <p align="center">
-  <sub>One centered scene: whitemage terminal art, SSH target selection, recommendations, baseline, trade-offs, and keys.</sub>
+  <sub>One centered scene: ASCII title lettering, White Mage terminal art, SSH target selection, recommendations, baseline, trade-offs, and keys.</sub>
 </p>
 <details>
 <summary>Compact 80×24 layout</summary>
