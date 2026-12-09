@@ -1171,8 +1171,8 @@ def tui_loop(stdscr, args, specs, ssh_targets):
         curses.use_default_colors()
         modern = curses.COLORS >= 256
         curses.init_pair(1, 255 if modern else curses.COLOR_WHITE, -1)
-        curses.init_pair(2, 81 if modern else curses.COLOR_CYAN, -1)
-        curses.init_pair(3, 222 if modern else curses.COLOR_YELLOW, -1)
+        curses.init_pair(2, 250 if modern else curses.COLOR_WHITE, -1)
+        curses.init_pair(3, 244 if modern else curses.COLOR_WHITE, -1)
         curses.init_pair(4, curses.COLOR_BLACK, curses.COLOR_WHITE)
     art_colors = ansi_color_attrs(curses, (WHITEMAGE_ART_MINI, WHITEMAGE_ART_MEDIUM))
 
@@ -1250,7 +1250,7 @@ def tui_loop(stdscr, args, specs, ssh_targets):
         write_labeled(stdscr, body_y + (13 if compact_body else 15), right_x, "Trade-off", spec["tradeoff"], right_width, curses.A_BOLD | warn)
 
         footer = "↑/↓ Move · Space Toggle · ←/→ Tune · t/T Target · Enter Apply · q Quit"
-        tui_center(stdscr, height - 1, footer, accent)
+        tui_center(stdscr, height - 1, footer, curses.A_DIM | accent)
         stdscr.refresh()
 
         key = stdscr.getch()
