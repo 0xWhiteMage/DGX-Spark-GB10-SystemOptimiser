@@ -15,12 +15,15 @@ None of this is a substitute for NVIDIA support or OEM guidance.
 | Area | Evidence | Utility decision | Important caveat |
 | --- | --- | --- | --- |
 | RTC write / clock latch | Detailed community root-cause analysis | Replace timesyncd with chrony and disable `rtcsync` | Not vendor-confirmed; does not clear an already-latched embedded controller |
+| CPU clock ceiling | Community measurements and GB10 P/E-core topology | Default P-core cap 3000 MHz with `schedutil`; E-cores untouched | CPU-heavy work can slow; below 2808 MHz hot threads can migrate to E-cores |
 | GPU clock ceiling | Multiple independent community measurements | Default cap 2200 MHz, persistent across boot | Costs compute-bound prefill; workload-specific validation still required |
-| Unified-memory pressure | NVIDIA confirms UMA architecture; community shows accounting gaps | Install earlyoom and expose conservative memory status | earlyoom can be blind to some NVIDIA driver allocations; it is not a complete watchdog |
+| Unified-memory pressure | NVIDIA confirms UMA architecture; community shows accounting gaps | Conservative memory watermarks plus earlyoom | Watermarks reserve memory; earlyoom can be blind to some NVIDIA driver allocations |
 | Model-load storage behavior | Multiple community benchmarks | Raise read-ahead on the root disk | Read-ahead does not fix slow mmap fault behavior; model disk may not be the root disk |
-| Headless boot | Community measurements, low technical risk when desired | Optional `headless` profile using `multi-user.target` | Do not purge desktop packages; display access will not return until the target is changed back |
-| Idle services | Community operational experience | Disable only a conservative service set | DGX Dashboard is NVIDIA's preferred update interface and is opt-in to disable |
+| Display memory reservation | NVIDIA UEFI documentation | Request Auto mode through the documented EFI variable | Applies only at next boot; older firmware may ignore it |
+| Headless boot | Community measurements, low technical risk when desired | Explicit interactive/TUI choice using `multi-user.target` | Do not purge desktop packages; display access will not return until the target is changed back |
+| Idle services | Community operational experience | Conservative service modes, with dashboard as an explicit choice | DGX Dashboard is NVIDIA's preferred update interface |
 | Firmware | NVIDIA documentation | Explicit `firmware` command only | Founders Edition guidance does not necessarily apply to partner GB10 systems |
+| CLI/TUI behavior | Established CLI guidelines | Interactive TUI by default, plain-prompt fallback, complete noninteractive flags | Prompts are never the only way to automate a decision |
 
 ## 1. EFI RTC writes and the GB10 clock latch
 
@@ -131,7 +134,31 @@ Sources:
 - [GB10 thermal toolkit](https://github.com/maci0/gb10-thermal-toolkit)
 - [Why GB10 runs hot under sustained load](https://thermal.zctechnologies.org/why-gb10-runs-hot.html)
 
-## 3. Unified memory, memory accounting, and earlyoom
+## 3. CPU P-core cap and topology-aware frequency control
+
+GB10 uses heterogeneous Arm cores: Cortex-X925 performance cores and Cortex-A725 efficiency cores. Community testing and cpufreq inspection report that X925 policies can reach roughly 3.9 GHz while A725 policies top out around 2.808 GHz. Treating all CPUs as one homogeneous cluster is therefore wrong: a blanket cap low enough to help thermals can push hot threads onto E-cores and create a larger performance loss than expected.
+
+The utility's CPU helper discovers policies under `/sys/devices/system/cpu/cpufreq/policy*` at boot. It treats policies with hardware maximum frequency above 3,000,000 kHz as P-core policies, writes only their `scaling_max_freq`, and leaves lower-frequency E-core policies untouched. The default is:
+
+```text
+P-core ceiling: 3000 MHz
+governor: schedutil
+E-core ceiling: unchanged
+```
+
+Why 3000 MHz: community tuning found the upper part of the X925 frequency curve costs disproportionate power/heat for server-like inference workloads, while 3000 MHz retains most bursty CPU performance. This is not an official NVIDIA operating point. CPU rendering, compilation, tokenization, image/video preprocessing, and other CPU-heavy work should be measured before adopting it.
+
+The utility refuses caps below 2808 MHz unless `--force` is used. At or below the A725 maximum, the kernel can migrate hot threads to E-cores without the user receiving the expected P-core performance, making the trade-off much less predictable.
+
+The cap is installed as a systemd oneshot service so it survives reboot. Rollback removes the service and restores the first observed `scaling_min_freq`, `scaling_max_freq`, and governor values when available.
+
+Sources:
+
+- [trevtravtrev/sparktuner](https://github.com/trevtravtrev/sparktuner)
+- [NVIDIA DGX Spark porting and optimization guide](https://docs.nvidia.com/dgx/dgx-spark-porting-guide/latest/optimization.html)
+- [NVIDIA forum: Let's optimize DGX Spark](https://forums.developer.nvidia.com/t/lets-optimize-dgx-spark/387929)
+
+## 4. Unified memory, memory accounting, and earlyoom
 
 ### NVIDIA-documented architecture
 
@@ -147,7 +174,20 @@ The `gb10-hardening` project uses this conservative estimate:
 TrueAvailable = MemAvailable - KReclaimable + SReclaimable
 ```
 
-The utility displays that estimate in `dgxgb10tweak status`. It is a heuristic, not a kernel ABI or NVIDIA-supported memory measurement.
+The utility displays that estimate in `sparktuner status`. It is a heuristic, not a kernel ABI or NVIDIA-supported memory measurement.
+
+### Memory watermarks
+
+The default setup writes:
+
+```text
+vm.min_free_kbytes=524288
+vm.watermark_scale_factor=100
+```
+
+That is a 512 MiB free-memory floor plus a larger scaled watermark. The intent is to make kswapd start reclaim earlier, before a sudden unified-memory GPU allocation leaves the kernel trying to recover memory while userspace, SSH, and storage are already stalled. This is a conservative inference from the community failure mode, not an official NVIDIA requirement.
+
+The trade-off is real: reserved memory is not immediately available to applications, and a workload intentionally using nearly all memory may prefer the kernel default. That is why the interactive/TUI setup explains the choice instead of treating it as invisible baseline tuning.
 
 ### earlyoom's role and limitation
 
@@ -185,7 +225,7 @@ Dropping caches can release page cache and reclaimable slab before a large model
 - neither changes memory that is genuinely in use;
 - repeated cache dropping can hurt normal throughput.
 
-The utility therefore exposes this as the explicit one-shot `maintain` command rather than installing a periodic timer.
+The utility therefore exposes this as the explicit one-shot `clean` command rather than installing a periodic timer.
 
 Sources:
 
@@ -196,7 +236,27 @@ Sources:
 - [earlyoom manpage](https://github.com/rfjakob/earlyoom/blob/master/MANPAGE.md)
 - [graphwiz.ai: debugging unified-memory pressure in a two-node vLLM cluster](https://graphwiz.ai/content/ai/dgx-spark-vllm-oom-debugging/)
 
-## 4. Model loading, mmap, and NVMe read-ahead
+## 5. Display Reserved Memory Auto mode
+
+NVIDIA documents a UEFI variable named `NvidiaDispFrmSizeRequest` for selecting how much unified memory is reserved for display/graphics use. The documented values are:
+
+| Value | Mode |
+| ---: | --- |
+| 0 | Auto |
+| 1 | 0.5 GB |
+| 2 | 1 GB |
+| 3 | 2 GB |
+| 5 | 4 GB |
+
+Auto is the useful server default: when no display is connected at boot, firmware can reduce the reservation and return roughly 1.5 GiB to the shared memory pool compared with a desktop boot. When a display is connected, firmware keeps enough reservation for graphics rather than breaking local display output.
+
+The utility writes the documented EFI request payload and reports that the request is consumed once at the next boot. It does not claim the change is immediate. Older firmware may ignore the variable; OEM GB10 firmware can differ from the DGX Spark Founders Edition implementation. Rollback writes the first observed mode when available, defaulting to 2 GB if no prior mode was readable.
+
+Source:
+
+- [NVIDIA DGX Spark UEFI settings](https://docs.nvidia.com/dgx/dgx-spark/uefi-settings.html)
+
+## 6. Model loading, mmap, and NVMe read-ahead
 
 ### Read-ahead
 
@@ -205,7 +265,7 @@ The utility sets `/sys/block/<disk>/queue/read_ahead_kb` to 8192 KiB and install
 Caveats:
 
 - 8192 KiB is aggressive for mixed random I/O and can waste bandwidth.
-- The disk containing `/` is not necessarily the disk containing model files. Use `lsblk` and pass `--readahead-device`.
+- The disk containing `/` is not necessarily the disk containing model files. Use `lsblk` and pass `--disk`.
 - The correct value depends on queue depth, filesystem layout, compression, encryption, and whether the model loader uses mmap.
 
 ### mmap behavior is a separate issue
@@ -228,7 +288,7 @@ Sources:
 - [lmstudio-ai/lms issue documenting mmap and no-mmap measurements](https://github.com/lmstudio-ai/lms/issues/366)
 - [Example owner configuration combining no-mmap, mlock, and read-ahead](https://git.harivan.sh/harivansh-afk/nix/commit/f819c96dabe35f0c453da031d5c3e53d0ff6e2eb)
 
-## 5. Headless operation and idle services
+## 7. Headless operation and idle services
 
 ### Headless boot
 
@@ -244,20 +304,21 @@ Published measurements differ by version and configuration. Community reports ra
 
 ### Services
 
-The utility disables only services that are commonly irrelevant on a headless inference node:
+The utility has three explicit service modes:
 
-- Bluetooth
-- CUPS printing service/socket
-- cups-browsed
-- snapd service/socket
+| Mode | Meaning |
+| --- | --- |
+| `basic` | Bluetooth, CUPS, cups-browsed, snapd |
+| `standard` | `basic` plus DGX Dashboard and dashboard-admin when the user accepts that choice |
+| `extended` | `standard` plus avahi, ModemManager, apport, multipathd, and rsyslog |
 
 It does not uninstall snaps or purge snapd. If a workflow uses snap-installed software, keep snapd enabled.
 
-DGX Dashboard is optional because NVIDIA explicitly recommends it as the primary update path. Community measurements also report that dashboard update checks can consume meaningful memory. That is a real reason to disable it on a manually administered headless node, but doing so shifts responsibility for driver, OS, and firmware updates to the administrator.
+DGX Dashboard is a separate interactive/TUI choice because NVIDIA explicitly recommends it as the primary update path. Community measurements also report that dashboard update checks can consume meaningful memory. That is a real reason to disable it on a manually administered headless node, but doing so shifts responsibility for driver, OS, and firmware updates to the administrator.
 
-Other services mentioned in community debloat lists—ModemManager, avahi, apport, multipathd, packagekit, telemetry, udisks2, PipeWire—are intentionally not in the conservative default. Some are D-Bus activated, some have update or support implications, PipeWire is per-user, and masking units is more intrusive than disabling them. Advanced users can make that decision explicitly after checking their own use of printing, local discovery, crash reporting, audio, and removable media.
+Other services mentioned in community debloat lists—packagekit, telemetry, udisks2, PipeWire—are intentionally not in any built-in mode. Some are D-Bus activated, some have update or support implications, PipeWire is per-user, and masking units is more intrusive than disabling them. Advanced users can make that decision explicitly after checking their own use of printing, local discovery, crash reporting, audio, and removable media.
 
-Firmware and OTA updates may re-enable services. Re-run `dgxgb10tweak status` or the desired `apply` command after major updates.
+Firmware and OTA updates may re-enable services. Re-run `sparktuner status` or the desired `apply` command after major updates.
 
 Sources:
 
@@ -266,7 +327,7 @@ Sources:
 - [NVIDIA forum: memory creep on DGX Spark](https://forums.developer.nvidia.com/t/memory-creep-on-dgx-spark-where-your-128-gb-actually-goes-and-how-to-stop-it/364886)
 - [spark-ds41f recovery notes](https://github.com/christopherowen/spark-ds41f/blob/main/host/recovery/README.md)
 
-## 6. Firmware and OS updates
+## 8. Firmware and OS updates
 
 NVIDIA's official manual update path for DGX Spark Founders Edition is:
 
@@ -296,7 +357,7 @@ As of the release notes checked during this research, NVIDIA listed these curren
 
 Those versions apply to DGX Spark Founders Edition; NVIDIA explicitly warns that partner GB10 systems may not receive updates at the same time. Do not assume an ASUS, Dell, Lenovo, or other GB10 machine uses the same cadence or payload.
 
-The utility keeps fwupd installed and does not disable its update machinery. It merely exposes `fwupdmgr refresh` and `fwupdmgr upgrade` through `sudo dgxgb10tweak firmware`. It does not include firmware in `all`, because "apply every tuning" should not silently perform a firmware update.
+The utility keeps fwupd installed and does not disable its update machinery. It merely exposes `fwupdmgr refresh` and `fwupdmgr upgrade` through `sudo sparktuner firmware`. It does not include firmware in `all`, because "apply every tuning" should not silently perform a firmware update.
 
 Sources:
 
@@ -304,7 +365,7 @@ Sources:
 - [NVIDIA DGX Spark release notes](https://docs.nvidia.com/dgx/dgx-spark/release-notes.html)
 - [NVIDIA custom installation notes mentioning fwupdtool/fwupdmgr](https://docs.nvidia.com/dgx/dgx-spark/enterprise-custom-install.html)
 
-## 7. Considered and intentionally omitted
+## 9. Considered and intentionally omitted
 
 ### Network sysctls and BBR
 
@@ -312,11 +373,11 @@ Some tuning projects enable BBR, larger socket buffers, and cluster-network tuni
 
 ### GPU clock autotuning
 
-Benchmarking every clock cap can find a machine-specific optimum, but a meaningful benchmark takes time, heats the machine, depends on the exact model and engine, and can still be invalidated by concurrency or ambient temperature. The utility exposes `--gpu-max-mhz` instead of pretending one benchmark fits every workload.
+Benchmarking every clock cap can find a machine-specific optimum, but a meaningful benchmark takes time, heats the machine, depends on the exact model and engine, and can still be invalidated by concurrency or ambient temperature. The utility exposes `--gpu` instead of pretending one benchmark fits every workload.
 
-### `vm.min_free_kbytes` and service memory reservations
+### Service memory reservations and dedicated OOM guards
 
-The `gb10-hardening` work suggests reserving memory and protecting SSH/journald can help keep a box reachable. Its own documentation notes that successful tests used particular thresholds and that newer defaults need validation. Because incorrect memory reservations can reduce usable memory or protect the wrong thing, this utility exposes the measurements but does not yet implement that policy.
+The `gb10-hardening` work suggests protecting SSH/journald and using a dedicated guard can help keep a box reachable. Its own documentation notes that successful tests used particular thresholds and that newer defaults need validation. This utility implements conservative kernel watermarks and earlyoom, but does not implement service-specific memory protection or a custom killing policy.
 
 ### Masking update-related services
 
@@ -330,15 +391,31 @@ Swap behavior on a UMA GPU box is complicated. More swap can delay failure but i
 
 `nvidia-smi -pm 1` is useful on many discrete-GPU servers, but GB10's integrated/power-management behavior is not the same as a PCIe card server, and no strong evidence was found that it belongs in the day-one baseline.
 
-## 8. Practical validation checklist
+## 10. CLI and TUI design practices
 
-After applying the recommended profile on a real GB10 machine:
+The interface follows these practical rules from established CLI guidance:
+
+- Human-first defaults: common recommendations are preselected, but consequential choices state the trade-off before application.
+- Prompt only for real choices: low-impact `time` and `storage` are baseline; clock caps, memory policy, OOM killing, EFI display memory, headless boot, services, and dashboard behavior are explicit.
+- Never require prompting: `--yes`, `--skip`, `--keep-desktop`, `--keep-dashboard`, and the tuning value flags provide a complete noninteractive path.
+- Detect interactivity: the TUI is used only when stdin/stdout are terminals; small terminals fall back to plain yes/no prompts; non-TTY use fails safely unless `--yes` is supplied.
+- Plain output remains useful: color is optional and honors `NO_COLOR`; the underlying commands are simple, stable verbs (`setup`, `apply`, `status`, `undo`, `clean`, `firmware`).
+
+Sources:
+
+- [Command Line Interface Guidelines](https://clig.dev/)
+- [Vercel CLI design guidelines](https://vercel.com/design/cli)
+
+## 11. Practical validation checklist
+
+After applying the selected setup on a real GB10 machine:
 
 ```bash
-dgxgb10tweak status
+sparktuner status
 chronyc tracking
 nvidia-smi
-systemctl status dgxgb10-gpu-clock-cap.service --no-pager
+systemctl status dgxgb10-gpu.service --no-pager
+systemctl status dgxgb10-cpu.service --no-pager
 systemctl status earlyoom --no-pager
 udevadm test /sys/block/nvme0n1 2>&1 | grep read_ahead || true
 cat /sys/block/nvme0n1/queue/read_ahead_kb

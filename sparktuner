@@ -1,0 +1,1653 @@
+#!/usr/bin/env python3
+"""Safety-conscious system tuning for NVIDIA DGX Spark and other GB10 machines."""
+
+import argparse
+import ctypes
+import json
+import os
+import platform
+import re
+import shlex
+import shutil
+import subprocess
+import sys
+import textwrap
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from pathlib import Path
+
+VERSION = "0.1"
+BRAND_NAME = "DGX Spark / GB10 System Optimiser"
+BRAND_BYLINE = "by thewhitemage"
+X_URL = "https://x.com/0xWhiteMage"
+COMPANY_URL = "https://kearugalabs.com"
+CONTACT_EMAIL = "mage@kearugalabs.com"
+STATE_PATH = Path("/var/lib/dgxgb10tweak/state.json")
+CHRONY_CONF = Path("/etc/chrony/chrony.conf")
+EARLYOOM_DEFAULT = Path("/etc/default/earlyoom")
+GPU_UNIT = Path("/etc/systemd/system/dgxgb10-gpu.service")
+LEGACY_GPU_UNIT = Path("/etc/systemd/system/dgxgb10-gpu-clock-cap.service")
+CPU_HELPER = Path("/usr/local/libexec/dgxgb10-cpu-cap")
+CPU_UNIT = Path("/etc/systemd/system/dgxgb10-cpu.service")
+MEMORY_SYSCTL = Path("/etc/sysctl.d/99-dgxgb10-memory.conf")
+READAHEAD_RULE = Path("/etc/udev/rules.d/99-dgxgb10-readahead.rules")
+DISPLAY_REQUEST = Path("/sys/firmware/efi/efivars/NvidiaDispFrmSizeRequest-284e19b9-235f-4aab-ae4c-190456d1bd76")
+DISPLAY_STATUS = Path("/sys/firmware/efi/efivars/NvidiaDispFrmStatus-284e19b9-235f-4aab-ae4c-190456d1bd76")
+
+SETUP = ["time", "cpu", "gpu", "memory", "oom", "storage", "display", "headless", "services"]
+CORE = ["time", "cpu", "gpu", "memory", "oom", "storage", "display"]
+SIMPLE_TWEAKS = {"time", "cpu", "gpu", "memory", "oom", "storage", "display", "headless", "services", "firmware"}
+ALIASES = {
+    "time-sync": "time",
+    "gpu-clock-cap": "gpu",
+    "readahead": "storage",
+    "earlyoom": "oom",
+    "idle-services": "services",
+    "firmware-update": "firmware",
+}
+
+BASE_SERVICES = [
+    "bluetooth.service",
+    "cups.service",
+    "cups.socket",
+    "cups-browsed.service",
+    "snapd.service",
+    "snapd.socket",
+]
+DASHBOARD_SERVICES = ["dgx-dashboard.service", "dgx-dashboard-admin.service"]
+EXTRA_SERVICES = [
+    "avahi-daemon.service",
+    "avahi-daemon.socket",
+    "ModemManager.service",
+    "apport.service",
+    "multipathd.service",
+    "rsyslog.service",
+]
+APT_UPDATED = False
+GB10_TOKENS = ("gb10", "dgx spark", "ascent gx10")
+
+
+def probe(cmd):
+    try:
+        return subprocess.run(cmd, text=True, capture_output=True, timeout=20, check=False)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return subprocess.CompletedProcess(cmd, 127, "", str(exc))
+
+
+def q(cmd):
+    return " ".join(str(part) for part in cmd)
+
+
+def run_change(cmd, dry_run=False, check=True, passthrough=False):
+    print(f"+ {q(cmd)}")
+    if dry_run:
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+    if passthrough:
+        result = subprocess.run(cmd, text=True, check=False)
+        stderr = ""
+    else:
+        result = subprocess.run(cmd, text=True, capture_output=True, check=False)
+        stderr = result.stderr
+    if result.returncode and check:
+        raise RuntimeError(f"command failed ({result.returncode}): {q(cmd)}\n{stderr.strip()}")
+    return result
+
+
+def write_change(path, content, dry_run=False, mode=0o644):
+    print(f"+ write {path}")
+    if dry_run:
+        print(f"  ({len(content.splitlines())} lines)")
+        return
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(content)
+    path.chmod(mode)
+
+
+def write_bytes_change(path, content, dry_run=False):
+    print(f"+ write {path} ({len(content)} bytes)")
+    if not dry_run:
+        path.write_bytes(content)
+
+
+def require_root(dry_run):
+    if not dry_run and os.geteuid() != 0:
+        raise SystemExit("error: run this command as root (or use --dry-run to inspect the plan)")
+
+
+def load_state():
+    try:
+        return json.loads(STATE_PATH.read_text())
+    except (OSError, json.JSONDecodeError):
+        return {}
+
+
+def save_state(state, dry_run=False):
+    if not dry_run:
+        STATE_PATH.parent.mkdir(parents=True, exist_ok=True)
+        STATE_PATH.write_text(json.dumps(state, indent=2, sort_keys=True) + "\n")
+        STATE_PATH.chmod(0o600)
+
+
+def remember(state, key, value):
+    state.setdefault("originals", {}).setdefault(key, value)
+
+
+def unit_exists(unit):
+    return probe(["systemctl", "cat", unit]).returncode == 0
+
+
+def unit_state(unit):
+    enabled = probe(["systemctl", "is-enabled", unit]).stdout.strip() or "unknown"
+    active = probe(["systemctl", "is-active", unit]).stdout.strip() or "unknown"
+    return {"enabled": enabled, "active": active}
+
+
+def apt_install(packages, dry_run):
+    if not shutil.which("apt-get"):
+        raise RuntimeError("apt-get is required; install these packages manually: " + ", ".join(packages))
+    global APT_UPDATED
+    env = os.environ.copy()
+    env["DEBIAN_FRONTEND"] = "noninteractive"
+    print(f"+ apt-get install {' '.join(packages)}")
+    if dry_run:
+        return
+    if not APT_UPDATED:
+        subprocess.run(["apt-get", "update"], check=True, env=env)
+        APT_UPDATED = True
+    subprocess.run(["apt-get", "install", "-y", *packages], check=True, env=env)
+
+
+def detect_hardware():
+    pieces = []
+    for path in (Path("/proc/device-tree/model"), Path("/sys/class/dmi/id/product_name"), Path("/sys/class/dmi/id/sys_vendor")):
+        try:
+            pieces.append(path.read_text(errors="ignore").strip("\x00\n "))
+        except OSError:
+            pass
+    smi = shutil.which("nvidia-smi")
+    gpu = ""
+    if smi:
+        gpu = probe([smi, "--query-gpu=name", "--format=csv,noheader"]).stdout.strip()
+        pieces.append(gpu)
+    text = " | ".join(piece for piece in pieces if piece)
+    lower = text.lower()
+    detected = any(token in lower for token in GB10_TOKENS)
+    return text or "unknown", gpu, detected
+
+
+def check_platform(args):
+    description, _, detected = detect_hardware()
+    print(f"platform: {description}")
+    if not detected and not args.allow_non_gb10:
+        raise SystemExit("error: GB10/DGX Spark was not detected; rerun with --allow-non-gb10 if you are certain")
+    if not detected:
+        print("warning: proceeding on unrecognized hardware because --allow-non-gb10 was supplied")
+
+
+def ssh_options(connect_timeout=4):
+    return [
+        "-o",
+        "BatchMode=yes",
+        "-o",
+        f"ConnectTimeout={connect_timeout}",
+        "-o",
+        "StrictHostKeyChecking=accept-new",
+    ]
+
+
+def ssh_command(host, remote_command, connect_timeout=4, tty=False):
+    cmd = ["ssh"]
+    if tty:
+        cmd.append("-t")
+    cmd.extend(ssh_options(connect_timeout))
+    cmd.extend(["--", host, remote_command])
+    return cmd
+
+
+SSH_PROBE_SCRIPT = (
+    "sh -lc 'uname -s; printf \"\\n--HARDWARE--\\n\"; "
+    "for f in /proc/device-tree/model /sys/class/dmi/id/product_name /sys/class/dmi/id/sys_vendor; do cat \"$f\" 2>/dev/null; echo; done; "
+    "if command -v nvidia-smi >/dev/null 2>&1; then nvidia-smi --query-gpu=name --format=csv,noheader 2>/dev/null; fi'"
+)
+
+
+def ssh_probe_host(host, connect_timeout=4):
+    cmd = ssh_command(host, SSH_PROBE_SCRIPT, connect_timeout)
+    try:
+        result = subprocess.run(cmd, text=True, capture_output=True, timeout=connect_timeout + 4, check=False)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return {"host": host, "linux": False, "detected": False, "description": "", "error": str(exc)}
+    if result.returncode:
+        error = (result.stderr or result.stdout).strip().splitlines()
+        return {"host": host, "linux": False, "detected": False, "description": "", "error": error[-1] if error else "ssh failed"}
+    lines = result.stdout.splitlines()
+    system = lines[0].strip() if lines else ""
+    hardware = " ".join(line.strip() for line in lines[1:] if line.strip() and line.strip() != "--HARDWARE--")
+    lower = hardware.lower()
+    return {
+        "host": host,
+        "linux": system == "Linux",
+        "detected": any(token in lower for token in GB10_TOKENS),
+        "description": hardware or "unknown",
+        "error": "",
+    }
+
+
+def validate_remote_target(args):
+    if not shutil.which("ssh"):
+        raise SystemExit("error: ssh is required for --host remote tuning")
+    host = args.host
+    print(f"remote target: {host} (checking key/agent access)", flush=True)
+    info = ssh_probe_host(host)
+    if info["error"]:
+        raise SystemExit(f"error: cannot reach {host} with noninteractive SSH keys/agent: {info['error']}")
+    if not info["linux"]:
+        raise SystemExit(f"error: remote target {host} is not Linux; sparktuner targets Linux DGX Spark/GB10 systems")
+    print(f"remote platform: {info['description']}", flush=True)
+    if not info["detected"] and not args.allow_non_gb10:
+        raise SystemExit("error: remote GB10/DGX Spark was not detected; rerun with --allow-non-gb10 if you are certain")
+    if not info["detected"]:
+        print("warning: proceeding on unrecognized remote hardware because --allow-non-gb10 was supplied")
+
+
+def ssh_candidates(limit=16):
+    candidates = []
+
+    def add(value):
+        value = value.strip()
+        if value and not any(char in value for char in "*?") and not value.startswith(("!", "[", "|")) and value not in candidates:
+            candidates.append(value)
+
+    config = Path.home() / ".ssh" / "config"
+    try:
+        for line in config.read_text(errors="ignore").splitlines():
+            parts = line.strip().split()
+            if len(parts) > 1 and parts[0].lower() == "host":
+                for token in parts[1:]:
+                    add(token)
+    except OSError:
+        pass
+
+    known_hosts = Path.home() / ".ssh" / "known_hosts"
+    try:
+        for line in known_hosts.read_text(errors="ignore").splitlines():
+            parts = line.strip().split()
+            if not parts or line.startswith("#"):
+                continue
+            host_field = parts[1] if parts[0].startswith("@") and len(parts) > 1 else parts[0]
+            if host_field.startswith("|"):
+                continue
+            for token in host_field.split(","):
+                add(token)
+            if len(candidates) >= limit:
+                break
+    except OSError:
+        pass
+    return candidates[:limit]
+
+
+def discover_ssh_targets():
+    if not shutil.which("ssh"):
+        return []
+    candidates = ssh_candidates()
+    if not candidates:
+        return []
+    found = []
+    with ThreadPoolExecutor(max_workers=min(6, len(candidates))) as pool:
+        futures = {pool.submit(ssh_probe_host, host, 2): host for host in candidates}
+        for future in as_completed(futures):
+            info = future.result()
+            if info["linux"] and info["detected"]:
+                found.append(info["host"])
+    order = {host: index for index, host in enumerate(candidates)}
+    return sorted(set(found), key=order.get)
+
+
+def copy_remote_script(host):
+    payload = Path(__file__).resolve().read_bytes()
+    remote_copy = 'umask 077; tmp=$(mktemp /tmp/sparktuner.XXXXXX) && cat > "$tmp" && chmod 700 "$tmp" && printf "__SPARKTUNER_TMP__%s\\n" "$tmp"'
+    try:
+        result = subprocess.run(ssh_command(host, remote_copy), input=payload, capture_output=True, timeout=15, check=False)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise RuntimeError(f"could not copy sparktuner to {host}: {exc}") from exc
+    stdout = result.stdout.decode(errors="ignore")
+    marker = next((line for line in stdout.splitlines() if line.startswith("__SPARKTUNER_TMP__")), "")
+    if result.returncode or not marker:
+        error = result.stderr.decode(errors="ignore").strip()
+        raise RuntimeError(f"could not copy sparktuner to {host}: {error or 'unexpected ssh response'}")
+    return marker.removeprefix("__SPARKTUNER_TMP__")
+
+
+def remote_argv(remote_path, targets, args):
+    argv = [remote_path, "apply", *targets, "--yes"]
+    if args.dry_run:
+        argv.append("--dry-run")
+    if args.allow_non_gb10:
+        argv.append("--allow-non-gb10")
+    if args.force:
+        argv.append("--force")
+    if args.keep_desktop:
+        argv.append("--keep-desktop")
+    if args.keep_dashboard:
+        argv.append("--keep-dashboard")
+    argv.extend(["--gpu", str(args.gpu), "--cpu", str(args.cpu), "--governor", args.governor])
+    argv.extend(["--readahead", str(args.readahead), "--min-free-mb", str(args.min_free_mb), "--watermark", str(args.watermark)])
+    argv.extend(["--display", args.display, "--services", args.services])
+    if args.disk:
+        argv.extend(["--disk", args.disk])
+    for skip in args.skip or []:
+        argv.extend(["--skip", skip])
+    if not args.dry_run:
+        argv.insert(0, "sudo")
+    return argv
+
+
+def remote_apply(host, targets, args):
+    remote_path = copy_remote_script(host)
+    try:
+        argv = remote_argv(remote_path, targets, args)
+        remote_command = " ".join(shlex.quote(str(part)) for part in argv)
+        tty = not args.dry_run and sys.stdin.isatty()
+        print(f"+ ssh {host} {remote_command}", flush=True)
+        result = subprocess.run(ssh_command(host, remote_command, tty=tty), check=False)
+        if result.returncode:
+            raise RuntimeError(f"remote apply failed on {host} ({result.returncode})")
+    finally:
+        cleanup = "rm -f -- " + shlex.quote(remote_path)
+        subprocess.run(ssh_command(host, cleanup), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+
+
+def remote_status(host):
+    remote_path = copy_remote_script(host)
+    try:
+        result = subprocess.run(ssh_command(host, shlex.quote(remote_path) + " status"), check=False)
+        if result.returncode:
+            raise RuntimeError(f"remote status failed on {host} ({result.returncode})")
+    finally:
+        cleanup = "rm -f -- " + shlex.quote(remote_path)
+        subprocess.run(ssh_command(host, cleanup), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+
+
+
+def validate_tune_options(args):
+    validate_cpu_mhz(args.cpu, args.force)
+    if args.governor not in {"schedutil", "performance", "powersave", "conservative", "ondemand", "userspace"}:
+        raise SystemExit("error: unsupported CPU governor")
+    if not (300 <= args.gpu <= 3003):
+        raise SystemExit("error: --gpu must be between 300 and 3003 MHz")
+    if not (128 <= args.min_free_mb <= 8192):
+        raise SystemExit("error: --min-free-mb must be between 128 and 8192")
+    if not (10 <= args.watermark <= 1000):
+        raise SystemExit("error: --watermark must be between 10 and 1000")
+    if not (128 <= args.readahead <= 65536):
+        raise SystemExit("error: --readahead must be between 128 and 65536 KiB")
+    if args.disk is not None and not valid_block_name(args.disk):
+        raise SystemExit("error: invalid --disk name")
+    if args.display.lower() not in DISPLAY_CODES:
+        raise SystemExit("error: --display must be auto, 0.5, 1, 2, or 4")
+    if args.services not in {"basic", "standard", "extended"}:
+        raise SystemExit("error: --services must be basic, standard, or extended")
+
+
+def prepare_target(args):
+    if args.host:
+        validate_remote_target(args)
+        return
+    if platform.system() != "Linux":
+        raise SystemExit("error: local tuning is Linux-only; use --host user@machine to control a Linux DGX Spark/GB10 over SSH")
+    require_root(args.dry_run)
+    check_platform(args)
+
+
+def disable_rtcsync_text(original):
+    replacement, count = re.subn(
+        r"(?m)^\s*rtcsync\b.*$",
+        "# rtcsync  # dgxgb10tweak: keep STA_UNSYNC set so the kernel does not write the EFI RTC",
+        original,
+    )
+    if count == 0 and "dgxgb10tweak" not in original:
+        replacement = original.rstrip() + "\n\n# rtcsync is intentionally absent: dgxgb10tweak avoids kernel writes to the EFI RTC\n"
+    return replacement
+
+
+def apply_time(dry_run, state):
+    if not (shutil.which("chronyd") or shutil.which("chronyc") or Path("/usr/sbin/chronyd").exists()):
+        apt_install(["chrony"], dry_run)
+    if dry_run:
+        print(f"+ disable rtcsync in {CHRONY_CONF}")
+    else:
+        if not CHRONY_CONF.exists():
+            raise RuntimeError(f"{CHRONY_CONF} does not exist after installing chrony")
+        original = CHRONY_CONF.read_text()
+        remember(state, "chrony_conf", original)
+        replacement = disable_rtcsync_text(original)
+        if replacement != original:
+            CHRONY_CONF.write_text(replacement)
+    if unit_exists("systemd-timesyncd.service"):
+        remember(state, "service.systemd-timesyncd.service", unit_state("systemd-timesyncd.service"))
+    run_change(["systemctl", "disable", "--now", "systemd-timesyncd.service"], dry_run, check=False)
+    run_change(["systemctl", "enable", "--now", "chrony"], dry_run, check=False)
+    run_change(["systemctl", "restart", "chrony"], dry_run)
+    print("note: an already-latched EC is not cleared by software; shut down, remove AC power for 1-5 minutes, then boot")
+
+
+def gpu_unit_text(mhz):
+    smi = shutil.which("nvidia-smi") or "/usr/bin/nvidia-smi"
+    return f"""[Unit]
+Description=DGX GB10 GPU clock ceiling ({mhz} MHz)
+After=nvidia-persistenced.service
+Wants=nvidia-persistenced.service
+StartLimitIntervalSec=0
+
+[Service]
+Type=oneshot
+ExecStart={smi} -lgc 0,{mhz}
+ExecStop=-{smi} -rgc
+RemainAfterExit=yes
+Restart=on-failure
+RestartSec=5
+TimeoutStartSec=60
+TimeoutStopSec=30
+
+[Install]
+WantedBy=multi-user.target
+"""
+
+
+def apply_gpu(mhz, dry_run):
+    if not (300 <= mhz <= 3003):
+        raise SystemExit("error: --gpu must be between 300 and 3003 MHz")
+    smi = shutil.which("nvidia-smi")
+    if not smi and not dry_run:
+        raise RuntimeError("nvidia-smi was not found")
+    if smi or dry_run:
+        run_change([smi or "/usr/bin/nvidia-smi", "-lgc", f"0,{mhz}"], dry_run)
+    write_change(GPU_UNIT, gpu_unit_text(mhz), dry_run)
+    run_change(["systemctl", "daemon-reload"], dry_run)
+    run_change(["systemctl", "enable", "--now", GPU_UNIT.name], dry_run)
+
+
+def cpu_helper_text():
+    return r"""#!/bin/sh
+# Cap GB10 Cortex-X925 P-core policies and set the governor on all policies.
+# P/E discovery happens at runtime so this remains correct if policy numbers change.
+set -u
+TARGET_MHZ=${1:-3000}
+GOVERNOR=${2:-schedutil}
+TARGET_KHZ=$((TARGET_MHZ * 1000))
+SYS=/sys/devices/system/cpu/cpufreq
+applied=0
+for p in "$SYS"/policy*; do
+    [ -r "$p/cpuinfo_max_freq" ] || continue
+    [ -w "$p/scaling_max_freq" ] || continue
+    hwmax=$(cat "$p/cpuinfo_max_freq")
+    if [ -r "$p/scaling_available_governors" ]; then
+        case " $(cat "$p/scaling_available_governors") " in
+            *" $GOVERNOR "*) printf '%s' "$GOVERNOR" > "$p/scaling_governor" 2>/dev/null || true ;;
+        esac
+    fi
+    # X925 reports 3900000 kHz; A725 tops out at 2808000 kHz. Only high-max policies are P-core policies.
+    if [ "$hwmax" -gt 3000000 ]; then
+        minnow=$(cat "$p/scaling_min_freq" 2>/dev/null || echo 0)
+        if [ "$minnow" -gt "$TARGET_KHZ" ]; then
+            cat "$p/cpuinfo_min_freq" > "$p/scaling_min_freq" 2>/dev/null || true
+        fi
+        printf '%s' "$TARGET_KHZ" > "$p/scaling_max_freq"
+        applied=$((applied + 1))
+    fi
+done
+echo "dgxgb10-cpu-cap: capped $applied P-core policies at ${TARGET_MHZ} MHz; governor request: $GOVERNOR"
+[ "$applied" -gt 0 ]
+"""
+
+
+def cpu_unit_text(mhz, governor):
+    return f"""[Unit]
+Description=DGX GB10 CPU P-core clock ceiling ({mhz} MHz)
+StartLimitIntervalSec=0
+
+[Service]
+Type=oneshot
+ExecStart={CPU_HELPER} {mhz} {governor}
+RemainAfterExit=yes
+Restart=on-failure
+RestartSec=5
+TimeoutStartSec=60
+
+[Install]
+WantedBy=multi-user.target
+"""
+
+
+def cpufreq_snapshot():
+    root = Path("/sys/devices/system/cpu/cpufreq")
+    rows = {}
+    if not root.exists():
+        return rows
+    for policy in sorted(root.glob("policy*")):
+        try:
+            rows[policy.name] = {
+                "hardware_max": int((policy / "cpuinfo_max_freq").read_text().strip()),
+                "scaling_min": int((policy / "scaling_min_freq").read_text().strip()),
+                "scaling_max": int((policy / "scaling_max_freq").read_text().strip()),
+                "governor": (policy / "scaling_governor").read_text().strip(),
+            }
+        except (OSError, ValueError):
+            continue
+    return rows
+
+
+def validate_cpu_mhz(mhz, force):
+    if not (1378 <= mhz <= 3900):
+        raise SystemExit("error: --cpu must be between 1378 and 3900 MHz")
+    if mhz < 2808 and not force:
+        raise SystemExit("error: --cpu below 2808 can shift hot threads to E-cores; use --force if intentional")
+
+
+def apply_cpu(mhz, governor, force, dry_run, state):
+    validate_cpu_mhz(mhz, force)
+    if governor not in {"schedutil", "performance", "powersave", "conservative", "ondemand", "userspace"}:
+        raise SystemExit("error: unsupported CPU governor")
+    snapshot = cpufreq_snapshot()
+    if snapshot:
+        remember(state, "cpu_policies", snapshot)
+    elif not dry_run:
+        raise RuntimeError("no cpufreq policies were found")
+    if dry_run and not snapshot:
+        print("+ detect GB10 P-core cpufreq policies")
+    write_change(CPU_HELPER, cpu_helper_text(), dry_run, mode=0o755)
+    write_change(CPU_UNIT, cpu_unit_text(mhz, governor), dry_run)
+    print(f"+ cap CPU P-cores at {mhz} MHz; set governor to {governor}")
+    run_change(["systemctl", "daemon-reload"], dry_run)
+    run_change(["systemctl", "enable", "--now", CPU_UNIT.name], dry_run)
+    if mhz < 2808:
+        print("warning: below 2808 MHz hot threads can migrate to E-cores")
+
+
+def memory_sysctl_text(min_free_mb, watermark):
+    return f"""# Managed by dgxgb10tweak. Larger free-memory watermarks let kswapd prepare for UMA GPU allocations.
+vm.min_free_kbytes={min_free_mb * 1024}
+vm.watermark_scale_factor={watermark}
+"""
+
+
+def apply_memory(min_free_mb, watermark, dry_run, state):
+    if not (128 <= min_free_mb <= 8192):
+        raise SystemExit("error: --min-free-mb must be between 128 and 8192")
+    if not (10 <= watermark <= 1000):
+        raise SystemExit("error: --watermark must be between 10 and 1000")
+    settings = {
+        "vm.min_free_kbytes": str(min_free_mb * 1024),
+        "vm.watermark_scale_factor": str(watermark),
+    }
+    originals = {}
+    for key in settings:
+        current = probe(["sysctl", "-n", key]).stdout.strip()
+        if current:
+            originals[key] = current
+    if originals:
+        remember(state, "memory_sysctls", originals)
+    write_change(MEMORY_SYSCTL, memory_sysctl_text(min_free_mb, watermark), dry_run)
+    for key, value in settings.items():
+        run_change(["sysctl", "-w", f"{key}={value}"], dry_run, check=False)
+
+
+EARLYOOM_ARGS = "-m 5,3 -s 100,100"
+
+
+def earlyoom_config_text(original):
+    line = f'EARLYOOM_ARGS="{EARLYOOM_ARGS}"'
+    lines = [ln for ln in original.splitlines() if not ln.startswith("EARLYOOM_ARGS=")]
+    lines += ["", "# Managed by dgxgb10tweak: SIGTERM at 5% memory, SIGKILL at 3%; ignore swap.", line]
+    return "\n".join(lines).strip() + "\n"
+
+
+def apply_oom(dry_run, state):
+    if unit_exists("earlyoom.service"):
+        remember(state, "service.earlyoom.service", unit_state("earlyoom.service"))
+    if not (shutil.which("earlyoom") or Path("/usr/sbin/earlyoom").exists()):
+        apt_install(["earlyoom"], dry_run)
+    line = f'EARLYOOM_ARGS="{EARLYOOM_ARGS}"'
+    if dry_run:
+        print(f"+ set {line} in {EARLYOOM_DEFAULT}")
+    else:
+        original = EARLYOOM_DEFAULT.read_text() if EARLYOOM_DEFAULT.exists() else ""
+        remember(state, "earlyoom_default", original)
+        EARLYOOM_DEFAULT.write_text(earlyoom_config_text(original))
+    run_change(["systemctl", "enable", "--now", "earlyoom"], dry_run)
+    run_change(["systemctl", "restart", "earlyoom"], dry_run)
+
+
+def valid_block_name(name):
+    return re.fullmatch(r"[A-Za-z0-9_-]+", name or "") is not None
+
+
+def root_block_device():
+    source = probe(["findmnt", "-n", "-o", "SOURCE", "/"]).stdout.strip()
+    if not source.startswith("/dev/"):
+        return None
+    pkname = probe(["lsblk", "-no", "PKNAME", source]).stdout.strip().splitlines()
+    name = pkname[0].strip() if pkname and pkname[0].strip() else Path(source).name
+    while name and not Path(f"/sys/block/{name}").exists() and len(name) > 1:
+        name = re.sub(r"p?\d+$", "", name)
+    return name if name and valid_block_name(name) and Path(f"/sys/block/{name}").exists() else None
+
+
+def all_nvme_devices():
+    root = Path("/sys/block")
+    if not root.exists():
+        return []
+    return sorted(p.name for p in root.iterdir() if re.fullmatch(r"nvme\d+n\d+", p.name))
+
+
+def choose_storage_device(requested):
+    if requested:
+        if not valid_block_name(requested):
+            raise SystemExit("error: invalid --disk name")
+        return requested
+    root = root_block_device()
+    if root:
+        return root
+    nvme = all_nvme_devices()
+    if nvme:
+        return nvme[0]
+    raise SystemExit("error: could not detect a block device; pass --disk")
+
+
+def apply_storage(kb, device, dry_run, state):
+    if not (128 <= kb <= 65536):
+        raise SystemExit("error: --readahead must be between 128 and 65536 KiB")
+    name = choose_storage_device(device)
+    sysfs = Path(f"/sys/block/{name}/queue/read_ahead_kb")
+    try:
+        current = int(sysfs.read_text().strip())
+        remember(state, f"readahead_kb.{name}", current)
+    except (OSError, ValueError):
+        current = None
+    if not dry_run:
+        if not sysfs.exists():
+            raise RuntimeError(f"{sysfs} does not exist")
+        sysfs.write_text(str(kb))
+    print(f"+ set {sysfs} to {kb} KiB")
+    content = (
+        "# Managed by sparktuner. Remove with: sparktuner undo storage\n"
+        f'ACTION=="add|change", SUBSYSTEM=="block", KERNEL=="{name}", ATTR{{queue/read_ahead_kb}}="{kb}"\n'
+    )
+    write_change(READAHEAD_RULE, content, dry_run)
+    run_change(["udevadm", "control", "--reload"], dry_run, check=False)
+    run_change(["udevadm", "trigger", f"--sysname-match={name}"], dry_run, check=False)
+
+
+DISPLAY_CODES = {"auto": 0, "0.5": 1, "0.5gb": 1, "1": 2, "1gb": 2, "2": 3, "2gb": 3, "4": 5, "4gb": 5}
+DISPLAY_NAMES = {0: "Auto", 1: "0.5 GB", 2: "1 GB", 3: "2 GB", 5: "4 GB"}
+
+
+def display_status():
+    try:
+        raw = DISPLAY_STATUS.read_bytes()
+    except OSError:
+        return None, None
+    if len(raw) < 9:
+        return None, None
+    mode = raw[4]
+    size = int.from_bytes(raw[5:9], "little")
+    return mode, size
+
+
+def apply_display(mode_name, dry_run, state):
+    key = mode_name.lower()
+    if key not in DISPLAY_CODES:
+        raise SystemExit("error: --display must be auto, 0.5, 1, 2, or 4")
+    code = DISPLAY_CODES[key]
+    current_mode, current_size = display_status()
+    if current_mode in DISPLAY_NAMES:
+        remember(state, "display_mode", current_mode)
+        print(f"current display reservation: {DISPLAY_NAMES[current_mode]} ({current_size} MiB)")
+    if not dry_run and not DISPLAY_REQUEST.parent.exists():
+        raise RuntimeError("EFI variables are not available; display memory cannot be configured from this OS")
+    run_change(["chattr", "-i", str(DISPLAY_REQUEST)], dry_run, check=False)
+    payload = b"\x07\x00\x00\x00" + bytes([code])
+    write_bytes_change(DISPLAY_REQUEST, payload, dry_run)
+    print(f"note: requested {DISPLAY_NAMES[code]}; UEFI applies it once at the next boot")
+
+
+def apply_headless(dry_run, state):
+    current = probe(["systemctl", "get-default"]).stdout.strip()
+    if current:
+        remember(state, "default_target", current)
+    run_change(["systemctl", "set-default", "multi-user.target"], dry_run)
+    print("note: this takes effect at the next boot; desktop packages remain installed")
+
+
+def selected_services(mode, keep_dashboard):
+    services = list(BASE_SERVICES)
+    if mode in {"standard", "extended"} and not keep_dashboard:
+        services.extend(DASHBOARD_SERVICES)
+    if mode == "extended":
+        services.extend(EXTRA_SERVICES)
+    return services
+
+
+def apply_services(mode, keep_dashboard, dry_run, state):
+    if mode not in {"basic", "standard", "extended"}:
+        raise SystemExit("error: --services must be basic, standard, or extended")
+    for unit in selected_services(mode, keep_dashboard):
+        if not unit_exists(unit):
+            print(f"skip {unit}: not installed")
+            continue
+        remember(state, f"service.{unit}", unit_state(unit))
+        run_change(["systemctl", "disable", "--now", unit], dry_run, check=False)
+    if keep_dashboard:
+        print("note: DGX Dashboard left enabled")
+
+
+def firmware_update(dry_run):
+    if not shutil.which("fwupdmgr") and not dry_run:
+        raise RuntimeError("fwupdmgr was not found")
+    run_change(["fwupdmgr", "refresh"], dry_run, passthrough=True)
+    result = run_change(["fwupdmgr", "upgrade"], dry_run, check=False, passthrough=True)
+    if result.returncode:
+        print("warning: fwupdmgr upgrade exited nonzero; see fwupdmgr output above")
+    print("note: NVIDIA documents this path for DGX Spark Founders Edition; OEM GB10 systems may use maker-specific firmware channels")
+
+
+def canonical_name(name):
+    return ALIASES.get(name, name)
+
+
+def expand_targets(targets):
+    if not targets:
+        return list(SETUP)
+    expanded = []
+    for raw in targets:
+        name = canonical_name(raw)
+        if name in {"setup", "recommended", "all"}:
+            expanded.extend(SETUP)
+        elif name == "core":
+            expanded.extend(CORE)
+        elif name in SIMPLE_TWEAKS:
+            expanded.append(name)
+        else:
+            choices = sorted(SIMPLE_TWEAKS | {"setup", "core", "recommended", "all"})
+            raise SystemExit(f"error: unknown tweak {raw!r}; choices: {', '.join(choices)}")
+    return list(dict.fromkeys(expanded))
+
+
+def split_names(values):
+    names = []
+    for value in values or []:
+        names.extend(part.strip() for part in value.split(",") if part.strip())
+    return [canonical_name(name) for name in names]
+
+
+def apply_skips(targets, skips, keep_desktop=False):
+    skipped = set(split_names(skips))
+    if keep_desktop:
+        skipped.add("headless")
+    unknown = skipped - SIMPLE_TWEAKS
+    if unknown:
+        raise SystemExit("error: unknown --skip name(s): " + ", ".join(sorted(unknown)))
+    return [target for target in targets if target not in skipped]
+
+
+def confirm_plan(targets, args):
+    if not targets:
+        raise SystemExit("error: nothing selected")
+    print("planned tweaks: " + ", ".join(targets))
+    if "headless" in targets or "services" in targets:
+        print("note: setup is server-oriented; use --keep-desktop and/or --keep-dashboard to opt out")
+    if "firmware" in targets:
+        print("warning: firmware updates can require reboots and have OEM-specific recovery implications")
+    if args.dry_run or args.yes:
+        return
+    if not sys.stdin.isatty():
+        raise SystemExit("error: refusing to apply without confirmation; rerun with --yes")
+    answer = input("Apply these changes? [y/N] ").strip().lower()
+    if answer not in {"y", "yes"}:
+        raise SystemExit("aborted")
+
+
+def use_color():
+    return sys.stdout.isatty() and "NO_COLOR" not in os.environ
+
+
+def styled(text, code):
+    return f"\033[{code}m{text}\033[0m" if use_color() else text
+
+
+def wizard_rule():
+    print(styled("─" * 72, "2"))
+
+
+def wizard_intro(args):
+    print(styled(f"\n{BRAND_NAME} v{VERSION}", "1"))
+    print(f"{BRAND_BYLINE} · {X_URL} · {COMPANY_URL} · {CONTACT_EMAIL}")
+    wizard_rule()
+    if args.host:
+        print(f"Target: {args.host} (SSH)")
+    else:
+        description, _, _ = detect_hardware()
+        print(f"Platform: {description}")
+    print("Low-impact baseline:")
+    print("  • time     stop EFI RTC writes; keep NTP time")
+    print("  • storage  8192 KiB read-ahead for faster model loads")
+    print("\nEnter accepts the capitalized answer. Flags can skip or override every choice.")
+    if args.skip:
+        print("Already skipped: " + ", ".join(split_names(args.skip)))
+
+
+def ask_yes_no(question, default=True):
+    suffix = "[Y/n]" if default else "[y/N]"
+    while True:
+        try:
+            answer = input(f"{question} {suffix} ").strip().lower()
+        except EOFError:
+            raise SystemExit("aborted") from None
+        if not answer:
+            return default
+        if answer in {"y", "yes"}:
+            return True
+        if answer in {"n", "no"}:
+            return False
+        print("Please answer y or n.")
+
+
+def wizard_choice(key, title, benefit, tradeoff, question, skipped, default=True):
+    if key in skipped:
+        return False
+    print()
+    wizard_rule()
+    print(styled(title, "1"))
+    print(f"  Benefit:   {benefit}")
+    print(f"  Trade-off: {tradeoff}")
+    return ask_yes_no(question, default)
+
+
+def choice_specs(args):
+    return [
+        {
+            "key": "cpu",
+            "title": "CPU P-Core Cap",
+            "benefit": "3000 MHz recommended; less heat",
+            "tradeoff": "Below 2808 MHz, threads use E-cores",
+            "question": f"Cap Cortex-X925 P-cores at {args.cpu} MHz with {args.governor}?",
+            "value": f"{args.cpu} MHz / {args.governor}",
+        },
+        {
+            "key": "gpu",
+            "title": "GPU Clock Cap",
+            "benefit": "2200 MHz recommended; cooler",
+            "tradeoff": "Prefill can slow; decode unchanged",
+            "question": f"Cap the GPU at {args.gpu} MHz?",
+            "value": f"{args.gpu} MHz",
+        },
+        {
+            "key": "memory",
+            "title": "Memory Watermarks",
+            "benefit": "512 MiB recommended for GPU spikes",
+            "tradeoff": "Apps get less free memory",
+            "question": f"Reserve {args.min_free_mb} MiB with watermark scale {args.watermark}?",
+            "value": f"{args.min_free_mb} MiB / scale {args.watermark}",
+        },
+        {
+            "key": "oom",
+            "title": "EarlyOOM Guard",
+            "benefit": "Stops runaways before hangs",
+            "tradeoff": "May kill the largest process",
+            "question": "Enable earlyoom at 5%/3%?",
+            "value": "TERM 5% / KILL 3%",
+        },
+        {
+            "key": "display",
+            "title": "Display Memory",
+            "benefit": "Auto recommended; saves ~1.5 GiB",
+            "tradeoff": "Next boot; old firmware may ignore",
+            "question": f"Set display memory to {args.display}?",
+            "value": args.display,
+        },
+        {
+            "key": "headless",
+            "title": "Headless Boot",
+            "benefit": "Frees memory and idle power",
+            "tradeoff": "No local desktop; use SSH",
+            "question": "Run headless?",
+            "value": "multi-user.target",
+        },
+        {
+            "key": "services",
+            "title": "Idle Service Reduction",
+            "benefit": "Standard recommended; less overhead",
+            "tradeoff": "Bluetooth, printing, snaps stop",
+            "question": "Disable idle services?",
+            "value": args.services,
+        },
+    ]
+
+
+def interactive_setup(args):
+    skipped = set(split_names(args.skip))
+    if args.keep_desktop:
+        skipped.add("headless")
+    wizard_intro(args)
+    chosen = {"time", "storage"} - skipped
+
+    for spec in choice_specs(args):
+        if wizard_choice(spec["key"], spec["title"], spec["benefit"], spec["tradeoff"], spec["question"], skipped):
+            chosen.add(spec["key"])
+            if spec["key"] == "services" and args.services in {"standard", "extended"} and not args.keep_dashboard:
+                disable_dashboard = wizard_choice(
+                    "dashboard",
+                    "DGX Dashboard",
+                    "Removes dashboard memory and update checks",
+                    "NVIDIA's update path; manual updates required",
+                    "Disable DGX Dashboard too?",
+                    set(),
+                )
+                args.keep_dashboard = not disable_dashboard
+
+    targets = [target for target in SETUP if target in chosen]
+    print()
+    wizard_rule()
+    print(styled("Selected Setup", "1"))
+    print("  " + ", ".join(targets))
+    if not targets:
+        raise SystemExit("aborted: nothing selected")
+    if not ask_yes_no("Apply this setup now?", True):
+        raise SystemExit("aborted")
+    return targets
+
+
+def tui_choice_specs(args, skipped):
+    specs = []
+    for spec in choice_specs(args):
+        spec = dict(spec)
+        spec["enabled"] = spec["key"] not in skipped
+        spec["disabled"] = spec["key"] in skipped or (spec["key"] == "headless" and args.keep_desktop)
+        specs.append(spec)
+    specs.append(
+        {
+            "key": "dashboard",
+            "title": "Disable DGX Dashboard",
+            "benefit": "Frees memory; update checks stop",
+            "tradeoff": "NVIDIA update path becomes manual",
+            "question": "Disable DGX Dashboard?",
+            "value": "Requires Services",
+            "enabled": not args.keep_dashboard,
+            "disabled": args.keep_dashboard,
+        }
+    )
+    return specs
+
+
+WHITEMAGE_ART_MINI_ANSI = (
+    '        \x1b[38;5;238m▄\x1b[38;5;240;48;5;255m▀\x1b[38;5;255;48;5;255m▀\x1b[38;5;255;48;5;252m▀\x1b[38;5;255;48;5;255m▀▀\x1b[38;5;255;48;5;252m▀\x1b[38;5;252;48;5;252m▀▀\x1b[38;5;249;48;5;249m▀\x1b[38;5;243;48;5;246m▀\x1b[38;5;243;48;5;238m▀\x1b[38;5;240;48;5;238m▀\x1b[38;5;238;48;5;238m▀▀\x1b[38;5;236;48;5;236m▀\x1b[38;5;234;48;5;234m▀\x1b[38;5;234m▀\x1b[38;5;234;48;5;234m▀\x1b[0m \x1b[0m\n'
+    '       \x1b[38;5;234;48;5;246m▀\x1b[38;5;252;48;5;255m▀\x1b[38;5;255;48;5;255m▀\x1b[38;5;255;48;5;252m▀\x1b[38;5;252;48;5;252m▀\x1b[38;5;255;48;5;252m▀\x1b[38;5;252;48;5;252m▀\x1b[38;5;252;48;5;249m▀▀\x1b[38;5;249;48;5;249m▀\x1b[38;5;246;48;5;246m▀\x1b[38;5;243;48;5;243m▀\x1b[38;5;240;48;5;243m▀\x1b[38;5;236;48;5;236m▀▀▀▀\x1b[38;5;234;48;5;236m▀\x1b[38;5;234;48;5;234m▀\x1b[0m \x1b[38;5;236m▀\x1b[0m\n'
+    '      \x1b[38;5;234;48;5;240m▀\x1b[38;5;255;48;5;255m▀\x1b[38;5;255;48;5;249m▀\x1b[38;5;255;48;5;236m▀\x1b[38;5;252;48;5;236m▀\x1b[38;5;252;48;5;240m▀\x1b[38;5;252;48;5;246m▀\x1b[38;5;249;48;5;249m▀▀\x1b[38;5;249;48;5;246m▀▀\x1b[38;5;246;48;5;246m▀\x1b[38;5;240;48;5;240m▀\x1b[38;5;240;48;5;238m▀\x1b[38;5;238;48;5;240m▀\x1b[38;5;234;48;5;236m▀\x1b[38;5;236;48;5;236m▀▀▀\x1b[38;5;234;48;5;234m▀\x1b[38;5;234m▀\x1b[0m \x1b[0m\n'
+    '     \x1b[38;5;234m▄\x1b[38;5;252;48;5;255m▀\x1b[38;5;252;48;5;238m▀\x1b[0m     \x1b[38;5;240m▀\x1b[38;5;246;48;5;234m▀\x1b[38;5;246;48;5;243m▀\x1b[38;5;243;48;5;243m▀\x1b[38;5;243;48;5;240m▀▀\x1b[38;5;238;48;5;238m▀\x1b[38;5;238;48;5;236m▀\x1b[38;5;238;48;5;238m▀\x1b[38;5;236;48;5;236m▀\x1b[38;5;236;48;5;234m▀▀\x1b[38;5;234;48;5;236m▀\x1b[0m  \x1b[0m\n'
+    '     \x1b[38;5;240;48;5;246m▀\x1b[38;5;249;48;5;236m▀\x1b[0m \x1b[38;5;234m▄\x1b[38;5;240m▄\x1b[38;5;236;48;5;240m▀\x1b[38;5;234;48;5;243m▀\x1b[38;5;240m▄\x1b[0m \x1b[38;5;234m▄\x1b[38;5;236m▄\x1b[38;5;240m▀\x1b[38;5;243;48;5;238m▀\x1b[38;5;240;48;5;240m▀\x1b[38;5;238;48;5;238m▀\x1b[38;5;236;48;5;236m▀\x1b[38;5;236;48;5;234m▀\x1b[38;5;238;48;5;236m▀\x1b[38;5;236;48;5;236m▀\x1b[0m \x1b[38;5;234;48;5;234m▀▀\x1b[0m \x1b[0m\n'
+    '    \x1b[38;5;234;48;5;238m▀\x1b[38;5;243;48;5;236m▀\x1b[0m \x1b[38;5;238m▄\x1b[38;5;240;48;5;246m▀\x1b[38;5;246;48;5;243m▀\x1b[38;5;246;48;5;249m▀\x1b[38;5;249;48;5;240m▀\x1b[38;5;240;48;5;236m▀\x1b[38;5;236;48;5;240m▀\x1b[38;5;236;48;5;246m▀\x1b[38;5;236;48;5;243m▀\x1b[38;5;236;48;5;238m▀\x1b[38;5;234m▄\x1b[38;5;238m▀\x1b[38;5;238;48;5;238m▀▀\x1b[38;5;236;48;5;236m▀\x1b[38;5;234;48;5;234m▀\x1b[38;5;236;48;5;236m▀\x1b[38;5;234;48;5;236m▀\x1b[0m \x1b[38;5;234;48;5;234m▀\x1b[38;5;234m▄\x1b[0m\n'
+    '    \x1b[38;5;236;48;5;236m▀\x1b[38;5;234m▄\x1b[38;5;234;48;5;240m▀\x1b[38;5;246;48;5;243m▀\x1b[38;5;243;48;5;240m▀\x1b[38;5;243;48;5;243m▀\x1b[38;5;243;48;5;238m▀\x1b[38;5;236;48;5;236m▀\x1b[38;5;240;48;5;240m▀\x1b[38;5;249;48;5;236m▀\x1b[38;5;246m▀\x1b[38;5;236m▀▄\x1b[38;5;234;48;5;236m▀\x1b[38;5;234m▀▄\x1b[38;5;238;48;5;234m▀\x1b[38;5;236;48;5;238m▀\x1b[38;5;236;48;5;236m▀▀▀\x1b[38;5;234m▄\x1b[0m \x1b[38;5;234;48;5;234m▀\x1b[0m\n'
+    '   \x1b[38;5;236;48;5;234m▀\x1b[38;5;236m▀\x1b[38;5;234;48;5;236m▀\x1b[38;5;240;48;5;246m▀\x1b[38;5;243;48;5;240m▀\x1b[38;5;240;48;5;236m▀\x1b[38;5;236;48;5;234m▀▀\x1b[0m \x1b[38;5;238;48;5;243m▀\x1b[38;5;236;48;5;243m▀\x1b[38;5;234m▄\x1b[38;5;236m▄▄\x1b[38;5;240m▄\x1b[38;5;234;48;5;246m▀\x1b[38;5;236;48;5;238m▀\x1b[38;5;234;48;5;234m▀\x1b[38;5;234m▀\x1b[38;5;238;48;5;236m▀\x1b[38;5;236;48;5;238m▀\x1b[38;5;236;48;5;236m▀\x1b[38;5;234;48;5;234m▀▀▀\x1b[0m\n'
+    '\x1b[38;5;236m▄▄\x1b[38;5;238m▄\x1b[38;5;234;48;5;246m▀\x1b[38;5;240;48;5;246m▀\x1b[38;5;246;48;5;240m▀\x1b[38;5;243;48;5;238m▀\x1b[38;5;234;48;5;236m▀\x1b[38;5;236;48;5;234m▀\x1b[0m \x1b[38;5;234;48;5;236m▀\x1b[38;5;234;48;5;238m▀\x1b[38;5;246;48;5;246m▀\x1b[38;5;243;48;5;243m▀\x1b[38;5;238;48;5;236m▀\x1b[38;5;240;48;5;238m▀\x1b[38;5;246;48;5;246m▀\x1b[38;5;246;48;5;243m▀\x1b[38;5;240;48;5;238m▀\x1b[38;5;236;48;5;234m▀\x1b[0m \x1b[38;5;234;48;5;234m▀\x1b[38;5;234m▄\x1b[38;5;236m▀\x1b[38;5;236;48;5;238m▀\x1b[38;5;236;48;5;236m▀\x1b[38;5;234;48;5;236m▀\x1b[38;5;236;48;5;236m▀\x1b[0m\n'
+    ' \x1b[38;5;236;48;5;234m▀\x1b[38;5;238m▀\x1b[38;5;238;48;5;234m▀\x1b[38;5;238m▄\x1b[38;5;240;48;5;246m▀\x1b[38;5;240;48;5;236m▀\x1b[38;5;234;48;5;234m▀\x1b[0m  \x1b[38;5;234m▀\x1b[38;5;238;48;5;238m▀\x1b[38;5;252;48;5;246m▀\x1b[38;5;246;48;5;236m▀\x1b[38;5;238m▀\x1b[38;5;236;48;5;234m▀\x1b[38;5;243;48;5;246m▀\x1b[38;5;243;48;5;243m▀\x1b[38;5;238;48;5;238m▀\x1b[38;5;234;48;5;234m▀\x1b[0m \x1b[38;5;234;48;5;236m▀\x1b[38;5;236;48;5;236m▀\x1b[38;5;234m▄▀\x1b[38;5;238;48;5;236m▀\x1b[38;5;236;48;5;238m▀\x1b[38;5;236;48;5;236m▀\x1b[0m\n'
+    '  \x1b[38;5;236m▄\x1b[38;5;236;48;5;249m▀\x1b[38;5;246;48;5;240m▀\x1b[38;5;240;48;5;236m▀\x1b[38;5;234;48;5;234m▀\x1b[38;5;234m▀▄\x1b[0m  \x1b[38;5;234m▀\x1b[38;5;249;48;5;243m▀\x1b[38;5;240;48;5;243m▀\x1b[38;5;236m▄\x1b[38;5;238;48;5;236m▀\x1b[38;5;246;48;5;236m▀\x1b[38;5;240;48;5;236m▀\x1b[38;5;238;48;5;236m▀\x1b[38;5;234;48;5;234m▀▀\x1b[38;5;234m▀\x1b[38;5;236;48;5;236m▀▀\x1b[38;5;234m▄\x1b[0m \x1b[38;5;238m▀\x1b[38;5;238;48;5;238m▀\x1b[0m\n'
+    '\x1b[38;5;234m▀\x1b[38;5;238;48;5;240m▀\x1b[38;5;249;48;5;240m▀\x1b[38;5;240;48;5;236m▀\x1b[38;5;236;48;5;234m▀\x1b[38;5;236;48;5;236m▀▀▀\x1b[38;5;236;48;5;234m▀\x1b[0m   \x1b[38;5;236m▀\x1b[38;5;240;48;5;240m▀\x1b[38;5;240;48;5;238m▀\x1b[38;5;236;48;5;234m▀▀\x1b[38;5;238;48;5;234m▀\x1b[38;5;236;48;5;234m▀\x1b[38;5;234;48;5;234m▀\x1b[0m \x1b[38;5;234m▄\x1b[38;5;236;48;5;236m▀\x1b[38;5;238;48;5;240m▀\x1b[38;5;236;48;5;234m▀\x1b[0m   \x1b[0m\n'
+    '\x1b[38;5;236;48;5;236m▀\x1b[38;5;238;48;5;234m▀\x1b[38;5;236m▀\x1b[38;5;238m▄\x1b[38;5;238;48;5;243m▀\x1b[38;5;240;48;5;240m▀\x1b[38;5;238;48;5;238m▀\x1b[38;5;238;48;5;236m▀\x1b[38;5;234m▄\x1b[0m     \x1b[38;5;243;48;5;243m▀\x1b[38;5;246;48;5;243m▀\x1b[38;5;240;48;5;240m▀\x1b[38;5;236;48;5;236m▀\x1b[38;5;234m▀\x1b[0m \x1b[38;5;234m▄\x1b[38;5;236;48;5;236m▀\x1b[38;5;238;48;5;240m▀\x1b[38;5;240;48;5;236m▀\x1b[38;5;234;48;5;236m▀\x1b[0m   \x1b[0m\n'
+    '\x1b[38;5;234;48;5;236m▀\x1b[38;5;234;48;5;238m▀\x1b[38;5;238;48;5;236m▀\x1b[38;5;240;48;5;246m▀\x1b[38;5;243;48;5;249m▀\x1b[38;5;240;48;5;238m▀\x1b[38;5;238;48;5;236m▀\x1b[38;5;234;48;5;236m▀\x1b[38;5;236m▀\x1b[38;5;234m▄\x1b[38;5;234;48;5;234m▀\x1b[0m    \x1b[38;5;234m▀\x1b[0m    \x1b[38;5;236m▄\x1b[38;5;238;48;5;238m▀\x1b[38;5;238;48;5;240m▀\x1b[38;5;238;48;5;238m▀\x1b[38;5;234;48;5;234m▀\x1b[0m   \x1b[0m\n'
+)
+
+
+WHITEMAGE_ART_MEDIUM_ANSI = (
+    '          \x1b[38;5;234;48;5;249m▀\x1b[38;5;252;48;5;255m▀\x1b[38;5;255;48;5;255m▀\x1b[38;5;255;48;5;252m▀\x1b[38;5;255;48;5;255m▀▀\x1b[38;5;255;48;5;252m▀▀\x1b[38;5;252;48;5;252m▀\x1b[38;5;249;48;5;249m▀\x1b[38;5;246;48;5;249m▀\x1b[38;5;243;48;5;243m▀\x1b[38;5;243;48;5;238m▀\x1b[38;5;240;48;5;240m▀\x1b[38;5;238;48;5;238m▀▀\x1b[38;5;236;48;5;236m▀\x1b[38;5;236;48;5;234m▀\x1b[38;5;234;48;5;234m▀\x1b[38;5;234m▀\x1b[38;5;236m▄\x1b[0m \x1b[0m\n'
+    '        \x1b[38;5;238m▄\x1b[38;5;246;48;5;255m▀\x1b[38;5;255;48;5;255m▀▀\x1b[38;5;255;48;5;252m▀▀▀\x1b[38;5;252;48;5;252m▀▀\x1b[38;5;252;48;5;249m▀\x1b[38;5;252;48;5;252m▀\x1b[38;5;249;48;5;246m▀\x1b[38;5;246;48;5;243m▀▀\x1b[38;5;238;48;5;243m▀\x1b[38;5;236;48;5;236m▀\x1b[38;5;238;48;5;236m▀▀▀\x1b[38;5;236;48;5;236m▀\x1b[38;5;234;48;5;234m▀\x1b[38;5;234m▄\x1b[0m \x1b[38;5;236;48;5;234m▀\x1b[0m\n'
+    '       \x1b[38;5;236m▄\x1b[38;5;249;48;5;255m▀\x1b[38;5;255;48;5;255m▀\x1b[38;5;255;48;5;252m▀\x1b[38;5;255;48;5;249m▀\x1b[38;5;252;48;5;252m▀▀\x1b[38;5;252;48;5;249m▀\x1b[38;5;249;48;5;249m▀▀▀▀\x1b[38;5;246;48;5;246m▀\x1b[38;5;243;48;5;243m▀\x1b[38;5;240;48;5;238m▀\x1b[38;5;243;48;5;240m▀\x1b[38;5;238;48;5;240m▀\x1b[38;5;236;48;5;234m▀\x1b[38;5;236;48;5;236m▀▀▀\x1b[38;5;234;48;5;234m▀▀\x1b[38;5;234m▄\x1b[0m \x1b[0m\n'
+    '       \x1b[38;5;246;48;5;252m▀\x1b[38;5;255;48;5;252m▀\x1b[38;5;249;48;5;234m▀\x1b[38;5;234m▀\x1b[0m \x1b[38;5;234m▀\x1b[38;5;240m▀\x1b[38;5;246m▀\x1b[38;5;249;48;5;240m▀\x1b[38;5;249;48;5;246m▀\x1b[38;5;246;48;5;246m▀\x1b[38;5;246;48;5;243m▀\x1b[38;5;243;48;5;240m▀\x1b[38;5;246;48;5;243m▀\x1b[38;5;238;48;5;240m▀\x1b[38;5;238;48;5;236m▀\x1b[38;5;240;48;5;238m▀\x1b[38;5;236;48;5;238m▀\x1b[38;5;236;48;5;234m▀\x1b[38;5;236;48;5;236m▀\x1b[38;5;236;48;5;234m▀\x1b[38;5;236;48;5;236m▀\x1b[38;5;234m▄▀\x1b[0m \x1b[0m\n'
+    '      \x1b[38;5;238;48;5;243m▀\x1b[38;5;255;48;5;252m▀\x1b[38;5;240m▀\x1b[0m  \x1b[38;5;234m▄▄\x1b[0m   \x1b[38;5;234m▀\x1b[38;5;243m▀\x1b[38;5;243;48;5;240m▀\x1b[38;5;243;48;5;243m▀\x1b[38;5;243;48;5;240m▀\x1b[38;5;240;48;5;240m▀\x1b[38;5;236;48;5;238m▀\x1b[38;5;236;48;5;234m▀\x1b[38;5;238;48;5;236m▀\x1b[38;5;236;48;5;238m▀\x1b[38;5;236;48;5;236m▀\x1b[38;5;234;48;5;234m▀▀\x1b[38;5;236;48;5;236m▀\x1b[0m \x1b[38;5;234m▀\x1b[0m\n'
+    '     \x1b[38;5;236m▄\x1b[38;5;252;48;5;246m▀\x1b[38;5;238m▀\x1b[0m \x1b[38;5;236m▄\x1b[38;5;236;48;5;246m▀\x1b[38;5;240;48;5;243m▀\x1b[38;5;238;48;5;246m▀\x1b[38;5;240;48;5;249m▀\x1b[38;5;236;48;5;240m▀\x1b[38;5;234m▄▀\x1b[38;5;234;48;5;236m▀\x1b[38;5;234m▄\x1b[38;5;238m▀\x1b[38;5;240;48;5;238m▀\x1b[38;5;240;48;5;240m▀\x1b[38;5;238;48;5;238m▀\x1b[38;5;236;48;5;238m▀\x1b[38;5;234;48;5;236m▀\x1b[38;5;236;48;5;234m▀\x1b[38;5;238;48;5;236m▀\x1b[38;5;234;48;5;236m▀\x1b[0m \x1b[38;5;234;48;5;234m▀\x1b[38;5;234;48;5;236m▀\x1b[0m \x1b[0m\n'
+    '     \x1b[38;5;240;48;5;238m▀\x1b[38;5;236m▀\x1b[0m \x1b[38;5;234;48;5;238m▀\x1b[38;5;243;48;5;246m▀\x1b[38;5;246;48;5;240m▀\x1b[38;5;243;48;5;246m▀\x1b[38;5;252;48;5;246m▀\x1b[38;5;243;48;5;236m▀\x1b[38;5;238;48;5;238m▀\x1b[38;5;236;48;5;243m▀\x1b[38;5;238;48;5;249m▀\x1b[38;5;238;48;5;246m▀\x1b[38;5;238;48;5;238m▀\x1b[38;5;236;48;5;236m▀\x1b[38;5;234m▄\x1b[38;5;236m▀\x1b[38;5;238;48;5;238m▀▀\x1b[38;5;236;48;5;236m▀\x1b[38;5;234;48;5;236m▀\x1b[38;5;236;48;5;234m▀\x1b[38;5;236;48;5;236m▀\x1b[38;5;234m▄\x1b[0m \x1b[38;5;234;48;5;234m▀▀\x1b[0m\n'
+    '    \x1b[38;5;234;48;5;236m▀\x1b[38;5;236;48;5;236m▀\x1b[38;5;236m▄\x1b[38;5;236;48;5;240m▀\x1b[38;5;246;48;5;246m▀\x1b[38;5;243;48;5;238m▀\x1b[38;5;240;48;5;243m▀\x1b[38;5;246;48;5;240m▀\x1b[38;5;240;48;5;236m▀\x1b[38;5;236;48;5;238m▀\x1b[38;5;243;48;5;240m▀\x1b[38;5;249;48;5;236m▀\x1b[38;5;243m▀\x1b[38;5;236m▀\x1b[0m \x1b[38;5;234;48;5;238m▀\x1b[38;5;234m▀▀▄\x1b[38;5;238;48;5;234m▀\x1b[38;5;236;48;5;238m▀\x1b[38;5;236;48;5;236m▀▀\x1b[38;5;236;48;5;234m▀\x1b[38;5;236;48;5;236m▀\x1b[38;5;234m▄\x1b[38;5;234;48;5;234m▀▀\x1b[0m\n'
+    '   \x1b[38;5;234m▀\x1b[38;5;238;48;5;236m▀\x1b[38;5;236m▀\x1b[38;5;234;48;5;236m▀\x1b[38;5;240;48;5;246m▀\x1b[38;5;243;48;5;243m▀\x1b[38;5;243;48;5;236m▀\x1b[38;5;236;48;5;236m▀\x1b[38;5;236;48;5;234m▀\x1b[38;5;234m▄\x1b[0m \x1b[38;5;238;48;5;246m▀\x1b[38;5;234;48;5;240m▀\x1b[38;5;234m▄▄▄\x1b[38;5;236m▄\x1b[38;5;243m▄\x1b[38;5;234;48;5;243m▀\x1b[38;5;236;48;5;236m▀\x1b[38;5;234;48;5;234m▀\x1b[38;5;234m▀\x1b[38;5;238;48;5;236m▀\x1b[38;5;236;48;5;238m▀\x1b[38;5;236;48;5;236m▀▀\x1b[38;5;234;48;5;234m▀▀▀\x1b[0m\n'
+    '\x1b[38;5;234m▄▄\x1b[0m \x1b[38;5;236m▄\x1b[38;5;236;48;5;246m▀▀\x1b[38;5;246;48;5;243m▀\x1b[38;5;246;48;5;236m▀\x1b[38;5;236;48;5;236m▀▀\x1b[38;5;234m▀▄\x1b[38;5;238m▄\x1b[38;5;234;48;5;236m▀\x1b[38;5;249;48;5;249m▀\x1b[38;5;240;48;5;240m▀\x1b[38;5;238;48;5;236m▀\x1b[38;5;240;48;5;238m▀\x1b[38;5;243;48;5;246m▀\x1b[38;5;246;48;5;246m▀\x1b[38;5;246;48;5;240m▀\x1b[38;5;240;48;5;236m▀\x1b[38;5;236;48;5;234m▀\x1b[0m \x1b[38;5;234;48;5;234m▀\x1b[38;5;234m▄\x1b[38;5;236m▀\x1b[38;5;236;48;5;238m▀\x1b[38;5;236;48;5;236m▀▀\x1b[38;5;234;48;5;236m▀\x1b[38;5;236;48;5;236m▀\x1b[0m\n'
+    '\x1b[38;5;236m▀\x1b[38;5;238;48;5;234m▀\x1b[38;5;240;48;5;236m▀\x1b[38;5;246;48;5;234m▀\x1b[38;5;243;48;5;234m▀\x1b[38;5;236;48;5;236m▀\x1b[38;5;238;48;5;246m▀\x1b[38;5;238;48;5;238m▀\x1b[38;5;236;48;5;234m▀\x1b[38;5;234m▀\x1b[0m  \x1b[38;5;238;48;5;236m▀\x1b[38;5;240;48;5;243m▀\x1b[38;5;252;48;5;252m▀\x1b[38;5;246;48;5;240m▀\x1b[38;5;238;48;5;238m▀\x1b[38;5;236;48;5;236m▀\x1b[38;5;240;48;5;240m▀\x1b[38;5;246;48;5;246m▀\x1b[38;5;240;48;5;240m▀\x1b[38;5;236;48;5;236m▀\x1b[38;5;234;48;5;234m▀\x1b[0m \x1b[38;5;234;48;5;234m▀\x1b[38;5;236;48;5;236m▀\x1b[38;5;234m▄▀\x1b[38;5;238;48;5;236m▀\x1b[38;5;236;48;5;238m▀\x1b[38;5;236;48;5;236m▀▀\x1b[0m\n'
+    ' \x1b[38;5;234m▀\x1b[0m \x1b[38;5;236;48;5;234m▀\x1b[38;5;234;48;5;240m▀\x1b[38;5;243;48;5;246m▀\x1b[38;5;243;48;5;238m▀\x1b[38;5;236;48;5;234m▀\x1b[38;5;234;48;5;234m▀\x1b[0m    \x1b[38;5;240;48;5;238m▀\x1b[38;5;243;48;5;252m▀\x1b[38;5;234;48;5;238m▀\x1b[0m \x1b[38;5;238m▄\x1b[38;5;246;48;5;243m▀▀\x1b[38;5;240;48;5;240m▀\x1b[38;5;236;48;5;236m▀\x1b[38;5;234;48;5;234m▀\x1b[38;5;234;48;5;236m▀\x1b[38;5;236;48;5;234m▀\x1b[38;5;234;48;5;234m▀\x1b[38;5;236;48;5;236m▀\x1b[0m  \x1b[38;5;238m▀\x1b[38;5;238;48;5;238m▀\x1b[38;5;236;48;5;238m▀\x1b[0m\n'
+    '\x1b[38;5;234m▄\x1b[38;5;236m▄\x1b[38;5;246m▄\x1b[38;5;243;48;5;249m▀\x1b[38;5;249;48;5;238m▀\x1b[38;5;238;48;5;236m▀\x1b[38;5;236;48;5;236m▀\x1b[38;5;234;48;5;236m▀\x1b[38;5;234m▄\x1b[38;5;234;48;5;236m▀\x1b[0m   \x1b[38;5;234m▀\x1b[38;5;246;48;5;238m▀\x1b[38;5;243;48;5;238m▀\x1b[38;5;238;48;5;238m▀\x1b[38;5;236;48;5;236m▀\x1b[38;5;238;48;5;236m▀\x1b[38;5;236;48;5;236m▀\x1b[38;5;236;48;5;238m▀\x1b[38;5;236;48;5;234m▀\x1b[38;5;234;48;5;234m▀\x1b[38;5;234m▀\x1b[0m \x1b[38;5;236;48;5;236m▀▀\x1b[38;5;234;48;5;238m▀\x1b[0m   \x1b[38;5;238m▀\x1b[0m\n'
+    '\x1b[38;5;234m▀\x1b[38;5;236;48;5;240m▀\x1b[38;5;246;48;5;238m▀\x1b[38;5;238;48;5;236m▀\x1b[38;5;236m▀\x1b[38;5;234;48;5;236m▀\x1b[38;5;236;48;5;238m▀▀▀\x1b[38;5;236;48;5;234m▀\x1b[0m    \x1b[38;5;234m▀\x1b[38;5;246;48;5;236m▀\x1b[38;5;240;48;5;238m▀\x1b[38;5;236;48;5;238m▀\x1b[38;5;234;48;5;238m▀\x1b[38;5;236;48;5;236m▀\x1b[38;5;234;48;5;234m▀▀\x1b[38;5;234m▀\x1b[0m \x1b[38;5;234;48;5;236m▀\x1b[38;5;236;48;5;236m▀\x1b[38;5;240;48;5;243m▀\x1b[38;5;238;48;5;236m▀\x1b[0m    \x1b[0m\n'
+    '\x1b[38;5;238;48;5;236m▀\x1b[38;5;236m▀\x1b[38;5;234;48;5;234m▀\x1b[38;5;238m▄\x1b[38;5;236;48;5;240m▀\x1b[38;5;243;48;5;243m▀\x1b[38;5;240;48;5;240m▀\x1b[38;5;238;48;5;238m▀\x1b[38;5;238;48;5;234m▀\x1b[38;5;234m▄\x1b[38;5;234;48;5;234m▀\x1b[0m     \x1b[38;5;246;48;5;238m▀\x1b[38;5;249;48;5;238m▀\x1b[38;5;246;48;5;238m▀\x1b[38;5;240;48;5;236m▀\x1b[38;5;236m▀\x1b[0m  \x1b[38;5;234m▄\x1b[38;5;236;48;5;236m▀\x1b[38;5;238;48;5;240m▀\x1b[38;5;240;48;5;236m▀\x1b[38;5;236;48;5;238m▀\x1b[38;5;234;48;5;234m▀\x1b[38;5;234m▄\x1b[0m  \x1b[0m\n'
+    '\x1b[38;5;234;48;5;236m▀\x1b[38;5;234;48;5;238m▀\x1b[38;5;238;48;5;236m▀\x1b[38;5;238;48;5;240m▀\x1b[38;5;240;48;5;252m▀\x1b[38;5;246;48;5;246m▀\x1b[38;5;240;48;5;236m▀\x1b[38;5;236;48;5;236m▀\x1b[38;5;234;48;5;236m▀\x1b[38;5;236;48;5;234m▀\x1b[38;5;234m▄\x1b[38;5;234;48;5;236m▀\x1b[0m           \x1b[38;5;234;48;5;236m▀\x1b[38;5;238;48;5;238m▀\x1b[38;5;238;48;5;240m▀\x1b[38;5;240;48;5;240m▀\x1b[38;5;236;48;5;236m▀\x1b[38;5;234;48;5;234m▀\x1b[0m   \x1b[0m\n'
+)
+
+
+ANSI_SGR_RE = re.compile(r"\x1b\[([0-9;]*)m")
+
+
+def parse_ansi_art(text):
+    rows = []
+    for line in text.splitlines():
+        row = []
+        foreground = None
+        background = None
+        pos = 0
+        for match in ANSI_SGR_RE.finditer(line):
+            color = (foreground, background) if foreground is not None or background is not None else None
+            row.extend((char, color) for char in line[pos:match.start()])
+            parts = [int(part) if part else 0 for part in match.group(1).split(";")]
+            index = 0
+            while index < len(parts):
+                part = parts[index]
+                if part == 0:
+                    foreground = None
+                    background = None
+                    index += 1
+                elif part == 38 and index + 2 < len(parts) and parts[index + 1] == 5:
+                    foreground = parts[index + 2]
+                    index += 3
+                elif part == 48 and index + 2 < len(parts) and parts[index + 1] == 5:
+                    background = parts[index + 2]
+                    index += 3
+                else:
+                    index += 1
+            pos = match.end()
+        color = (foreground, background) if foreground is not None or background is not None else None
+        row.extend((char, color) for char in line[pos:])
+        rows.append(row)
+    return rows
+
+
+WHITEMAGE_ART_MINI = parse_ansi_art(WHITEMAGE_ART_MINI_ANSI)
+WHITEMAGE_ART_MEDIUM = parse_ansi_art(WHITEMAGE_ART_MEDIUM_ANSI)
+
+
+def tui_write(stdscr, y, x, text, attr=0):
+    height, width = stdscr.getmaxyx()
+    if 0 <= y < height and x < width:
+        stdscr.addnstr(y, x, text, max(0, width - x - 1), attr)
+
+
+def tui_center(stdscr, y, text, attr=0):
+    _, width = stdscr.getmaxyx()
+    tui_write(stdscr, y, max(0, (width - len(text)) // 2), text, attr)
+
+
+def ansi_color_attrs(curses, art_sets):
+    if not curses.has_colors() or curses.COLORS < 256:
+        return {}
+    used = sorted({color for rows in art_sets for row in rows for _, color in row if color is not None}, key=lambda color: (color[0] if color[0] is not None else -1, color[1] if color[1] is not None else -1))
+    attrs = {}
+    pair = 10
+    for foreground, background in used:
+        if pair >= curses.COLOR_PAIRS:
+            break
+        try:
+            curses.init_pair(pair, foreground if foreground is not None else -1, background if background is not None else -1)
+        except curses.error:
+            continue
+        attrs[(foreground, background)] = curses.color_pair(pair)
+        pair += 1
+    return attrs
+
+
+def draw_ansi_art(stdscr, y, x, rows, color_attrs):
+    for dy, row in enumerate(rows):
+        for dx, (char, color) in enumerate(row):
+            if char != " " or (color is not None and color[1] is not None):
+                tui_write(stdscr, y + dy, x + dx, char, color_attrs.get(color, 0))
+
+
+def short_value(spec, args):
+    values = {
+        "cpu": f"{args.cpu} MHz",
+        "gpu": f"{args.gpu} MHz",
+        "memory": f"{args.min_free_mb} MiB",
+        "oom": "5% / 3%",
+        "display": "Auto" if args.display.lower() == "auto" else f"{args.display} GB",
+        "headless": "Multi-user",
+        "services": args.services.capitalize(),
+        "dashboard": "Off",
+    }
+    return values.get(spec["key"], spec["value"])
+
+
+
+TUI_ADJUST_STEPS = {
+    "cpu": ("cpu", [2808, 3000, 3200, 3400, 3900]),
+    "gpu": ("gpu", [1800, 2000, 2200, 2400, 2600, 3003]),
+    "memory": ("min_free_mb", [256, 512, 1024, 2048]),
+    "display": ("display", ["auto", "0.5", "1", "2", "4"]),
+    "services": ("services", ["basic", "standard", "extended"]),
+}
+
+
+def adjust_setting(args, key, direction):
+    if key not in TUI_ADJUST_STEPS:
+        return False
+    attr, values = TUI_ADJUST_STEPS[key]
+    current = getattr(args, attr)
+    if key == "display":
+        current = str(current).lower()
+    try:
+        index = values.index(current)
+    except ValueError:
+        try:
+            index = min(range(len(values)), key=lambda i: abs(float(values[i]) - float(current)))
+        except (TypeError, ValueError):
+            index = 0
+    setattr(args, attr, values[(index + direction) % len(values)])
+    return True
+
+
+def tui_spec_disabled(spec, enabled, args):
+    dashboard_unavailable = spec["key"] == "dashboard" and (not enabled.get("services", False) or args.services == "basic")
+    return spec.get("disabled", False) or dashboard_unavailable
+
+
+def clipped_wrap(text, width, limit):
+    lines = textwrap.wrap(text, width=max(12, width)) or [""]
+    if len(lines) > limit:
+        lines = lines[:limit]
+        lines[-1] = lines[-1][: max(1, width - 1)].rstrip() + "…"
+    return lines
+
+
+def write_labeled(stdscr, y, x, label, text, width, label_attr):
+    lines = clipped_wrap(text, width - 10, 2)
+    tui_write(stdscr, y, x, label, label_attr)
+    for index, line in enumerate(lines):
+        tui_write(stdscr, y + index, x + 10, line)
+
+
+def tui_loop(stdscr, args, specs, ssh_targets):
+    import curses
+
+    curses.curs_set(0)
+    stdscr.keypad(True)
+    selected = 0
+    enabled = {spec["key"]: spec["enabled"] for spec in specs}
+    target_options = [None] + list(ssh_targets)
+    if args.host and args.host not in target_options:
+        target_options.append(args.host)
+    target_index = target_options.index(args.host) if args.host in target_options else 0
+    args.host = target_options[target_index]
+    if curses.has_colors():
+        curses.start_color()
+        curses.use_default_colors()
+        modern = curses.COLORS >= 256
+        curses.init_pair(1, 255 if modern else curses.COLOR_WHITE, -1)
+        curses.init_pair(2, 250 if modern else curses.COLOR_WHITE, -1)
+        curses.init_pair(3, 244 if modern else curses.COLOR_WHITE, -1)
+        curses.init_pair(4, curses.COLOR_BLACK, curses.COLOR_WHITE)
+    art_colors = ansi_color_attrs(curses, (WHITEMAGE_ART_MINI, WHITEMAGE_ART_MEDIUM))
+
+    while True:
+        stdscr.erase()
+        height, width = stdscr.getmaxyx()
+        if height < 24 or width < 76:
+            return "fallback"
+        accent = curses.color_pair(1) if curses.has_colors() else 0
+        good = curses.color_pair(2) if curses.has_colors() else 0
+        warn = curses.color_pair(3) if curses.has_colors() else 0
+        inverse = curses.color_pair(4) if curses.has_colors() else curses.A_REVERSE
+
+        art = WHITEMAGE_ART_MEDIUM if width >= 96 else WHITEMAGE_ART_MINI
+        art_width = max(len(row) for row in art)
+        art_height = len(art)
+        gap = 4 if width >= 96 else 3
+        right_width = min(54, width - art_width - gap - 4)
+        if right_width < 38:
+            return "fallback"
+        content_width = art_width + gap + right_width
+        content_x = max(1, (width - content_width) // 2)
+        right_x = content_x + art_width + gap
+        compact_body = height < 30
+        body_height = max(15 if compact_body else 17, art_height)
+        header_height = 4
+        block_height = header_height + body_height
+        top = max(0, (height - block_height - 1) // 2)
+        body_y = top + header_height
+
+        title = f"{BRAND_NAME}  v{VERSION}"
+        tui_center(stdscr, top, title, curses.A_BOLD | accent)
+        tui_center(stdscr, top + 1, f"{BRAND_BYLINE}  ·  x.com/0xWhiteMage  ·  KearugaLabs", good)
+        rule_width = min(width - 8, 72)
+        tui_center(stdscr, top + 2, "─" * rule_width, curses.A_DIM)
+
+        art_y = body_y + max(0, (body_height - art_height) // 2)
+        draw_ansi_art(stdscr, art_y, content_x, art, art_colors)
+
+        target_label = args.host or "Local"
+        if ssh_targets:
+            target_note = f"{len(ssh_targets)} SSH GB10"
+        else:
+            target_note = "No SSH GB10"
+        tui_write(stdscr, body_y, right_x, f"Target: {target_label}  ·  {target_note}", curses.A_BOLD | accent)
+        selected_count = sum(1 for spec in specs if enabled[spec["key"]] and not tui_spec_disabled(spec, enabled, args))
+        tui_write(stdscr, body_y + 1, right_x, f"Recommendations · {selected_count}/{len(specs)}", curses.A_BOLD)
+        title_width = max(16, right_width - 18)
+        value_width = right_width - title_width - 8
+        for index, spec in enumerate(specs):
+            row = body_y + index + 2
+            key = spec["key"]
+            state = "Yes" if enabled[key] else "No "
+            dashboard_unavailable = key == "dashboard" and (not enabled.get("services", False) or args.services == "basic")
+            disabled = spec.get("disabled", False) or dashboard_unavailable
+            if disabled:
+                state = "-- "
+            if dashboard_unavailable:
+                state = "N/A"
+            marker = "›" if index == selected else " "
+            attr = inverse if index == selected else 0
+            if disabled:
+                attr |= curses.A_DIM
+            title = spec["title"][:title_width]
+            value = short_value(spec, args)[:value_width]
+            line = f"{marker} [{state}] {title:<{title_width}}{value:>{value_width}}"
+            tui_write(stdscr, row, right_x, line, attr)
+
+        baseline = [name for name in ("time", "storage") if name not in set(split_names(args.skip))]
+        baseline_text = "Baseline: " + " · ".join(baseline) if baseline else "Baseline skipped"
+        tui_write(stdscr, body_y + (10 if compact_body else 11), right_x, baseline_text, good)
+
+        spec = specs[selected]
+        write_labeled(stdscr, body_y + (11 if compact_body else 13), right_x, "Benefit", spec["benefit"], right_width, curses.A_BOLD | good)
+        write_labeled(stdscr, body_y + (13 if compact_body else 15), right_x, "Trade-off", spec["tradeoff"], right_width, curses.A_BOLD | warn)
+
+        footer = "↑↓ Move · ←→ Tune · Space Toggle · T Target · Enter Apply · Q Quit"
+        tui_center(stdscr, height - 1, footer, curses.A_DIM | accent)
+        stdscr.refresh()
+
+        key = stdscr.getch()
+        if key in (curses.KEY_UP, ord("k")):
+            selected = (selected - 1) % len(specs)
+        elif key in (curses.KEY_DOWN, ord("j")):
+            selected = (selected + 1) % len(specs)
+        elif key in (curses.KEY_LEFT, ord("h")):
+            adjust_setting(args, specs[selected]["key"], -1)
+        elif key in (curses.KEY_RIGHT, ord("l")):
+            adjust_setting(args, specs[selected]["key"], 1)
+        elif key == ord(" "):
+            current = specs[selected]["key"]
+            disabled = tui_spec_disabled(specs[selected], enabled, args)
+            if not disabled:
+                enabled[current] = not enabled[current]
+        elif key in (ord("t"), ord("T")):
+            if key == ord("t") and len(target_options) > 1:
+                target_index = (target_index + 1) % len(target_options)
+                args.host = target_options[target_index]
+            else:
+                prompt = "SSH target, or local (empty keeps current): "
+                row = height - 1
+                stdscr.move(row, 0)
+                stdscr.clrtoeol()
+                tui_write(stdscr, row, 0, prompt, accent)
+                curses.echo()
+                curses.curs_set(1)
+                stdscr.refresh()
+                try:
+                    entered = stdscr.getstr(row, min(len(prompt), width - 12), max(1, width - len(prompt) - 2)).decode(errors="ignore").strip()
+                finally:
+                    curses.noecho()
+                    curses.curs_set(0)
+                if entered.lower() in {"local", "none"}:
+                    target_index = 0
+                    args.host = None
+                elif entered:
+                    if entered not in target_options:
+                        target_options.append(entered)
+                    target_index = target_options.index(entered)
+                    args.host = entered
+        elif key in (ord("\n"), ord("\r"), curses.KEY_ENTER, ord("a"), ord("A")):
+            return enabled
+        elif key in (ord("q"), ord("Q"), 27):
+            return None
+
+
+def tui_setup(args):
+    try:
+        import curses
+    except ImportError:
+        return interactive_setup(args)
+    size = shutil.get_terminal_size((80, 24))
+    if size.columns < 76 or size.lines < 24:
+        return interactive_setup(args)
+    skipped = set(split_names(args.skip))
+    if args.keep_desktop:
+        skipped.add("headless")
+    specs = tui_choice_specs(args, skipped)
+    ssh_targets = [args.host] if args.host else discover_ssh_targets()
+    try:
+        result = curses.wrapper(lambda stdscr: tui_loop(stdscr, args, specs, ssh_targets))
+    except curses.error:
+        return interactive_setup(args)
+    if result == "fallback":
+        return interactive_setup(args)
+    if result is None:
+        raise SystemExit("aborted")
+    args.keep_dashboard = not result.get("dashboard", False)
+    chosen = ({"time", "storage"} - skipped) | {key for key, value in result.items() if value and key != "dashboard"}
+    targets = [target for target in SETUP if target in chosen]
+    print("\nSelected setup: " + ", ".join(targets))
+    if not targets:
+        raise SystemExit("aborted: nothing selected")
+    return targets
+
+
+def apply_targets(targets, args):
+    state = load_state()
+    for target in targets:
+        print(f"\n== {target} ==")
+        try:
+            if target == "time":
+                apply_time(args.dry_run, state)
+            elif target == "cpu":
+                apply_cpu(args.cpu, args.governor, args.force, args.dry_run, state)
+            elif target == "gpu":
+                apply_gpu(args.gpu, args.dry_run)
+            elif target == "memory":
+                apply_memory(args.min_free_mb, args.watermark, args.dry_run, state)
+            elif target == "oom":
+                apply_oom(args.dry_run, state)
+            elif target == "storage":
+                apply_storage(args.readahead, args.disk, args.dry_run, state)
+            elif target == "display":
+                apply_display(args.display, args.dry_run, state)
+            elif target == "headless":
+                apply_headless(args.dry_run, state)
+            elif target == "services":
+                apply_services(args.services, args.keep_dashboard, args.dry_run, state)
+            elif target == "firmware":
+                firmware_update(args.dry_run)
+        finally:
+            save_state(state, args.dry_run)
+
+
+def setup(args):
+    validate_tune_options(args)
+    initial_host = args.host
+    if initial_host:
+        validate_remote_target(args)
+    if sys.stdin.isatty() and sys.stdout.isatty() and not args.yes and not getattr(args, "no_tui", False):
+        targets = tui_setup(args)
+    elif sys.stdin.isatty() and not args.yes:
+        targets = interactive_setup(args)
+    else:
+        targets = apply_skips(SETUP, args.skip, args.keep_desktop)
+        confirm_plan(targets, args)
+    if args.host:
+        if args.host != initial_host:
+            validate_remote_target(args)
+        remote_apply(args.host, targets, args)
+    else:
+        if platform.system() != "Linux":
+            raise SystemExit("error: local tuning is Linux-only; use --host user@machine to control a Linux DGX Spark/GB10 over SSH")
+        require_root(args.dry_run)
+        check_platform(args)
+        apply_targets(targets, args)
+    if args.host:
+        print(f"\nDone. Run `sparktuner status --host {args.host}` to verify; reboot the remote machine for display-memory and headless changes.")
+    else:
+        print("\nDone. Run `sparktuner status` to verify; reboot for display-memory and headless changes.")
+
+
+def apply(args):
+    validate_tune_options(args)
+    prepare_target(args)
+    targets = apply_skips(expand_targets(args.targets), args.skip, args.keep_desktop)
+    confirm_plan(targets, args)
+    if args.host:
+        remote_apply(args.host, targets, args)
+    else:
+        apply_targets(targets, args)
+    if args.host:
+        print(f"\nDone. Run `sparktuner status --host {args.host}` to verify; some changes require a reboot.")
+    else:
+        print("\nDone. Run `sparktuner status` to verify; some changes require a reboot.")
+
+
+def rtc_status():
+    try:
+        buf = ctypes.create_string_buffer(256)
+        ctypes.CDLL(None).adjtimex(buf)
+        status = int.from_bytes(buf.raw[40:44], "little")
+        return bool(status & 0x40), f"0x{status:x}"
+    except (AttributeError, OSError):
+        return None, "unknown"
+
+
+def meminfo_value(name):
+    try:
+        for line in Path("/proc/meminfo").read_text().splitlines():
+            if line.startswith(name + ":"):
+                return int(line.split()[1])
+    except (OSError, ValueError, IndexError):
+        pass
+    return 0
+
+
+def print_status():
+    description, gpu, detected = detect_hardware()
+    print(f"platform: {description} ({'GB10-like' if detected else 'not recognized as GB10'})")
+    sta_unsync, raw = rtc_status()
+    rtc_note = "unknown"
+    if sta_unsync is not None:
+        rtc_note = "RTC writes disarmed" if sta_unsync else "RTC writes may be armed after NTP sync"
+    print(f"time: kernel status {raw}; {rtc_note}; chrony={probe(['systemctl', 'is-active', 'chrony']).stdout.strip() or 'unknown'}")
+    smi = shutil.which("nvidia-smi")
+    if smi:
+        out = probe([smi, "--query-gpu=name,clocks.current.graphics,temperature.gpu,power.draw", "--format=csv,noheader"]).stdout.strip()
+        print("gpu: " + (out or gpu or "present, query unavailable"))
+    else:
+        print("gpu: nvidia-smi not found")
+    policies = cpufreq_snapshot()
+    if policies:
+        p_rows = {name: row for name, row in policies.items() if row["hardware_max"] > 3000000}
+        caps = ",".join(f"{name}={row['scaling_max'] // 1000}MHz/{row['governor']}" for name, row in p_rows.items())
+        print("cpu: " + (caps or "no P-core policies detected"))
+    else:
+        print("cpu: cpufreq not available")
+    for key in ("vm.min_free_kbytes", "vm.watermark_scale_factor"):
+        print(f"{key}: {probe(['sysctl', '-n', key]).stdout.strip() or 'unknown'}")
+    print("oom: earlyoom=" + (probe(["systemctl", "is-active", "earlyoom"]).stdout.strip() or "unknown"))
+    try:
+        device = choose_storage_device(None)
+        print(f"storage: {device} readahead={Path(f'/sys/block/{device}/queue/read_ahead_kb').read_text().strip()} KiB")
+    except (SystemExit, OSError):
+        print("storage: readahead device unknown")
+    mode, size = display_status()
+    if mode in DISPLAY_NAMES:
+        print(f"display: {DISPLAY_NAMES[mode]}, reserved {size} MiB")
+    else:
+        print("display: reservation status unavailable")
+    print("headless: default target=" + (probe(["systemctl", "get-default"]).stdout.strip() or "unknown"))
+    rows = []
+    for unit in selected_services("extended", False):
+        if unit_exists(unit):
+            state = unit_state(unit)
+            rows.append(f"{unit}={state['enabled']}/{state['active']}")
+    print("services: " + (", ".join(rows) if rows else "no managed services installed"))
+    mem_available = meminfo_value("MemAvailable")
+    if mem_available:
+        conservative = mem_available - meminfo_value("KReclaimable") + meminfo_value("SReclaimable")
+        print(f"memory: MemAvailable={mem_available // 1024} MiB; conservative estimate={max(conservative, 0) // 1024} MiB")
+    print("\nchecks: chronyc tracking | grep 'Leap status'; nvidia-smi")
+
+
+def clean(args):
+    require_root(args.dry_run)
+    run_change(["sync"], args.dry_run)
+    for path, value in ((Path("/proc/sys/vm/drop_caches"), "3"), (Path("/proc/sys/vm/compact_memory"), "1")):
+        print(f"+ write {value} to {path}")
+        if not args.dry_run:
+            path.write_text(value)
+    print("cache drop and memory compaction requested")
+
+
+def remove_path(path, dry_run):
+    print(f"+ remove {path}")
+    if not dry_run:
+        try:
+            path.unlink()
+        except FileNotFoundError:
+            pass
+
+
+def restore_service(unit, prior, dry_run):
+    if not unit_exists(unit):
+        return
+    if prior.get("enabled") in {"enabled", "enabled-runtime"}:
+        run_change(["systemctl", "enable", unit], dry_run, check=False)
+    if prior.get("active") == "active":
+        run_change(["systemctl", "start", unit], dry_run, check=False)
+
+
+def undo(args):
+    require_root(args.dry_run)
+    targets = expand_targets(args.targets)
+    state = load_state()
+    originals = state.get("originals", {})
+    for target in targets:
+        print(f"\n== undo {target} ==")
+        if target == "firmware":
+            print("skip firmware: firmware cannot be rolled back by this utility")
+        elif target == "time":
+            original = originals.get("chrony_conf")
+            if original is not None:
+                write_change(CHRONY_CONF, original, args.dry_run)
+            elif CHRONY_CONF.exists() and not args.dry_run:
+                text = CHRONY_CONF.read_text()
+                text = re.sub(r"(?m)^#\s*rtcsync\s+# dgxgb10tweak.*$", "rtcsync", text)
+                CHRONY_CONF.write_text(text)
+            else:
+                print(f"+ restore rtcsync in {CHRONY_CONF}")
+            restore_service("systemd-timesyncd.service", originals.get("service.systemd-timesyncd.service", {}), args.dry_run)
+            run_change(["systemctl", "restart", "chrony"], args.dry_run, check=False)
+        elif target == "cpu":
+            run_change(["systemctl", "disable", "--now", CPU_UNIT.name], args.dry_run, check=False)
+            remove_path(CPU_UNIT, args.dry_run)
+            remove_path(CPU_HELPER, args.dry_run)
+            for name, row in originals.get("cpu_policies", {}).items():
+                policy = Path("/sys/devices/system/cpu/cpufreq") / name
+                for field, filename in (("scaling_min", "scaling_min_freq"), ("scaling_max", "scaling_max_freq"), ("governor", "scaling_governor")):
+                    path = policy / filename
+                    print(f"+ restore {path} to {row[field]}")
+                    if not args.dry_run and path.exists():
+                        path.write_text(str(row[field]))
+            run_change(["systemctl", "daemon-reload"], args.dry_run)
+        elif target == "gpu":
+            for unit in (GPU_UNIT, LEGACY_GPU_UNIT):
+                run_change(["systemctl", "disable", "--now", unit.name], args.dry_run, check=False)
+                remove_path(unit, args.dry_run)
+            run_change(["systemctl", "daemon-reload"], args.dry_run)
+            smi = shutil.which("nvidia-smi")
+            if smi:
+                run_change([smi, "-rgc"], args.dry_run, check=False)
+        elif target == "memory":
+            remove_path(MEMORY_SYSCTL, args.dry_run)
+            for key, value in originals.get("memory_sysctls", {}).items():
+                run_change(["sysctl", "-w", f"{key}={value}"], args.dry_run, check=False)
+        elif target == "oom":
+            original = originals.get("earlyoom_default")
+            if original is not None:
+                write_change(EARLYOOM_DEFAULT, original, args.dry_run)
+            prior = originals.get("service.earlyoom.service", {})
+            if prior:
+                restore_service("earlyoom.service", prior, args.dry_run)
+            else:
+                run_change(["systemctl", "disable", "--now", "earlyoom"], args.dry_run, check=False)
+        elif target == "storage":
+            remove_path(READAHEAD_RULE, args.dry_run)
+            run_change(["udevadm", "control", "--reload"], args.dry_run, check=False)
+            for key, value in originals.items():
+                if key.startswith("readahead_kb."):
+                    name = key.split(".", 1)[1]
+                    path = Path(f"/sys/block/{name}/queue/read_ahead_kb")
+                    print(f"+ restore {path} to {value}")
+                    if not args.dry_run and path.exists():
+                        path.write_text(str(value))
+        elif target == "display":
+            mode = originals.get("display_mode", 3)
+            if mode not in DISPLAY_NAMES:
+                mode = 3
+            payload = b"\x07\x00\x00\x00" + bytes([mode])
+            run_change(["chattr", "-i", str(DISPLAY_REQUEST)], args.dry_run, check=False)
+            write_bytes_change(DISPLAY_REQUEST, payload, args.dry_run)
+            print(f"note: requested prior display mode {DISPLAY_NAMES[mode]}; reboot required")
+        elif target == "headless":
+            target_name = originals.get("default_target") or "graphical.target"
+            run_change(["systemctl", "set-default", target_name], args.dry_run)
+        elif target == "services":
+            for unit in reversed(selected_services("extended", False)):
+                restore_service(unit, originals.get(f"service.{unit}", {}), args.dry_run)
+    print("\nundo complete; apt packages are intentionally left installed")
+
+
+def add_tune_options(parser):
+    parser.add_argument("--dry-run", action="store_true")
+    parser.add_argument("--yes", "-y", action="store_true", help="accept recommended answers without prompting")
+    parser.add_argument("--no-tui", action="store_true", help="use plain yes/no prompts instead of the TUI")
+    parser.add_argument("--skip", action="append", help="skip tweak names, comma-separated or repeated")
+    parser.add_argument("--keep-desktop", action="store_true", help="do not switch to headless boot")
+    parser.add_argument("--keep-dashboard", action="store_true", help="do not disable DGX Dashboard")
+    parser.add_argument("--allow-non-gb10", action="store_true")
+    parser.add_argument("--force", action="store_true", help="allow unusually low CPU caps")
+    parser.add_argument("--gpu", "--gpu-max-mhz", type=int, default=2200, help="GPU ceiling in MHz (default: 2200)")
+    parser.add_argument("--cpu", "--cpu-mhz", type=int, default=3000, help="P-core ceiling in MHz (default: 3000)")
+    parser.add_argument("--governor", default="schedutil", help="CPU governor (default: schedutil)")
+    parser.add_argument("--disk", "--readahead-device", help="disk for readahead, such as nvme0n1")
+    parser.add_argument("--readahead", "--readahead-kb", type=int, default=8192, help="disk readahead in KiB (default: 8192)")
+    parser.add_argument("--min-free-mb", type=int, default=512, help="kernel free-memory floor in MiB (default: 512)")
+    parser.add_argument("--watermark", type=int, default=100, help="vm.watermark_scale_factor (default: 100)")
+    parser.add_argument("--display", default="auto", help="display reservation: auto, 0.5, 1, 2, or 4 GB")
+    parser.add_argument("--services", default="standard", help="basic, standard, or extended (default: standard)")
+    parser.add_argument("--host", help="SSH target, such as user@dgx-spark; uses your ssh config, keys, and agent")
+
+
+def build_parser():
+    parser = argparse.ArgumentParser(description=f"{BRAND_NAME} {BRAND_BYLINE}: tune GB10 systems with one simple command.")
+    parser.add_argument("--version", action="version", version=VERSION)
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    status_p = sub.add_parser("status", help="show current tuning status")
+    status_p.add_argument("--host", help="SSH target, such as user@dgx-spark")
+
+    setup_p = sub.add_parser("setup", help="apply the recommended one-shot setup")
+    add_tune_options(setup_p)
+    setup_p.set_defaults(func=setup)
+
+    apply_p = sub.add_parser("apply", help="apply selected tweaks (default: same as setup)")
+    apply_p.add_argument("targets", nargs="*", help="tweak names: time cpu gpu memory oom storage display headless services")
+    add_tune_options(apply_p)
+    apply_p.set_defaults(func=apply)
+
+    for name in ("clean", "maintain"):
+        clean_p = sub.add_parser(name, help="drop caches and compact memory once")
+        clean_p.add_argument("--dry-run", action="store_true")
+        clean_p.set_defaults(func=clean)
+
+    firmware_p = sub.add_parser("firmware", help="refresh and apply LVFS firmware updates")
+    firmware_p.add_argument("--dry-run", action="store_true")
+    firmware_p.set_defaults(func=lambda args: (require_root(args.dry_run), firmware_update(args.dry_run)))
+
+    for name in ("undo", "revert"):
+        undo_p = sub.add_parser(name, help="best-effort rollback of managed changes")
+        undo_p.add_argument("targets", nargs="*", help="tweak names; default is the setup set")
+        undo_p.add_argument("--dry-run", action="store_true")
+        undo_p.set_defaults(func=undo)
+    return parser
+
+
+def main():
+    args = build_parser().parse_args()
+    if platform.system() != "Linux" and not getattr(args, "host", None):
+        raise SystemExit("error: local tuning is Linux-only; use --host user@machine to control a Linux DGX Spark/GB10 over SSH")
+    try:
+        if args.command == "status":
+            if args.host:
+                remote_status(args.host)
+            else:
+                print_status()
+        else:
+            args.func(args)
+    except (RuntimeError, OSError, subprocess.CalledProcessError) as exc:
+        raise SystemExit(f"error: {exc}") from exc
+
+
+if __name__ == "__main__":
+    main()
