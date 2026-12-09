@@ -239,7 +239,7 @@ class UtilityTests(unittest.TestCase):
         self.assertNotIn("*.example.com", candidates)
 
     def test_branding_links_are_present(self):
-        self.assertEqual(mod.BRAND_NAME, "DGX Spark / GB10 System Tuner")
+        self.assertEqual(mod.BRAND_NAME, "DGX Spark / GB10 System Optimiser")
         self.assertEqual(mod.X_URL, "https://x.com/0xWhiteMage")
         self.assertEqual(mod.COMPANY_URL, "https://kearugalabs.com")
         self.assertEqual(mod.CONTACT_EMAIL, "mage@kearugalabs.com")

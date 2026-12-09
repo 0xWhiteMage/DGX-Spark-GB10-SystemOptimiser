@@ -1,10 +1,10 @@
-# DGX Spark / GB10 System Tuner
+# DGX Spark / GB10 System Optimiser
 
 **by thewhitemage.** · Version 0.1
 
 [X / @0xWhiteMage](https://x.com/0xWhiteMage) · [KearugaLabs](https://kearugalabs.com) · [mage@kearugalabs.com](mailto:mage@kearugalabs.com)
 
-[![CI](https://github.com/0xWhiteMage/DGX-Spark-GB10-SystemTuner/actions/workflows/test.yml/badge.svg)](https://github.com/0xWhiteMage/DGX-Spark-GB10-SystemTuner/actions/workflows/test.yml)
+[![CI](https://github.com/0xWhiteMage/DGX-Spark-GB10-SystemOptimiser/actions/workflows/test.yml/badge.svg)](https://github.com/0xWhiteMage/DGX-Spark-GB10-SystemOptimiser/actions/workflows/test.yml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 [![Python stdlib](https://img.shields.io/badge/python-stdlib%20only-informational.svg)](sparktuner)
 
@@ -18,6 +18,12 @@ Community tooling, not an NVIDIA-supported product. Read the table before runnin
 <p align="center">
   <sub>One centered modern scene: simple monochrome text header with version, transparent-background White Mage terminal art, SSH target selection, recommendations, baseline, trade-offs, and keys.</sub>
 </p>
+<p align="center">
+  <img src="docs/screenshots/tui-usage.gif" width="88%" alt="recorded sparktuner TUI usage">
+</p>
+<p align="center">
+  <sub>Recorded usage: tune values, navigate recommendations, adjust service mode, and preview a dry run.</sub>
+</p>
 <details>
 <summary>Compact 80×24 layout</summary>
 <p align="center">
@@ -28,8 +34,8 @@ Community tooling, not an NVIDIA-supported product. Read the table before runnin
 ## Install
 
 ```bash
-git clone https://github.com/0xWhiteMage/DGX-Spark-GB10-SystemTuner.git
-cd DGX-Spark-GB10-SystemTuner
+git clone https://github.com/0xWhiteMage/DGX-Spark-GB10-SystemOptimiser.git
+cd DGX-Spark-GB10-SystemOptimiser
 
 # See the exact plan first; nothing is written.
 ./sparktuner setup --dry-run --yes
