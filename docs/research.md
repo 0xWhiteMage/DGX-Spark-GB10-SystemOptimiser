@@ -1,0 +1,353 @@
+# Research notes: DGX Spark / GB10 system tuning
+
+Research date: 2026-12-09
+
+These notes explain why the utility makes each choice. Evidence is separated into:
+
+- **NVIDIA documentation**: official DGX Spark documentation.
+- **Community measurement**: reproducible-looking measurements or root-cause analysis posted by owners, but not necessarily confirmed by NVIDIA.
+- **Inference**: maintainer interpretation or conservative design choice.
+
+None of this is a substitute for NVIDIA support or OEM guidance.
+
+## Executive summary
+
+| Area | Evidence | Utility decision | Important caveat |
+| --- | --- | --- | --- |
+| RTC write / clock latch | Detailed community root-cause analysis | Replace timesyncd with chrony and disable `rtcsync` | Not vendor-confirmed; does not clear an already-latched embedded controller |
+| GPU clock ceiling | Multiple independent community measurements | Default cap 2200 MHz, persistent across boot | Costs compute-bound prefill; workload-specific validation still required |
+| Unified-memory pressure | NVIDIA confirms UMA architecture; community shows accounting gaps | Install earlyoom and expose conservative memory status | earlyoom can be blind to some NVIDIA driver allocations; it is not a complete watchdog |
+| Model-load storage behavior | Multiple community benchmarks | Raise read-ahead on the root disk | Read-ahead does not fix slow mmap fault behavior; model disk may not be the root disk |
+| Headless boot | Community measurements, low technical risk when desired | Optional `headless` profile using `multi-user.target` | Do not purge desktop packages; display access will not return until the target is changed back |
+| Idle services | Community operational experience | Disable only a conservative service set | DGX Dashboard is NVIDIA's preferred update interface and is opt-in to disable |
+| Firmware | NVIDIA documentation | Explicit `firmware` command only | Founders Edition guidance does not necessarily apply to partner GB10 systems |
+
+## 1. EFI RTC writes and the GB10 clock latch
+
+### What is being prevented
+
+A December 2026 NVIDIA developer forum thread presents a detailed root-cause analysis for GB10 systems becoming stuck at roughly 500-850 MHz with very low power draw and no ordinary throttle reason. According to that analysis:
+
+1. When Linux considers the system clock synchronized, the kernel copies system time into the hardware RTC shortly after the first NTP synchronization and then periodically (reported as every 11 minutes).
+2. On GB10, this write reaches the embedded controller through UEFI runtime services.
+3. Fan, thermal, and power-management traffic uses embedded-controller mailbox machinery as well.
+4. The post argues that these paths are not serialized, so an unlucky overlap can stop the controller publishing power-limit information.
+5. Because the embedded controller remains powered across a warm reboot, the state can survive reboot and clear only after AC power is removed.
+
+This is **community root-cause analysis**, not a statement in NVIDIA's official documentation. It is nevertheless specific, testable, and consistent with the failure signature described by multiple owners.
+
+### Why chrony without `rtcsync`
+
+The kernel performs the automatic RTC write only while the kernel NTP status flag `STA_UNSYNC` is clear. `systemd-timesyncd` clears it and offers no equivalent opt-out. chrony's `rtcsync` directive also synchronizes the kernel state in a way that permits the write. Removing or commenting `rtcsync` keeps system time synchronized through NTP while leaving `STA_UNSYNC` set, so the periodic write is not armed.
+
+The utility therefore:
+
+```bash
+apt-get install chrony
+# comments rtcsync in /etc/chrony/chrony.conf
+systemctl disable --now systemd-timesyncd.service
+systemctl enable --now chrony
+systemctl restart chrony
+```
+
+Verification after network time synchronization:
+
+```bash
+chronyc tracking | grep 'Leap status'   # expect: Normal
+```
+
+and the kernel status check from the forum thread:
+
+```bash
+python3 - <<'PY'
+import ctypes
+b = ctypes.create_string_buffer(256)
+ctypes.CDLL(None).adjtimex(b)
+status = int.from_bytes(b.raw[40:44], "little")
+print(f"status=0x{status:x} STA_UNSYNC={bool(status & 0x40)}")
+PY
+```
+
+For the workaround, `STA_UNSYNC=True` is the desired state. Check only after chrony reports normal synchronization; the flag can be set at boot before time synchronization has happened.
+
+### Recovery caveat
+
+This workaround is preventive. If the machine is already latched at low clocks, software cannot be relied on to clear the embedded-controller state. The reported recovery is:
+
+1. Shut down.
+2. Remove AC power for one to five minutes.
+3. Power on.
+4. Apply the time-sync workaround before the next RTC write can occur.
+
+### Trade-off
+
+The hardware clock is no longer continually corrected from Linux while the machine runs. It remains readable at boot, and chrony still corrects the Linux system clock from NTP. For a server-like appliance with network time access, that is generally preferable to risking the reported EC interaction, but NVIDIA has not yet published this as an official requirement.
+
+Sources:
+
+- [NVIDIA forum: stuck GPU clock traced to a clock write in the EC mailbox](https://forums.developer.nvidia.com/t/stuck-gpu-clock-on-gb10-500-850-mhz-traced-to-a-clock-write-in-the-ec-mailbox-workaround-and-firmware-request/391208)
+- [kindling-spark-os issue requesting that automatic kernel RTC writes be stopped](https://github.com/kindlingai/kindling-spark-os/issues/12)
+- [spark-ds41f PR implementing a doctor warning and time-sync script](https://github.com/christopherowen/spark-ds41f/pull/1364)
+
+## 2. GPU clock ceiling
+
+### What is controllable on GB10
+
+Community testing reports that GB10 does not expose conventional discrete-GPU power-limit or fan-control knobs through `nvidia-smi`; those fields can report `[N/A]`. The graphics clock lock still works:
+
+```bash
+nvidia-smi -lgc 0,2200   # cap at 2200 MHz without imposing a meaningful minimum
+nvidia-smi -rgc          # reset the lock
+```
+
+The first value is a minimum clock. `0,2200` follows the original community recipe and avoids forcing high idle clocks. Some owners use `300,2200`; the practical difference is mainly whether a low floor is imposed.
+
+### Why 2200 MHz is the default
+
+One controlled two-node vLLM measurement reported:
+
+| Configuration | Peak temperature | Mean GPU power | Decode throughput | Cold 35k prefill |
+| --- | ---: | ---: | ---: | ---: |
+| Stock | 90 °C | 63.1 W | 73.3 tok/s | 17.96 s |
+| 2200 MHz cap | 78 °C | 40.1 W | 72.5 tok/s | 18.66 s |
+
+In that test, decode was memory-bandwidth-bound and changed little, while compute-bound prefill became about 4% slower. A broader community synthesis found similar results: 2100-2200 MHz often removes most thermal throttling and reduces power substantially, with small single-stream decode cost but measurable prefill/compute cost. Lower caps such as 1800-2000 MHz save more power but cost more prefill time.
+
+Important context:
+
+- Stock sustained clocks are often around 2.4-2.46 GHz because the system is power/thermal limited; the 3003 MHz maximum in `nvidia-smi` is not the sustained operating point.
+- Results depend on concurrency, model architecture, engine, context length, ambient temperature, and chassis airflow.
+- Decode-only benchmarks can make a cap look free when it is not free for long-context prefill, diffusion, video, or other compute-heavy work.
+- GPU rail power from `nvidia-smi` is not total wall power.
+
+### Why a systemd unit
+
+`nvidia-smi -lgc` applies immediately but is not a persistent boot-time configuration. The utility applies it immediately and installs `dgxgb10-gpu-clock-cap.service` so the setting is reapplied at boot. Rollback disables the unit and runs `nvidia-smi -rgc`.
+
+Sources:
+
+- [agjs/gb10-clock-cap](https://github.com/agjs/gb10-clock-cap)
+- [GB10 inference wiki: clocks, thermals, and power](https://github.com/sovereignbrah/gb10-inference-wiki/blob/main/13-clocks-thermal-power.md)
+- [GB10 thermal toolkit](https://github.com/maci0/gb10-thermal-toolkit)
+- [Why GB10 runs hot under sustained load](https://thermal.zctechnologies.org/why-gb10-runs-hot.html)
+
+## 3. Unified memory, memory accounting, and earlyoom
+
+### NVIDIA-documented architecture
+
+NVIDIA documents that DGX Spark uses unified memory architecture: CPU, GPU, and other compute engines share DRAM rather than the GPU having a separate framebuffer. NVIDIA also documents that `nvidia-smi` may report memory usage as unsupported on this iGPU-style platform and that memory reporting on UMA systems can differ from what CUDA applications expect.
+
+### Community-observed failure mode
+
+Owners report that very large model loads can put the kernel into reclaim livelock: the kernel remains alive, but SSH, journald, storage journaling, and user processes stop making progress for tens of minutes. A particularly important community finding is that `MemAvailable` can be misleading on GB10 because some NVIDIA driver memory appears under `KReclaimable`; the kernel accounting treats it as theoretically reclaimable even when it is not available for prompt recovery in practice.
+
+The `gb10-hardening` project uses this conservative estimate:
+
+```text
+TrueAvailable = MemAvailable - KReclaimable + SReclaimable
+```
+
+The utility displays that estimate in `dgxgb10tweak status`. It is a heuristic, not a kernel ABI or NVIDIA-supported memory measurement.
+
+### earlyoom's role and limitation
+
+The original recipe:
+
+```text
+EARLYOOM_ARGS="-m 5,3 -s 100,100"
+```
+
+uses upstream earlyoom's two-stage syntax:
+
+- `-m 5,3`: SIGTERM when available memory falls to 5%; SIGKILL at 3%.
+- `-s 100,100`: make swap effectively non-blocking, so memory pressure alone triggers action regardless of free swap.
+
+earlyoom kills the process with the largest kernel `oom_score`. It is simple, small, and useful for ordinary userspace memory pressure. It is **not** a complete GB10 guard because:
+
+- its input is still based on memory-accounting values that community testing shows can be misleading for NVIDIA driver allocations;
+- it does not understand Docker/container ownership or workload criticality unless additionally configured;
+- killing the largest process is sometimes exactly desired (the runaway model server) and sometimes harmful (a database, build job, or control-plane process).
+
+The utility implements the requested earlyoom baseline because it is better than nothing and easy to inspect. It deliberately does not claim to solve the UMA livelock problem. Operators running critical multi-tenant workloads should evaluate a dedicated guard such as `gb10-hardening`, test it under their exact kernel/driver/container runtime, and understand what it will kill.
+
+### Cache drop and memory compaction
+
+```bash
+sync
+echo 3 > /proc/sys/vm/drop_caches
+echo 1 > /proc/sys/vm/compact_memory
+```
+
+Dropping caches can release page cache and reclaimable slab before a large model load. Compaction asks the kernel to consolidate fragmented memory. Neither is free:
+
+- cache drop makes subsequent file reads slower;
+- compaction can consume CPU and stall the host;
+- neither changes memory that is genuinely in use;
+- repeated cache dropping can hurt normal throughput.
+
+The utility therefore exposes this as the explicit one-shot `maintain` command rather than installing a periodic timer.
+
+Sources:
+
+- [NVIDIA DGX Spark known issues](https://docs.nvidia.com/dgx/dgx-spark/known-issues.html)
+- [Adithya Rajendran: keeping a DGX Spark reachable under memory pressure](https://adithya-rajendran.com/blog/dgx-spark-unified-memory-oom-hardening)
+- [Adithya-Rajendran/gb10-hardening](https://github.com/Adithya-Rajendran/gb10-hardening)
+- [NVIDIA forum: mitigating OOM freezes on UMA systems](https://forums.developer.nvidia.com/t/mitigating-oom-system-freezes-on-uma-based-single-board-computers/362769)
+- [earlyoom manpage](https://github.com/rfjakob/earlyoom/blob/master/MANPAGE.md)
+- [graphwiz.ai: debugging unified-memory pressure in a two-node vLLM cluster](https://graphwiz.ai/content/ai/dgx-spark-vllm-oom-debugging/)
+
+## 4. Model loading, mmap, and NVMe read-ahead
+
+### Read-ahead
+
+The utility sets `/sys/block/<disk>/queue/read_ahead_kb` to 8192 KiB and installs a udev rule so the setting is reapplied when the disk appears. Larger read-ahead can improve long sequential reads, which are common when model shards are loaded eagerly.
+
+Caveats:
+
+- 8192 KiB is aggressive for mixed random I/O and can waste bandwidth.
+- The disk containing `/` is not necessarily the disk containing model files. Use `lsblk` and pass `--readahead-device`.
+- The correct value depends on queue depth, filesystem layout, compression, encryption, and whether the model loader uses mmap.
+
+### mmap behavior is a separate issue
+
+Community benchmarks show very poor mmap-mediated model-load behavior on some GB10 kernel/software combinations. One widely referenced report measured approximately:
+
+| Loader/kernel | mmap | no-mmap / eager |
+| --- | ---: | ---: |
+| llama.cpp gpt-oss-120b, stock 6.11 kernel | 1m44s | 56s |
+| llama.cpp gpt-oss-120b, custom 6.17.1 kernel | 1m30s | 22s |
+| vLLM Qwen3-Next-80B default safetensors mmap | 8m41s | 1m28s eager |
+
+Those numbers are community measurements from particular versions, not guarantees. Eager/no-mmap loading can use substantially more host memory because weights are copied rather than demand-paged. That trade-off matters on UMA because host memory and model memory share the same pool.
+
+Read-ahead cannot fix one-page-at-a-time mmap fault overhead. It mainly helps sequential file reading. Runtime-specific choices such as llama.cpp `--no-mmap`, `--mlock`, or vLLM eager safetensors loading belong in the workload configuration after checking the exact engine version's documentation.
+
+Sources:
+
+- [NVIDIA forum: very slow mmap affecting model loading](https://forums.developer.nvidia.com/t/very-slow-mmap-on-dgx-spark-that-affects-model-loading-questions-to-nvidia/349886)
+- [lmstudio-ai/lms issue documenting mmap and no-mmap measurements](https://github.com/lmstudio-ai/lms/issues/366)
+- [Example owner configuration combining no-mmap, mlock, and read-ahead](https://git.harivan.sh/harivansh-afk/nix/commit/f819c96dabe35f0c453da031d5c3e53d0ff6e2eb)
+
+## 5. Headless operation and idle services
+
+### Headless boot
+
+```bash
+systemctl set-default multi-user.target
+```
+
+prevents the graphical desktop from starting at boot. It does not remove packages and is easy to reverse with `graphical.target`. This is the safest way to reclaim desktop memory because unified memory used by GNOME, Xorg/Wayland, remote desktop services, and desktop applications is memory unavailable to models.
+
+Published measurements differ by version and configuration. Community reports range from a few hundred MiB of direct graphics/desktop usage to multiple GiB when the broader GNOME session and applications are included; idle wall-power savings are often reported around 3-8 W. Treat these as approximate.
+
+**Do not** solve this by blindly running `apt purge --auto-remove` against the desktop. A community dry-run found dependency cascades involving `ubuntu-desktop` and NVIDIA/Spark platform packages. Leaving the packages installed but unused is safer and costs disk space rather than model memory.
+
+### Services
+
+The utility disables only services that are commonly irrelevant on a headless inference node:
+
+- Bluetooth
+- CUPS printing service/socket
+- cups-browsed
+- snapd service/socket
+
+It does not uninstall snaps or purge snapd. If a workflow uses snap-installed software, keep snapd enabled.
+
+DGX Dashboard is optional because NVIDIA explicitly recommends it as the primary update path. Community measurements also report that dashboard update checks can consume meaningful memory. That is a real reason to disable it on a manually administered headless node, but doing so shifts responsibility for driver, OS, and firmware updates to the administrator.
+
+Other services mentioned in community debloat lists—ModemManager, avahi, apport, multipathd, packagekit, telemetry, udisks2, PipeWire—are intentionally not in the conservative default. Some are D-Bus activated, some have update or support implications, PipeWire is per-user, and masking units is more intrusive than disabling them. Advanced users can make that decision explicitly after checking their own use of printing, local discovery, crash reporting, audio, and removable media.
+
+Firmware and OTA updates may re-enable services. Re-run `dgxgb10tweak status` or the desired `apply` command after major updates.
+
+Sources:
+
+- [NVIDIA forum: Let's optimize DGX Spark](https://forums.developer.nvidia.com/t/lets-optimize-dgx-spark/387929)
+- [Techno Tim: Ubuntu Server on DGX Spark](https://technotim.com/posts/ubuntu-gb10/)
+- [NVIDIA forum: memory creep on DGX Spark](https://forums.developer.nvidia.com/t/memory-creep-on-dgx-spark-where-your-128-gb-actually-goes-and-how-to-stop-it/364886)
+- [spark-ds41f recovery notes](https://github.com/christopherowen/spark-ds41f/blob/main/host/recovery/README.md)
+
+## 6. Firmware and OS updates
+
+NVIDIA's official manual update path for DGX Spark Founders Edition is:
+
+```bash
+sudo apt update
+sudo apt dist-upgrade
+sudo fwupdmgr refresh
+sudo fwupdmgr upgrade
+sudo reboot
+```
+
+NVIDIA also says DGX Dashboard is the preferred update interface because it uses the tested NVIDIA update path. Before updates, NVIDIA advises stable power, closing applications, having a recovery plan, and using maintenance windows where possible.
+
+As of the release notes checked during this research, NVIDIA listed these current Founders Edition component versions:
+
+| Component | Version |
+| --- | --- |
+| DGX OS | 7.6.0 |
+| GPU driver | 580.178.04 |
+| CUDA toolkit | 13.0.3 |
+| Canonical kernel | 7.0.0-1019 |
+| UEFI | 1.111.17 |
+| Embedded Controller | 3.13.7 |
+| USB PD | 0.5.25 |
+| TPM | 7.516.1 |
+| SoC | 2.158.15 |
+
+Those versions apply to DGX Spark Founders Edition; NVIDIA explicitly warns that partner GB10 systems may not receive updates at the same time. Do not assume an ASUS, Dell, Lenovo, or other GB10 machine uses the same cadence or payload.
+
+The utility keeps fwupd installed and does not disable its update machinery. It merely exposes `fwupdmgr refresh` and `fwupdmgr upgrade` through `sudo dgxgb10tweak firmware`. It does not include firmware in `all`, because "apply every tuning" should not silently perform a firmware update.
+
+Sources:
+
+- [NVIDIA OS and Component Update Guide](https://docs.nvidia.com/dgx/dgx-spark/os-and-component-update.html)
+- [NVIDIA DGX Spark release notes](https://docs.nvidia.com/dgx/dgx-spark/release-notes.html)
+- [NVIDIA custom installation notes mentioning fwupdtool/fwupdmgr](https://docs.nvidia.com/dgx/dgx-spark/enterprise-custom-install.html)
+
+## 7. Considered and intentionally omitted
+
+### Network sysctls and BBR
+
+Some tuning projects enable BBR, larger socket buffers, and cluster-network tuning. Those are useful in some multi-node inference deployments but irrelevant or wrong for others. They are workload/network architecture changes, not day-one GB10 correctness fixes.
+
+### GPU clock autotuning
+
+Benchmarking every clock cap can find a machine-specific optimum, but a meaningful benchmark takes time, heats the machine, depends on the exact model and engine, and can still be invalidated by concurrency or ambient temperature. The utility exposes `--gpu-max-mhz` instead of pretending one benchmark fits every workload.
+
+### `vm.min_free_kbytes` and service memory reservations
+
+The `gb10-hardening` work suggests reserving memory and protecting SSH/journald can help keep a box reachable. Its own documentation notes that successful tests used particular thresholds and that newer defaults need validation. Because incorrect memory reservations can reduce usable memory or protect the wrong thing, this utility exposes the measurements but does not yet implement that policy.
+
+### Masking update-related services
+
+Masking packagekit, fwupd, telemetry, or udisks2 can reduce background activity but also changes update and support behavior. Masking is stronger than disabling and easier to forget. The conservative utility does not do it.
+
+### Zswap/zram/swap design
+
+Swap behavior on a UMA GPU box is complicated. More swap can delay failure but increase thrashing; too little can make allocation failure sharper. There is not enough workload-independent evidence for a universal default.
+
+### Persistence mode
+
+`nvidia-smi -pm 1` is useful on many discrete-GPU servers, but GB10's integrated/power-management behavior is not the same as a PCIe card server, and no strong evidence was found that it belongs in the day-one baseline.
+
+## 8. Practical validation checklist
+
+After applying the recommended profile on a real GB10 machine:
+
+```bash
+dgxgb10tweak status
+chronyc tracking
+nvidia-smi
+systemctl status dgxgb10-gpu-clock-cap.service --no-pager
+systemctl status earlyoom --no-pager
+udevadm test /sys/block/nvme0n1 2>&1 | grep read_ahead || true
+cat /sys/block/nvme0n1/queue/read_ahead_kb
+```
+
+Then validate with the actual workload:
+
+1. Record stock temperature, power, clock, prefill time, decode throughput, and load time.
+2. Apply the cap.
+3. Repeat the same workload with the same model, engine flags, context, concurrency, and ambient conditions.
+4. Keep the cap only if its thermal/power benefit is worth the measured compute cost.
+5. After a firmware or DGX OS update, recheck services and time synchronization because update machinery can re-enable units.
