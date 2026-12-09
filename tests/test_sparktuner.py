@@ -155,16 +155,34 @@ class UtilityTests(unittest.TestCase):
         self.assertIn("dashboard", by_key)
 
     def test_square_art_aspect_matches_terminal_cells(self):
-        for art in (mod.WHITEMAGE_ART_MINI, mod.WHITEMAGE_ART_MEDIUM, mod.WHITEMAGE_ART_LARGE):
+        for art in (mod.WHITEMAGE_ART_MINI, mod.WHITEMAGE_ART_MEDIUM):
             width = max(len(row) for row in art)
             self.assertAlmostEqual(width / (2 * len(art)), 1.0, delta=0.12)
 
-    def test_ascii_title_banners_fit_responsive_layouts(self):
-        self.assertLessEqual(max(map(len, mod.TITLE_BANNER_MINI)), 72)
-        self.assertLessEqual(max(map(len, mod.TITLE_BANNER_STACKED)), 72)
-        self.assertEqual(len(mod.TITLE_BANNER_MINI), 3)
-        self.assertEqual(len(mod.TITLE_BANNER_STACKED), 8)
-        self.assertTrue(any(char in "|_/\\" for line in mod.TITLE_BANNER_MINI for char in line))
+    def test_ascii_title_banner_uses_compact_block_lettering(self):
+        self.assertLessEqual(max(map(len, mod.TITLE_BANNER_BLOCK)), 56)
+        self.assertEqual(len(mod.TITLE_BANNER_BLOCK), 5)
+        self.assertTrue(any(char in "█▀▄" for line in mod.TITLE_BANNER_BLOCK for char in line))
+        self.assertNotIn("▓", "\n".join(mod.TITLE_BANNER_BLOCK))
+        self.assertIn("", mod.TITLE_BANNER_BLOCK)
+
+    def test_ansi_art_preserves_halfblock_background_colors(self):
+        rows = mod.parse_ansi_art("\x1b[38;5;254;48;5;236m▄\x1b[0m")
+        self.assertEqual(rows[0][0], ("▄", (254, 236)))
+
+    def test_left_right_adjusts_recommended_setting_steps(self):
+        args = types.SimpleNamespace(cpu=3000, gpu=2200, min_free_mb=512, display="auto", services="standard")
+        self.assertTrue(mod.adjust_setting(args, "cpu", 1))
+        self.assertEqual(args.cpu, 3200)
+        mod.adjust_setting(args, "cpu", -1)
+        self.assertEqual(args.cpu, 3000)
+        mod.adjust_setting(args, "gpu", -1)
+        self.assertEqual(args.gpu, 2000)
+        mod.adjust_setting(args, "display", 1)
+        self.assertEqual(args.display, "0.5")
+        mod.adjust_setting(args, "services", -1)
+        self.assertEqual(args.services, "basic")
+        self.assertFalse(mod.adjust_setting(args, "headless", 1))
 
     def test_remote_argv_uses_sudo_only_for_real_apply(self):
         args = self.wizard_args(host="user@dgx", dry_run=True)
@@ -212,7 +230,7 @@ class UtilityTests(unittest.TestCase):
         self.assertEqual(mod.X_URL, "https://x.com/0xWhiteMage")
         self.assertEqual(mod.COMPANY_URL, "https://kearugalabs.com")
         self.assertEqual(mod.CONTACT_EMAIL, "mage@kearugalabs.com")
-        for art in (mod.WHITEMAGE_ART_MINI, mod.WHITEMAGE_ART_MEDIUM, mod.WHITEMAGE_ART_LARGE):
+        for art in (mod.WHITEMAGE_ART_MINI, mod.WHITEMAGE_ART_MEDIUM):
             self.assertGreaterEqual(len(art), 10)
             self.assertTrue(any(color is not None for row in art for _, color in row))
             self.assertTrue(any(char in "█▆▅▄▃▂▁" for row in art for char, _ in row))

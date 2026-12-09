@@ -16,7 +16,7 @@ Community tooling, not an NVIDIA-supported product. Read the table before runnin
   <img src="docs/screenshots/tui-setup.png" width="88%" alt="centered guided TUI with whitemage terminal art">
 </p>
 <p align="center">
-  <sub>One centered scene: ASCII title lettering, White Mage terminal art, SSH target selection, recommendations, baseline, trade-offs, and keys.</sub>
+  <sub>One centered retro-keygen scene: solid block title lettering, high-detail White Mage terminal art, SSH target selection, recommendations, baseline, trade-offs, and keys.</sub>
 </p>
 <details>
 <summary>Compact 80×24 layout</summary>
@@ -39,7 +39,7 @@ sudo ./install.sh
 sudo sparktuner setup
 ```
 
-On a normal terminal, `setup` opens a TUI: use ↑/↓ to move, space to toggle, Enter to apply, `t`/`T` to choose a target, and `q` to quit. Each recommendation shows its benefit and trade-off. The low-impact `time` and `storage` baseline is preselected automatically; high-impact choices stay explicit. The selected row explains its benefit and trade-off in place, so there is no separate splash screen or extra confirmation step.
+On a normal terminal, `setup` opens a TUI: use ↑/↓ to move, ←/→ to tune values, space to toggle, Enter to apply, `t`/`T` to choose a target, and `q` to quit. Each recommendation shows its benefit and trade-off. The low-impact `time` and `storage` baseline is preselected automatically; high-impact choices stay explicit. The selected row explains its benefit and trade-off in place, so there is no separate splash screen or extra confirmation step.
 
 For automation, every prompt has a flag or `--skip` equivalent:
 
@@ -90,6 +90,18 @@ In the TUI, `t` cycles DGX Spark/GB10 targets discovered from `~/.ssh/config` an
 | `services` | asked | `standard` | Disables unused desktop/background services. | `--services basic\|standard\|extended`, `--keep-dashboard` |
 | `firmware` | manual only | manual | Runs `fwupdmgr refresh` and `fwupdmgr upgrade`. | run `sudo sparktuner firmware` deliberately |
 | `clean` | manual only | manual | Drops caches and compacts memory once before a large load. | run `sudo sparktuner clean` deliberately |
+
+TUI value presets:
+
+| Setting | ←/→ presets | Recommended | Top preset |
+| --- | --- | --- | --- |
+| CPU P-core cap | 2808 / 3000 / 3200 / 3400 / 3900 MHz | 3000 MHz | 3900 MHz |
+| GPU clock cap | 1800 / 2000 / 2200 / 2400 / 2600 / 3003 MHz | 2200 MHz | 3003 MHz |
+| Memory reserve | 256 / 512 / 1024 / 2048 MiB | 512 MiB | 2048 MiB |
+| Display memory | Auto / 0.5 / 1 / 2 / 4 GB | Auto | 4 GB reserved |
+| Service reduction | basic / standard / extended | standard | extended |
+
+The highest CPU and GPU entries select the maximum clock ceiling exposed to the OS; firmware, power, and thermal limits still apply. The recommended entries remain the defaults because they are the balanced community points.
 
 Service modes:
 
