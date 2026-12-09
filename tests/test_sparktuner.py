@@ -121,6 +121,16 @@ class UtilityTests(unittest.TestCase):
             targets = mod.interactive_setup(args)
         self.assertEqual(targets, ["time", "storage"])
 
+    def test_interactive_explicit_skip_can_remove_baseline(self):
+        args = self.wizard_args(skip=["time,storage,cpu,gpu,memory,oom,display,headless,services"])
+        with mock.patch("builtins.input", return_value=""), contextlib.redirect_stdout(io.StringIO()), self.assertRaises(SystemExit):
+            mod.interactive_setup(args)
+
+    def test_empty_noninteractive_plan_is_an_error(self):
+        args = self.wizard_args()
+        with self.assertRaises(SystemExit):
+            mod.confirm_plan([], args)
+
     def test_interactive_dashboard_no_sets_keep_flag(self):
         args = self.wizard_args()
         answers = iter(["", "", "", "", "", "", "", "n", ""])

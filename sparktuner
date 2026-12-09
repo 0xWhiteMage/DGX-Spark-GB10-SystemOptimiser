@@ -570,6 +570,8 @@ def apply_skips(targets, skips, keep_desktop=False):
 
 
 def confirm_plan(targets, args):
+    if not targets:
+        raise SystemExit("error: nothing selected")
     print("planned tweaks: " + ", ".join(targets))
     if "headless" in targets or "services" in targets:
         print("note: setup is server-oriented; use --keep-desktop and/or --keep-dashboard to opt out")
@@ -703,7 +705,7 @@ def interactive_setup(args):
     if args.keep_desktop:
         skipped.add("headless")
     wizard_intro(args)
-    chosen = {"time", "storage"}
+    chosen = {"time", "storage"} - skipped
 
     for spec in choice_specs(args):
         if wizard_choice(spec["key"], spec["title"], spec["benefit"], spec["tradeoff"], spec["question"], skipped):
@@ -906,7 +908,7 @@ def tui_setup(args):
     if result is None:
         raise SystemExit("aborted")
     args.keep_dashboard = not result.get("dashboard", False)
-    chosen = {"time", "storage"} | {key for key, value in result.items() if value and key != "dashboard"}
+    chosen = ({"time", "storage"} - skipped) | {key for key, value in result.items() if value and key != "dashboard"}
     targets = [target for target in SETUP if target in chosen]
     print("\nSelected setup: " + ", ".join(targets))
     if not targets or not ask_yes_no("Apply this setup now?", True):
@@ -1161,7 +1163,6 @@ def add_tune_options(parser):
     parser.add_argument("--watermark", type=int, default=100, help="vm.watermark_scale_factor (default: 100)")
     parser.add_argument("--display", default="auto", help="display reservation: auto, 0.5, 1, 2, or 4 GB")
     parser.add_argument("--services", default="standard", help="basic, standard, or extended (default: standard)")
-    parser.add_argument("--include-dashboard", action="store_true", help=argparse.SUPPRESS)
 
 
 def build_parser():
