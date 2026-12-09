@@ -199,7 +199,7 @@ def ssh_command(host, remote_command, connect_timeout=4, tty=False):
     if tty:
         cmd.append("-t")
     cmd.extend(ssh_options(connect_timeout))
-    cmd.extend([host, remote_command])
+    cmd.extend(["--", host, remote_command])
     return cmd
 
 
@@ -365,6 +365,27 @@ def remote_status(host):
     finally:
         cleanup = "rm -f -- " + shlex.quote(remote_path)
         subprocess.run(ssh_command(host, cleanup), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+
+
+
+def validate_tune_options(args):
+    validate_cpu_mhz(args.cpu, args.force)
+    if args.governor not in {"schedutil", "performance", "powersave", "conservative", "ondemand", "userspace"}:
+        raise SystemExit("error: unsupported CPU governor")
+    if not (300 <= args.gpu <= 3003):
+        raise SystemExit("error: --gpu must be between 300 and 3003 MHz")
+    if not (128 <= args.min_free_mb <= 8192):
+        raise SystemExit("error: --min-free-mb must be between 128 and 8192")
+    if not (10 <= args.watermark <= 1000):
+        raise SystemExit("error: --watermark must be between 10 and 1000")
+    if not (128 <= args.readahead <= 65536):
+        raise SystemExit("error: --readahead must be between 128 and 65536 KiB")
+    if args.disk is not None and not valid_block_name(args.disk):
+        raise SystemExit("error: invalid --disk name")
+    if args.display.lower() not in DISPLAY_CODES:
+        raise SystemExit("error: --display must be auto, 0.5, 1, 2, or 4")
+    if args.services not in {"basic", "standard", "extended"}:
+        raise SystemExit("error: --services must be basic, standard, or extended")
 
 
 def prepare_target(args):
@@ -951,7 +972,7 @@ def tui_choice_specs(args, skipped):
             "question": "Disable DGX Dashboard?",
             "value": "requires services",
             "enabled": not args.keep_dashboard,
-            "disabled": args.keep_dashboard or args.services == "basic",
+            "disabled": args.keep_dashboard,
         }
     )
     return specs
@@ -1122,8 +1143,9 @@ def adjust_setting(args, key, direction):
     return True
 
 
-def tui_spec_disabled(spec, enabled):
-    return spec.get("disabled", False) or (spec["key"] == "dashboard" and not enabled.get("services", False))
+def tui_spec_disabled(spec, enabled, args):
+    dashboard_unavailable = spec["key"] == "dashboard" and (not enabled.get("services", False) or args.services == "basic")
+    return spec.get("disabled", False) or dashboard_unavailable
 
 
 def clipped_wrap(text, width, limit):
@@ -1215,7 +1237,7 @@ def tui_loop(stdscr, args, specs, ssh_targets):
         else:
             target_note = "No SSH GB10 detected"
         tui_write(stdscr, body_y, right_x, f"Target: {target_label}  ·  {target_note}", curses.A_BOLD | accent)
-        selected_count = sum(1 for spec in specs if enabled[spec["key"]] and not tui_spec_disabled(spec, enabled))
+        selected_count = sum(1 for spec in specs if enabled[spec["key"]] and not tui_spec_disabled(spec, enabled, args))
         tui_write(stdscr, body_y + 1, right_x, f"Recommendations · {selected_count}/{len(specs)}", curses.A_BOLD)
         title_width = max(16, right_width - 18)
         value_width = right_width - title_width - 8
@@ -1223,12 +1245,12 @@ def tui_loop(stdscr, args, specs, ssh_targets):
             row = body_y + index + 2
             key = spec["key"]
             state = "Yes" if enabled[key] else "No "
-            disabled = spec.get("disabled", False)
+            dashboard_unavailable = key == "dashboard" and (not enabled.get("services", False) or args.services == "basic")
+            disabled = spec.get("disabled", False) or dashboard_unavailable
             if disabled:
                 state = "-- "
-            if key == "dashboard" and not enabled.get("services", False):
+            if dashboard_unavailable:
                 state = "N/A"
-                disabled = True
             marker = "›" if index == selected else " "
             attr = inverse if index == selected else 0
             if disabled:
@@ -1261,7 +1283,7 @@ def tui_loop(stdscr, args, specs, ssh_targets):
             adjust_setting(args, specs[selected]["key"], 1)
         elif key == ord(" "):
             current = specs[selected]["key"]
-            disabled = tui_spec_disabled(specs[selected], enabled)
+            disabled = tui_spec_disabled(specs[selected], enabled, args)
             if not disabled:
                 enabled[current] = not enabled[current]
         elif key in (ord("t"), ord("T")):
@@ -1356,6 +1378,7 @@ def apply_targets(targets, args):
 
 
 def setup(args):
+    validate_tune_options(args)
     initial_host = args.host
     if initial_host:
         validate_remote_target(args)
@@ -1383,6 +1406,7 @@ def setup(args):
 
 
 def apply(args):
+    validate_tune_options(args)
     prepare_target(args)
     targets = apply_skips(expand_targets(args.targets), args.skip, args.keep_desktop)
     confirm_plan(targets, args)

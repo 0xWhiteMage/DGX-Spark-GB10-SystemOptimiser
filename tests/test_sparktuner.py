@@ -184,6 +184,26 @@ class UtilityTests(unittest.TestCase):
         self.assertEqual(args.services, "basic")
         self.assertFalse(mod.adjust_setting(args, "headless", 1))
 
+    def test_dashboard_availability_tracks_live_service_mode(self):
+        args = self.wizard_args(services="basic")
+        specs = mod.tui_choice_specs(args, set())
+        dashboard = {spec["key"]: spec for spec in specs}["dashboard"]
+        enabled = {"services": True, "dashboard": True}
+        self.assertTrue(mod.tui_spec_disabled(dashboard, enabled, args))
+        args.services = "standard"
+        self.assertFalse(mod.tui_spec_disabled(dashboard, enabled, args))
+
+    def test_invalid_tune_options_fail_before_platform_or_mutations(self):
+        args = self.wizard_args(display="bogus")
+        with mock.patch.object(mod, "prepare_target") as prepare, self.assertRaises(SystemExit):
+            mod.apply(args)
+        prepare.assert_not_called()
+        for field, value in (("gpu", 4000), ("cpu", 2600), ("min_free_mb", 1), ("watermark", 0), ("readahead", 1), ("services", "aggressive")):
+            args = self.wizard_args()
+            setattr(args, field, value)
+            with self.assertRaises(SystemExit, msg=field):
+                mod.validate_tune_options(args)
+
     def test_remote_argv_uses_sudo_only_for_real_apply(self):
         args = self.wizard_args(host="user@dgx", dry_run=True)
         argv = mod.remote_argv("/tmp/sparktuner.remote", ["cpu", "gpu"], args)
@@ -199,7 +219,7 @@ class UtilityTests(unittest.TestCase):
         command = mod.ssh_command("user@dgx", "uname -s")
         self.assertIn("BatchMode=yes", command)
         self.assertIn("StrictHostKeyChecking=accept-new", command)
-        self.assertEqual(command[-2:], ["user@dgx", "uname -s"])
+        self.assertEqual(command[-3:], ["--", "user@dgx", "uname -s"])
 
     def test_ssh_probe_parses_linux_gb10(self):
         result = types.SimpleNamespace(returncode=0, stdout="Linux\n--HARDWARE--\nNVIDIA GB10\n", stderr="")
