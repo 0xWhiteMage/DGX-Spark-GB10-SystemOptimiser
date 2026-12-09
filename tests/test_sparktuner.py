@@ -120,7 +120,7 @@ class UtilityTests(unittest.TestCase):
         self.assertEqual(targets, mod.SETUP)
         self.assertIn("Low-impact baseline", output.getvalue())
         self.assertIn("Trade-off:", output.getvalue())
-        self.assertIn("Selected setup", output.getvalue())
+        self.assertIn("Selected Setup", output.getvalue())
 
     def test_interactive_skip_leaves_low_impact_baseline(self):
         args = self.wizard_args(skip=["cpu,gpu,memory,oom,display,headless,services"])

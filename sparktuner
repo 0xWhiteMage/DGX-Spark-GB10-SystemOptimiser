@@ -823,14 +823,14 @@ def wizard_intro(args):
     print(f"{BRAND_BYLINE} · {X_URL} · {COMPANY_URL} · {CONTACT_EMAIL}")
     wizard_rule()
     if args.host:
-        print(f"Target: {args.host} over SSH")
+        print(f"Target: {args.host} (SSH)")
     else:
         description, _, _ = detect_hardware()
         print(f"Platform: {description}")
-    print("Low-impact baseline, included automatically:")
-    print("  • time     stop the kernel EFI RTC write while keeping NTP time")
-    print("  • storage  use 8192 KiB read-ahead for faster sequential model loads")
-    print("\nEnter accepts the capitalized answer. Every choice has a --skip or option equivalent.")
+    print("Low-impact baseline:")
+    print("  • time     stop EFI RTC writes; keep NTP time")
+    print("  • storage  8192 KiB read-ahead for faster model loads")
+    print("\nEnter accepts the capitalized answer. Flags can skip or override every choice.")
     if args.skip:
         print("Already skipped: " + ", ".join(split_names(args.skip)))
 
@@ -867,57 +867,57 @@ def choice_specs(args):
         {
             "key": "cpu",
             "title": "CPU P-Core Cap",
-            "benefit": "recommended 3000 MHz; lower heat while leaving E-cores uncapped",
-            "tradeoff": "CPU-heavy work can slow; hot threads use E-cores below 2808 MHz",
+            "benefit": "3000 MHz recommended; less heat",
+            "tradeoff": "Below 2808 MHz, threads use E-cores",
             "question": f"Cap Cortex-X925 P-cores at {args.cpu} MHz with {args.governor}?",
             "value": f"{args.cpu} MHz / {args.governor}",
         },
         {
             "key": "gpu",
             "title": "GPU Clock Cap",
-            "benefit": "recommended 2200 MHz; steadier sustained clocks with less heat",
-            "tradeoff": "compute-heavy prefill can slow; memory-bound decode often changes little",
+            "benefit": "2200 MHz recommended; cooler",
+            "tradeoff": "Prefill can slow; decode unchanged",
             "question": f"Cap the GPU at {args.gpu} MHz?",
             "value": f"{args.gpu} MHz",
         },
         {
             "key": "memory",
             "title": "Memory Watermarks",
-            "benefit": "recommended 512 MiB reserve for sudden GPU allocations",
-            "tradeoff": "less memory is immediately available to applications",
+            "benefit": "512 MiB recommended for GPU spikes",
+            "tradeoff": "Apps get less free memory",
             "question": f"Reserve {args.min_free_mb} MiB with watermark scale {args.watermark}?",
             "value": f"{args.min_free_mb} MiB / scale {args.watermark}",
         },
         {
             "key": "oom",
             "title": "EarlyOOM Guard",
-            "benefit": "can stop a runaway process before the machine becomes unreachable",
-            "tradeoff": "may kill the largest process, often the model server",
-            "question": "Install and enable earlyoom at 5%/3% memory thresholds?",
+            "benefit": "Stops runaways before hangs",
+            "tradeoff": "May kill the largest process",
+            "question": "Enable earlyoom at 5%/3%?",
             "value": "TERM 5% / KILL 3%",
         },
         {
             "key": "display",
             "title": "Display Memory",
-            "benefit": "Auto is recommended; headless boots can reclaim about 1.5 GiB",
-            "tradeoff": "applies at next boot; older firmware may ignore it",
-            "question": f"Request display memory mode {args.display}?",
+            "benefit": "Auto recommended; saves ~1.5 GiB",
+            "tradeoff": "Next boot; old firmware may ignore",
+            "question": f"Set display memory to {args.display}?",
             "value": args.display,
         },
         {
             "key": "headless",
             "title": "Headless Boot",
-            "benefit": "frees desktop unified memory and reduces idle power",
-            "tradeoff": "no local graphical desktop after reboot; use SSH or graphical.target",
-            "question": "Will this machine run headless?",
+            "benefit": "Frees memory and idle power",
+            "tradeoff": "No local desktop; use SSH",
+            "question": "Run headless?",
             "value": "multi-user.target",
         },
         {
             "key": "services",
             "title": "Idle Service Reduction",
-            "benefit": "standard is recommended; less idle memory and background activity",
-            "tradeoff": "Bluetooth, printing, snap apps, and appliance services will not run",
-            "question": "Disable unused services?",
+            "benefit": "Standard recommended; less overhead",
+            "tradeoff": "Bluetooth, printing, snaps stop",
+            "question": "Disable idle services?",
             "value": args.services,
         },
     ]
@@ -937,8 +937,8 @@ def interactive_setup(args):
                 disable_dashboard = wizard_choice(
                     "dashboard",
                     "DGX Dashboard",
-                    "removes dashboard memory use and update checks",
-                    "dashboard is NVIDIA's preferred update path; you must update manually",
+                    "Removes dashboard memory and update checks",
+                    "NVIDIA's update path; manual updates required",
                     "Disable DGX Dashboard too?",
                     set(),
                 )
@@ -947,7 +947,7 @@ def interactive_setup(args):
     targets = [target for target in SETUP if target in chosen]
     print()
     wizard_rule()
-    print(styled("Selected setup", "1"))
+    print(styled("Selected Setup", "1"))
     print("  " + ", ".join(targets))
     if not targets:
         raise SystemExit("aborted: nothing selected")
@@ -967,10 +967,10 @@ def tui_choice_specs(args, skipped):
         {
             "key": "dashboard",
             "title": "Disable DGX Dashboard",
-            "benefit": "removes dashboard memory use and update checks",
-            "tradeoff": "dashboard is NVIDIA's preferred update path; you must update manually",
+            "benefit": "Frees memory; update checks stop",
+            "tradeoff": "NVIDIA update path becomes manual",
             "question": "Disable DGX Dashboard?",
-            "value": "requires services",
+            "value": "Requires Services",
             "enabled": not args.keep_dashboard,
             "disabled": args.keep_dashboard,
         }
@@ -1099,9 +1099,9 @@ def short_value(spec, args):
         "memory": f"{args.min_free_mb} MiB",
         "oom": "5% / 3%",
         "display": "Auto" if args.display.lower() == "auto" else f"{args.display} GB",
-        "headless": "multi-user",
-        "services": args.services,
-        "dashboard": "off",
+        "headless": "Multi-user",
+        "services": args.services.capitalize(),
+        "dashboard": "Off",
     }
     return values.get(spec["key"], spec["value"])
 
@@ -1214,9 +1214,9 @@ def tui_loop(stdscr, args, specs, ssh_targets):
 
         target_label = args.host or "Local"
         if ssh_targets:
-            target_note = f"{len(ssh_targets)} SSH GB10 found"
+            target_note = f"{len(ssh_targets)} SSH GB10"
         else:
-            target_note = "No SSH GB10 detected"
+            target_note = "No SSH GB10"
         tui_write(stdscr, body_y, right_x, f"Target: {target_label}  ·  {target_note}", curses.A_BOLD | accent)
         selected_count = sum(1 for spec in specs if enabled[spec["key"]] and not tui_spec_disabled(spec, enabled, args))
         tui_write(stdscr, body_y + 1, right_x, f"Recommendations · {selected_count}/{len(specs)}", curses.A_BOLD)
@@ -1242,14 +1242,14 @@ def tui_loop(stdscr, args, specs, ssh_targets):
             tui_write(stdscr, row, right_x, line, attr)
 
         baseline = [name for name in ("time", "storage") if name not in set(split_names(args.skip))]
-        baseline_text = "Baseline included: " + " · ".join(baseline) if baseline else "Baseline skipped by flags"
+        baseline_text = "Baseline: " + " · ".join(baseline) if baseline else "Baseline skipped"
         tui_write(stdscr, body_y + (10 if compact_body else 11), right_x, baseline_text, good)
 
         spec = specs[selected]
         write_labeled(stdscr, body_y + (11 if compact_body else 13), right_x, "Benefit", spec["benefit"], right_width, curses.A_BOLD | good)
         write_labeled(stdscr, body_y + (13 if compact_body else 15), right_x, "Trade-off", spec["tradeoff"], right_width, curses.A_BOLD | warn)
 
-        footer = "↑/↓ Move · Space Toggle · ←/→ Tune · t/T Target · Enter Apply · q Quit"
+        footer = "↑↓ Move · ←→ Tune · Space Toggle · T Target · Enter Apply · Q Quit"
         tui_center(stdscr, height - 1, footer, curses.A_DIM | accent)
         stdscr.refresh()
 
