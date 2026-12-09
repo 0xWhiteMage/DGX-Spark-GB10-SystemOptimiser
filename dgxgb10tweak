@@ -86,6 +86,7 @@ def save_state(state, dry_run=False):
     if not dry_run:
         STATE_PATH.parent.mkdir(parents=True, exist_ok=True)
         STATE_PATH.write_text(json.dumps(state, indent=2, sort_keys=True) + "\n")
+        STATE_PATH.chmod(0o600)
 
 
 def remember(state, key, value):

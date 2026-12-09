@@ -124,7 +124,7 @@ or selectively:
 sudo dgxgb10tweak revert gpu-clock-cap readahead headless
 ```
 
-Rollback is best-effort. The utility records first-observed values in `/var/lib/dgxgb10tweak/state.json`, removes its own systemd/udev files, resets the GPU clock lock, and restores prior service states where possible. Apt packages installed by the utility are intentionally left installed because removing them can cascade into unrelated dependencies. Firmware updates cannot be rolled back here.
+Rollback is best-effort. The utility records first-observed values in `/var/lib/dgxgb10tweak/state.json`, removes its own systemd/udev files, resets the GPU clock lock, and restores prior service states where possible. Apt packages installed by the utility are intentionally left installed because removing them can cascade into unrelated dependencies. In particular, time-sync rollback restores the pre-existing chrony configuration but does not reinstall `systemd-timesyncd` if the chrony package transaction removed it. Firmware updates cannot be rolled back here.
 
 If the machine is already in the GB10 low-clock/embedded-controller latched state, the chrony workaround will not clear it. Shut down, remove AC power for one to five minutes, boot, and then apply the time-sync workaround before the next write can occur.
 
