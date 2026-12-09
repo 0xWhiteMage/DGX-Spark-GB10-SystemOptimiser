@@ -174,7 +174,7 @@ The `gb10-hardening` project uses this conservative estimate:
 TrueAvailable = MemAvailable - KReclaimable + SReclaimable
 ```
 
-The utility displays that estimate in `sparktweak status`. It is a heuristic, not a kernel ABI or NVIDIA-supported memory measurement.
+The utility displays that estimate in `sparktuner status`. It is a heuristic, not a kernel ABI or NVIDIA-supported memory measurement.
 
 ### Memory watermarks
 
@@ -318,7 +318,7 @@ DGX Dashboard is a separate interactive/TUI choice because NVIDIA explicitly rec
 
 Other services mentioned in community debloat lists—packagekit, telemetry, udisks2, PipeWire—are intentionally not in any built-in mode. Some are D-Bus activated, some have update or support implications, PipeWire is per-user, and masking units is more intrusive than disabling them. Advanced users can make that decision explicitly after checking their own use of printing, local discovery, crash reporting, audio, and removable media.
 
-Firmware and OTA updates may re-enable services. Re-run `sparktweak status` or the desired `apply` command after major updates.
+Firmware and OTA updates may re-enable services. Re-run `sparktuner status` or the desired `apply` command after major updates.
 
 Sources:
 
@@ -357,7 +357,7 @@ As of the release notes checked during this research, NVIDIA listed these curren
 
 Those versions apply to DGX Spark Founders Edition; NVIDIA explicitly warns that partner GB10 systems may not receive updates at the same time. Do not assume an ASUS, Dell, Lenovo, or other GB10 machine uses the same cadence or payload.
 
-The utility keeps fwupd installed and does not disable its update machinery. It merely exposes `fwupdmgr refresh` and `fwupdmgr upgrade` through `sudo sparktweak firmware`. It does not include firmware in `all`, because "apply every tuning" should not silently perform a firmware update.
+The utility keeps fwupd installed and does not disable its update machinery. It merely exposes `fwupdmgr refresh` and `fwupdmgr upgrade` through `sudo sparktuner firmware`. It does not include firmware in `all`, because "apply every tuning" should not silently perform a firmware update.
 
 Sources:
 
@@ -411,7 +411,7 @@ Sources:
 After applying the selected setup on a real GB10 machine:
 
 ```bash
-sparktweak status
+sparktuner status
 chronyc tracking
 nvidia-smi
 systemctl status dgxgb10-gpu.service --no-pager

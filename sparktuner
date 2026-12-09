@@ -1,0 +1,1212 @@
+#!/usr/bin/env python3
+"""Safety-conscious system tuning for NVIDIA DGX Spark and other GB10 machines."""
+
+import argparse
+import ctypes
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+
+VERSION = "0.2.0"
+BRAND_NAME = "DGX Spark / GB10 System Tuner"
+BRAND_BYLINE = "by thewhitemage"
+X_URL = "https://x.com/0xWhiteMage"
+COMPANY_URL = "https://kearugalabs.com"
+CONTACT_EMAIL = "mage@kearugalabs.com"
+STATE_PATH = Path("/var/lib/dgxgb10tweak/state.json")
+CHRONY_CONF = Path("/etc/chrony/chrony.conf")
+EARLYOOM_DEFAULT = Path("/etc/default/earlyoom")
+GPU_UNIT = Path("/etc/systemd/system/dgxgb10-gpu.service")
+LEGACY_GPU_UNIT = Path("/etc/systemd/system/dgxgb10-gpu-clock-cap.service")
+CPU_HELPER = Path("/usr/local/libexec/dgxgb10-cpu-cap")
+CPU_UNIT = Path("/etc/systemd/system/dgxgb10-cpu.service")
+MEMORY_SYSCTL = Path("/etc/sysctl.d/99-dgxgb10-memory.conf")
+READAHEAD_RULE = Path("/etc/udev/rules.d/99-dgxgb10-readahead.rules")
+DISPLAY_REQUEST = Path("/sys/firmware/efi/efivars/NvidiaDispFrmSizeRequest-284e19b9-235f-4aab-ae4c-190456d1bd76")
+DISPLAY_STATUS = Path("/sys/firmware/efi/efivars/NvidiaDispFrmStatus-284e19b9-235f-4aab-ae4c-190456d1bd76")
+
+SETUP = ["time", "cpu", "gpu", "memory", "oom", "storage", "display", "headless", "services"]
+CORE = ["time", "cpu", "gpu", "memory", "oom", "storage", "display"]
+SIMPLE_TWEAKS = {"time", "cpu", "gpu", "memory", "oom", "storage", "display", "headless", "services", "firmware"}
+ALIASES = {
+    "time-sync": "time",
+    "gpu-clock-cap": "gpu",
+    "readahead": "storage",
+    "earlyoom": "oom",
+    "idle-services": "services",
+    "firmware-update": "firmware",
+}
+
+BASE_SERVICES = [
+    "bluetooth.service",
+    "cups.service",
+    "cups.socket",
+    "cups-browsed.service",
+    "snapd.service",
+    "snapd.socket",
+]
+DASHBOARD_SERVICES = ["dgx-dashboard.service", "dgx-dashboard-admin.service"]
+EXTRA_SERVICES = [
+    "avahi-daemon.service",
+    "avahi-daemon.socket",
+    "ModemManager.service",
+    "apport.service",
+    "multipathd.service",
+    "rsyslog.service",
+]
+APT_UPDATED = False
+
+
+def probe(cmd):
+    try:
+        return subprocess.run(cmd, text=True, capture_output=True, timeout=20, check=False)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return subprocess.CompletedProcess(cmd, 127, "", str(exc))
+
+
+def q(cmd):
+    return " ".join(str(part) for part in cmd)
+
+
+def run_change(cmd, dry_run=False, check=True, passthrough=False):
+    print(f"+ {q(cmd)}")
+    if dry_run:
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+    if passthrough:
+        result = subprocess.run(cmd, text=True, check=False)
+        stderr = ""
+    else:
+        result = subprocess.run(cmd, text=True, capture_output=True, check=False)
+        stderr = result.stderr
+    if result.returncode and check:
+        raise RuntimeError(f"command failed ({result.returncode}): {q(cmd)}\n{stderr.strip()}")
+    return result
+
+
+def write_change(path, content, dry_run=False, mode=0o644):
+    print(f"+ write {path}")
+    if dry_run:
+        print(f"  ({len(content.splitlines())} lines)")
+        return
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(content)
+    path.chmod(mode)
+
+
+def write_bytes_change(path, content, dry_run=False):
+    print(f"+ write {path} ({len(content)} bytes)")
+    if not dry_run:
+        path.write_bytes(content)
+
+
+def require_root(dry_run):
+    if not dry_run and os.geteuid() != 0:
+        raise SystemExit("error: run this command as root (or use --dry-run to inspect the plan)")
+
+
+def load_state():
+    try:
+        return json.loads(STATE_PATH.read_text())
+    except (OSError, json.JSONDecodeError):
+        return {}
+
+
+def save_state(state, dry_run=False):
+    if not dry_run:
+        STATE_PATH.parent.mkdir(parents=True, exist_ok=True)
+        STATE_PATH.write_text(json.dumps(state, indent=2, sort_keys=True) + "\n")
+        STATE_PATH.chmod(0o600)
+
+
+def remember(state, key, value):
+    state.setdefault("originals", {}).setdefault(key, value)
+
+
+def unit_exists(unit):
+    return probe(["systemctl", "cat", unit]).returncode == 0
+
+
+def unit_state(unit):
+    enabled = probe(["systemctl", "is-enabled", unit]).stdout.strip() or "unknown"
+    active = probe(["systemctl", "is-active", unit]).stdout.strip() or "unknown"
+    return {"enabled": enabled, "active": active}
+
+
+def apt_install(packages, dry_run):
+    if not shutil.which("apt-get"):
+        raise RuntimeError("apt-get is required; install these packages manually: " + ", ".join(packages))
+    global APT_UPDATED
+    env = os.environ.copy()
+    env["DEBIAN_FRONTEND"] = "noninteractive"
+    print(f"+ apt-get install {' '.join(packages)}")
+    if dry_run:
+        return
+    if not APT_UPDATED:
+        subprocess.run(["apt-get", "update"], check=True, env=env)
+        APT_UPDATED = True
+    subprocess.run(["apt-get", "install", "-y", *packages], check=True, env=env)
+
+
+def detect_hardware():
+    pieces = []
+    for path in (Path("/proc/device-tree/model"), Path("/sys/class/dmi/id/product_name"), Path("/sys/class/dmi/id/sys_vendor")):
+        try:
+            pieces.append(path.read_text(errors="ignore").strip("\x00\n "))
+        except OSError:
+            pass
+    smi = shutil.which("nvidia-smi")
+    gpu = ""
+    if smi:
+        gpu = probe([smi, "--query-gpu=name", "--format=csv,noheader"]).stdout.strip()
+        pieces.append(gpu)
+    text = " | ".join(piece for piece in pieces if piece)
+    lower = text.lower()
+    detected = any(token in lower for token in ("gb10", "dgx spark", "ascent gx10"))
+    return text or "unknown", gpu, detected
+
+
+def check_platform(args):
+    description, _, detected = detect_hardware()
+    print(f"platform: {description}")
+    if not detected and not args.allow_non_gb10:
+        raise SystemExit("error: GB10/DGX Spark was not detected; rerun with --allow-non-gb10 if you are certain")
+    if not detected:
+        print("warning: proceeding on unrecognized hardware because --allow-non-gb10 was supplied")
+
+
+def disable_rtcsync_text(original):
+    replacement, count = re.subn(
+        r"(?m)^\s*rtcsync\b.*$",
+        "# rtcsync  # dgxgb10tweak: keep STA_UNSYNC set so the kernel does not write the EFI RTC",
+        original,
+    )
+    if count == 0 and "dgxgb10tweak" not in original:
+        replacement = original.rstrip() + "\n\n# rtcsync is intentionally absent: dgxgb10tweak avoids kernel writes to the EFI RTC\n"
+    return replacement
+
+
+def apply_time(dry_run, state):
+    if not (shutil.which("chronyd") or shutil.which("chronyc") or Path("/usr/sbin/chronyd").exists()):
+        apt_install(["chrony"], dry_run)
+    if dry_run:
+        print(f"+ disable rtcsync in {CHRONY_CONF}")
+    else:
+        if not CHRONY_CONF.exists():
+            raise RuntimeError(f"{CHRONY_CONF} does not exist after installing chrony")
+        original = CHRONY_CONF.read_text()
+        remember(state, "chrony_conf", original)
+        replacement = disable_rtcsync_text(original)
+        if replacement != original:
+            CHRONY_CONF.write_text(replacement)
+    if unit_exists("systemd-timesyncd.service"):
+        remember(state, "service.systemd-timesyncd.service", unit_state("systemd-timesyncd.service"))
+    run_change(["systemctl", "disable", "--now", "systemd-timesyncd.service"], dry_run, check=False)
+    run_change(["systemctl", "enable", "--now", "chrony"], dry_run, check=False)
+    run_change(["systemctl", "restart", "chrony"], dry_run)
+    print("note: an already-latched EC is not cleared by software; shut down, remove AC power for 1-5 minutes, then boot")
+
+
+def gpu_unit_text(mhz):
+    smi = shutil.which("nvidia-smi") or "/usr/bin/nvidia-smi"
+    return f"""[Unit]
+Description=DGX GB10 GPU clock ceiling ({mhz} MHz)
+After=nvidia-persistenced.service
+Wants=nvidia-persistenced.service
+StartLimitIntervalSec=0
+
+[Service]
+Type=oneshot
+ExecStart={smi} -lgc 0,{mhz}
+ExecStop=-{smi} -rgc
+RemainAfterExit=yes
+Restart=on-failure
+RestartSec=5
+TimeoutStartSec=60
+TimeoutStopSec=30
+
+[Install]
+WantedBy=multi-user.target
+"""
+
+
+def apply_gpu(mhz, dry_run):
+    if not (300 <= mhz <= 3003):
+        raise SystemExit("error: --gpu must be between 300 and 3003 MHz")
+    smi = shutil.which("nvidia-smi")
+    if not smi and not dry_run:
+        raise RuntimeError("nvidia-smi was not found")
+    if smi or dry_run:
+        run_change([smi or "/usr/bin/nvidia-smi", "-lgc", f"0,{mhz}"], dry_run)
+    write_change(GPU_UNIT, gpu_unit_text(mhz), dry_run)
+    run_change(["systemctl", "daemon-reload"], dry_run)
+    run_change(["systemctl", "enable", "--now", GPU_UNIT.name], dry_run)
+
+
+def cpu_helper_text():
+    return r"""#!/bin/sh
+# Cap GB10 Cortex-X925 P-core policies and set the governor on all policies.
+# P/E discovery happens at runtime so this remains correct if policy numbers change.
+set -u
+TARGET_MHZ=${1:-3000}
+GOVERNOR=${2:-schedutil}
+TARGET_KHZ=$((TARGET_MHZ * 1000))
+SYS=/sys/devices/system/cpu/cpufreq
+applied=0
+for p in "$SYS"/policy*; do
+    [ -r "$p/cpuinfo_max_freq" ] || continue
+    [ -w "$p/scaling_max_freq" ] || continue
+    hwmax=$(cat "$p/cpuinfo_max_freq")
+    if [ -r "$p/scaling_available_governors" ]; then
+        case " $(cat "$p/scaling_available_governors") " in
+            *" $GOVERNOR "*) printf '%s' "$GOVERNOR" > "$p/scaling_governor" 2>/dev/null || true ;;
+        esac
+    fi
+    # X925 reports 3900000 kHz; A725 tops out at 2808000 kHz. Only high-max policies are P-core policies.
+    if [ "$hwmax" -gt 3000000 ]; then
+        minnow=$(cat "$p/scaling_min_freq" 2>/dev/null || echo 0)
+        if [ "$minnow" -gt "$TARGET_KHZ" ]; then
+            cat "$p/cpuinfo_min_freq" > "$p/scaling_min_freq" 2>/dev/null || true
+        fi
+        printf '%s' "$TARGET_KHZ" > "$p/scaling_max_freq"
+        applied=$((applied + 1))
+    fi
+done
+echo "dgxgb10-cpu-cap: capped $applied P-core policies at ${TARGET_MHZ} MHz; governor request: $GOVERNOR"
+[ "$applied" -gt 0 ]
+"""
+
+
+def cpu_unit_text(mhz, governor):
+    return f"""[Unit]
+Description=DGX GB10 CPU P-core clock ceiling ({mhz} MHz)
+StartLimitIntervalSec=0
+
+[Service]
+Type=oneshot
+ExecStart={CPU_HELPER} {mhz} {governor}
+RemainAfterExit=yes
+Restart=on-failure
+RestartSec=5
+TimeoutStartSec=60
+
+[Install]
+WantedBy=multi-user.target
+"""
+
+
+def cpufreq_snapshot():
+    root = Path("/sys/devices/system/cpu/cpufreq")
+    rows = {}
+    if not root.exists():
+        return rows
+    for policy in sorted(root.glob("policy*")):
+        try:
+            rows[policy.name] = {
+                "hardware_max": int((policy / "cpuinfo_max_freq").read_text().strip()),
+                "scaling_min": int((policy / "scaling_min_freq").read_text().strip()),
+                "scaling_max": int((policy / "scaling_max_freq").read_text().strip()),
+                "governor": (policy / "scaling_governor").read_text().strip(),
+            }
+        except (OSError, ValueError):
+            continue
+    return rows
+
+
+def validate_cpu_mhz(mhz, force):
+    if not (1378 <= mhz <= 3900):
+        raise SystemExit("error: --cpu must be between 1378 and 3900 MHz")
+    if mhz < 2808 and not force:
+        raise SystemExit("error: --cpu below 2808 can shift hot threads to E-cores; use --force if intentional")
+
+
+def apply_cpu(mhz, governor, force, dry_run, state):
+    validate_cpu_mhz(mhz, force)
+    if governor not in {"schedutil", "performance", "powersave", "conservative", "ondemand", "userspace"}:
+        raise SystemExit("error: unsupported CPU governor")
+    snapshot = cpufreq_snapshot()
+    if snapshot:
+        remember(state, "cpu_policies", snapshot)
+    elif not dry_run:
+        raise RuntimeError("no cpufreq policies were found")
+    if dry_run and not snapshot:
+        print("+ detect GB10 P-core cpufreq policies")
+    write_change(CPU_HELPER, cpu_helper_text(), dry_run, mode=0o755)
+    write_change(CPU_UNIT, cpu_unit_text(mhz, governor), dry_run)
+    print(f"+ cap CPU P-cores at {mhz} MHz; set governor to {governor}")
+    run_change(["systemctl", "daemon-reload"], dry_run)
+    run_change(["systemctl", "enable", "--now", CPU_UNIT.name], dry_run)
+    if mhz < 2808:
+        print("warning: below 2808 MHz hot threads can migrate to E-cores")
+
+
+def memory_sysctl_text(min_free_mb, watermark):
+    return f"""# Managed by dgxgb10tweak. Larger free-memory watermarks let kswapd prepare for UMA GPU allocations.
+vm.min_free_kbytes={min_free_mb * 1024}
+vm.watermark_scale_factor={watermark}
+"""
+
+
+def apply_memory(min_free_mb, watermark, dry_run, state):
+    if not (128 <= min_free_mb <= 8192):
+        raise SystemExit("error: --min-free-mb must be between 128 and 8192")
+    if not (10 <= watermark <= 1000):
+        raise SystemExit("error: --watermark must be between 10 and 1000")
+    settings = {
+        "vm.min_free_kbytes": str(min_free_mb * 1024),
+        "vm.watermark_scale_factor": str(watermark),
+    }
+    originals = {}
+    for key in settings:
+        current = probe(["sysctl", "-n", key]).stdout.strip()
+        if current:
+            originals[key] = current
+    if originals:
+        remember(state, "memory_sysctls", originals)
+    write_change(MEMORY_SYSCTL, memory_sysctl_text(min_free_mb, watermark), dry_run)
+    for key, value in settings.items():
+        run_change(["sysctl", "-w", f"{key}={value}"], dry_run, check=False)
+
+
+EARLYOOM_ARGS = "-m 5,3 -s 100,100"
+
+
+def earlyoom_config_text(original):
+    line = f'EARLYOOM_ARGS="{EARLYOOM_ARGS}"'
+    lines = [ln for ln in original.splitlines() if not ln.startswith("EARLYOOM_ARGS=")]
+    lines += ["", "# Managed by dgxgb10tweak: SIGTERM at 5% memory, SIGKILL at 3%; ignore swap.", line]
+    return "\n".join(lines).strip() + "\n"
+
+
+def apply_oom(dry_run, state):
+    if unit_exists("earlyoom.service"):
+        remember(state, "service.earlyoom.service", unit_state("earlyoom.service"))
+    if not (shutil.which("earlyoom") or Path("/usr/sbin/earlyoom").exists()):
+        apt_install(["earlyoom"], dry_run)
+    line = f'EARLYOOM_ARGS="{EARLYOOM_ARGS}"'
+    if dry_run:
+        print(f"+ set {line} in {EARLYOOM_DEFAULT}")
+    else:
+        original = EARLYOOM_DEFAULT.read_text() if EARLYOOM_DEFAULT.exists() else ""
+        remember(state, "earlyoom_default", original)
+        EARLYOOM_DEFAULT.write_text(earlyoom_config_text(original))
+    run_change(["systemctl", "enable", "--now", "earlyoom"], dry_run)
+    run_change(["systemctl", "restart", "earlyoom"], dry_run)
+
+
+def valid_block_name(name):
+    return re.fullmatch(r"[A-Za-z0-9_-]+", name or "") is not None
+
+
+def root_block_device():
+    source = probe(["findmnt", "-n", "-o", "SOURCE", "/"]).stdout.strip()
+    if not source.startswith("/dev/"):
+        return None
+    pkname = probe(["lsblk", "-no", "PKNAME", source]).stdout.strip().splitlines()
+    name = pkname[0].strip() if pkname and pkname[0].strip() else Path(source).name
+    while name and not Path(f"/sys/block/{name}").exists() and len(name) > 1:
+        name = re.sub(r"p?\d+$", "", name)
+    return name if name and valid_block_name(name) and Path(f"/sys/block/{name}").exists() else None
+
+
+def all_nvme_devices():
+    root = Path("/sys/block")
+    if not root.exists():
+        return []
+    return sorted(p.name for p in root.iterdir() if re.fullmatch(r"nvme\d+n\d+", p.name))
+
+
+def choose_storage_device(requested):
+    if requested:
+        if not valid_block_name(requested):
+            raise SystemExit("error: invalid --disk name")
+        return requested
+    root = root_block_device()
+    if root:
+        return root
+    nvme = all_nvme_devices()
+    if nvme:
+        return nvme[0]
+    raise SystemExit("error: could not detect a block device; pass --disk")
+
+
+def apply_storage(kb, device, dry_run, state):
+    if not (128 <= kb <= 65536):
+        raise SystemExit("error: --readahead must be between 128 and 65536 KiB")
+    name = choose_storage_device(device)
+    sysfs = Path(f"/sys/block/{name}/queue/read_ahead_kb")
+    try:
+        current = int(sysfs.read_text().strip())
+        remember(state, f"readahead_kb.{name}", current)
+    except (OSError, ValueError):
+        current = None
+    if not dry_run:
+        if not sysfs.exists():
+            raise RuntimeError(f"{sysfs} does not exist")
+        sysfs.write_text(str(kb))
+    print(f"+ set {sysfs} to {kb} KiB")
+    content = (
+        "# Managed by sparktuner. Remove with: sparktuner undo storage\n"
+        f'ACTION=="add|change", SUBSYSTEM=="block", KERNEL=="{name}", ATTR{{queue/read_ahead_kb}}="{kb}"\n'
+    )
+    write_change(READAHEAD_RULE, content, dry_run)
+    run_change(["udevadm", "control", "--reload"], dry_run, check=False)
+    run_change(["udevadm", "trigger", f"--sysname-match={name}"], dry_run, check=False)
+
+
+DISPLAY_CODES = {"auto": 0, "0.5": 1, "0.5gb": 1, "1": 2, "1gb": 2, "2": 3, "2gb": 3, "4": 5, "4gb": 5}
+DISPLAY_NAMES = {0: "Auto", 1: "0.5 GB", 2: "1 GB", 3: "2 GB", 5: "4 GB"}
+
+
+def display_status():
+    try:
+        raw = DISPLAY_STATUS.read_bytes()
+    except OSError:
+        return None, None
+    if len(raw) < 9:
+        return None, None
+    mode = raw[4]
+    size = int.from_bytes(raw[5:9], "little")
+    return mode, size
+
+
+def apply_display(mode_name, dry_run, state):
+    key = mode_name.lower()
+    if key not in DISPLAY_CODES:
+        raise SystemExit("error: --display must be auto, 0.5, 1, 2, or 4")
+    code = DISPLAY_CODES[key]
+    current_mode, current_size = display_status()
+    if current_mode in DISPLAY_NAMES:
+        remember(state, "display_mode", current_mode)
+        print(f"current display reservation: {DISPLAY_NAMES[current_mode]} ({current_size} MiB)")
+    if not dry_run and not DISPLAY_REQUEST.parent.exists():
+        raise RuntimeError("EFI variables are not available; display memory cannot be configured from this OS")
+    run_change(["chattr", "-i", str(DISPLAY_REQUEST)], dry_run, check=False)
+    payload = b"\x07\x00\x00\x00" + bytes([code])
+    write_bytes_change(DISPLAY_REQUEST, payload, dry_run)
+    print(f"note: requested {DISPLAY_NAMES[code]}; UEFI applies it once at the next boot")
+
+
+def apply_headless(dry_run, state):
+    current = probe(["systemctl", "get-default"]).stdout.strip()
+    if current:
+        remember(state, "default_target", current)
+    run_change(["systemctl", "set-default", "multi-user.target"], dry_run)
+    print("note: this takes effect at the next boot; desktop packages remain installed")
+
+
+def selected_services(mode, keep_dashboard):
+    services = list(BASE_SERVICES)
+    if mode in {"standard", "extended"} and not keep_dashboard:
+        services.extend(DASHBOARD_SERVICES)
+    if mode == "extended":
+        services.extend(EXTRA_SERVICES)
+    return services
+
+
+def apply_services(mode, keep_dashboard, dry_run, state):
+    if mode not in {"basic", "standard", "extended"}:
+        raise SystemExit("error: --services must be basic, standard, or extended")
+    for unit in selected_services(mode, keep_dashboard):
+        if not unit_exists(unit):
+            print(f"skip {unit}: not installed")
+            continue
+        remember(state, f"service.{unit}", unit_state(unit))
+        run_change(["systemctl", "disable", "--now", unit], dry_run, check=False)
+    if keep_dashboard:
+        print("note: DGX Dashboard left enabled")
+
+
+def firmware_update(dry_run):
+    if not shutil.which("fwupdmgr") and not dry_run:
+        raise RuntimeError("fwupdmgr was not found")
+    run_change(["fwupdmgr", "refresh"], dry_run, passthrough=True)
+    result = run_change(["fwupdmgr", "upgrade"], dry_run, check=False, passthrough=True)
+    if result.returncode:
+        print("warning: fwupdmgr upgrade exited nonzero; see fwupdmgr output above")
+    print("note: NVIDIA documents this path for DGX Spark Founders Edition; OEM GB10 systems may use maker-specific firmware channels")
+
+
+def canonical_name(name):
+    return ALIASES.get(name, name)
+
+
+def expand_targets(targets):
+    if not targets:
+        return list(SETUP)
+    expanded = []
+    for raw in targets:
+        name = canonical_name(raw)
+        if name in {"setup", "recommended", "all"}:
+            expanded.extend(SETUP)
+        elif name == "core":
+            expanded.extend(CORE)
+        elif name in SIMPLE_TWEAKS:
+            expanded.append(name)
+        else:
+            choices = sorted(SIMPLE_TWEAKS | {"setup", "core", "recommended", "all"})
+            raise SystemExit(f"error: unknown tweak {raw!r}; choices: {', '.join(choices)}")
+    return list(dict.fromkeys(expanded))
+
+
+def split_names(values):
+    names = []
+    for value in values or []:
+        names.extend(part.strip() for part in value.split(",") if part.strip())
+    return [canonical_name(name) for name in names]
+
+
+def apply_skips(targets, skips, keep_desktop=False):
+    skipped = set(split_names(skips))
+    if keep_desktop:
+        skipped.add("headless")
+    unknown = skipped - SIMPLE_TWEAKS
+    if unknown:
+        raise SystemExit("error: unknown --skip name(s): " + ", ".join(sorted(unknown)))
+    return [target for target in targets if target not in skipped]
+
+
+def confirm_plan(targets, args):
+    print("planned tweaks: " + ", ".join(targets))
+    if "headless" in targets or "services" in targets:
+        print("note: setup is server-oriented; use --keep-desktop and/or --keep-dashboard to opt out")
+    if "firmware" in targets:
+        print("warning: firmware updates can require reboots and have OEM-specific recovery implications")
+    if args.dry_run or args.yes:
+        return
+    if not sys.stdin.isatty():
+        raise SystemExit("error: refusing to apply without confirmation; rerun with --yes")
+    answer = input("Apply these changes? [y/N] ").strip().lower()
+    if answer not in {"y", "yes"}:
+        raise SystemExit("aborted")
+
+
+def use_color():
+    return sys.stdout.isatty() and "NO_COLOR" not in os.environ
+
+
+def styled(text, code):
+    return f"\033[{code}m{text}\033[0m" if use_color() else text
+
+
+def wizard_rule():
+    print(styled("─" * 72, "2"))
+
+
+def wizard_intro(args):
+    description, _, _ = detect_hardware()
+    print(styled(f"\n{BRAND_NAME}", "1"))
+    print(f"{BRAND_BYLINE} · {X_URL} · {COMPANY_URL} · {CONTACT_EMAIL}")
+    wizard_rule()
+    print(f"Platform: {description}")
+    print("Low-impact baseline, included automatically:")
+    print("  • time     stop the kernel EFI RTC write while keeping NTP time")
+    print("  • storage  use 8192 KiB read-ahead for faster sequential model loads")
+    print("\nEnter accepts the capitalized answer. Every choice has a --skip or option equivalent.")
+    if args.skip:
+        print("Already skipped: " + ", ".join(split_names(args.skip)))
+
+
+def ask_yes_no(question, default=True):
+    suffix = "[Y/n]" if default else "[y/N]"
+    while True:
+        try:
+            answer = input(f"{question} {suffix} ").strip().lower()
+        except EOFError:
+            raise SystemExit("aborted") from None
+        if not answer:
+            return default
+        if answer in {"y", "yes"}:
+            return True
+        if answer in {"n", "no"}:
+            return False
+        print("Please answer y or n.")
+
+
+def wizard_choice(key, title, benefit, tradeoff, question, skipped, default=True):
+    if key in skipped:
+        return False
+    print()
+    wizard_rule()
+    print(styled(title, "1"))
+    print(f"  Benefit:   {benefit}")
+    print(f"  Trade-off: {tradeoff}")
+    return ask_yes_no(question, default)
+
+
+def choice_specs(args):
+    return [
+        {
+            "key": "cpu",
+            "title": "CPU P-core cap",
+            "benefit": "lower CPU heat and power while leaving E-cores uncapped",
+            "tradeoff": "CPU-heavy work can slow; under 2808 MHz hot threads may use E-cores",
+            "question": f"Cap Cortex-X925 P-cores at {args.cpu} MHz with {args.governor}?",
+            "value": f"{args.cpu} MHz / {args.governor}",
+        },
+        {
+            "key": "gpu",
+            "title": "GPU clock cap",
+            "benefit": "lower heat and power with steadier sustained clocks",
+            "tradeoff": "compute-heavy prefill can slow; memory-bound decode often changes little",
+            "question": f"Cap the GPU at {args.gpu} MHz?",
+            "value": f"{args.gpu} MHz",
+        },
+        {
+            "key": "memory",
+            "title": "Memory watermarks",
+            "benefit": "keeps a larger free-memory reserve for sudden GPU allocations",
+            "tradeoff": "less memory is immediately available to applications",
+            "question": f"Reserve {args.min_free_mb} MiB with watermark scale {args.watermark}?",
+            "value": f"{args.min_free_mb} MiB / scale {args.watermark}",
+        },
+        {
+            "key": "oom",
+            "title": "earlyoom guard",
+            "benefit": "can stop a runaway process before the machine becomes unreachable",
+            "tradeoff": "may kill the largest process, often the model server",
+            "question": "Install and enable earlyoom at 5%/3% memory thresholds?",
+            "value": "TERM 5% / KILL 3%",
+        },
+        {
+            "key": "display",
+            "title": "Display memory Auto",
+            "benefit": "headless boots can reclaim about 1.5 GiB of graphics reservation",
+            "tradeoff": "applies at next boot; older firmware may ignore it",
+            "question": f"Request display memory mode {args.display}?",
+            "value": args.display,
+        },
+        {
+            "key": "headless",
+            "title": "Headless boot",
+            "benefit": "frees desktop unified memory and reduces idle power",
+            "tradeoff": "no local graphical desktop after reboot; use SSH or graphical.target",
+            "question": "Will this machine run headless?",
+            "value": "multi-user.target",
+        },
+        {
+            "key": "services",
+            "title": "Idle service reduction",
+            "benefit": "less idle memory and background service activity",
+            "tradeoff": "Bluetooth, printing, snap apps, and appliance services will not run",
+            "question": "Disable unused services?",
+            "value": args.services,
+        },
+    ]
+
+
+def interactive_setup(args):
+    skipped = set(split_names(args.skip))
+    if args.keep_desktop:
+        skipped.add("headless")
+    wizard_intro(args)
+    chosen = {"time", "storage"}
+
+    for spec in choice_specs(args):
+        if wizard_choice(spec["key"], spec["title"], spec["benefit"], spec["tradeoff"], spec["question"], skipped):
+            chosen.add(spec["key"])
+            if spec["key"] == "services" and args.services in {"standard", "extended"} and not args.keep_dashboard:
+                disable_dashboard = wizard_choice(
+                    "dashboard",
+                    "DGX Dashboard",
+                    "removes dashboard memory use and update checks",
+                    "dashboard is NVIDIA's preferred update path; you must update manually",
+                    "Disable DGX Dashboard too?",
+                    set(),
+                )
+                args.keep_dashboard = not disable_dashboard
+
+    targets = [target for target in SETUP if target in chosen]
+    print()
+    wizard_rule()
+    print(styled("Selected setup", "1"))
+    print("  " + ", ".join(targets))
+    if not targets:
+        raise SystemExit("aborted: nothing selected")
+    if not ask_yes_no("Apply this setup now?", True):
+        raise SystemExit("aborted")
+    return targets
+
+
+def tui_choice_specs(args, skipped):
+    specs = []
+    for spec in choice_specs(args):
+        spec = dict(spec)
+        spec["enabled"] = spec["key"] not in skipped
+        spec["disabled"] = spec["key"] in skipped or (spec["key"] == "headless" and args.keep_desktop)
+        specs.append(spec)
+    specs.append(
+        {
+            "key": "dashboard",
+            "title": "Disable DGX Dashboard",
+            "benefit": "removes dashboard memory use and update checks",
+            "tradeoff": "dashboard is NVIDIA's preferred update path; you must update manually",
+            "question": "Disable DGX Dashboard?",
+            "value": "requires services",
+            "enabled": not args.keep_dashboard,
+            "disabled": args.keep_dashboard or args.services == "basic",
+        }
+    )
+    return specs
+
+
+def tui_write(stdscr, y, x, text, attr=0):
+    height, width = stdscr.getmaxyx()
+    if 0 <= y < height and x < width:
+        stdscr.addnstr(y, x, text, max(0, width - x - 1), attr)
+
+
+WHITEMAGE_ART = r"""
+            ,jwMMM~                       ~~Mwy,
+          wMMM~            ,_jjjwy__          ~Mwy
+       _wMM~         ,_wwMMMMMMMMMM~~^mw_        ~My   ___
+      jMM'       jwwMMMMMMMMMMMM0M,      '         MMMM~~~
+     0MF         F  ~MMMMMMMMMMMMy".     .        wM~_
+    qM#         ^[_wMmwj~MMMMMMMM0  w          _wM~  4A _j
+    MM           0MMM0M~ZmyMMMMMMM, *M,    `_        _MM~~
+    M0         _MMM ~MwwMMMMq~MMMMMy ^Mw_    '_   _wM'
+    MM'       wMMMM *MMMMMMWZMy ~MMMmy,,       "qMM'  w
+    ~M#       _0M@f y ~MMMMM~0MA,  ~MMMMM-     jM~   0f
+     ~MW,    ~~ 0' jMWf ~~~  0MMf    R       _wF'   MF
+      ~MMy      00MMMMy\    0MMM  _w-' _    ww-
+        ~MMymm0MMM0MMM[ !  0MMM' ~_wwMGjwwwW~          .
+          ~MMMMWMMMMM'_B__wMMM' -MZ0MMMMM0M     wM0w,   ~m
+            ~MMMMMM',`MMMMMMM/   ZZ00MMM0     qMMMMML
+          . m0MMMMBWM      MM'  MMMMM0MF'    _MMMMMM'
+           _wMMMM~_w^   _   MmyjwMMMM0-     *M0MMMG~
+          j0MMZwMM~  w/'. e  _MMM0ZP*m       ~~~MMM'
+         /ZwMMMM~   h    __wMMMMM _~       jww, -
+""".strip("\n").splitlines()
+
+
+def show_splash(stdscr):
+    import curses
+
+    stdscr.erase()
+    height, width = stdscr.getmaxyx()
+    accent = curses.color_pair(1) if curses.has_colors() else 0
+    dim = curses.A_DIM
+    inner_width = max(len(line) for line in WHITEMAGE_ART)
+    box_width = inner_width + 4
+    x0 = max(0, (width - box_width) // 2)
+    y0 = max(0, (height - len(WHITEMAGE_ART) - 7) // 2)
+    border = "+" + "-" * (inner_width + 2) + "+"
+    tui_write(stdscr, y0, x0, border, dim)
+    for index, line in enumerate(WHITEMAGE_ART):
+        art_attr = dim if line.startswith(".") else 0
+        tui_write(stdscr, y0 + index + 1, x0, "| " + line.ljust(inner_width) + " |", art_attr)
+    tui_write(stdscr, y0 + len(WHITEMAGE_ART) + 1, x0, border, dim)
+    footer = y0 + len(WHITEMAGE_ART) + 2
+    title = BRAND_NAME
+    byline = f"{BRAND_BYLINE}  ·  KearugaLabs"
+    prompt = "press any key to begin"
+    tui_write(stdscr, footer, max(0, (width - len(title)) // 2), title, curses.A_BOLD | accent)
+    tui_write(stdscr, footer + 1, max(0, (width - len(byline)) // 2), byline, accent)
+    tui_write(stdscr, footer + 2, max(0, (width - len(prompt)) // 2), prompt, dim)
+    stdscr.refresh()
+    return stdscr.getch() not in (ord("q"), ord("Q"), 27)
+
+
+def tui_loop(stdscr, args, specs):
+    import curses
+
+    curses.curs_set(0)
+    stdscr.keypad(True)
+    selected = 0
+    enabled = {spec["key"]: spec["enabled"] for spec in specs}
+    if curses.has_colors():
+        curses.start_color()
+        curses.use_default_colors()
+        curses.init_pair(1, curses.COLOR_CYAN, -1)
+        curses.init_pair(2, curses.COLOR_GREEN, -1)
+        curses.init_pair(3, curses.COLOR_YELLOW, -1)
+        curses.init_pair(4, curses.COLOR_BLACK, curses.COLOR_CYAN)
+    if not show_splash(stdscr):
+        return None
+    while True:
+        stdscr.erase()
+        height, width = stdscr.getmaxyx()
+        if height < 24 or width < 76:
+            return "fallback"
+        accent = curses.color_pair(1) if curses.has_colors() else 0
+        good = curses.color_pair(2) if curses.has_colors() else 0
+        warn = curses.color_pair(3) if curses.has_colors() else 0
+        inverse = curses.color_pair(4) if curses.has_colors() else curses.A_REVERSE
+
+        tui_write(stdscr, 1, 3, BRAND_NAME, curses.A_BOLD | accent)
+        tui_write(stdscr, 2, 3, f"{BRAND_BYLINE}  ·  x.com/0xWhiteMage  ·  KearugaLabs", accent)
+        tui_write(stdscr, 4, 3, "Low-impact baseline applied automatically", curses.A_BOLD)
+        tui_write(stdscr, 5, 5, "time     stop kernel EFI RTC writes while keeping NTP time", good)
+        tui_write(stdscr, 6, 5, "storage  8192 KiB read-ahead for faster sequential model loads", good)
+        tui_write(stdscr, 8, 3, "Recommendations — select with ↑/↓, toggle with space", curses.A_BOLD)
+
+        row = 10
+        for index, spec in enumerate(specs):
+            key = spec["key"]
+            state = "yes" if enabled[key] else "no "
+            disabled = spec.get("disabled", False)
+            if disabled:
+                state = "-- "
+            if key == "dashboard" and not enabled.get("services", False):
+                state = "n/a"
+                disabled = True
+            marker = "›" if index == selected else " "
+            attr = inverse if index == selected else 0
+            if disabled:
+                attr |= curses.A_DIM
+            tui_write(stdscr, row, 4, f"{marker} [{state}] {spec['title']:<26} {spec['value']}", attr)
+            row += 1
+
+        spec = specs[selected]
+        panel = row + 1
+        tui_write(stdscr, panel, 3, "Benefit", curses.A_BOLD | good)
+        tui_write(stdscr, panel + 1, 5, spec["benefit"])
+        tui_write(stdscr, panel + 2, 3, "Trade-off", curses.A_BOLD | warn)
+        tui_write(stdscr, panel + 3, 5, spec["tradeoff"])
+        tui_write(stdscr, height - 1, 3, "space toggle   a apply   q quit   Enter toggles", accent)
+        stdscr.refresh()
+
+        key = stdscr.getch()
+        if key in (curses.KEY_UP, ord("k")):
+            selected = (selected - 1) % len(specs)
+        elif key in (curses.KEY_DOWN, ord("j")):
+            selected = (selected + 1) % len(specs)
+        elif key in (ord(" "), ord("\n"), curses.KEY_ENTER):
+            current = specs[selected]["key"]
+            disabled = specs[selected].get("disabled", False) or (current == "dashboard" and not enabled.get("services", False))
+            if not disabled:
+                enabled[current] = not enabled[current]
+        elif key in (ord("a"), ord("A")):
+            return enabled
+        elif key in (ord("q"), ord("Q"), 27):
+            return None
+
+
+def tui_setup(args):
+    try:
+        import curses
+    except ImportError:
+        return interactive_setup(args)
+    size = shutil.get_terminal_size((80, 24))
+    if size.columns < 76 or size.lines < 24:
+        return interactive_setup(args)
+    skipped = set(split_names(args.skip))
+    if args.keep_desktop:
+        skipped.add("headless")
+    specs = tui_choice_specs(args, skipped)
+    try:
+        result = curses.wrapper(lambda stdscr: tui_loop(stdscr, args, specs))
+    except curses.error:
+        return interactive_setup(args)
+    if result == "fallback":
+        return interactive_setup(args)
+    if result is None:
+        raise SystemExit("aborted")
+    args.keep_dashboard = not result.get("dashboard", False)
+    chosen = {"time", "storage"} | {key for key, value in result.items() if value and key != "dashboard"}
+    targets = [target for target in SETUP if target in chosen]
+    print("\nSelected setup: " + ", ".join(targets))
+    if not targets or not ask_yes_no("Apply this setup now?", True):
+        raise SystemExit("aborted")
+    return targets
+
+
+def apply_targets(targets, args):
+    state = load_state()
+    for target in targets:
+        print(f"\n== {target} ==")
+        try:
+            if target == "time":
+                apply_time(args.dry_run, state)
+            elif target == "cpu":
+                apply_cpu(args.cpu, args.governor, args.force, args.dry_run, state)
+            elif target == "gpu":
+                apply_gpu(args.gpu, args.dry_run)
+            elif target == "memory":
+                apply_memory(args.min_free_mb, args.watermark, args.dry_run, state)
+            elif target == "oom":
+                apply_oom(args.dry_run, state)
+            elif target == "storage":
+                apply_storage(args.readahead, args.disk, args.dry_run, state)
+            elif target == "display":
+                apply_display(args.display, args.dry_run, state)
+            elif target == "headless":
+                apply_headless(args.dry_run, state)
+            elif target == "services":
+                apply_services(args.services, args.keep_dashboard, args.dry_run, state)
+            elif target == "firmware":
+                firmware_update(args.dry_run)
+        finally:
+            save_state(state, args.dry_run)
+
+
+def setup(args):
+    require_root(args.dry_run)
+    check_platform(args)
+    if sys.stdin.isatty() and sys.stdout.isatty() and not args.yes and not args.dry_run and not getattr(args, "no_tui", False):
+        targets = tui_setup(args)
+    elif sys.stdin.isatty() and not args.yes and not args.dry_run:
+        targets = interactive_setup(args)
+    else:
+        targets = apply_skips(SETUP, args.skip, args.keep_desktop)
+        confirm_plan(targets, args)
+    apply_targets(targets, args)
+    print("\nDone. Run `sparktuner status` to verify; reboot for display-memory and headless changes.")
+
+
+def apply(args):
+    require_root(args.dry_run)
+    check_platform(args)
+    targets = apply_skips(expand_targets(args.targets), args.skip, args.keep_desktop)
+    confirm_plan(targets, args)
+    apply_targets(targets, args)
+    print("\nDone. Run `sparktuner status` to verify; some changes require a reboot.")
+
+
+def rtc_status():
+    try:
+        buf = ctypes.create_string_buffer(256)
+        ctypes.CDLL(None).adjtimex(buf)
+        status = int.from_bytes(buf.raw[40:44], "little")
+        return bool(status & 0x40), f"0x{status:x}"
+    except (AttributeError, OSError):
+        return None, "unknown"
+
+
+def meminfo_value(name):
+    try:
+        for line in Path("/proc/meminfo").read_text().splitlines():
+            if line.startswith(name + ":"):
+                return int(line.split()[1])
+    except (OSError, ValueError, IndexError):
+        pass
+    return 0
+
+
+def print_status():
+    description, gpu, detected = detect_hardware()
+    print(f"platform: {description} ({'GB10-like' if detected else 'not recognized as GB10'})")
+    sta_unsync, raw = rtc_status()
+    rtc_note = "unknown"
+    if sta_unsync is not None:
+        rtc_note = "RTC writes disarmed" if sta_unsync else "RTC writes may be armed after NTP sync"
+    print(f"time: kernel status {raw}; {rtc_note}; chrony={probe(['systemctl', 'is-active', 'chrony']).stdout.strip() or 'unknown'}")
+    smi = shutil.which("nvidia-smi")
+    if smi:
+        out = probe([smi, "--query-gpu=name,clocks.current.graphics,temperature.gpu,power.draw", "--format=csv,noheader"]).stdout.strip()
+        print("gpu: " + (out or gpu or "present, query unavailable"))
+    else:
+        print("gpu: nvidia-smi not found")
+    policies = cpufreq_snapshot()
+    if policies:
+        p_rows = {name: row for name, row in policies.items() if row["hardware_max"] > 3000000}
+        caps = ",".join(f"{name}={row['scaling_max'] // 1000}MHz/{row['governor']}" for name, row in p_rows.items())
+        print("cpu: " + (caps or "no P-core policies detected"))
+    else:
+        print("cpu: cpufreq not available")
+    for key in ("vm.min_free_kbytes", "vm.watermark_scale_factor"):
+        print(f"{key}: {probe(['sysctl', '-n', key]).stdout.strip() or 'unknown'}")
+    print("oom: earlyoom=" + (probe(["systemctl", "is-active", "earlyoom"]).stdout.strip() or "unknown"))
+    try:
+        device = choose_storage_device(None)
+        print(f"storage: {device} readahead={Path(f'/sys/block/{device}/queue/read_ahead_kb').read_text().strip()} KiB")
+    except (SystemExit, OSError):
+        print("storage: readahead device unknown")
+    mode, size = display_status()
+    if mode in DISPLAY_NAMES:
+        print(f"display: {DISPLAY_NAMES[mode]}, reserved {size} MiB")
+    else:
+        print("display: reservation status unavailable")
+    print("headless: default target=" + (probe(["systemctl", "get-default"]).stdout.strip() or "unknown"))
+    rows = []
+    for unit in selected_services("extended", False):
+        if unit_exists(unit):
+            state = unit_state(unit)
+            rows.append(f"{unit}={state['enabled']}/{state['active']}")
+    print("services: " + (", ".join(rows) if rows else "no managed services installed"))
+    mem_available = meminfo_value("MemAvailable")
+    if mem_available:
+        conservative = mem_available - meminfo_value("KReclaimable") + meminfo_value("SReclaimable")
+        print(f"memory: MemAvailable={mem_available // 1024} MiB; conservative estimate={max(conservative, 0) // 1024} MiB")
+    print("\nchecks: chronyc tracking | grep 'Leap status'; nvidia-smi")
+
+
+def clean(args):
+    require_root(args.dry_run)
+    run_change(["sync"], args.dry_run)
+    for path, value in ((Path("/proc/sys/vm/drop_caches"), "3"), (Path("/proc/sys/vm/compact_memory"), "1")):
+        print(f"+ write {value} to {path}")
+        if not args.dry_run:
+            path.write_text(value)
+    print("cache drop and memory compaction requested")
+
+
+def remove_path(path, dry_run):
+    print(f"+ remove {path}")
+    if not dry_run:
+        try:
+            path.unlink()
+        except FileNotFoundError:
+            pass
+
+
+def restore_service(unit, prior, dry_run):
+    if not unit_exists(unit):
+        return
+    if prior.get("enabled") in {"enabled", "enabled-runtime"}:
+        run_change(["systemctl", "enable", unit], dry_run, check=False)
+    if prior.get("active") == "active":
+        run_change(["systemctl", "start", unit], dry_run, check=False)
+
+
+def undo(args):
+    require_root(args.dry_run)
+    targets = expand_targets(args.targets)
+    state = load_state()
+    originals = state.get("originals", {})
+    for target in targets:
+        print(f"\n== undo {target} ==")
+        if target == "firmware":
+            print("skip firmware: firmware cannot be rolled back by this utility")
+        elif target == "time":
+            original = originals.get("chrony_conf")
+            if original is not None:
+                write_change(CHRONY_CONF, original, args.dry_run)
+            elif CHRONY_CONF.exists() and not args.dry_run:
+                text = CHRONY_CONF.read_text()
+                text = re.sub(r"(?m)^#\s*rtcsync\s+# dgxgb10tweak.*$", "rtcsync", text)
+                CHRONY_CONF.write_text(text)
+            else:
+                print(f"+ restore rtcsync in {CHRONY_CONF}")
+            restore_service("systemd-timesyncd.service", originals.get("service.systemd-timesyncd.service", {}), args.dry_run)
+            run_change(["systemctl", "restart", "chrony"], args.dry_run, check=False)
+        elif target == "cpu":
+            run_change(["systemctl", "disable", "--now", CPU_UNIT.name], args.dry_run, check=False)
+            remove_path(CPU_UNIT, args.dry_run)
+            remove_path(CPU_HELPER, args.dry_run)
+            for name, row in originals.get("cpu_policies", {}).items():
+                policy = Path("/sys/devices/system/cpu/cpufreq") / name
+                for field, filename in (("scaling_min", "scaling_min_freq"), ("scaling_max", "scaling_max_freq"), ("governor", "scaling_governor")):
+                    path = policy / filename
+                    print(f"+ restore {path} to {row[field]}")
+                    if not args.dry_run and path.exists():
+                        path.write_text(str(row[field]))
+            run_change(["systemctl", "daemon-reload"], args.dry_run)
+        elif target == "gpu":
+            for unit in (GPU_UNIT, LEGACY_GPU_UNIT):
+                run_change(["systemctl", "disable", "--now", unit.name], args.dry_run, check=False)
+                remove_path(unit, args.dry_run)
+            run_change(["systemctl", "daemon-reload"], args.dry_run)
+            smi = shutil.which("nvidia-smi")
+            if smi:
+                run_change([smi, "-rgc"], args.dry_run, check=False)
+        elif target == "memory":
+            remove_path(MEMORY_SYSCTL, args.dry_run)
+            for key, value in originals.get("memory_sysctls", {}).items():
+                run_change(["sysctl", "-w", f"{key}={value}"], args.dry_run, check=False)
+        elif target == "oom":
+            original = originals.get("earlyoom_default")
+            if original is not None:
+                write_change(EARLYOOM_DEFAULT, original, args.dry_run)
+            prior = originals.get("service.earlyoom.service", {})
+            if prior:
+                restore_service("earlyoom.service", prior, args.dry_run)
+            else:
+                run_change(["systemctl", "disable", "--now", "earlyoom"], args.dry_run, check=False)
+        elif target == "storage":
+            remove_path(READAHEAD_RULE, args.dry_run)
+            run_change(["udevadm", "control", "--reload"], args.dry_run, check=False)
+            for key, value in originals.items():
+                if key.startswith("readahead_kb."):
+                    name = key.split(".", 1)[1]
+                    path = Path(f"/sys/block/{name}/queue/read_ahead_kb")
+                    print(f"+ restore {path} to {value}")
+                    if not args.dry_run and path.exists():
+                        path.write_text(str(value))
+        elif target == "display":
+            mode = originals.get("display_mode", 3)
+            if mode not in DISPLAY_NAMES:
+                mode = 3
+            payload = b"\x07\x00\x00\x00" + bytes([mode])
+            run_change(["chattr", "-i", str(DISPLAY_REQUEST)], args.dry_run, check=False)
+            write_bytes_change(DISPLAY_REQUEST, payload, args.dry_run)
+            print(f"note: requested prior display mode {DISPLAY_NAMES[mode]}; reboot required")
+        elif target == "headless":
+            target_name = originals.get("default_target") or "graphical.target"
+            run_change(["systemctl", "set-default", target_name], args.dry_run)
+        elif target == "services":
+            for unit in reversed(selected_services("extended", False)):
+                restore_service(unit, originals.get(f"service.{unit}", {}), args.dry_run)
+    print("\nundo complete; apt packages are intentionally left installed")
+
+
+def add_tune_options(parser):
+    parser.add_argument("--dry-run", action="store_true")
+    parser.add_argument("--yes", "-y", action="store_true", help="accept recommended answers without prompting")
+    parser.add_argument("--no-tui", action="store_true", help="use plain yes/no prompts instead of the TUI")
+    parser.add_argument("--skip", action="append", help="skip tweak names, comma-separated or repeated")
+    parser.add_argument("--keep-desktop", action="store_true", help="do not switch to headless boot")
+    parser.add_argument("--keep-dashboard", action="store_true", help="do not disable DGX Dashboard")
+    parser.add_argument("--allow-non-gb10", action="store_true")
+    parser.add_argument("--force", action="store_true", help="allow unusually low CPU caps")
+    parser.add_argument("--gpu", "--gpu-max-mhz", type=int, default=2200, help="GPU ceiling in MHz (default: 2200)")
+    parser.add_argument("--cpu", "--cpu-mhz", type=int, default=3000, help="P-core ceiling in MHz (default: 3000)")
+    parser.add_argument("--governor", default="schedutil", help="CPU governor (default: schedutil)")
+    parser.add_argument("--disk", "--readahead-device", help="disk for readahead, such as nvme0n1")
+    parser.add_argument("--readahead", "--readahead-kb", type=int, default=8192, help="disk readahead in KiB (default: 8192)")
+    parser.add_argument("--min-free-mb", type=int, default=512, help="kernel free-memory floor in MiB (default: 512)")
+    parser.add_argument("--watermark", type=int, default=100, help="vm.watermark_scale_factor (default: 100)")
+    parser.add_argument("--display", default="auto", help="display reservation: auto, 0.5, 1, 2, or 4 GB")
+    parser.add_argument("--services", default="standard", help="basic, standard, or extended (default: standard)")
+    parser.add_argument("--include-dashboard", action="store_true", help=argparse.SUPPRESS)
+
+
+def build_parser():
+    parser = argparse.ArgumentParser(description=f"{BRAND_NAME} {BRAND_BYLINE}: tune GB10 systems with one simple command.")
+    parser.add_argument("--version", action="version", version=VERSION)
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    sub.add_parser("status", help="show current tuning status")
+
+    setup_p = sub.add_parser("setup", help="apply the recommended one-shot setup")
+    add_tune_options(setup_p)
+    setup_p.set_defaults(func=setup)
+
+    apply_p = sub.add_parser("apply", help="apply selected tweaks (default: same as setup)")
+    apply_p.add_argument("targets", nargs="*", help="tweak names: time cpu gpu memory oom storage display headless services")
+    add_tune_options(apply_p)
+    apply_p.set_defaults(func=apply)
+
+    for name in ("clean", "maintain"):
+        clean_p = sub.add_parser(name, help="drop caches and compact memory once")
+        clean_p.add_argument("--dry-run", action="store_true")
+        clean_p.set_defaults(func=clean)
+
+    firmware_p = sub.add_parser("firmware", help="refresh and apply LVFS firmware updates")
+    firmware_p.add_argument("--dry-run", action="store_true")
+    firmware_p.set_defaults(func=lambda args: (require_root(args.dry_run), firmware_update(args.dry_run)))
+
+    for name in ("undo", "revert"):
+        undo_p = sub.add_parser(name, help="best-effort rollback of managed changes")
+        undo_p.add_argument("targets", nargs="*", help="tweak names; default is the setup set")
+        undo_p.add_argument("--dry-run", action="store_true")
+        undo_p.set_defaults(func=undo)
+    return parser
+
+
+def main():
+    args = build_parser().parse_args()
+    try:
+        if args.command == "status":
+            print_status()
+        else:
+            args.func(args)
+    except (RuntimeError, OSError, subprocess.CalledProcessError) as exc:
+        raise SystemExit(f"error: {exc}") from exc
+
+
+if __name__ == "__main__":
+    main()

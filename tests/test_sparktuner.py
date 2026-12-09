@@ -7,9 +7,9 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-MODULE_PATH = Path(__file__).resolve().parents[1] / "sparktweak"
-loader = importlib.machinery.SourceFileLoader("sparktweak", str(MODULE_PATH))
-spec = importlib.util.spec_from_loader("sparktweak", loader)
+MODULE_PATH = Path(__file__).resolve().parents[1] / "sparktuner"
+loader = importlib.machinery.SourceFileLoader("sparktuner", str(MODULE_PATH))
+spec = importlib.util.spec_from_loader("sparktuner", loader)
 mod = importlib.util.module_from_spec(spec)
 loader.exec_module(mod)
 
@@ -142,6 +142,8 @@ class UtilityTests(unittest.TestCase):
         self.assertEqual(mod.X_URL, "https://x.com/0xWhiteMage")
         self.assertEqual(mod.COMPANY_URL, "https://kearugalabs.com")
         self.assertEqual(mod.CONTACT_EMAIL, "mage@kearugalabs.com")
+        self.assertGreaterEqual(len(mod.WHITEMAGE_ART), 12)
+        self.assertTrue(any("_wMM" in line for line in mod.WHITEMAGE_ART))
 
 
 if __name__ == "__main__":

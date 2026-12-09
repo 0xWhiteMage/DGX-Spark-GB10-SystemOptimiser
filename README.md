@@ -4,22 +4,33 @@
 
 [X / @0xWhiteMage](https://x.com/0xWhiteMage) · [KearugaLabs](https://kearugalabs.com) · [mage@kearugalabs.com](mailto:mage@kearugalabs.com)
 
-`sparktweak` is a small, dependency-free Python utility for NVIDIA DGX Spark and other GB10 systems. It applies the community day-one tuning recommendations in one shot, keeps them across reboots, and lets you customize or roll back each piece.
+[![CI](https://github.com/0xWhiteMage/DGX-Spark-GB10-SystemTuner/actions/workflows/test.yml/badge.svg)](https://github.com/0xWhiteMage/DGX-Spark-GB10-SystemTuner/actions/workflows/test.yml)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+[![Python stdlib](https://img.shields.io/badge/python-stdlib%20only-informational.svg)](sparktuner)
+
+`sparktuner` is a small, dependency-free Python utility for NVIDIA DGX Spark and other GB10 systems. It applies the community day-one tuning recommendations in one shot, keeps them across reboots, and lets you customize or roll back each piece.
 
 Community tooling, not an NVIDIA-supported product. Read the table before running it; `setup` is intentionally server-oriented.
+
+<p align="center">
+  <img src="docs/screenshots/tui-splash.png" width="72%" alt="whitemage ASCII splash screen">
+</p>
+<p align="center">
+  <img src="docs/screenshots/tui-menu.png" width="88%" alt="guided TUI recommendation screen">
+</p>
 
 ## Install
 
 ```bash
-git clone https://github.com/0xWhiteMage/DGX-Spark-GB10-SystemTweaks.git
-cd DGX-Spark-GB10-SystemTweaks
+git clone https://github.com/0xWhiteMage/DGX-Spark-GB10-SystemTuner.git
+cd DGX-Spark-GB10-SystemTuner
 
 # See the exact plan first; nothing is written.
-./sparktweak setup --dry-run --yes
+./sparktuner setup --dry-run --yes
 
 # Install and open the guided tuner.
 sudo ./install.sh
-sudo sparktweak setup
+sudo sparktuner setup
 ```
 
 On a normal terminal, `setup` opens a TUI: use ↑/↓ to move, space to toggle, `a` to apply, and `q` to quit. Each recommendation shows its benefit and trade-off. The low-impact `time` and `storage` baseline is preselected automatically; high-impact choices stay explicit.
@@ -27,24 +38,24 @@ On a normal terminal, `setup` opens a TUI: use ↑/↓ to move, space to toggle,
 For automation, every prompt has a flag or `--skip` equivalent:
 
 ```bash
-sudo sparktweak setup --yes                              # accept recommendations
-sudo sparktweak setup --yes --skip headless,services     # noninteractive customized run
+sudo sparktuner setup --yes                              # accept recommendations
+sudo sparktuner setup --yes --skip headless,services     # noninteractive customized run
 ```
 
 Small or non-TUI terminals fall back to the same yes/no questions in plain text.
 
-`dgxgb10tweak` remains as a compatibility alias, but `sparktweak` is the primary command.
+`sparktweak` and `dgxgb10tweak` remain as compatibility aliases, but `sparktuner` is the primary command.
 
 ## Commands
 
 | Command | Meaning |
 | --- | --- |
-| `sparktweak status` | Read-only status report. |
-| `sudo sparktweak setup` | Open the guided TUI and apply the chosen setup. |
-| `sudo sparktweak apply cpu gpu` | Apply only selected tweaks. |
-| `sudo sparktweak clean` | Drop caches and compact memory once. |
-| `sudo sparktweak undo` | Best-effort rollback of the setup. |
-| `sudo sparktweak firmware` | Refresh and apply LVFS firmware updates. |
+| `sparktuner status` | Read-only status report. |
+| `sudo sparktuner setup` | Open the guided TUI and apply the chosen setup. |
+| `sudo sparktuner apply cpu gpu` | Apply only selected tweaks. |
+| `sudo sparktuner clean` | Drop caches and compact memory once. |
+| `sudo sparktuner undo` | Best-effort rollback of the setup. |
+| `sudo sparktuner firmware` | Refresh and apply LVFS firmware updates. |
 
 ## The reference table
 
@@ -59,8 +70,8 @@ Small or non-TUI terminals fall back to the same yes/no questions in plain text.
 | `display` | asked | `auto` | Requests UEFI display memory Auto mode; headless boots can reclaim about 1.5 GiB. Applies at next boot. | `--display auto` |
 | `headless` | asked | `multi-user.target` | Boots without starting the desktop; packages remain installed. | `--keep-desktop` or `--skip headless` |
 | `services` | asked | `standard` | Disables unused desktop/background services. | `--services basic\|standard\|extended`, `--keep-dashboard` |
-| `firmware` | manual only | manual | Runs `fwupdmgr refresh` and `fwupdmgr upgrade`. | run `sudo sparktweak firmware` deliberately |
-| `clean` | manual only | manual | Drops caches and compacts memory once before a large load. | run `sudo sparktweak clean` deliberately |
+| `firmware` | manual only | manual | Runs `fwupdmgr refresh` and `fwupdmgr upgrade`. | run `sudo sparktuner firmware` deliberately |
+| `clean` | manual only | manual | Drops caches and compacts memory once before a large load. | run `sudo sparktuner clean` deliberately |
 
 Service modes:
 
@@ -76,21 +87,21 @@ The utility disables services; it does not mask them or purge packages. `extende
 
 ```bash
 # Everything, but keep the graphical desktop and DGX Dashboard.
-sudo sparktweak setup --keep-desktop --keep-dashboard
+sudo sparktuner setup --keep-desktop --keep-dashboard
 
 # Everything except memory watermarks and service disabling.
-sudo sparktweak setup --skip memory,services
+sudo sparktuner setup --skip memory,services
 
 # Lower-power GPU cap, custom model disk, and explicit CPU cap.
-sudo sparktweak setup --gpu 2000 --cpu 3000 --disk nvme0n1
+sudo sparktuner setup --gpu 2000 --cpu 3000 --disk nvme0n1
 
 # Apply or reapply only one thing.
-sudo sparktweak apply cpu
-sudo sparktweak apply gpu --gpu 1800
+sudo sparktuner apply cpu
+sudo sparktuner apply gpu --gpu 1800
 
 # Undo one thing.
-sudo sparktweak undo cpu
-sudo sparktweak undo display
+sudo sparktuner undo cpu
+sudo sparktuner undo display
 ```
 
 Below 2808 MHz, CPU hot threads can migrate to E-cores, so the tool refuses unless you pass `--force`.
@@ -105,7 +116,7 @@ After setup:
 
 ```bash
 sudo reboot
-sparktweak status
+sparktuner status
 ```
 
 ## Firmware and OS updates
@@ -120,14 +131,14 @@ sudo fwupdmgr upgrade
 sudo reboot
 ```
 
-`sudo sparktweak firmware` covers only the two `fwupdmgr` commands. Firmware is never part of `setup`, because OEM GB10 systems may use different channels and firmware rollback is outside this tool's scope. Prefer DGX Dashboard when it is your chosen update path; if you keep the dashboard disabled, update deliberately.
+`sudo sparktuner firmware` covers only the two `fwupdmgr` commands. Firmware is never part of `setup`, because OEM GB10 systems may use different channels and firmware rollback is outside this tool's scope. Prefer DGX Dashboard when it is your chosen update path; if you keep the dashboard disabled, update deliberately.
 
 ## Cache cleaning
 
 Before loading a very large model:
 
 ```bash
-sudo sparktweak clean
+sudo sparktuner clean
 ```
 
 This performs `sync`, writes `3` to `drop_caches`, and requests memory compaction. It can stall the machine and is not a recurring timer.
@@ -135,8 +146,8 @@ This performs `sync`, writes `3` to `drop_caches`, and requests memory compactio
 ## Rollback
 
 ```bash
-sudo sparktweak undo          # rollback the setup set
-sudo sparktweak undo gpu cpu  # selected pieces
+sudo sparktuner undo          # rollback the setup set
+sudo sparktuner undo gpu cpu  # selected pieces
 ```
 
 Rollback is best-effort. First-observed values are recorded in `/var/lib/dgxgb10tweak/state.json` with owner-only permissions. Packages installed by apt are left installed. In particular, time rollback restores the chrony configuration but does not reinstall `systemd-timesyncd` if the chrony package transaction removed it. Firmware cannot be rolled back by this utility.
@@ -151,14 +162,14 @@ If a machine is already in the GB10 low-clock/EC latched state, the chrony tweak
 - earlyoom is not a complete unified-memory watchdog; NVIDIA driver allocations can distort the memory accounting it uses.
 - Larger read-ahead helps sequential eager/no-mmap model loads. It does not fix mmap page-fault overhead.
 - Do not purge the desktop as a substitute for headless boot; package dependency cascades can remove Spark platform packages.
-- Firmware/OTA updates can re-enable disabled services; run `sparktweak status` after major updates.
+- Firmware/OTA updates can re-enable disabled services; run `sparktuner status` after major updates.
 
 ## Development
 
 ```bash
-python3 -m py_compile sparktweak
+python3 -m py_compile sparktuner
 python3 -m unittest discover -s tests -v
-./sparktweak setup --dry-run --yes --allow-non-gb10
+./sparktuner setup --dry-run --yes --allow-non-gb10
 ```
 
 Evidence, measurements, exclusions, and source links: [docs/research.md](docs/research.md).
