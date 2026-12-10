@@ -4,6 +4,7 @@ import importlib.util
 import io
 import json
 import tempfile
+import threading
 import types
 import unittest
 from pathlib import Path
@@ -628,6 +629,21 @@ class UtilityTests(unittest.TestCase):
                 mod.apply_targets(["time"], args)
             state = json.loads(state_path.read_text())
         self.assertNotIn("active_apply", state)
+
+    def test_cancelled_apply_stops_before_next_target(self):
+        args = self.wizard_args(dry_run=False)
+        args.cancel_apply = threading.Event()
+
+        def finish_first_target(dry_run, state):
+            args.cancel_apply.set()
+
+        with tempfile.TemporaryDirectory() as tmp:
+            state_path = Path(tmp) / "state.json"
+            with mock.patch.object(mod, "STATE_PATH", state_path), mock.patch.object(mod, "apply_time", side_effect=finish_first_target), mock.patch.object(mod, "apply_cpu") as cpu_mock, self.assertRaises(KeyboardInterrupt):
+                mod.apply_targets(["time", "cpu"], args)
+            state = json.loads(state_path.read_text())
+        cpu_mock.assert_not_called()
+        self.assertEqual(state["active_apply"]["targets"], ["time"])
 
     def test_interrupted_undo_uses_reverse_journal_and_invocation_originals(self):
         invocation_cpu = {"policy4": {"scaling_min": 1, "scaling_max": 2, "governor": "schedutil"}}
