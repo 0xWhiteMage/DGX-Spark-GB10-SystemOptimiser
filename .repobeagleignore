@@ -1,0 +1,6 @@
+# Reviewed RepoBeagle acceptances. Revisit by the expiry dates below.
+pii-email  # intentional public maintainer contact, not collected user data @2027-12-10
+data-retention  # local CLI collects no personal data; local rollback-state retention is documented in PRIVACY.md @2027-12-10
+upload-limit  # no server upload surface; the only upload is GitHub Actions publishing scan artifacts @2027-12-10
+referrer-policy  # native CLI/documentation repository, not a browser application embedding third-party resources @2027-12-10
+gha-write-permissions  # required by the reusable scan workflow to publish the signed badge/report and commit status @2027-12-10
