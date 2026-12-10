@@ -2,6 +2,7 @@ import contextlib
 import importlib.machinery
 import importlib.util
 import io
+import json
 import tempfile
 import types
 import unittest
@@ -266,6 +267,14 @@ class UtilityTests(unittest.TestCase):
         self.assertNotIn(TEST_SSH_PASSWORD, command)
         self.assertEqual(mod.ssh_kwargs(TEST_SSH_PASSWORD)["env"]["SSHPASS"], TEST_SSH_PASSWORD)
 
+    def test_ctrl_c_exits_cleanly(self):
+        stderr = io.StringIO()
+        with mock.patch.object(mod.sys, "argv", ["sparktuner", "status"]), mock.patch.object(mod, "print_status", side_effect=KeyboardInterrupt), contextlib.redirect_stderr(stderr), self.assertRaises(SystemExit) as raised:
+            mod.main()
+        self.assertEqual(raised.exception.code, 130)
+        self.assertIn("Interrupted;", stderr.getvalue())
+        self.assertNotIn("Traceback", stderr.getvalue())
+
     def test_bare_ip_target_gets_configured_username(self):
         args = types.SimpleNamespace(host="192.0.2.10", ssh_user="nvidia")
         mod.normalize_bare_ip_host(args)
@@ -382,6 +391,87 @@ class UtilityTests(unittest.TestCase):
         self.assertIn("spark", candidates)
         self.assertIn("10.0.0.9", candidates)
         self.assertNotIn("*.example.com", candidates)
+
+    def test_interrupted_apply_leaves_visible_journal(self):
+        args = self.wizard_args(dry_run=False)
+
+        def partial_time(dry_run, state):
+            mod.remember(state, "chrony_conf", "before")
+            raise KeyboardInterrupt
+
+        with tempfile.TemporaryDirectory() as tmp:
+            state_path = Path(tmp) / "state.json"
+            with mock.patch.object(mod, "STATE_PATH", state_path), mock.patch.object(mod, "apply_time", side_effect=partial_time), self.assertRaises(KeyboardInterrupt):
+                mod.apply_targets(["time", "cpu"], args)
+            state = json.loads(state_path.read_text())
+        self.assertEqual(state["active_apply"]["targets"], ["time"])
+        self.assertEqual(state["active_apply"]["originals"]["chrony_conf"], "before")
+
+    def test_successful_apply_clears_journal(self):
+        args = self.wizard_args(dry_run=False)
+        with tempfile.TemporaryDirectory() as tmp:
+            state_path = Path(tmp) / "state.json"
+            with mock.patch.object(mod, "STATE_PATH", state_path), mock.patch.object(mod, "apply_time"):
+                mod.apply_targets(["time"], args)
+            state = json.loads(state_path.read_text())
+        self.assertNotIn("active_apply", state)
+
+    def test_interrupted_undo_uses_reverse_journal_and_invocation_originals(self):
+        invocation_cpu = {"policy4": {"scaling_min": 1, "scaling_max": 2, "governor": "schedutil"}}
+        older_cpu = {"policy4": {"scaling_min": 7, "scaling_max": 8, "governor": "performance"}}
+        state = {"active_apply": {"targets": ["time", "cpu"], "originals": {"cpu_policies": invocation_cpu}}, "originals": {"cpu_policies": older_cpu}}
+        args = types.SimpleNamespace(targets=[], host=None, dry_run=True, interrupted_rollback=True)
+        output = io.StringIO()
+        with mock.patch.object(mod, "load_state", return_value=state), mock.patch.object(mod, "require_root"), contextlib.redirect_stdout(output):
+            mod.undo(args)
+        text = output.getvalue()
+        self.assertLess(text.index("== undo cpu =="), text.index("== undo time =="))
+        self.assertIn("scaling_max_freq to 2", text)
+        self.assertNotIn("scaling_max_freq to 8", text)
+        self.assertNotIn("active_apply", state)
+
+    def test_interrupted_rollback_reports_and_calls_undo(self):
+        args = types.SimpleNamespace(dry_run=False, apply_started=True, host=None, targets=[], interrupted_rollback=False)
+        stderr = io.StringIO()
+        with mock.patch.object(mod, "load_state", return_value={"active_apply": {"targets": ["cpu"]}}), mock.patch.object(mod, "undo") as undo_mock, contextlib.redirect_stderr(stderr):
+            result = mod.rollback_interrupted_apply(args)
+        self.assertEqual(result, "done")
+        self.assertIn("rolling back applied steps", stderr.getvalue())
+        self.assertTrue(undo_mock.call_args.args[0].interrupted_rollback)
+
+    def test_main_interrupt_during_apply_invokes_rollback(self):
+        def interrupted_apply(targets, args, **kwargs):
+            args.apply_started = True
+            raise KeyboardInterrupt
+
+        with mock.patch.object(mod.sys, "argv", ["sparktuner", "apply", "time", "--yes"]), mock.patch.object(mod, "prepare_target"), mock.patch.object(mod, "perform_apply", side_effect=interrupted_apply), mock.patch.object(mod, "rollback_interrupted_apply", return_value="done") as rollback_mock, self.assertRaises(SystemExit) as raised:
+            mod.main()
+        self.assertEqual(raised.exception.code, 130)
+        rollback_mock.assert_called_once()
+
+    def test_remote_interrupted_undo_flag(self):
+        args = self.wizard_args(dry_run=False)
+        argv = mod.remote_undo_argv("/tmp/sparktuner.remote", [], args, interrupted=True)
+        self.assertIn("--interrupted-rollback", argv)
+
+    def test_restore_service_can_disable_and_stop(self):
+        calls = []
+        with mock.patch.object(mod, "unit_exists", return_value=True), mock.patch.object(mod, "run_change", side_effect=lambda cmd, *args, **kwargs: calls.append(cmd)):
+            mod.restore_service("example.service", {"enabled": "disabled", "active": "inactive"}, True)
+        self.assertEqual(calls, [["systemctl", "disable", "example.service"], ["systemctl", "stop", "example.service"]])
+
+    def test_managed_file_snapshot_restores_content_and_mode(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            state = {"active_apply": {"targets": ["memory"]}}
+            memory_path = Path(tmp) / "memory.conf"
+            memory_path.write_text("sysctl-before")
+            memory_path.chmod(0o600)
+            with mock.patch.dict(mod.MANAGED_FILES, {"memory": (memory_path,)}, clear=False):
+                mod.snapshot_managed_files(state, "memory")
+                memory_path.write_text("changed")
+                mod.restore_managed_files(state["active_apply"]["files"], False)
+            self.assertEqual(memory_path.read_text(), "sysctl-before")
+            self.assertEqual(memory_path.stat().st_mode & 0o777, 0o600)
 
     def test_branding_links_are_present(self):
         self.assertEqual(mod.BRAND_NAME, "DGX Spark / GB10 System Optimiser")

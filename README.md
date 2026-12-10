@@ -103,6 +103,7 @@ This utility is designed to tune, not damage. The guardrails are:
 | ✅ No package purges | Services are disabled, not masked; desktop packages are never removed. |
 | ✅ Firmware separated | Firmware is never part of `setup`; it requires a deliberate command. |
 | ✅ Rollback state | First-observed values are stored owner-only in `/var/lib/dgxgb10tweak/state.json`. |
+| ✅ Interrupt rollback | Ctrl+C during apply attempts to undo the interrupted invocation before exiting. |
 | ✅ Uncapped presets | CPU and GPU can be returned to an uncapped state from the same TUI/CLI. |
 | ✅ EFI care | Display-request immutable flags are restored after writing. |
 | ✅ Remote cleanup | Remote copies are temporary and deleted after use. |

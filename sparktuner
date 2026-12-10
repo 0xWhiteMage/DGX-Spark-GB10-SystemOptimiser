@@ -3,6 +3,7 @@
 
 import argparse
 import contextlib
+import copy
 import ctypes
 import getpass
 import ipaddress
@@ -13,6 +14,7 @@ import queue
 import re
 import shlex
 import shutil
+import signal
 import socket
 import subprocess
 import sys
@@ -39,6 +41,19 @@ MEMORY_SYSCTL = Path("/etc/sysctl.d/99-dgxgb10-memory.conf")
 READAHEAD_RULE = Path("/etc/udev/rules.d/99-dgxgb10-readahead.rules")
 DISPLAY_REQUEST = Path("/sys/firmware/efi/efivars/NvidiaDispFrmSizeRequest-284e19b9-235f-4aab-ae4c-190456d1bd76")
 DISPLAY_STATUS = Path("/sys/firmware/efi/efivars/NvidiaDispFrmStatus-284e19b9-235f-4aab-ae4c-190456d1bd76")
+
+MANAGED_FILES = {
+    "time": (CHRONY_CONF,),
+    "cpu": (CPU_HELPER, CPU_UNIT),
+    "gpu": (GPU_UNIT, LEGACY_GPU_UNIT),
+    "memory": (MEMORY_SYSCTL,),
+    "oom": (EARLYOOM_DEFAULT,),
+    "storage": (READAHEAD_RULE,),
+}
+MANAGED_UNITS = {
+    "cpu": (CPU_UNIT.name,),
+    "gpu": (GPU_UNIT.name, LEGACY_GPU_UNIT.name),
+}
 
 SETUP = ["time", "cpu", "gpu", "memory", "oom", "storage", "display", "headless", "services"]
 CORE = ["time", "cpu", "gpu", "memory", "oom", "storage", "display"]
@@ -131,12 +146,47 @@ def load_state():
 def save_state(state, dry_run=False):
     if not dry_run:
         STATE_PATH.parent.mkdir(parents=True, exist_ok=True)
-        STATE_PATH.write_text(json.dumps(state, indent=2, sort_keys=True) + "\n")
-        STATE_PATH.chmod(0o600)
+        temporary = STATE_PATH.with_suffix(".tmp")
+        temporary.write_text(json.dumps(state, indent=2, sort_keys=True) + "\n")
+        temporary.chmod(0o600)
+        os.replace(temporary, STATE_PATH)
 
 
 def remember(state, key, value):
     state.setdefault("originals", {}).setdefault(key, value)
+    if "active_apply" in state:
+        state["active_apply"].setdefault("originals", {})[key] = value
+
+
+def snapshot_managed_files(state, target):
+    active = state.get("active_apply")
+    if not active:
+        return
+    files = active.setdefault("files", {})
+    for path in MANAGED_FILES.get(target, ()):
+        key = str(path)
+        if key in files:
+            continue
+        try:
+            files[key] = {"text": path.read_text(), "mode": path.stat().st_mode & 0o777}
+        except OSError:
+            files[key] = None
+    for unit in MANAGED_UNITS.get(target, ()):
+        if unit_exists(unit):
+            remember(state, f"service.{unit}", unit_state(unit))
+
+
+def restore_managed_files(files, dry_run):
+    for name, snapshot in files.items():
+        path = Path(name)
+        if snapshot is None:
+            remove_path(path, dry_run)
+            continue
+        print(f"+ restore {path}")
+        if not dry_run:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(snapshot["text"])
+            path.chmod(snapshot["mode"])
 
 
 def unit_exists(unit):
@@ -496,8 +546,10 @@ def remote_apply(host, targets, args, line_callback=None):
 
 
 
-def remote_undo_argv(remote_path, targets, args):
+def remote_undo_argv(remote_path, targets, args, interrupted=False):
     argv = [remote_path, "undo", *targets]
+    if interrupted:
+        argv.append("--interrupted-rollback")
     if args.dry_run:
         argv.append("--dry-run")
     else:
@@ -505,11 +557,11 @@ def remote_undo_argv(remote_path, targets, args):
     return argv
 
 
-def remote_undo(host, targets, args):
+def remote_undo(host, targets, args, interrupted=False):
     password = password_value(args)
     remote_path = copy_remote_script(host, password)
     try:
-        argv = remote_undo_argv(remote_path, targets, args)
+        argv = remote_undo_argv(remote_path, targets, args, interrupted=interrupted)
         remote_command = " ".join(shlex.quote(str(part)) for part in argv)
         tty = not args.dry_run and sys.stdin.isatty()
         print(f"+ ssh {host} {remote_command}", flush=True)
@@ -614,6 +666,8 @@ def apply_time(dry_run, state):
             CHRONY_CONF.write_text(replacement)
     if unit_exists("systemd-timesyncd.service"):
         remember(state, "service.systemd-timesyncd.service", unit_state("systemd-timesyncd.service"))
+    if unit_exists("chrony.service"):
+        remember(state, "service.chrony.service", unit_state("chrony.service"))
     run_change(["systemctl", "disable", "--now", "systemd-timesyncd.service"], dry_run, check=False)
     run_change(["systemctl", "enable", "--now", "chrony"], dry_run, check=False)
     run_change(["systemctl", "restart", "chrony"], dry_run)
@@ -1879,6 +1933,7 @@ def tui_apply_screen(stdscr, args, targets):
             events.put(("error", str(exc) or exc.__class__.__name__))
 
     worker = threading.Thread(target=work, daemon=True)
+    args.apply_worker = worker
     worker.start()
     current = None
     finished = False
@@ -1969,38 +2024,54 @@ def tui_setup(args):
 
 def apply_targets(targets, args):
     state = load_state()
-    for target in targets:
-        print(f"\n== {target} ==")
-        try:
-            if target == "time":
-                apply_time(args.dry_run, state)
-            elif target == "cpu":
-                apply_cpu(args.cpu, args.governor, args.force, args.dry_run, state)
-            elif target == "gpu":
-                apply_gpu(args.gpu, args.dry_run)
-            elif target == "memory":
-                apply_memory(args.min_free_mb, args.watermark, args.dry_run, state)
-            elif target == "oom":
-                apply_oom(args.dry_run, state)
-            elif target == "storage":
-                apply_storage(args.readahead, args.disk, args.dry_run, state)
-            elif target == "display":
-                apply_display(args.display, args.dry_run, state)
-            elif target == "headless":
-                apply_headless(args.dry_run, state)
-            elif target == "services":
-                apply_services(args.services, args.keep_dashboard, args.dry_run, state)
-            elif target == "firmware":
-                firmware_update(args.dry_run)
-        finally:
+    journal = []
+    if not args.dry_run:
+        state["active_apply"] = {"targets": journal}
+        save_state(state)
+    completed = False
+    try:
+        for target in targets:
+            print(f"\n== {target} ==")
+            journal.append(target)
+            snapshot_managed_files(state, target)
+            save_state(state, args.dry_run)
+            try:
+                if target == "time":
+                    apply_time(args.dry_run, state)
+                elif target == "cpu":
+                    apply_cpu(args.cpu, args.governor, args.force, args.dry_run, state)
+                elif target == "gpu":
+                    apply_gpu(args.gpu, args.dry_run)
+                elif target == "memory":
+                    apply_memory(args.min_free_mb, args.watermark, args.dry_run, state)
+                elif target == "oom":
+                    apply_oom(args.dry_run, state)
+                elif target == "storage":
+                    apply_storage(args.readahead, args.disk, args.dry_run, state)
+                elif target == "display":
+                    apply_display(args.display, args.dry_run, state)
+                elif target == "headless":
+                    apply_headless(args.dry_run, state)
+                elif target == "services":
+                    apply_services(args.services, args.keep_dashboard, args.dry_run, state)
+                elif target == "firmware":
+                    firmware_update(args.dry_run)
+            finally:
+                save_state(state, args.dry_run)
+        completed = True
+    finally:
+        if completed:
+            state.pop("active_apply", None)
             save_state(state, args.dry_run)
 
 
 def perform_apply(targets, args, line_callback=None, validated_host=None):
+    args.apply_started = True
     if args.host:
         if args.host != validated_host:
             validate_remote_target(args)
         remote_apply(args.host, targets, args, line_callback=line_callback)
+        args.apply_started = False
         print(f"\nDone. Run `sparktuner status --host {args.host}` to verify; reboot the remote machine for display-memory and headless changes.")
         return
     if platform.system() != "Linux":
@@ -2009,6 +2080,7 @@ def perform_apply(targets, args, line_callback=None, validated_host=None):
         require_root(args.dry_run)
         check_platform(args)
     apply_targets(targets, args)
+    args.apply_started = False
     if not getattr(args, "remote_payload", False):
         print("\nDone. Run `sparktuner status` to verify; reboot for display-memory and headless changes.")
 
@@ -2131,21 +2203,38 @@ def remove_path(path, dry_run):
 def restore_service(unit, prior, dry_run):
     if not unit_exists(unit):
         return
-    if prior.get("enabled") in {"enabled", "enabled-runtime"}:
+    enabled = prior.get("enabled")
+    if enabled in {"enabled", "enabled-runtime"}:
         run_change(["systemctl", "enable", unit], dry_run, check=False)
-    if prior.get("active") == "active":
+    elif enabled == "disabled":
+        run_change(["systemctl", "disable", unit], dry_run, check=False)
+    active = prior.get("active")
+    if active == "active":
         run_change(["systemctl", "start", unit], dry_run, check=False)
+    elif active in {"inactive", "failed"}:
+        run_change(["systemctl", "stop", unit], dry_run, check=False)
 
 
 def undo(args):
-    targets = expand_targets(args.targets)
     if args.host:
         validate_remote_target(args)
+        targets = expand_targets(args.targets)
         remote_undo(args.host, targets, args)
         return
     require_root(args.dry_run)
     state = load_state()
     originals = state.get("originals", {})
+    active_apply = {}
+    if getattr(args, "interrupted_rollback", False):
+        active_apply = state.get("active_apply", {})
+        active = active_apply.get("targets", [])
+        targets = list(reversed(active))
+        if not targets:
+            print("no interrupted apply was recorded; nothing to roll back")
+            return
+        originals = active_apply.get("originals", {})
+    else:
+        targets = expand_targets(args.targets)
     for target in targets:
         print(f"\n== undo {target} ==")
         if target == "firmware":
@@ -2218,7 +2307,58 @@ def undo(args):
         elif target == "services":
             for unit in reversed(selected_services("extended", False)):
                 restore_service(unit, originals.get(f"service.{unit}", {}), args.dry_run)
+    if getattr(args, "interrupted_rollback", False):
+        files = active_apply.get("files", {})
+        restore_managed_files(files, args.dry_run)
+        if files:
+            run_change(["systemctl", "daemon-reload"], args.dry_run, check=False)
+        for key, prior in originals.items():
+            if key.startswith("service."):
+                restore_service(key.split(".", 1)[1], prior, args.dry_run)
+    active = state.get("active_apply")
+    if active:
+        remaining = [target for target in active.get("targets", []) if target not in targets]
+        if remaining:
+            active["targets"] = remaining
+        else:
+            state.pop("active_apply", None)
+        save_state(state, args.dry_run)
     print("\nundo complete; apt packages are intentionally left installed")
+
+
+def rollback_interrupted_apply(args):
+    if getattr(args, "dry_run", False) or not getattr(args, "apply_started", False):
+        return "none"
+    if not getattr(args, "host", None):
+        active = load_state().get("active_apply", {}).get("targets", [])
+        if not active:
+            return "none"
+    print("\nInterrupted; rolling back applied steps...", file=sys.stderr, flush=True)
+    rollback_args = copy.copy(args)
+    rollback_args.targets = []
+    rollback_args.interrupted_rollback = True
+    rollback_args.dry_run = False
+    try:
+        if getattr(args, "host", None):
+            remote_undo(args.host, [], rollback_args, interrupted=True)
+        else:
+            undo(rollback_args)
+    except (KeyboardInterrupt, RuntimeError, OSError, subprocess.CalledProcessError, SystemExit) as exc:
+        print(f"rollback incomplete: {exc}", file=sys.stderr)
+        print("run `sudo sparktuner reset` after checking the machine state", file=sys.stderr)
+        return "failed"
+    print("rollback finished; exiting cleanly", file=sys.stderr)
+    return "done"
+
+
+def install_remote_termination_handlers():
+    def interrupt(signum, frame):
+        raise KeyboardInterrupt
+
+    for name in ("SIGHUP", "SIGTERM"):
+        signum = getattr(signal, name, None)
+        if signum is not None:
+            signal.signal(signum, interrupt)
 
 
 def add_tune_options(parser):
@@ -2281,12 +2421,15 @@ def build_parser():
         undo_p.add_argument("--ssh-user", help="SSH username when --host is a bare IP address")
         undo_p.add_argument("--ssh-password", dest="ssh_password_auth", action="store_true", help="prompt for an SSH password (requires sshpass)")
         undo_p.add_argument("--allow-non-gb10", action="store_true")
+        undo_p.add_argument("--interrupted-rollback", action="store_true", help=argparse.SUPPRESS)
         undo_p.set_defaults(func=undo)
     return parser
 
 
 def main():
     args = build_parser().parse_args()
+    if getattr(args, "remote_payload", False):
+        install_remote_termination_handlers()
     if platform.system() != "Linux" and not getattr(args, "host", None):
         raise SystemExit("error: local tuning is Linux-only; use --host user@machine to control a Linux DGX Spark/GB10 over SSH")
     try:
@@ -2297,6 +2440,19 @@ def main():
                 print_status()
         else:
             args.func(args)
+    except KeyboardInterrupt:
+        worker = getattr(args, "apply_worker", None)
+        if worker and worker.is_alive():
+            print("\nInterrupted; waiting for the current step to stop...", file=sys.stderr, flush=True)
+            worker.join(timeout=10)
+        if worker and worker.is_alive():
+            print("interrupted, but the current step did not stop; automatic rollback skipped to avoid concurrent changes", file=sys.stderr)
+            print("after it exits, run `sudo sparktuner reset` if you want to roll back", file=sys.stderr)
+            raise SystemExit(130) from None
+        result = rollback_interrupted_apply(args)
+        if result == "none":
+            print("\nInterrupted; no applied steps needed rollback.", file=sys.stderr)
+        raise SystemExit(130) from None
     except (RuntimeError, OSError, subprocess.CalledProcessError) as exc:
         raise SystemExit(f"error: {exc}") from exc
 
