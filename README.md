@@ -1,13 +1,13 @@
 <div align="center">
   <h1>⚡ DGX Spark / GB10 System Optimiser</h1>
   <p>
-    <strong>by thewhitemage.</strong> · <strong>v0.1</strong><br>
+    <strong>by thewhitemage.</strong> · <strong>v0.2</strong><br>
     Tune NVIDIA DGX Spark and GB10 systems for more usable memory, lower thermals, and fewer background interruptions — in one guided, reversible setup.
   </p>
   <p>
     <a href="https://github.com/0xWhiteMage/DGX-Spark-GB10-SystemOptimiser/actions/workflows/test.yml"><img src="https://github.com/0xWhiteMage/DGX-Spark-GB10-SystemOptimiser/actions/workflows/test.yml/badge.svg" alt="CI"></a>
     <a href="https://github.com/0xWhiteMage/DGX-Spark-GB10-SystemOptimiser/tree/repobeagle"><img src="https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/0xWhiteMage/DGX-Spark-GB10-SystemOptimiser/repobeagle/badge.json" alt="RepoBeagle security scan"></a>
-    <a href="README.md"><img src="https://img.shields.io/badge/version-v0.1-111111?style=for-the-badge" alt="Version"></a>
+    <a href="README.md"><img src="https://img.shields.io/badge/version-v0.2-111111?style=for-the-badge" alt="Version"></a>
     <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-green?style=for-the-badge" alt="License: MIT"></a>
     <a href="sparktuner"><img src="https://img.shields.io/badge/python-stdlib%20only-blue?style=for-the-badge&logo=python&logoColor=white" alt="Python stdlib"></a>
   </p>
