@@ -83,7 +83,7 @@ Prefer automation?
 
 ```bash
 sudo sparktuner setup --yes                              # accept recommendations
-sudo sparktuner setup --yes --skip headless,services     # customize noninteractively
+sudo sparktuner setup --yes --skip headless,services     # customise noninteractively
 ```
 
 `sparktweak` and `dgxgb10tweak` remain compatibility aliases; `sparktuner` is the primary command.
@@ -124,7 +124,7 @@ On a normal terminal, `setup` opens the TUI:
 | Enter | Apply the visible selection |
 | `q` | Quit before mutation |
 
-Bare IPs are checked for SSH before prompting for a username/password. Applying stays inside the TUI: an indeterminate spinner, per-step status, and bounded live output replace the raw shell drop. Color is used sparingly for hierarchy and state. Small terminals fall back to plain yes/no prompts with the same choices.
+Bare IPs are checked for SSH before prompting for a username/password. Applying stays inside the TUI: an indeterminate spinner, per-step status, and bounded live output replace the raw shell drop. Colour is used sparingly for hierarchy and state. Small terminals fall back to plain yes/no prompts with the same choices.
 
 <a id="linux-and-ssh-targets"></a>
 
@@ -154,7 +154,7 @@ Remote mode copies `sparktuner` to a temporary file, runs the selected command t
 If you do not want to install or run the executable directly, give the whole repository to your coding agent and ask it to follow [AGENTS.md](AGENTS.md). Copy this prompt:
 
 ```text
-Audit https://github.com/0xWhiteMage/DGX-Spark-GB10-SystemOptimiser as a safety review before I use it on my DGX Spark/GB10. Read AGENTS.md and the whole repository. Inventory every system change and network/SSH operation, check for malicious intent or hidden behavior, compare the implementation with the documentation and rollback claims, and explain the benefits, trade-offs, reboot requirements, and risks in plain language. Run only read-only/local validation. Do not install or apply anything until I explicitly approve the exact plan.
+Audit https://github.com/0xWhiteMage/DGX-Spark-GB10-SystemOptimiser as a safety review before I use it on my DGX Spark/GB10. Read AGENTS.md and the whole repository. Inventory every system change and network/SSH operation, check for malicious intent or hidden behaviour, compare the implementation with the documentation and rollback claims, and explain the benefits, trade-offs, reboot requirements, and risks in plain language. Run only read-only/local validation. Do not install or apply anything until I explicitly approve the exact plan.
 ```
 
 The agent should stop after verification unless you explicitly approve an apply plan. This path does not require installing `sparktuner`.
@@ -177,14 +177,14 @@ The agent should stop after verification unless you explicitly approve an apply 
 
 ## 🎛️ Tuning reference
 
-| Tweak | Setup choice | Default | What it does | Customize / restore |
+| Tweak | Setup choice | Default | What it does | Customise / restore |
 | --- | --- | --- | --- | --- |
 | `time` | automatic baseline | chrony, no `rtcsync` | Keeps NTP time but stops the kernel's periodic EFI RTC write associated with the GB10 clock-latch investigation. | `reset time` |
 | `storage` | automatic baseline | root disk, 8192 KiB | Raises sequential read-ahead and persists it through udev. | `--disk nvme0n1 --readahead 8192`; `reset storage` |
 | `cpu` | asked | `3000` MHz, `schedutil` | Caps only Cortex-X925 P-core policies; E-cores are not capped. | `--cpu 3000`, `--cpu uncapped`; `reset cpu` |
 | `gpu` | asked | `2200` MHz | Applies `nvidia-smi -lgc 0,2200` now and at boot. | `--gpu 1800`, `--gpu uncapped`; `reset gpu` |
 | `memory` | asked | 512 MiB floor, watermark 100, boost off | Gives kswapd a larger, steadier free-memory reserve for sudden unified-memory GPU allocations. | `--min-free-mb 512 --watermark 100`; `reset memory` |
-| `oom` | asked | 5% TERM / 3% KILL | Installs earlyoom as a last-line defense against memory-pressure hangs. | edit `/etc/default/earlyoom`; `reset oom` |
+| `oom` | asked | 5% TERM / 3% KILL | Installs earlyoom as a last-line defence against memory-pressure hangs. | edit `/etc/default/earlyoom`; `reset oom` |
 | `display` | asked | `0.5` GB headless / `auto` desktop | Requests the UEFI display reservation. Headless servers use 0.5 GB by default; desktop/keep-desktop setups use Auto. Applies at next boot. | `--display auto` or `--display 0.5`; `reset display` + reboot |
 | `headless` | asked | `multi-user.target` | Boots without starting the desktop; packages remain installed. | `--keep-desktop`; `reset headless` + reboot |
 | `services` | asked | `standard` | Disables unused desktop/background services. | `--services basic\|standard\|extended`; `reset services` |
@@ -330,11 +330,11 @@ Important caveats:
 - Firmware/OTA updates can re-enable disabled services; run `sparktuner status` after major updates.
 - If a machine is already in the GB10 low-clock/EC latched state, the chrony tweak does not clear it. Shut down, remove AC power for one to five minutes, boot, then apply `time`.
 
-## 🙏 Optimization credits
+## 🙏 Optimisation credits
 
 This utility packages community research; it does not claim those discoveries as its own. X handles are linked only when confirmed. Where no individual is publicly known, the source project or documentation is credited instead.
 
-| Optimization | Credit | Primary sources |
+| Optimisation | Credit | Primary sources |
 | --- | --- | --- |
 | Stuck clock fix: chrony without `rtcsync` | Christopher Owen ([@christopherowen](https://x.com/christopherowen)) | [EC-mailbox root-cause post](https://forums.developer.nvidia.com/t/stuck-gpu-clock-on-gb10-500-850-mhz-traced-to-a-clock-write-in-the-ec-mailbox-workaround-and-firmware-request/391208) · [spark-ds41f time-sync PR](https://github.com/christopherowen/spark-ds41f/pull/1364) |
 | GPU clock cap | Aleksandar Grbic | [gb10-clock-cap](https://github.com/agjs/gb10-clock-cap) |
