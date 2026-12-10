@@ -1,28 +1,47 @@
-# DGX Spark / GB10 System Optimiser
+<div align="center">
+  <h1>⚡ DGX Spark / GB10 System Optimiser</h1>
+  <p>
+    <strong>by thewhitemage.</strong> · <strong>v0.1</strong><br>
+    One careful command to tune NVIDIA DGX Spark and GB10 systems — with explicit trade-offs, safe defaults, and a way back.
+  </p>
+  <p>
+    <a href="https://github.com/0xWhiteMage/DGX-Spark-GB10-SystemOptimiser/actions/workflows/test.yml"><img src="https://github.com/0xWhiteMage/DGX-Spark-GB10-SystemOptimiser/actions/workflows/test.yml/badge.svg" alt="CI"></a>
+    <a href="README.md"><img src="https://img.shields.io/badge/version-v0.1-111111?style=for-the-badge" alt="Version"></a>
+    <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-green?style=for-the-badge" alt="License: MIT"></a>
+    <a href="sparktuner"><img src="https://img.shields.io/badge/python-stdlib%20only-blue?style=for-the-badge&logo=python&logoColor=white" alt="Python stdlib"></a>
+  </p>
+  <p>
+    <a href="https://0xwhitemage.github.io/"><img src="https://img.shields.io/badge/Website-0xwhitemage.github.io-111111?style=for-the-badge&logo=googlechrome&logoColor=white" alt="Website"></a>
+    <a href="https://x.com/0xWhiteMage"><img src="https://img.shields.io/badge/X-@0xWhiteMage-000000?style=for-the-badge&logo=x&logoColor=white" alt="X"></a>
+    <a href="https://huggingface.co/0xWhiteMage"><img src="https://img.shields.io/badge/Hugging%20Face-Models%20%26%20Weights-FFD21E?style=for-the-badge&logo=huggingface&logoColor=black" alt="Hugging Face"></a>
+    <a href="https://modelscope.ai/organization/WhiteMage"><img src="https://img.shields.io/badge/ModelScope-Models%20%26%20Weights-2563EB?style=for-the-badge" alt="ModelScope"></a>
+    <a href="https://ko-fi.com/0xwhitemage"><img src="https://img.shields.io/badge/Ko--fi-Support%20the%20work-FF5E5B?style=for-the-badge&logo=ko-fi&logoColor=white" alt="Ko-fi"></a>
+    <a href="mailto:mage@kearugalabs.com"><img src="https://img.shields.io/badge/Email-mage%40kearugalabs.com-444444?style=for-the-badge&logo=maildotru&logoColor=white" alt="Email"></a>
+  </p>
+  <p>
+    <a href="#quick-start">Quick start</a> ·
+    <a href="#safety-first">Safety</a> ·
+    <a href="#guided-tui">TUI</a> ·
+    <a href="#linux-and-ssh-targets">SSH</a> ·
+    <a href="#verify-with-an-agent-first">Agent audit</a> ·
+    <a href="#tuning-reference">Reference</a> ·
+    <a href="#restore-or-uncap">Restore</a>
+  </p>
+</div>
 
-**by thewhitemage.** · Version 0.1
-
-[X / @0xWhiteMage](https://x.com/0xWhiteMage) · [KearugaLabs](https://kearugalabs.com) · [mage@kearugalabs.com](mailto:mage@kearugalabs.com)
-
-[![CI](https://github.com/0xWhiteMage/DGX-Spark-GB10-SystemOptimiser/actions/workflows/test.yml/badge.svg)](https://github.com/0xWhiteMage/DGX-Spark-GB10-SystemOptimiser/actions/workflows/test.yml)
-[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
-[![Python stdlib](https://img.shields.io/badge/python-stdlib%20only-informational.svg)](sparktuner)
-
-`sparktuner` is a small, dependency-free Python utility for NVIDIA DGX Spark and other GB10 systems. It applies the community day-one tuning recommendations in one shot, keeps them across reboots, and lets you customize or roll back each piece.
-
-Community tooling, not an NVIDIA-supported product. Read the table before running it; `setup` is intentionally server-oriented.
+---
 
 <p align="center">
   <img src="docs/screenshots/tui-setup.png" width="88%" alt="centered guided TUI with whitemage terminal art">
 </p>
 <p align="center">
-  <sub>One centered modern scene: simple monochrome text header with version, transparent-background White Mage terminal art, SSH target selection, recommendations, baseline, trade-offs, and keys.</sub>
+  <sub>The guided interface: compact target/status bar, minimal color hierarchy, White Mage art, recommendations, trade-offs, and safe presets.</sub>
 </p>
 <p align="center">
   <img src="docs/screenshots/tui-usage.gif" width="88%" alt="recorded sparktuner TUI usage">
 </p>
 <p align="center">
-  <sub>Recorded usage: tune values, navigate recommendations, adjust service mode, and preview a dry run.</sub>
+  <sub>Recorded usage: type an IP target, tune values, adjust service mode, and watch the in-TUI apply progress.</sub>
 </p>
 <details>
 <summary>Compact 80×24 layout</summary>
@@ -31,95 +50,195 @@ Community tooling, not an NVIDIA-supported product. Read the table before runnin
 </p>
 </details>
 
-## Install
+<a id="quick-start"></a>
+
+## 🚀 Quick start
+
+> **Target machine:** Linux DGX Spark or GB10. Windows is not a tuning target.
 
 ```bash
 git clone https://github.com/0xWhiteMage/DGX-Spark-GB10-SystemOptimiser.git
 cd DGX-Spark-GB10-SystemOptimiser
 
-# See the exact plan first; nothing is written.
+# 1. Inspect the exact plan first. Nothing is written.
 ./sparktuner setup --dry-run --yes
 
-# Install and open the guided tuner.
+# 2. Install and open the guided optimiser.
 sudo ./install.sh
 sudo sparktuner setup
 ```
 
-On a normal terminal, `setup` opens a TUI: use ↑/↓ to move, ←/→ to tune values, space to toggle, Enter to apply, `t`/`T` to choose a target, and `q` to quit. Each recommendation shows its benefit and trade-off. The low-impact `time` and `storage` baseline is preselected automatically; high-impact choices stay explicit. The selected row explains its benefit and trade-off in place, so there is no separate splash screen or extra confirmation step.
-
-For automation, every prompt has a flag or `--skip` equivalent:
+Prefer automation?
 
 ```bash
 sudo sparktuner setup --yes                              # accept recommendations
-sudo sparktuner setup --yes --skip headless,services     # noninteractive customized run
+sudo sparktuner setup --yes --skip headless,services     # customize noninteractively
 ```
 
-Small or non-TUI terminals fall back to the same yes/no questions in plain text.
+`sparktweak` and `dgxgb10tweak` remain compatibility aliases; `sparktuner` is the primary command.
 
-`sparktweak` and `dgxgb10tweak` remain as compatibility aliases, but `sparktuner` is the primary command.
+<a id="safety-first"></a>
 
-## Linux and SSH targets
+## 🛡️ Safety first
 
-The machine being tuned must be Linux. Windows is not a supported tuning target; DGX Spark and GB10 systems run Linux. Remote control uses the controller machine's Python and OpenSSH client, with Linux as the validated controller platform.
+This utility is designed to tune, not damage. The guardrails are:
+
+| Guardrail | What it means |
+| --- | --- |
+| ✅ Dry run first | `--dry-run` prints the plan without writing changes. |
+| ✅ Explicit high-impact choices | Headless boot, services, display memory, CPU/GPU, memory, and earlyoom are selectable; only `time` and `storage` are baseline. |
+| ✅ Bounded values | CPU, GPU, memory, watermark, read-ahead, display, and service modes are validated before any mutation. |
+| ✅ No package purges | Services are disabled, not masked; desktop packages are never removed. |
+| ✅ Firmware separated | Firmware is never part of `setup`; it requires a deliberate command. |
+| ✅ Rollback state | First-observed values are stored owner-only in `/var/lib/dgxgb10tweak/state.json`. |
+| ✅ Uncapped presets | CPU and GPU can be returned to an uncapped state from the same TUI/CLI. |
+| ✅ EFI care | Display-request immutable flags are restored after writing. |
+| ✅ Remote cleanup | Remote copies are temporary and deleted after use. |
+
+Still read the trade-offs. `headless`, service reduction, earlyoom, firmware, and display memory can change how you access or update the machine.
+
+<a id="guided-tui"></a>
+
+## 🖥️ Guided TUI
+
+On a normal terminal, `setup` opens the TUI:
+
+| Key | Action |
+| --- | --- |
+| ↑ / ↓ | Move through recommendations |
+| ← / → | Tune CPU, GPU, memory, display, or service values |
+| Space | Toggle a recommendation |
+| `t` | Cycle detected SSH GB10 targets |
+| `i` | Type a host, `user@host`, bare IP, or `local` |
+| Enter | Apply the visible selection |
+| `q` | Quit before mutation |
+
+Bare IPs are checked for SSH before prompting for a username/password. Applying stays inside the TUI: an indeterminate spinner, per-step status, and bounded live output replace the raw shell drop. Color is used sparingly for hierarchy and state. Small terminals fall back to plain yes/no prompts with the same choices.
+
+<a id="linux-and-ssh-targets"></a>
+
+## 🌐 Linux and SSH targets
+
+Run as your normal user for remote control so OpenSSH uses your keys/agent, not root's:
 
 ```bash
-# Run as your normal user so ssh uses your keys/agent, not root's.
 sparktuner setup --host user@dgx-spark
 sparktuner status --host user@dgx-spark
+
+# Bare IP: checks port 22, then uses --ssh-user or your current username.
+sparktuner setup --host 192.168.1.20 --ssh-user nvidia
+
+# Optional password auth; the password is prompted hidden, never a CLI argument.
+sparktuner setup --host 192.168.1.20 --ssh-user nvidia --ssh-password
 ```
 
-In the TUI, `t` cycles DGX Spark/GB10 targets discovered from `~/.ssh/config` and unhashed `~/.ssh/known_hosts`; `T` lets you type a host or `local`. Discovery is read-only and uses noninteractive key/agent authentication. Remote mode copies `sparktuner` to a temporary file, runs the selected apply there with `sudo`, then deletes the copy. SSH authentication requires noninteractive keys or an agent; remote `sudo` may prompt during a real apply.
+Password mode requires `sshpass` on the controller only (`sudo apt install sshpass` on Ubuntu). The password is not written to disk, shell history, logs, or the remote copy. Blank password uses keys/agent. Bare-IP detection uses standard SSH port 22 and warns rather than blocking valid SSH-config custom ports.
 
-## Commands
+Remote mode copies `sparktuner` to a temporary file, runs the selected command there with `sudo`, then deletes the copy. In the TUI it uses non-interactive sudo for key auth, or the entered SSH password as the sudo password. If those differ, run a normal non-TUI apply so sudo can prompt.
+
+<a id="verify-with-an-agent-first"></a>
+
+## 🤖 Verify with an agent first
+
+If you do not want to install or run the executable directly, give the whole repository to your coding agent and ask it to follow [AGENTS.md](AGENTS.md). Copy this prompt:
+
+```text
+Audit https://github.com/0xWhiteMage/DGX-Spark-GB10-SystemOptimiser as a safety review before I use it on my DGX Spark/GB10. Read AGENTS.md and the whole repository. Inventory every system change and network/SSH operation, check for malicious intent or hidden behavior, compare the implementation with the documentation and rollback claims, and explain the benefits, trade-offs, reboot requirements, and risks in plain language. Run only read-only/local validation. Do not install or apply anything until I explicitly approve the exact plan.
+```
+
+The agent should stop after verification unless you explicitly approve an apply plan. This path does not require installing `sparktuner`.
+
+## 📋 Commands
 
 | Command | Meaning |
 | --- | --- |
 | `sparktuner status` | Read-only status report; add `--host user@spark` for SSH. |
 | `sudo sparktuner setup` | Open the guided TUI and apply the chosen setup. |
 | `sudo sparktuner apply cpu gpu` | Apply only selected tweaks. |
+| `sudo sparktuner reset cpu` | Restore the recorded original CPU values. |
 | `sudo sparktuner clean` | Drop caches and compact memory once. |
 | `sudo sparktuner undo` | Best-effort rollback of the setup. |
 | `sudo sparktuner firmware` | Refresh and apply LVFS firmware updates. |
 
-## The reference table
+`reset`, `undo`, and `revert` are aliases. Remote rollback is available with `--host`, for example `sparktuner reset cpu --host user@spark`.
 
-| Tweak | Setup choice | Default | What it does | Customize |
+<a id="tuning-reference"></a>
+
+## 🎛️ Tuning reference
+
+| Tweak | Setup choice | Default | What it does | Customize / restore |
 | --- | --- | --- | --- | --- |
-| `time` | automatic baseline | chrony, no `rtcsync` | Keeps NTP time but stops the kernel's periodic EFI RTC write associated with the GB10 clock-latch investigation. | none |
-| `storage` | automatic baseline | root disk, 8192 KiB | Raises sequential read-ahead and persists it through udev. | `--disk nvme0n1 --readahead 8192` |
-| `cpu` | asked | `3000` MHz, `schedutil` | Caps only Cortex-X925 P-core policies; E-cores are not capped. | `--cpu 3000 --governor schedutil` |
-| `gpu` | asked | `2200` MHz | Applies `nvidia-smi -lgc 0,2200` now and at boot. | `--gpu 2000` |
-| `memory` | asked | 512 MiB floor, watermark 100 | Gives kswapd a larger free-memory reserve for sudden unified-memory GPU allocations. | `--min-free-mb 512 --watermark 100` |
-| `oom` | asked | 5% TERM / 3% KILL | Installs earlyoom as a last-line defense against memory-pressure hangs. | edit `/etc/default/earlyoom` after install |
-| `display` | asked | `auto` | Requests UEFI display memory Auto mode; headless boots can reclaim about 1.5 GiB. Applies at next boot. | `--display auto` |
-| `headless` | asked | `multi-user.target` | Boots without starting the desktop; packages remain installed. | `--keep-desktop` or `--skip headless` |
-| `services` | asked | `standard` | Disables unused desktop/background services. | `--services basic\|standard\|extended`, `--keep-dashboard` |
-| `firmware` | manual only | manual | Runs `fwupdmgr refresh` and `fwupdmgr upgrade`. | run `sudo sparktuner firmware` deliberately |
-| `clean` | manual only | manual | Drops caches and compacts memory once before a large load. | run `sudo sparktuner clean` deliberately |
+| `time` | automatic baseline | chrony, no `rtcsync` | Keeps NTP time but stops the kernel's periodic EFI RTC write associated with the GB10 clock-latch investigation. | `reset time` |
+| `storage` | automatic baseline | root disk, 8192 KiB | Raises sequential read-ahead and persists it through udev. | `--disk nvme0n1 --readahead 8192`; `reset storage` |
+| `cpu` | asked | `3000` MHz, `schedutil` | Caps only Cortex-X925 P-core policies; E-cores are not capped. | `--cpu 3000`, `--cpu uncapped`; `reset cpu` |
+| `gpu` | asked | `1800` MHz | Applies `nvidia-smi -lgc 0,1800` now and at boot. | `--gpu 2200`, `--gpu uncapped`; `reset gpu` |
+| `memory` | asked | 512 MiB floor, watermark 100, boost off | Gives kswapd a larger, steadier free-memory reserve for sudden unified-memory GPU allocations. | `--min-free-mb 512 --watermark 100`; `reset memory` |
+| `oom` | asked | 5% TERM / 3% KILL | Installs earlyoom as a last-line defense against memory-pressure hangs. | edit `/etc/default/earlyoom`; `reset oom` |
+| `display` | asked | `0.5` GB headless / `auto` desktop | Requests the UEFI display reservation. Headless servers use 0.5 GB by default; desktop/keep-desktop setups use Auto. Applies at next boot. | `--display auto` or `--display 0.5`; `reset display` + reboot |
+| `headless` | asked | `multi-user.target` | Boots without starting the desktop; packages remain installed. | `--keep-desktop`; `reset headless` + reboot |
+| `services` | asked | `standard` | Disables unused desktop/background services. | `--services basic\|standard\|extended`; `reset services` |
+| `firmware` | manual only | manual | Runs `fwupdmgr refresh` and `fwupdmgr upgrade`. | no rollback |
+| `clean` | manual only | manual | Drops caches and compacts memory once before a large load. | no persistent change |
 
-TUI value presets:
+## ↔️ Value presets and safe ranges
 
-| Setting | ←/→ presets | Recommended | Top preset |
+TUI ←/→ presets:
+
+| Setting | Presets | Recommended | Stock / maximum |
 | --- | --- | --- | --- |
-| CPU P-core cap | 2808 / 3000 / 3200 / 3400 / 3900 MHz | 3000 MHz | 3900 MHz |
-| GPU clock cap | 1800 / 2000 / 2200 / 2400 / 2600 / 3003 MHz | 2200 MHz | 3003 MHz |
-| Memory reserve | 256 / 512 / 1024 / 2048 MiB | 512 MiB | 2048 MiB |
-| Display memory | Auto / 0.5 / 1 / 2 / 4 GB | Auto | 4 GB reserved |
-| Service reduction | basic / standard / extended | standard | extended |
+| CPU P-core cap | 2808 / 3000 / 3200 / 3400 / 3900 MHz / Uncapped | 3000 MHz | Uncapped |
+| GPU clock cap | 1800 / 2000 / 2200 / 2400 / 2600 / 3003 MHz / Uncapped | 1800 MHz | Uncapped |
+| Memory reserve | 256 / 512 / 1024 / 2048 MiB | 512 MiB | 2048 MiB preset |
+| Display memory | Auto / 0.5 / 1 / 2 / 4 GB | 0.5 GB headless / Auto desktop | Auto |
+| Service reduction | basic / standard / extended | standard | basic |
 
-The highest CPU and GPU entries select the maximum clock ceiling exposed to the OS; firmware, power, and thermal limits still apply. The recommended entries remain the defaults because they are the balanced community points.
+CLI safety bounds:
 
-Service modes:
-
-| Mode | Services disabled when installed |
+| Value | Accepted range |
 | --- | --- |
-| `basic` | Bluetooth, CUPS, cups-browsed, snapd |
-| `standard` | `basic` plus DGX Dashboard and dashboard-admin |
-| `extended` | `standard` plus avahi, ModemManager, apport, multipathd, and rsyslog |
+| CPU | 1378–3900 MHz; below 2808 requires `--force`; or `uncapped` |
+| GPU | 1800–3003 MHz, or `uncapped` |
+| Memory floor | 128–4096 MiB |
+| Watermark | 10–500 |
+| Read-ahead | 128–32768 KiB |
+| Display | `auto`, `0.5`, `1`, `2`, or `4` GB |
 
-The utility disables services; it does not mask them or purge packages. `extended` is intentionally conservative compared with the most aggressive community debloat lists.
+The highest MHz entries are still caps. `uncapped` is the true stock clock-ceiling removal; firmware, power, and thermal limits still apply.
 
-## Common customizations
+<a id="restore-or-uncap"></a>
+
+## ↩️ Restore or uncap
+
+Fast clock restoration:
+
+```bash
+# Remove CPU/GPU caps and their persistent units.
+sudo sparktuner apply cpu --cpu uncapped
+sudo sparktuner apply gpu --gpu uncapped
+
+# Restore the first values observed before sparktuner changed them.
+sudo sparktuner reset cpu
+sudo sparktuner reset gpu
+
+# Remote rollback.
+sparktuner reset cpu gpu --host user@spark
+```
+
+`uncapped` removes artificial clock ceilings. It does not change the CPU governor; use `reset cpu` to restore the recorded original frequency and governor values. Rollback is best-effort because packages installed by apt remain installed and firmware cannot be rolled back.
+
+| Tweak | Restore command | Notes |
+| --- | --- | --- |
+| `time` | `sudo sparktuner reset time` | Restores chrony config and prior time-service state. |
+| `storage` | `sudo sparktuner reset storage` | Removes the udev rule and restores recorded read-ahead. |
+| `cpu` | `sudo sparktuner reset cpu` | Restores recorded scaling min/max/governor values. |
+| `gpu` | `sudo sparktuner reset gpu` | Resets locked GPU clocks and removes the persistent unit. |
+| `memory` | `sudo sparktuner reset memory` | Removes the sysctl file and restores recorded values. |
+| `oom` | `sudo sparktuner reset oom` | Restores the prior earlyoom config/service state; package remains installed. |
+| `display` | `sudo sparktuner reset display` | Requests the recorded display mode; reboot required. |
+| `headless` | `sudo sparktuner reset headless` | Restores the prior default boot target; reboot required. |
+| `services` | `sudo sparktuner reset services` | Re-enables/starts services that were previously enabled/active. |
+
+## 🧰 Common customizations
 
 ```bash
 # Everything, but keep the graphical desktop and DGX Dashboard.
@@ -134,28 +253,33 @@ sudo sparktuner setup --gpu 2000 --cpu 3000 --disk nvme0n1
 # Apply or reapply only one thing.
 sudo sparktuner apply cpu
 sudo sparktuner apply gpu --gpu 1800
-
-# Undo one thing.
-sudo sparktuner undo cpu
-sudo sparktuner undo display
 ```
 
-Below 2808 MHz, CPU hot threads can migrate to E-cores, so the tool refuses unless you pass `--force`.
+Service modes:
 
-## What needs a reboot?
+| Mode | Services disabled when installed |
+| --- | --- |
+| `basic` | Bluetooth, CUPS, cups-browsed, snapd core, and snap repair timer |
+| `standard` | `basic` plus fwupd refresh timer, DGX Dashboard, and dashboard-admin |
+| `extended` | `standard` plus avahi, ModemManager, and apport |
+
+`extended` intentionally avoids boot/storage/logging-critical services such as multipathd and rsyslog.
+
+## 🔁 What needs a reboot?
 
 - `display`: UEFI consumes the request and applies it at the next boot.
 - `headless`: takes effect at the next boot.
 - firmware updates: follow the update instructions; usually reboot.
-
-After setup:
 
 ```bash
 sudo reboot
 sparktuner status
 ```
 
-## Firmware and OS updates
+## 🧯 Firmware, cache cleaning, and caveats
+
+<details>
+<summary><strong>Firmware and OS updates</strong></summary>
 
 NVIDIA's manual DGX Spark Founders Edition path is:
 
@@ -167,9 +291,12 @@ sudo fwupdmgr upgrade
 sudo reboot
 ```
 
-`sudo sparktuner firmware` covers only the two `fwupdmgr` commands. Firmware is never part of `setup`, because OEM GB10 systems may use different channels and firmware rollback is outside this tool's scope. Prefer DGX Dashboard when it is your chosen update path; if you keep the dashboard disabled, update deliberately.
+`sudo sparktuner firmware` covers only the two `fwupdmgr` commands. Firmware is never part of `setup`, because OEM GB10 systems may use different channels and firmware rollback is outside this tool's scope.
 
-## Cache cleaning
+</details>
+
+<details>
+<summary><strong>Cache cleaning</strong></summary>
 
 Before loading a very large model:
 
@@ -179,28 +306,20 @@ sudo sparktuner clean
 
 This performs `sync`, writes `3` to `drop_caches`, and requests memory compaction. It can stall the machine and is not a recurring timer.
 
-## Rollback
+</details>
 
-```bash
-sudo sparktuner undo          # rollback the setup set
-sudo sparktuner undo gpu cpu  # selected pieces
-```
-
-Rollback is best-effort. First-observed values are recorded in `/var/lib/dgxgb10tweak/state.json` with owner-only permissions. Packages installed by apt are left installed. In particular, time rollback restores the chrony configuration but does not reinstall `systemd-timesyncd` if the chrony package transaction removed it. Firmware cannot be rolled back by this utility.
-
-If a machine is already in the GB10 low-clock/EC latched state, the chrony tweak does not clear it. Shut down, remove AC power for one to five minutes, boot, then apply `time`.
-
-## Important caveats
+Important caveats:
 
 - `setup` is server-oriented and includes `headless` plus service disabling. Use `--keep-desktop` or `--skip` if that is not what you want.
-- The 2200 MHz GPU default is the balanced community point. Lower caps can save more power but cost more prefill/compute time.
+- The 1800 MHz GPU default is the community energy sweet spot. Choose 2200 MHz or higher when prefill/compute throughput matters more than power and heat.
 - The 3000 MHz CPU default is the community P-core efficiency point. E-cores are deliberately not capped.
 - earlyoom is not a complete unified-memory watchdog; NVIDIA driver allocations can distort the memory accounting it uses.
 - Larger read-ahead helps sequential eager/no-mmap model loads. It does not fix mmap page-fault overhead.
 - Do not purge the desktop as a substitute for headless boot; package dependency cascades can remove Spark platform packages.
 - Firmware/OTA updates can re-enable disabled services; run `sparktuner status` after major updates.
+- If a machine is already in the GB10 low-clock/EC latched state, the chrony tweak does not clear it. Shut down, remove AC power for one to five minutes, boot, then apply `time`.
 
-## Development
+## 🧪 Development
 
 ```bash
 python3 -m py_compile sparktuner
@@ -209,3 +328,10 @@ python3 -m unittest discover -s tests -v
 ```
 
 Evidence, measurements, exclusions, and source links: [docs/research.md](docs/research.md).
+
+---
+
+<div align="center">
+<strong>DGX Spark / GB10 System Optimiser</strong> · <a href="https://x.com/0xWhiteMage">@0xWhiteMage</a> · <a href="https://kearugalabs.com">KearugaLabs</a> · <a href="mailto:mage@kearugalabs.com">mage@kearugalabs.com</a><br>
+Community tooling, not an NVIDIA-supported product.
+</div>

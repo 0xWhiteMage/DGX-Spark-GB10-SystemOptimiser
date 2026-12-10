@@ -56,6 +56,7 @@ class UtilityTests(unittest.TestCase):
         text = mod.memory_sysctl_text(512, 100)
         self.assertIn("vm.min_free_kbytes=524288", text)
         self.assertIn("vm.watermark_scale_factor=100", text)
+        self.assertIn("vm.watermark_boost_factor=0", text)
 
     def test_display_codes(self):
         self.assertEqual(mod.DISPLAY_CODES["auto"], 0)
@@ -67,6 +68,8 @@ class UtilityTests(unittest.TestCase):
         basic = mod.selected_services("basic", keep_dashboard=False)
         extended = mod.selected_services("extended", keep_dashboard=False)
         self.assertIn("dgx-dashboard.service", standard)
+        self.assertIn("fwupd-refresh.timer", standard)
+        self.assertIn("snapd.snap-repair.timer", basic)
         self.assertNotIn("dgx-dashboard.service", basic)
         self.assertIn("avahi-daemon.service", extended)
         self.assertNotIn("dgx-dashboard.service", mod.selected_services("standard", keep_dashboard=True))
@@ -140,7 +143,7 @@ class UtilityTests(unittest.TestCase):
 
     def test_interactive_dashboard_no_sets_keep_flag(self):
         args = self.wizard_args()
-        answers = iter(["", "", "", "", "", "", "", "n", ""])
+        answers = iter(["", "", "", "", "", "", "", "", "n", ""])
         with mock.patch("builtins.input", side_effect=lambda _prompt: next(answers)), contextlib.redirect_stdout(io.StringIO()):
             mod.interactive_setup(args)
         self.assertTrue(args.keep_dashboard)
@@ -191,11 +194,19 @@ class UtilityTests(unittest.TestCase):
         with mock.patch.object(mod, "prepare_target") as prepare, self.assertRaises(SystemExit):
             mod.apply(args)
         prepare.assert_not_called()
-        for field, value in (("gpu", 4000), ("cpu", 2600), ("min_free_mb", 1), ("watermark", 0), ("readahead", 1), ("services", "aggressive")):
+        for field, value in (("gpu", 4000), ("gpu", 1700), ("cpu", 2600), ("min_free_mb", 1), ("watermark", 0), ("watermark", 501), ("readahead", 1), ("readahead", 32769), ("min_free_mb", 4097), ("services", "aggressive")):
             args = self.wizard_args()
             setattr(args, field, value)
             with self.assertRaises(SystemExit, msg=field):
                 mod.validate_tune_options(args)
+
+    def test_display_default_depends_on_headless_orientation(self):
+        args = self.wizard_args(display=None, keep_desktop=False)
+        mod.validate_tune_options(args)
+        self.assertEqual(args.display, "0.5")
+        args = self.wizard_args(display=None, keep_desktop=True)
+        mod.validate_tune_options(args)
+        self.assertEqual(args.display, "auto")
 
     def test_remote_argv_uses_sudo_only_for_real_apply(self):
         args = self.wizard_args(host="user@dgx", dry_run=True)
@@ -207,12 +218,137 @@ class UtilityTests(unittest.TestCase):
         self.assertEqual(argv[0], "sudo")
         self.assertIn("--cpu", argv)
 
+    def test_streaming_remote_argv_uses_noninteractive_or_stdin_sudo(self):
+        args = self.wizard_args(host="user@dgx", dry_run=False)
+        argv = mod.remote_argv("/tmp/sparktuner.remote", ["cpu"], args, streaming=True)
+        self.assertEqual(argv[:3], ["sudo", "-n", "/tmp/sparktuner.remote"])
+        argv = mod.remote_argv("/tmp/sparktuner.remote", ["cpu"], args, streaming=True, sudo_password=True)
+        self.assertEqual(argv[:5], ["sudo", "-S", "-p", "", "/tmp/sparktuner.remote"])
+
+    def test_remote_payload_is_hidden_but_passed_to_remote_apply(self):
+        args = mod.build_parser().parse_args(["apply", "cpu", "--remote-payload"])
+        self.assertTrue(args.remote_payload)
+        remote = mod.remote_argv("/tmp/sparktuner.remote", ["cpu"], args)
+        self.assertIn("--remote-payload", remote)
+        self.assertFalse(mod.build_parser().parse_args(["apply", "cpu"]).remote_payload)
+
+    def test_line_writer_buffers_partial_lines(self):
+        lines = []
+        writer = mod.LineWriter(lines.append)
+        writer.write("one\ntw")
+        self.assertEqual(lines, ["one"])
+        writer.write("o\n")
+        writer.flush()
+        self.assertEqual(lines, ["one", "two"])
+
+    def test_ellipsize_marks_clipped_output(self):
+        self.assertEqual(mod.ellipsize("abcdef", 5), "abcd…")
+        self.assertEqual(mod.ellipsize("abc", 5), "abc")
+
     def test_ssh_candidates_ignore_globs_and_hashes(self):
         self.assertIsInstance(mod.ssh_candidates(), list)
         command = mod.ssh_command("user@dgx", "uname -s")
         self.assertIn("BatchMode=yes", command)
         self.assertIn("StrictHostKeyChecking=accept-new", command)
         self.assertEqual(command[-3:], ["--", "user@dgx", "uname -s"])
+
+    def test_password_ssh_uses_sshpass_without_batchmode(self):
+        command = mod.ssh_command("user@dgx", "uname -s", password="dummy-password")
+        self.assertEqual(command[:2], ["sshpass", "-e"])
+        self.assertIn("BatchMode=no", command)
+        self.assertNotIn("dummy-password", command)
+        self.assertEqual(mod.ssh_kwargs("dummy-password")["env"]["SSHPASS"], "dummy-password")
+
+    def test_bare_ip_target_gets_configured_username(self):
+        args = types.SimpleNamespace(host="192.0.2.10", ssh_user="nvidia")
+        mod.normalize_bare_ip_host(args)
+        self.assertEqual(args.host, "nvidia@192.0.2.10")
+
+    def test_literal_ip_warns_when_ssh_service_is_not_detected(self):
+        args = self.wizard_args(host="nvidia@192.0.2.10")
+        output = io.StringIO()
+        with mock.patch.object(mod.shutil, "which", return_value="/usr/bin/ssh"), mock.patch.object(mod, "ssh_service_open", return_value=False), contextlib.redirect_stdout(output):
+            mod.prepare_ssh_connection(args)
+        self.assertIn("no SSH service detected", output.getvalue())
+
+    def test_interactive_bare_ip_prompts_for_user_and_password_choice(self):
+        args = self.wizard_args()
+        answers = iter(["192.0.2.10", "nvidia", "n"])
+        with mock.patch("builtins.input", side_effect=lambda _prompt: next(answers)), mock.patch.object(mod, "ssh_service_open", return_value=True), contextlib.redirect_stdout(io.StringIO()):
+            mod.configure_interactive_target(args)
+        self.assertEqual(args.host, "nvidia@192.0.2.10")
+        self.assertFalse(args.ssh_password_auth)
+
+    def test_remote_payload_uses_python_sibling_from_source_alias(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "sparktweak").write_text('#!/bin/sh\nexec "$(dirname "$0")/sparktuner" "$@"\n')
+            (root / "sparktuner").write_text('#!/usr/bin/env python3\nprint("ok")\n')
+            with mock.patch.object(mod, "__file__", str(root / "sparktweak")):
+                payload = mod.controller_script_payload()
+        self.assertTrue(payload.startswith(b"#!/usr/bin/env python3"))
+
+    def test_uncapped_cpu_gpu_parse_and_adjust(self):
+        args = self.wizard_args(cpu="uncapped", gpu="uncapped")
+        mod.validate_tune_options(args)
+        self.assertEqual(args.cpu, "uncapped")
+        self.assertEqual(args.gpu, "uncapped")
+        args = types.SimpleNamespace(cpu=3900, gpu=3003, min_free_mb=512, display="auto", services="standard")
+        mod.adjust_setting(args, "cpu", 1)
+        mod.adjust_setting(args, "gpu", 1)
+        self.assertEqual(args.cpu, "uncapped")
+        self.assertEqual(args.gpu, "uncapped")
+
+    def test_uncapped_cpu_gpu_dry_run_removes_persistent_caps(self):
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            mod.apply_gpu("uncapped", True)
+            mod.apply_cpu("uncapped", "schedutil", False, True, {})
+        text = output.getvalue()
+        self.assertIn("-rgc", text)
+        self.assertIn("remove CPU P-core cap", text)
+        self.assertIn("remove /etc/systemd/system/dgxgb10-gpu.service", text)
+        self.assertIn("remove /etc/systemd/system/dgxgb10-cpu.service", text)
+
+    def test_extended_services_avoid_multipath_and_syslog(self):
+        extended = mod.selected_services("extended", keep_dashboard=False)
+        self.assertNotIn("rsyslog.service", extended)
+        self.assertNotIn("multipathd.service", extended)
+
+    def test_display_write_restores_immutable_flag(self):
+        calls = []
+        def record(cmd, *args, **kwargs):
+            calls.append(cmd)
+            return types.SimpleNamespace(returncode=0)
+        with tempfile.TemporaryDirectory() as tmp:
+            request = Path(tmp) / "request"
+            request.write_bytes(b"old")
+            with mock.patch.object(mod, "DISPLAY_REQUEST", request), mock.patch.object(mod, "display_request_immutable", return_value=True), mock.patch.object(mod, "run_change", side_effect=record), mock.patch.object(mod, "write_bytes_change"):
+                mod.write_display_request(b"payload", False)
+        self.assertEqual(calls[0][:2], ["chattr", "-i"])
+        self.assertEqual(calls[-1][:2], ["chattr", "+i"])
+
+    def test_remote_undo_argv_uses_sudo_only_for_real_undo(self):
+        args = self.wizard_args(dry_run=True)
+        argv = mod.remote_undo_argv("/tmp/sparktuner.remote", ["cpu"], args)
+        self.assertEqual(argv, ["/tmp/sparktuner.remote", "undo", "cpu", "--dry-run"])
+        args.dry_run = False
+        argv = mod.remote_undo_argv("/tmp/sparktuner.remote", ["gpu"], args)
+        self.assertEqual(argv, ["sudo", "/tmp/sparktuner.remote", "undo", "gpu"])
+
+    def test_uncapped_tui_copy_updates_dynamically(self):
+        args = self.wizard_args(cpu="uncapped")
+        spec = {"key": "cpu", "benefit": "old", "tradeoff": "old"}
+        updated = mod.dynamic_spec_copy(spec, args)
+        self.assertEqual(updated["benefit"], "Maximum speed; more heat")
+        args.cpu = 3000
+        self.assertIs(mod.dynamic_spec_copy(spec, args), spec)
+
+    def test_reset_alias_supports_remote_undo_flags(self):
+        args = mod.build_parser().parse_args(["reset", "cpu", "--host", "user@spark", "--ssh-password"])
+        self.assertIs(args.func, mod.undo)
+        self.assertEqual(args.host, "user@spark")
+        self.assertTrue(args.ssh_password_auth)
 
     def test_ssh_probe_parses_linux_gb10(self):
         result = types.SimpleNamespace(returncode=0, stdout="Linux\n--HARDWARE--\nNVIDIA GB10\n", stderr="")

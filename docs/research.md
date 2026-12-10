@@ -15,11 +15,11 @@ None of this is a substitute for NVIDIA support or OEM guidance.
 | Area | Evidence | Utility decision | Important caveat |
 | --- | --- | --- | --- |
 | RTC write / clock latch | Detailed community root-cause analysis | Replace timesyncd with chrony and disable `rtcsync` | Not vendor-confirmed; does not clear an already-latched embedded controller |
-| CPU clock ceiling | Community measurements and GB10 P/E-core topology | Default P-core cap 3000 MHz with `schedutil`; E-cores untouched | CPU-heavy work can slow; below 2808 MHz hot threads can migrate to E-cores |
-| GPU clock ceiling | Multiple independent community measurements | Default cap 2200 MHz, persistent across boot | Costs compute-bound prefill; workload-specific validation still required |
-| Unified-memory pressure | NVIDIA confirms UMA architecture; community shows accounting gaps | Conservative memory watermarks plus earlyoom | Watermarks reserve memory; earlyoom can be blind to some NVIDIA driver allocations |
+| CPU clock ceiling | Community measurements and GB10 P/E-core topology | Default P-core cap 3000 MHz with `schedutil`; E-cores untouched; `uncapped`/`reset` restore paths | CPU-heavy work can slow; below 2808 MHz hot threads can migrate to E-cores |
+| GPU clock ceiling | Multiple independent community measurements | Default cap 1800 MHz, persistent across boot; `uncapped`/`reset` restore paths | Costs compute-bound prefill; use 2200+ MHz when throughput matters more than power |
+| Unified-memory pressure | NVIDIA confirms UMA architecture; community shows accounting gaps | Conservative memory watermarks, watermark boost disabled, plus earlyoom | Watermarks reserve memory; earlyoom can be blind to some NVIDIA driver allocations |
 | Model-load storage behavior | Multiple community benchmarks | Raise read-ahead on the root disk | Read-ahead does not fix slow mmap fault behavior; model disk may not be the root disk |
-| Display memory reservation | NVIDIA UEFI documentation | Request Auto mode through the documented EFI variable | Applies only at next boot; older firmware may ignore it |
+| Display memory reservation | NVIDIA UEFI documentation plus production-cluster measurements | Request 0.5 GB for headless setup or Auto when keeping the desktop | Applies only at next boot; older firmware may ignore it |
 | Headless boot | Community measurements, low technical risk when desired | Explicit interactive/TUI choice using `multi-user.target` | Do not purge desktop packages; display access will not return until the target is changed back |
 | Idle services | Community operational experience | Conservative service modes, with dashboard as an explicit choice | DGX Dashboard is NVIDIA's preferred update interface |
 | Firmware | NVIDIA documentation | Explicit `firmware` command only | Founders Edition guidance does not necessarily apply to partner GB10 systems |
@@ -99,22 +99,22 @@ Sources:
 Community testing reports that GB10 does not expose conventional discrete-GPU power-limit or fan-control knobs through `nvidia-smi`; those fields can report `[N/A]`. The graphics clock lock still works:
 
 ```bash
-nvidia-smi -lgc 0,2200   # cap at 2200 MHz without imposing a meaningful minimum
+nvidia-smi -lgc 0,1800   # cap at 1800 MHz without imposing a meaningful minimum
 nvidia-smi -rgc          # reset the lock
 ```
 
-The first value is a minimum clock. `0,2200` follows the original community recipe and avoids forcing high idle clocks. Some owners use `300,2200`; the practical difference is mainly whether a low floor is imposed.
+The first value is a minimum clock. `0,1800` follows the community energy-efficiency recipe and avoids forcing high idle clocks. Some owners use `300,1800`; the practical difference is mainly whether a low floor is imposed.
 
-### Why 2200 MHz is the default
+### Why 1800 MHz is the default
 
-One controlled two-node vLLM measurement reported:
+A recent NVIDIA forum optimization thread reports that 1800 MHz is the top of the GPU energy sweet spot on GB10: decode remains near stock in memory-bandwidth-bound serving, while wall power and watt-hours per token improve. Compute-bound prefill still scales with clock. Earlier controlled two-node vLLM measurements at 2200 MHz reported:
 
 | Configuration | Peak temperature | Mean GPU power | Decode throughput | Cold 35k prefill |
 | --- | ---: | ---: | ---: | ---: |
 | Stock | 90 °C | 63.1 W | 73.3 tok/s | 17.96 s |
 | 2200 MHz cap | 78 °C | 40.1 W | 72.5 tok/s | 18.66 s |
 
-In that test, decode was memory-bandwidth-bound and changed little, while compute-bound prefill became about 4% slower. A broader community synthesis found similar results: 2100-2200 MHz often removes most thermal throttling and reduces power substantially, with small single-stream decode cost but measurable prefill/compute cost. Lower caps such as 1800-2000 MHz save more power but cost more prefill time.
+In that test, decode was memory-bandwidth-bound and changed little, while compute-bound prefill became about 4% slower. A broader community synthesis found similar results: 2100-2200 MHz often removes most thermal throttling and reduces power substantially, with small single-stream decode cost but measurable prefill/compute cost. The utility defaults to 1800 MHz because newer owner measurements identify it as the stronger efficiency point; operators optimizing prefill, diffusion, video, or compute-heavy work should tune up to 2000-2400 MHz, use `uncapped`, or benchmark their own workload.
 
 Important context:
 
@@ -132,6 +132,7 @@ Sources:
 - [agjs/gb10-clock-cap](https://github.com/agjs/gb10-clock-cap)
 - [GB10 inference wiki: clocks, thermals, and power](https://github.com/sovereignbrah/gb10-inference-wiki/blob/main/13-clocks-thermal-power.md)
 - [GB10 thermal toolkit](https://github.com/maci0/gb10-thermal-toolkit)
+- [al-engr: DGX Spark — How We Run Them](https://al-engr.com/dgx-spark-how-we-run-them.html)
 - [Why GB10 runs hot under sustained load](https://thermal.zctechnologies.org/why-gb10-runs-hot.html)
 
 ## 3. CPU P-core cap and topology-aware frequency control
@@ -183,9 +184,10 @@ The default setup writes:
 ```text
 vm.min_free_kbytes=524288
 vm.watermark_scale_factor=100
+vm.watermark_boost_factor=0
 ```
 
-That is a 512 MiB free-memory floor plus a larger scaled watermark. The intent is to make kswapd start reclaim earlier, before a sudden unified-memory GPU allocation leaves the kernel trying to recover memory while userspace, SSH, and storage are already stalled. This is a conservative inference from the community failure mode, not an official NVIDIA requirement.
+That is a 512 MiB free-memory floor plus a larger scaled watermark, with watermark boosting disabled. The intent is to make kswapd start reclaim earlier and hold a steadier reserve before a sudden unified-memory GPU allocation leaves the kernel trying to recover memory while userspace, SSH, and storage are already stalled. Disabling the boost follows production-cluster operator practice, but the whole memory policy remains a conservative inference rather than an official NVIDIA requirement.
 
 The trade-off is real: reserved memory is not immediately available to applications, and a workload intentionally using nearly all memory may prefer the kernel default. That is why the interactive/TUI setup explains the choice instead of treating it as invisible baseline tuning.
 
@@ -248,13 +250,14 @@ NVIDIA documents a UEFI variable named `NvidiaDispFrmSizeRequest` for selecting 
 | 3 | 2 GB |
 | 5 | 4 GB |
 
-Auto is the useful server default: when no display is connected at boot, firmware can reduce the reservation and return roughly 1.5 GiB to the shared memory pool compared with a desktop boot. When a display is connected, firmware keeps enough reservation for graphics rather than breaking local display output.
+Auto adapts to whether a display is connected, but production-cluster measurements show that Auto can reserve about 1 GB when a large monitor is attached. The same operator reported that an explicit 0.5 GB reservation still supported the text console while raising headless usable memory from about 117.4 GiB to 119.0 GiB (+1.6 GiB; +2.0 GiB versus the stock desktop baseline). The utility therefore defaults to 0.5 GB for the headless server setup and Auto when `--keep-desktop` is chosen.
 
 The utility writes the documented EFI request payload and reports that the request is consumed once at the next boot. It does not claim the change is immediate. Older firmware may ignore the variable; OEM GB10 firmware can differ from the DGX Spark Founders Edition implementation. Rollback writes the first observed mode when available, defaulting to 2 GB if no prior mode was readable.
 
-Source:
+Sources:
 
 - [NVIDIA DGX Spark UEFI settings](https://docs.nvidia.com/dgx/dgx-spark/uefi-settings.html)
+- [al-engr: DGX Spark — How We Run Them](https://al-engr.com/dgx-spark-how-we-run-them.html)
 
 ## 6. Model loading, mmap, and NVMe read-ahead
 
@@ -308,15 +311,15 @@ The utility has three explicit service modes:
 
 | Mode | Meaning |
 | --- | --- |
-| `basic` | Bluetooth, CUPS, cups-browsed, snapd |
-| `standard` | `basic` plus DGX Dashboard and dashboard-admin when the user accepts that choice |
-| `extended` | `standard` plus avahi, ModemManager, apport, multipathd, and rsyslog |
+| `basic` | Bluetooth, CUPS, cups-browsed, snapd core/socket/seeded units, and the snap repair timer |
+| `standard` | `basic` plus the fwupd refresh timer and, when the user accepts that choice, DGX Dashboard/dashboard-admin |
+| `extended` | `standard` plus avahi, ModemManager, and apport |
 
 It does not uninstall snaps or purge snapd. If a workflow uses snap-installed software, keep snapd enabled.
 
 DGX Dashboard is a separate interactive/TUI choice because NVIDIA explicitly recommends it as the primary update path. Community measurements also report that dashboard update checks can consume meaningful memory. That is a real reason to disable it on a manually administered headless node, but doing so shifts responsibility for driver, OS, and firmware updates to the administrator.
 
-Other services mentioned in community debloat lists—packagekit, telemetry, udisks2, PipeWire—are intentionally not in any built-in mode. Some are D-Bus activated, some have update or support implications, PipeWire is per-user, and masking units is more intrusive than disabling them. Advanced users can make that decision explicitly after checking their own use of printing, local discovery, crash reporting, audio, and removable media.
+Other services mentioned in community debloat lists—packagekit, telemetry, udisks2, PipeWire, multipathd, and rsyslog—are intentionally not in any built-in mode. Some are D-Bus activated, some have update, boot/storage, logging, or support implications, PipeWire is per-user, and masking units is more intrusive than disabling them. Advanced users can make that decision explicitly after checking their own use of printing, local discovery, crash reporting, audio, removable media, multipath storage, and system logs.
 
 Firmware and OTA updates may re-enable services. Re-run `sparktuner status` or the desired `apply` command after major updates.
 
@@ -357,7 +360,7 @@ As of the release notes checked during this research, NVIDIA listed these curren
 
 Those versions apply to DGX Spark Founders Edition; NVIDIA explicitly warns that partner GB10 systems may not receive updates at the same time. Do not assume an ASUS, Dell, Lenovo, or other GB10 machine uses the same cadence or payload.
 
-The utility keeps fwupd installed and does not disable its update machinery. It merely exposes `fwupdmgr refresh` and `fwupdmgr upgrade` through `sudo sparktuner firmware`. It does not include firmware in `all`, because "apply every tuning" should not silently perform a firmware update.
+The utility keeps fwupd installed and exposes `fwupdmgr refresh` and `fwupdmgr upgrade` through `sudo sparktuner firmware`. In `standard` service mode it disables only the background `fwupd-refresh.timer`; manual firmware updates remain available. It does not include firmware in `all`, because "apply every tuning" should not silently perform a firmware update.
 
 Sources:
 
@@ -398,7 +401,7 @@ The interface follows these practical rules from established CLI guidance:
 - Human-first defaults: common recommendations are preselected, but consequential choices state the trade-off before application.
 - Prompt only for real choices: low-impact `time` and `storage` are baseline; clock caps, memory policy, OOM killing, EFI display memory, headless boot, services, and dashboard behavior are explicit.
 - Never require prompting: `--yes`, `--skip`, `--keep-desktop`, `--keep-dashboard`, and the tuning value flags provide a complete noninteractive path.
-- Detect interactivity: the TUI is used only when stdin/stdout are terminals; small terminals fall back to plain yes/no prompts; non-TTY use fails safely unless `--yes` is supplied.
+- Detect interactivity: the TUI is used only when stdin/stdout are terminals; small terminals fall back to plain yes/no prompts; non-TTY use fails safely unless `--yes` is supplied. Application progress stays inside the TUI with indeterminate braille spinners, semantic step states, and bounded live output rather than dropping the user into raw command output.
 - Plain output remains useful: color is optional and honors `NO_COLOR`; the underlying commands are simple, stable verbs (`setup`, `apply`, `status`, `undo`, `clean`, `firmware`).
 
 Sources:
