@@ -133,6 +133,150 @@ class UtilityTests(unittest.TestCase):
         self.assertIn("vm.watermark_scale_factor=100", text)
         self.assertIn("vm.watermark_boost_factor=0", text)
 
+    def test_optional_v03_targets_are_explicit_not_setup_defaults(self):
+        for target in ("docker", "wifi", "persistence", "kdump"):
+            self.assertEqual(mod.expand_targets([target]), [target])
+            self.assertNotIn(target, mod.expand_targets(["setup"]))
+
+    def test_memory_watchdog_uses_fragmentation_and_headroom_gates(self):
+        script = mod.memory_watchdog_text()
+        self.assertIn("MIN_ORDER10 = 4", script)
+        self.assertIn("MIN_AVAILABLE_KB = 12 * 1024 * 1024", script)
+        self.assertIn("COOLDOWN_SECONDS = 300", script)
+        unit = mod.memory_watchdog_unit_text()
+        self.assertIn("dgxgb10-memory-watchdog", unit)
+        self.assertIn("OOMScoreAdjust=-1000", unit)
+
+    def test_memory_watchdog_parses_order10_and_conservative_available(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            watchdog_file = root / "watchdog_fixture"
+            watchdog_file.write_text(mod.memory_watchdog_text())
+            loader = importlib.machinery.SourceFileLoader("watchdog_fixture", str(watchdog_file))
+            spec = importlib.util.spec_from_loader("watchdog_fixture", loader)
+            fixture = importlib.util.module_from_spec(spec)
+            loader.exec_module(fixture)
+            buddyinfo = root / "buddyinfo"
+            meminfo = root / "meminfo"
+            buddyinfo.write_text(
+                "Node 0, zone   Normal 1 2 3 4 5 6 7 8 9 10 3\n"
+                "Node 0, zone    DMA32 1 2 3 4 5 6 7 8 9 10 2\n"
+            )
+            meminfo.write_text("MemAvailable:    20000000 kB\nKReclaimable:     9000000 kB\nSReclaimable:     1000000 kB\n")
+            fixture.BUDDYINFO = buddyinfo
+            fixture.MEMINFO = meminfo
+            self.assertEqual(fixture.order10_free_blocks(), 5)
+            self.assertEqual(fixture.conservative_available_kb(), 12000000)
+
+    def test_apply_memory_installs_fragmentation_watchdog(self):
+        state = {}
+        with mock.patch.object(mod, "probe", return_value=types.SimpleNamespace(stdout="1")), mock.patch.object(mod, "write_change") as write, mock.patch.object(mod, "run_change"), mock.patch.object(mod, "unit_exists", return_value=False):
+            mod.apply_memory(512, 100, True, state)
+        written = {call.args[0] for call in write.call_args_list}
+        self.assertIn(mod.MEMORY_WATCHDOG, written)
+        self.assertIn(mod.MEMORY_WATCHDOG_UNIT, written)
+
+    def test_oom_protection_targets_network_resolved_and_earlyoom_not_sshd(self):
+        self.assertIn("NetworkManager.service", mod.OOM_PROTECT_DROPINS)
+        self.assertIn("systemd-resolved.service", mod.OOM_PROTECT_DROPINS)
+        self.assertIn("earlyoom.service", mod.OOM_PROTECT_DROPINS)
+        self.assertNotIn("ssh.service", mod.OOM_PROTECT_DROPINS)
+        self.assertIn("OOMScoreAdjust=-1000", mod.oom_protection_dropin_text())
+
+    def test_apply_oom_writes_service_protection_dropins(self):
+        state = {}
+        with mock.patch.object(mod, "unit_exists", return_value=True), mock.patch.object(mod, "unit_state", return_value={"enabled": "enabled", "active": "active"}), mock.patch.object(mod, "write_change") as write, mock.patch.object(mod, "run_change"), mock.patch.object(mod.shutil, "which", return_value="/usr/sbin/earlyoom"):
+            mod.apply_oom(True, state)
+        written = {call.args[0] for call in write.call_args_list}
+        for path in mod.OOM_PROTECT_DROPINS.values():
+            self.assertIn(path, written)
+            self.assertIn(mod.file_original_key(path), state["originals"])
+
+    def test_docker_config_merges_missing_defaults_and_preserves_existing(self):
+        original = json.dumps({"log-driver": "journald", "runtimes": {"nvidia": {"args": ["--debug"]}}, "custom": True})
+        content, changed, preserved = mod.docker_config_text(original)
+        config = json.loads(content)
+        self.assertTrue(changed)
+        self.assertEqual(config["log-driver"], "journald")
+        self.assertEqual(config["runtimes"]["nvidia"]["args"], ["--debug"])
+        self.assertEqual(config["runtimes"]["nvidia"]["path"], "nvidia-container-runtime")
+        self.assertEqual(config["log-opts"]["max-size"], "50m")
+        self.assertIn("log-driver", preserved)
+        self.assertIn("runtimes.nvidia.args", preserved)
+
+    def test_invalid_docker_config_is_not_overwritten(self):
+        with self.assertRaises(RuntimeError):
+            mod.docker_config_text("{bad json")
+
+    def test_strip_crashkernel_from_grub_only_changes_cmdline_entries(self):
+        original = 'GRUB_CMDLINE_LINUX_DEFAULT="quiet splash crashkernel=2G,high crashkernel=128M,low"\nOTHER="crashkernel=keep"\n'
+        updated, changed = mod.strip_crashkernel_from_grub(original)
+        self.assertTrue(changed)
+        self.assertNotIn("crashkernel", updated.splitlines()[0])
+        self.assertIn('OTHER="crashkernel=keep"', updated)
+
+    def test_wifi_powersave_config_disables_powersave(self):
+        self.assertIn("wifi.powersave = 2", mod.wifi_powersave_text())
+
+    def test_apply_persistence_enables_nvidia_persistenced(self):
+        state = {}
+        with mock.patch.object(mod, "unit_exists", return_value=True), mock.patch.object(mod, "unit_state", return_value={"enabled": "disabled", "active": "inactive"}), mock.patch.object(mod, "run_change") as run:
+            mod.apply_persistence(True, state)
+        run.assert_called_once_with(["systemctl", "enable", "--now", mod.PERSISTENCE_UNIT], True)
+        self.assertEqual(state["originals"][f"service.{mod.PERSISTENCE_UNIT}"]["enabled"], "disabled")
+
+    def test_apply_kdump_strips_crashkernel_and_updates_grub(self):
+        with tempfile.TemporaryDirectory() as temp:
+            grub = Path(temp) / "grub"
+            dropin = Path(temp) / "kdump.cfg"
+            grub.write_text('GRUB_CMDLINE_LINUX_DEFAULT="quiet crashkernel=2G"\n')
+            dropin.write_text('GRUB_CMDLINE_LINUX_DEFAULT="$GRUB_CMDLINE_LINUX_DEFAULT crashkernel=512M"\n')
+            state = {}
+            with mock.patch.object(mod, "GRUB_MAIN", grub), mock.patch.object(mod, "KDUMP_GRUB_DROPIN", dropin), mock.patch.object(mod, "unit_exists", return_value=True), mock.patch.object(mod, "unit_state", return_value={"enabled": "enabled", "active": "active"}), mock.patch.object(mod, "write_change") as write, mock.patch.object(mod, "run_change") as run:
+                mod.apply_kdump(True, state)
+        self.assertEqual(write.call_count, 2)
+        self.assertNotIn("crashkernel", write.call_args_list[0].args[1])
+        self.assertIn(["update-grub"], [call.args[0] for call in run.call_args_list])
+
+    def test_mlx5_network_rows_report_mtu_and_state(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            driver = root / "drivers" / "mlx5_core"
+            driver.mkdir(parents=True)
+            iface = root / "enp1s0f0np0"
+            (iface / "device").mkdir(parents=True)
+            (iface / "device" / "driver").symlink_to(driver)
+            (iface / "mtu").write_text("1500\n")
+            (iface / "operstate").write_text("up\n")
+            other = root / "eth0"
+            other.mkdir()
+            rows = mod.mlx5_network_rows(root)
+        self.assertEqual(rows, [("enp1s0f0np0", "1500", "up")])
+
+    def test_undo_memory_removes_fragmentation_watchdog(self):
+        args = types.SimpleNamespace(targets=["memory"], host=None, dry_run=True)
+        with mock.patch.object(mod, "load_state", return_value={"originals": {}}), mock.patch.object(mod, "remove_path") as remove, mock.patch.object(mod, "run_change"):
+            mod.undo(args)
+        removed = {call.args[0] for call in remove.call_args_list}
+        self.assertIn(mod.MEMORY_WATCHDOG, removed)
+        self.assertIn(mod.MEMORY_WATCHDOG_UNIT, removed)
+
+    def test_undo_oom_restores_protection_dropins(self):
+        originals = {mod.file_original_key(path): None for path in mod.OOM_PROTECT_DROPINS.values()}
+        args = types.SimpleNamespace(targets=["oom"], host=None, dry_run=True)
+        with mock.patch.object(mod, "load_state", return_value={"originals": originals}), mock.patch.object(mod, "remove_path") as remove, mock.patch.object(mod, "run_change"):
+            mod.undo(args)
+        removed = {call.args[0] for call in remove.call_args_list}
+        self.assertEqual(set(mod.OOM_PROTECT_DROPINS.values()), removed)
+
+    def test_undo_docker_restores_file_and_restart_only_when_previously_active(self):
+        originals = {mod.file_original_key(mod.DOCKER_DAEMON_JSON): '{"custom": true}\n', "service.docker.service": {"enabled": "enabled", "active": "active"}}
+        args = types.SimpleNamespace(targets=["docker"], host=None, dry_run=True)
+        with mock.patch.object(mod, "load_state", return_value={"originals": originals}), mock.patch.object(mod, "write_change") as write, mock.patch.object(mod, "run_change") as run, mock.patch.object(mod, "unit_exists", return_value=True):
+            mod.undo(args)
+        write.assert_called_once_with(mod.DOCKER_DAEMON_JSON, '{"custom": true}\n', True)
+        self.assertIn(["systemctl", "try-restart", "docker"], [call.args[0] for call in run.call_args_list])
+
     def test_display_codes(self):
         self.assertEqual(mod.DISPLAY_CODES["auto"], 0)
         self.assertEqual(mod.DISPLAY_CODES["2"], 3)

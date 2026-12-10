@@ -56,7 +56,7 @@
 | 🧠 More memory headroom | Headless boot and a 0.5 GB display reservation; a production eight-Spark baseline measured about +2.0 GiB versus the stock desktop setup, with steadier memory watermarks on top. |
 | 🌡️ Lower heat and wasted power | Balanced 2200 MHz GPU / 3000 MHz P-core caps, with 1800 MHz available for maximum efficiency and `uncapped` always available. |
 | 🧹 Fewer background services | Safe reduction of idle desktop, dashboard update-check, and snap refresh services without purging packages. |
-| 📦 Easier large-model loading | Persistent NVMe read-ahead, memory reserves, and earlyoom protection for memory-pressure spikes. |
+| 📦 Easier large-model loading | Persistent NVMe read-ahead, memory reserves, fragmentation compaction, and earlyoom protection for memory-pressure spikes. |
 | 🌐 Control across your network | Run locally or target a Spark by name/IP over SSH with keys, agent, or optional password authentication. |
 | 🛟 Confidence to experiment | Dry-run mode, visible trade-offs, live in-TUI progress, safe value bounds, `uncapped`, and best-effort `reset`. |
 
@@ -170,7 +170,7 @@ The agent should stop after verification unless you explicitly approve an apply 
 
 | Command | Meaning |
 | --- | --- |
-| `sparktuner status` | Read-only status report; add `--host user@spark` for SSH. |
+| `sparktuner status` | Read-only status report, including ConnectX-7 MTU/operstate diagnostics; add `--host user@spark` for SSH. |
 | `sudo sparktuner setup` | Open the guided TUI and apply the chosen setup. |
 | `sudo sparktuner apply cpu gpu` | Apply only selected tweaks. |
 | `sudo sparktuner reset cpu` | Restore the recorded original CPU values. |
@@ -190,11 +190,15 @@ The agent should stop after verification unless you explicitly approve an apply 
 | `storage` | automatic baseline | root disk, 8192 KiB | Raises sequential read-ahead and persists it through udev. | `--disk nvme0n1 --readahead 8192`; `reset storage` |
 | `cpu` | asked | `3000` MHz, `schedutil` | Caps only Cortex-X925 P-core policies; E-cores are not capped. | `--cpu 3000`, `--cpu uncapped`; `reset cpu` |
 | `gpu` | asked | `2200` MHz | Applies `nvidia-smi -lgc 0,2200` now and at boot. | `--gpu 1800`, `--gpu uncapped`; `reset gpu` |
-| `memory` | asked | 512 MiB floor, watermark 100, boost off | Gives kswapd a larger, steadier free-memory reserve for sudden unified-memory GPU allocations. | `--min-free-mb 512 --watermark 100`; `reset memory` |
-| `oom` | asked | 5% TERM / 3% KILL | Installs earlyoom as a last-line defence against memory-pressure hangs. | edit `/etc/default/earlyoom`; `reset oom` |
+| `memory` | asked | 512 MiB floor, watermark 100, boost off | Gives kswapd a larger, steadier free-memory reserve for sudden unified-memory GPU allocations and runs a gated fragmentation-compaction watchdog. | `--min-free-mb 512 --watermark 100`; `reset memory` |
+| `oom` | asked | 5% TERM / 3% KILL | Installs earlyoom as a last-line defence and protects NetworkManager, systemd-resolved, and earlyoom itself from becoming OOM victims. SSH is deliberately not protected because child inference processes would inherit that protection. | edit `/etc/default/earlyoom`; `reset oom` |
 | `display` | asked | `0.5` GB headless / `auto` desktop | Requests the UEFI display reservation. Headless servers use 0.5 GB by default; desktop/keep-desktop setups use Auto. Applies at next boot. | `--display auto` or `--display 0.5`; `reset display` + reboot |
 | `headless` | asked | `multi-user.target` | Boots without starting the desktop; packages remain installed. | `--keep-desktop`; `reset headless` + reboot |
 | `services` | asked | `standard` | Disables unused desktop/background services and schedules firmware metadata refresh. | `--services basic\|standard\|extended`; `reset services` |
+| `docker` | explicit target | NVIDIA runtime, bounded logs, high nofile, unlimited memlock | Merges missing Docker defaults without overwriting existing daemon settings; restarts Docker when needed. | `sudo sparktuner apply docker`; `reset docker` |
+| `wifi` | explicit target | NetworkManager power-save off | Disables Wi-Fi power saving when a NetworkManager Wi-Fi interface is present. | `sudo sparktuner apply wifi`; `reset wifi` |
+| `persistence` | explicit target | `nvidia-persistenced` enabled | Reduces repeated GPU initialisation latency at a small idle cost. | `sudo sparktuner apply persistence`; `reset persistence` |
+| `kdump` | explicit target | crashkernel/kdump disabled | Reclaims crashkernel memory after reboot, at the cost of kernel crash dumps. | `sudo sparktuner apply kdump`; `reset kdump` + reboot |
 | `firmware` | manual only | manual | Runs `fwupdmgr refresh` and `fwupdmgr upgrade`. | no rollback |
 | `clean` | manual only | manual | Drops caches and compacts memory once before a large load. | no persistent change |
 
@@ -251,13 +255,17 @@ sparktuner reset cpu gpu --host user@spark
 | `storage` | `sudo sparktuner reset storage` | Removes the udev rule and restores recorded read-ahead. |
 | `cpu` | `sudo sparktuner reset cpu` | Restores recorded scaling min/max/governor values. |
 | `gpu` | `sudo sparktuner reset gpu` | Resets locked GPU clocks and removes the persistent unit. |
-| `memory` | `sudo sparktuner reset memory` | Removes the sysctl file and restores recorded values. |
-| `oom` | `sudo sparktuner reset oom` | Restores the prior earlyoom config/service state; package remains installed. |
+| `memory` | `sudo sparktuner reset memory` | Removes the sysctl file and watchdog, then restores recorded values. |
+| `oom` | `sudo sparktuner reset oom` | Restores the prior earlyoom config/service state and OOM-score drop-ins; package remains installed. |
 | `display` | `sudo sparktuner reset display` | Requests the recorded display mode; reboot required. |
 | `headless` | `sudo sparktuner reset headless` | Restores the prior default boot target; reboot required. |
 | `services` | `sudo sparktuner reset services` | Re-enables/starts previously enabled/active services and restores the prior fwupd refresh schedule. |
+| `docker` | `sudo sparktuner reset docker` | Restores or removes the recorded `/etc/docker/daemon.json`. |
+| `wifi` | `sudo sparktuner reset wifi` | Restores or removes the NetworkManager power-save drop-in. |
+| `persistence` | `sudo sparktuner reset persistence` | Restores the recorded `nvidia-persistenced` service state. |
+| `kdump` | `sudo sparktuner reset kdump` | Restores GRUB/kdump service state; reboot required. |
 
-## 🧰 Common customizations
+## 🧰 Common customisations
 
 ```bash
 # Everything, but keep the graphical desktop and DGX Dashboard.
@@ -275,6 +283,10 @@ sudo sparktuner setup --firmware-refresh-time 07:30
 # Apply or reapply only one thing.
 sudo sparktuner apply cpu
 sudo sparktuner apply gpu --gpu 2200
+
+# Optional advanced hardening targets; each is reversible but none is in the default setup.
+sudo sparktuner apply docker persistence wifi
+sudo sparktuner apply kdump     # explicit memory-over-crash-diagnostics choice; reboot required
 ```
 
 Service modes:
@@ -293,6 +305,8 @@ Service modes:
 
 - `display`: UEFI consumes the request and applies it at the next boot.
 - `headless`: takes effect at the next boot.
+- `kdump`: crashkernel memory already reserved by the current boot is reclaimed only after reboot.
+- NetworkManager OOM-score protection: takes effect when those services restart or at the next boot.
 - firmware updates: follow the update instructions; usually reboot.
 
 ```bash
@@ -338,6 +352,10 @@ Important caveats:
 - The 2200 MHz GPU default is the recommended balance of throughput, power, and heat. Choose 1800–2000 MHz for maximum efficiency when some prefill slowdown is acceptable, or higher/`uncapped` when compute throughput matters most.
 - The 3000 MHz CPU default is the community P-core efficiency point. E-cores are deliberately not capped.
 - earlyoom is not a complete unified-memory watchdog; NVIDIA driver allocations can distort the memory accounting it uses.
+- The fragmentation watchdog compacts only when order-10 free blocks are scarce, more than 12 GiB is conservatively available, and at least five minutes have passed since the previous compaction. Compaction can still briefly stall the machine.
+- Docker hardening can restart Docker and interrupt running containers. Existing `/etc/docker/daemon.json` values win over the packaged defaults.
+- `kdump` trades kernel crash diagnostics for memory headroom. It is explicit-only and never part of `setup`.
+- Network status only diagnoses ConnectX-7 MTU and link state; it never changes MTU, netplan, subnets, or routes.
 - Larger read-ahead helps sequential eager/no-mmap model loads. It does not fix mmap page-fault overhead.
 - Do not purge the desktop as a substitute for headless boot; package dependency cascades can remove Spark platform packages.
 - Firmware/OTA updates can re-enable disabled services; run `sparktuner status` after major updates.
@@ -354,6 +372,12 @@ This utility packages community research; it does not claim those discoveries as
 | CPU P-core cap | trevtravtrev† · jetspark | [trevtravtrev/sparktuner](https://github.com/trevtravtrev/sparktuner) · [Let's optimize DGX Spark](https://forums.developer.nvidia.com/t/lets-optimize-dgx-spark/387929) |
 | Unified-memory watermarks | Adithya Rajendran · al-engr production operators | [gb10-hardening](https://github.com/Adithya-Rajendran/gb10-hardening) · [memory-pressure analysis](https://adithya-rajendran.com/blog/dgx-spark-unified-memory-oom-hardening) · [DGX Spark — How We Run Them](https://al-engr.com/dgx-spark-how-we-run-them.html) |
 | earlyoom memory-pressure guard | Adithya Rajendran · Shahizat | [gb10-hardening](https://github.com/Adithya-Rajendran/gb10-hardening) · [Mitigating OOM freezes](https://forums.developer.nvidia.com/t/mitigating-oom-system-freezes-on-uma-based-single-board-computers/362769) |
+| NetworkManager/systemd-resolved OOM protection | Geeta Chauhan | [Hardening Your DGX Spark for AI Workloads](https://geetachauhan.substack.com/p/hardening-your-dgx-spark-for-ai-workloads) |
+| Fragmentation compaction watchdog | MiaAI Lab community incident analysis | [DeepSeek multi-node fragmentation issue](https://github.com/MiaAI-Lab/DeepSeek-v4.1-Flash-DGX-Sparks/issues/23) |
+| Docker runtime, log, and ulimit hardening | eous · Techno Tim ([@TechnoTimLive](https://x.com/TechnoTimLive)) | [dgx-spark-tune](https://github.com/eous/dgx-spark-tune) · [Ubuntu Server on DGX Spark](https://technotim.com/posts/ubuntu-gb10/) |
+| Wi-Fi power-save disable and NVIDIA persistence mode | eous | [dgx-spark-tune](https://github.com/eous/dgx-spark-tune) |
+| kdump/crashkernel memory reclaim option | Marcin Junczys-Dowmunt | [Recovering 4.1 GiB of RAM on NVIDIA DGX Spark](https://www.junczys.net/blog/recovering-4-1-gib-dgx-spark/) |
+| ConnectX-7 network diagnostics | sparkrun · kernelsparks · Kdurazzo | [sparkrun networking guide](https://sparkrun.dev/getting-started/networking/) · [cluster ports, cables, and topologies](https://kernelsparks.com/posts/dgx-spark-cluster-ports-cables-topologies/) · [dual-Spark cluster guide](https://github.com/Kdurazzo/dual-dgx-spark-config-guide) |
 | Display memory reservation | NVIDIA documentation · al-engr production operators | [DGX Spark UEFI settings](https://docs.nvidia.com/dgx/dgx-spark/uefi-settings.html) · [DGX Spark — How We Run Them](https://al-engr.com/dgx-spark-how-we-run-them.html) |
 | NVMe read-ahead 8192 | sumitg, NVIDIA forum | [Slow mmap/model-loading thread, post 11](https://forums.developer.nvidia.com/t/very-slow-mmap-on-dgx-spark-that-affects-model-loading-questions-to-nvidia/349886/11) |
 | Headless boot and idle-service reduction | jetspark · Techno Tim ([@TechnoTimLive](https://x.com/TechnoTimLive)) · Sggin1 | [Let's optimize DGX Spark](https://forums.developer.nvidia.com/t/lets-optimize-dgx-spark/387929) · [Ubuntu Server on DGX Spark](https://technotim.com/posts/ubuntu-gb10/) · [Memory creep on DGX Spark](https://forums.developer.nvidia.com/t/memory-creep-on-dgx-spark-where-your-128-gb-actually-goes-and-how-to-stop-it/364886) |

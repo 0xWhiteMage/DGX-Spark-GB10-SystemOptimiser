@@ -44,6 +44,18 @@ LEGACY_GPU_UNIT = Path("/etc/systemd/system/dgxgb10-gpu-clock-cap.service")
 CPU_HELPER = Path("/usr/local/libexec/dgxgb10-cpu-cap")
 CPU_UNIT = Path("/etc/systemd/system/dgxgb10-cpu.service")
 MEMORY_SYSCTL = Path("/etc/sysctl.d/99-dgxgb10-memory.conf")
+MEMORY_WATCHDOG = Path("/usr/local/libexec/dgxgb10-memory-watchdog")
+MEMORY_WATCHDOG_UNIT = Path("/etc/systemd/system/dgxgb10-memory-watchdog.service")
+OOM_PROTECT_DROPINS = {
+    "NetworkManager.service": Path("/etc/systemd/system/NetworkManager.service.d/10-sparktuner-oom.conf"),
+    "systemd-resolved.service": Path("/etc/systemd/system/systemd-resolved.service.d/10-sparktuner-oom.conf"),
+    "earlyoom.service": Path("/etc/systemd/system/earlyoom.service.d/10-sparktuner-oom.conf"),
+}
+DOCKER_DAEMON_JSON = Path("/etc/docker/daemon.json")
+WIFI_POWERSAVE_CONF = Path("/etc/NetworkManager/conf.d/99-sparktuner-wifi-powersave.conf")
+PERSISTENCE_UNIT = "nvidia-persistenced.service"
+GRUB_MAIN = Path("/etc/default/grub")
+KDUMP_GRUB_DROPIN = Path("/etc/default/grub.d/kdump-tools.cfg")
 READAHEAD_RULE = Path("/etc/udev/rules.d/99-dgxgb10-readahead.rules")
 DISPLAY_REQUEST = Path("/sys/firmware/efi/efivars/NvidiaDispFrmSizeRequest-284e19b9-235f-4aab-ae4c-190456d1bd76")
 DISPLAY_STATUS = Path("/sys/firmware/efi/efivars/NvidiaDispFrmStatus-284e19b9-235f-4aab-ae4c-190456d1bd76")
@@ -54,18 +66,23 @@ MANAGED_FILES = {
     "time": (CHRONY_CONF,),
     "cpu": (CPU_HELPER, CPU_UNIT),
     "gpu": (GPU_UNIT, LEGACY_GPU_UNIT),
-    "memory": (MEMORY_SYSCTL,),
-    "oom": (EARLYOOM_DEFAULT,),
+    "memory": (MEMORY_SYSCTL, MEMORY_WATCHDOG, MEMORY_WATCHDOG_UNIT),
+    "oom": (EARLYOOM_DEFAULT, *OOM_PROTECT_DROPINS.values()),
     "storage": (READAHEAD_RULE,),
+    "docker": (DOCKER_DAEMON_JSON,),
+    "wifi": (WIFI_POWERSAVE_CONF,),
+    "kdump": (GRUB_MAIN, KDUMP_GRUB_DROPIN),
 }
 MANAGED_UNITS = {
     "cpu": (CPU_UNIT.name,),
     "gpu": (GPU_UNIT.name, LEGACY_GPU_UNIT.name),
+    "memory": (MEMORY_WATCHDOG_UNIT.name,),
+    "persistence": (PERSISTENCE_UNIT,),
 }
 
 SETUP = ["time", "cpu", "gpu", "memory", "oom", "storage", "display", "headless", "services"]
 CORE = ["time", "cpu", "gpu", "memory", "oom", "storage", "display"]
-SIMPLE_TWEAKS = {"time", "cpu", "gpu", "memory", "oom", "storage", "display", "headless", "services", "firmware"}
+SIMPLE_TWEAKS = {"time", "cpu", "gpu", "memory", "oom", "storage", "display", "headless", "services", "firmware", "docker", "wifi", "persistence", "kdump"}
 ALIASES = {
     "time-sync": "time",
     "gpu-clock-cap": "gpu",
@@ -290,6 +307,31 @@ def remember(state, key, value):
     state.setdefault("originals", {}).setdefault(key, value)
     if "active_apply" in state:
         state["active_apply"].setdefault("originals", {})[key] = value
+
+
+def file_original_key(path):
+    return f"file.{path}"
+
+
+def remember_file_original(state, path):
+    try:
+        original = path.read_text()
+    except OSError:
+        original = None
+    remember(state, file_original_key(path), original)
+    return original
+
+
+def restore_file_original(originals, path, dry_run):
+    key = file_original_key(path)
+    if key not in originals:
+        print(f"no recorded original for {path}; leaving current file unchanged")
+        return
+    original = originals[key]
+    if original is None:
+        remove_path(path, dry_run)
+    else:
+        write_change(path, original, dry_run)
 
 
 def snapshot_managed_files(state, target):
@@ -997,6 +1039,98 @@ vm.watermark_boost_factor=0
 """
 
 
+def memory_watchdog_text():
+    return """#!/usr/bin/env python3
+import sys
+import time
+from pathlib import Path
+
+COMPACT = Path("/proc/sys/vm/compact_memory")
+BUDDYINFO = Path("/proc/buddyinfo")
+MEMINFO = Path("/proc/meminfo")
+MIN_ORDER10 = 4
+MIN_AVAILABLE_KB = 12 * 1024 * 1024
+INTERVAL_SECONDS = 5
+COOLDOWN_SECONDS = 300
+
+
+def order10_free_blocks():
+    total = 0
+    found = False
+    try:
+        for line in BUDDYINFO.read_text().splitlines():
+            parts = line.split()
+            if len(parts) > 14:
+                total += int(parts[14])
+                found = True
+    except (OSError, ValueError, IndexError):
+        return MIN_ORDER10
+    return total if found else MIN_ORDER10
+
+
+def meminfo_kb(name):
+    try:
+        for line in MEMINFO.read_text().splitlines():
+            if line.startswith(name + ":"):
+                return int(line.split()[1])
+    except (OSError, ValueError, IndexError):
+        pass
+    return 0
+
+
+def conservative_available_kb():
+    return meminfo_kb("MemAvailable") - meminfo_kb("KReclaimable") + meminfo_kb("SReclaimable")
+
+
+def main():
+    last_compact = 0.0
+    while True:
+        try:
+            order10 = order10_free_blocks()
+            available = conservative_available_kb()
+            now = time.monotonic()
+            if order10 < MIN_ORDER10 and available > MIN_AVAILABLE_KB and now - last_compact >= COOLDOWN_SECONDS:
+                print(f"compacting fragmented memory: order10={order10}, conservative available={available // 1024} MiB", flush=True)
+                COMPACT.write_text("1")
+                last_compact = now
+        except Exception as exc:
+            print(f"memory watchdog check failed: {exc}", file=sys.stderr, flush=True)
+        time.sleep(INTERVAL_SECONDS)
+
+
+if __name__ == "__main__":
+    main()
+"""
+
+
+def memory_watchdog_unit_text():
+    return f"""[Unit]
+Description=DGX Spark/GB10 memory fragmentation watchdog
+Documentation=https://github.com/{REPO_SLUG}
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/python3 {MEMORY_WATCHDOG}
+Restart=always
+RestartSec=5s
+OOMScoreAdjust=-1000
+Nice=-10
+
+[Install]
+WantedBy=multi-user.target
+"""
+
+
+def apply_memory_watchdog(dry_run, state):
+    if unit_exists(MEMORY_WATCHDOG_UNIT.name):
+        remember(state, f"service.{MEMORY_WATCHDOG_UNIT.name}", unit_state(MEMORY_WATCHDOG_UNIT.name))
+    write_change(MEMORY_WATCHDOG, memory_watchdog_text(), dry_run, mode=0o755)
+    write_change(MEMORY_WATCHDOG_UNIT, memory_watchdog_unit_text(), dry_run)
+    run_change(["systemctl", "daemon-reload"], dry_run)
+    run_change(["systemctl", "enable", "--now", MEMORY_WATCHDOG_UNIT.name], dry_run)
+    print("note: the watchdog compacts memory only when high-order blocks are scarce but conservative memory headroom remains")
+
+
 def apply_memory(min_free_mb, watermark, dry_run, state):
     if not (128 <= min_free_mb <= 4096):
         raise SystemExit("error: --min-free-mb must be between 128 and 4096")
@@ -1017,6 +1151,7 @@ def apply_memory(min_free_mb, watermark, dry_run, state):
     write_change(MEMORY_SYSCTL, memory_sysctl_text(min_free_mb, watermark), dry_run)
     for key, value in settings.items():
         run_change(["sysctl", "-w", f"{key}={value}"], dry_run, check=False)
+    apply_memory_watchdog(dry_run, state)
 
 
 EARLYOOM_ARGS = "-m 5,3 -s 100,100"
@@ -1027,6 +1162,10 @@ def earlyoom_config_text(original):
     lines = [ln for ln in original.splitlines() if not ln.startswith("EARLYOOM_ARGS=")]
     lines += ["", "# Managed by dgxgb10tweak: SIGTERM at 5% memory, SIGKILL at 3%; ignore swap.", line]
     return "\n".join(lines).strip() + "\n"
+
+
+def oom_protection_dropin_text():
+    return "# Managed by sparktuner. Remove with: sparktuner undo oom\n[Service]\nOOMScoreAdjust=-1000\n"
 
 
 def apply_oom(dry_run, state):
@@ -1041,8 +1180,20 @@ def apply_oom(dry_run, state):
         original = EARLYOOM_DEFAULT.read_text() if EARLYOOM_DEFAULT.exists() else ""
         remember(state, "earlyoom_default", original)
         EARLYOOM_DEFAULT.write_text(earlyoom_config_text(original))
+    wrote_dropin = False
+    for unit, path in OOM_PROTECT_DROPINS.items():
+        installed = unit_exists(unit) or (dry_run and unit == "earlyoom.service")
+        if not installed:
+            print(f"skip OOM protection for {unit}: not installed")
+            continue
+        remember_file_original(state, path)
+        write_change(path, oom_protection_dropin_text(), dry_run)
+        wrote_dropin = True
+    if wrote_dropin:
+        run_change(["systemctl", "daemon-reload"], dry_run)
     run_change(["systemctl", "enable", "--now", "earlyoom"], dry_run)
     run_change(["systemctl", "restart", "earlyoom"], dry_run)
+    print("note: NetworkManager/systemd-resolved OOM protection takes effect when those services restart or at the next boot; sshd is intentionally not overridden")
 
 
 def valid_block_name(name):
@@ -1234,6 +1385,153 @@ def firmware_update(dry_run):
     print("note: NVIDIA documents this path for DGX Spark Founders Edition; OEM GB10 systems may use maker-specific firmware channels")
 
 
+def merge_missing_defaults(current, defaults, prefix=""):
+    changed = False
+    preserved = []
+    for key, default in defaults.items():
+        label = f"{prefix}.{key}" if prefix else key
+        if key not in current:
+            current[key] = copy.deepcopy(default)
+            changed = True
+        elif isinstance(current.get(key), dict) and isinstance(default, dict):
+            nested_changed, nested_preserved = merge_missing_defaults(current[key], default, label)
+            changed = changed or nested_changed
+            preserved.extend(nested_preserved)
+        elif current[key] != default:
+            preserved.append(label)
+    return changed, preserved
+
+
+DOCKER_DEFAULTS = {
+    "default-runtime": "nvidia",
+    "runtimes": {"nvidia": {"args": [], "path": "nvidia-container-runtime"}},
+    "log-driver": "json-file",
+    "log-opts": {"max-size": "50m", "max-file": "3"},
+    "default-ulimits": {
+        "memlock": {"Name": "memlock", "Hard": -1, "Soft": -1},
+        "nofile": {"Name": "nofile", "Hard": 500000, "Soft": 500000},
+    },
+}
+
+
+def docker_config_text(original):
+    if original.strip():
+        try:
+            config = json.loads(original)
+        except json.JSONDecodeError as exc:
+            raise RuntimeError(f"existing {DOCKER_DAEMON_JSON} is invalid JSON; refusing to overwrite it") from exc
+        if not isinstance(config, dict):
+            raise RuntimeError(f"existing {DOCKER_DAEMON_JSON} is not a JSON object; refusing to overwrite it")
+    else:
+        config = {}
+    changed, preserved = merge_missing_defaults(config, DOCKER_DEFAULTS)
+    return json.dumps(config, indent=2, sort_keys=True) + "\n", changed, preserved
+
+
+def apply_docker(dry_run, state):
+    if not dry_run and not shutil.which("docker"):
+        print("skip docker hardening: docker is not installed")
+        return
+    if unit_exists("docker.service"):
+        remember(state, "service.docker.service", unit_state("docker.service"))
+    original = remember_file_original(state, DOCKER_DAEMON_JSON) or ""
+    content, changed, preserved = docker_config_text(original)
+    if changed:
+        write_change(DOCKER_DAEMON_JSON, content, dry_run)
+        if unit_exists("docker.service"):
+            run_change(["systemctl", "restart", "docker"], dry_run, check=False)
+            print("note: Docker was restarted so the NVIDIA runtime, log rotation, and ulimit defaults take effect")
+        else:
+            print("note: restart Docker so the NVIDIA runtime, log rotation, and ulimit defaults take effect")
+    else:
+        print("docker hardening already present")
+    if preserved:
+        print("preserved existing Docker setting(s): " + ", ".join(preserved))
+
+
+def wifi_interfaces():
+    if not shutil.which("nmcli"):
+        return []
+    result = probe(["nmcli", "-t", "-f", "DEVICE,TYPE", "device"])
+    interfaces = []
+    for line in result.stdout.splitlines():
+        parts = line.split(":")
+        if len(parts) >= 2 and parts[1] == "wifi":
+            interfaces.append(parts[0])
+    return interfaces
+
+
+def wifi_powersave_text():
+    return "# Managed by sparktuner. Remove with: sparktuner undo wifi\n[connection]\nwifi.powersave = 2\n"
+
+
+def apply_wifi(dry_run, state):
+    interfaces = wifi_interfaces()
+    if not interfaces and not dry_run:
+        print("skip Wi-Fi power-save tuning: no NetworkManager Wi-Fi interface detected")
+        return
+    remember_file_original(state, WIFI_POWERSAVE_CONF)
+    write_change(WIFI_POWERSAVE_CONF, wifi_powersave_text(), dry_run)
+    if shutil.which("nmcli"):
+        run_change(["nmcli", "general", "reload"], dry_run, check=False)
+    print("note: Wi-Fi power saving is disabled for new/reconnected NetworkManager connections; reconnect Wi-Fi or reboot if it does not apply immediately")
+
+
+def apply_persistence(dry_run, state):
+    if not unit_exists(PERSISTENCE_UNIT):
+        print(f"skip {PERSISTENCE_UNIT}: not installed")
+        return
+    remember(state, f"service.{PERSISTENCE_UNIT}", unit_state(PERSISTENCE_UNIT))
+    run_change(["systemctl", "enable", "--now", PERSISTENCE_UNIT], dry_run)
+    print("note: NVIDIA persistence mode reduces repeated GPU initialisation latency at a small idle cost")
+
+
+def strip_crashkernel_from_grub(text):
+    lines = []
+    changed = False
+    for line in text.splitlines(keepends=True):
+        if line.lstrip().startswith("GRUB_CMDLINE"):
+            updated = re.sub(r"(^|[\"'\s])crashkernel(?:=[^\s\"']+)?", r"\1", line)
+            changed = changed or updated != line
+            line = updated
+        lines.append(line)
+    return "".join(lines), changed
+
+
+def apply_kdump(dry_run, state):
+    service = "kdump-tools.service"
+    service_seen = unit_exists(service)
+    if service_seen:
+        remember(state, f"service.{service}", unit_state(service))
+        run_change(["systemctl", "disable", "--now", service], dry_run, check=False)
+    grub_changed = False
+    for path in (GRUB_MAIN, KDUMP_GRUB_DROPIN):
+        if not path.exists() and not dry_run:
+            continue
+        try:
+            original = path.read_text()
+        except OSError:
+            original = ""
+        updated, changed = strip_crashkernel_from_grub(original)
+        if changed:
+            remember_file_original(state, path)
+            write_change(path, updated, dry_run)
+            grub_changed = True
+    if grub_changed:
+        run_change(["update-grub"], dry_run, check=False)
+    cmdline = ""
+    try:
+        cmdline = Path("/proc/cmdline").read_text()
+    except OSError:
+        pass
+    if grub_changed or service_seen:
+        print("note: kdump crash-dump support is disabled for future boots; any already reserved crashkernel memory is reclaimed only after reboot")
+    elif "crashkernel" in cmdline:
+        print("warning: crashkernel is active but no managed GRUB entry was found; inspect the boot configuration manually")
+    else:
+        print("no active kdump reservation detected")
+
+
 def canonical_name(name):
     return ALIASES.get(name, name)
 
@@ -1279,8 +1577,14 @@ def confirm_plan(targets, args):
     print("planned tweaks: " + ", ".join(targets))
     if "headless" in targets or "services" in targets:
         print("note: setup is server-oriented; use --keep-desktop and/or --keep-dashboard to opt out")
+    if "memory" in targets:
+        print("note: memory installs a gated compaction watchdog; compaction can briefly stall the machine")
     if "firmware" in targets:
         print("warning: firmware updates can require reboots and have OEM-specific recovery implications")
+    if "docker" in targets:
+        print("warning: docker hardening may restart Docker and interrupt running containers")
+    if "kdump" in targets:
+        print("warning: disabling kdump reduces crash diagnostics and reclaims memory only after reboot")
     if args.dry_run or args.yes:
         return
     if not sys.stdin.isatty():
@@ -1402,8 +1706,8 @@ def choice_specs(args):
         {
             "key": "memory",
             "title": "Memory Watermarks",
-            "benefit": "512 MiB recommended for GPU spikes",
-            "tradeoff": "Apps get less free memory",
+            "benefit": "GPU-spike reserve plus fragmentation watchdog",
+            "tradeoff": "Apps get less free memory; compaction can briefly stall",
             "question": f"Reserve {args.min_free_mb} MiB with watermark scale {args.watermark}?",
             "value": f"{args.min_free_mb} MiB / scale {args.watermark}",
         },
@@ -1797,7 +2101,7 @@ def dynamic_spec_copy(spec, args):
         copy["benefit"] = "2200 MHz balanced; less heat" if clock == 2200 else ("1800 MHz efficient; slower prefill" if clock == 1800 else f"{clock} MHz; more compute")
         copy["tradeoff"] = "Prefill slows more; decode similar" if clock == 1800 else ("Small prefill cost; decode similar" if clock <= 2200 else "More heat and power")
     elif key == "memory":
-        copy["benefit"] = f"{args.min_free_mb} MiB floor; boost off"
+        copy["benefit"] = f"{args.min_free_mb} MiB floor plus fragmentation watchdog"
     elif key == "display":
         if str(args.display).lower() == "auto":
             copy["benefit"] = "Auto adapts; best with monitor"
@@ -2366,6 +2670,14 @@ def apply_targets(targets, args):
                     apply_headless(args.dry_run, state)
                 elif target == "services":
                     apply_services(args.services, args.keep_dashboard, args.firmware_refresh_time, args.dry_run, state)
+                elif target == "docker":
+                    apply_docker(args.dry_run, state)
+                elif target == "wifi":
+                    apply_wifi(args.dry_run, state)
+                elif target == "persistence":
+                    apply_persistence(args.dry_run, state)
+                elif target == "kdump":
+                    apply_kdump(args.dry_run, state)
                 elif target == "firmware":
                     firmware_update(args.dry_run)
             finally:
@@ -2447,6 +2759,29 @@ def meminfo_value(name):
     return 0
 
 
+def mlx5_network_rows(root=Path("/sys/class/net")):
+    rows = []
+    if not root.exists():
+        return rows
+    for iface in sorted(root.iterdir(), key=lambda path: path.name):
+        try:
+            driver = (iface / "device" / "driver").resolve().name
+        except OSError:
+            continue
+        if "mlx5" not in driver:
+            continue
+        try:
+            mtu = (iface / "mtu").read_text().strip()
+        except OSError:
+            mtu = "unknown"
+        try:
+            state = (iface / "operstate").read_text().strip()
+        except OSError:
+            state = "unknown"
+        rows.append((iface.name, mtu, state))
+    return rows
+
+
 def print_status():
     description, gpu, detected = detect_hardware()
     print(f"platform: {description} ({'GB10-like' if detected else 'not recognized as GB10'})")
@@ -2471,6 +2806,13 @@ def print_status():
     for key in ("vm.min_free_kbytes", "vm.watermark_scale_factor", "vm.watermark_boost_factor"):
         print(f"{key}: {probe(['sysctl', '-n', key]).stdout.strip() or 'unknown'}")
     print("oom: earlyoom=" + (probe(["systemctl", "is-active", "earlyoom"]).stdout.strip() or "unknown"))
+    print("memory watchdog: " + (probe(["systemctl", "is-active", MEMORY_WATCHDOG_UNIT.name]).stdout.strip() or "unknown"))
+    print("nvidia persistence: " + (probe(["systemctl", "is-active", PERSISTENCE_UNIT]).stdout.strip() or "unknown"))
+    try:
+        cmdline = Path("/proc/cmdline").read_text()
+        print("kdump crashkernel: " + ("present in current boot" if "crashkernel" in cmdline else "not present in current boot"))
+    except OSError:
+        print("kdump crashkernel: unknown")
     try:
         device = choose_storage_device(None)
         print(f"storage: {device} readahead={Path(f'/sys/block/{device}/queue/read_ahead_kb').read_text().strip()} KiB")
@@ -2488,6 +2830,16 @@ def print_status():
             state = unit_state(unit)
             rows.append(f"{unit}={state['enabled']}/{state['active']}")
     print("services: " + (", ".join(rows) if rows else "no managed services installed"))
+    network_rows = mlx5_network_rows()
+    if network_rows:
+        print("network: " + ", ".join(f"{name}=mtu {mtu}/{state}" for name, mtu, state in network_rows))
+        wrong_mtu = [name for name, mtu, _state in network_rows if mtu != "9000"]
+        if wrong_mtu:
+            print("network note: cluster fabrics normally use MTU 9000 on ConnectX-7 interfaces; mismatched MTU can severely reduce NCCL throughput")
+        if len(network_rows) == 1:
+            print("network note: only one mlx5 interface was detected; verify both ConnectX-7 rails are present when this is a cluster node")
+    else:
+        print("network: no mlx5/ConnectX interfaces detected")
     mem_available = meminfo_value("MemAvailable")
     if mem_available:
         conservative = mem_available - meminfo_value("KReclaimable") + meminfo_value("SReclaimable")
@@ -2586,13 +2938,20 @@ def undo(args):
             if smi:
                 run_change([smi, "-rgc"], args.dry_run, check=False)
         elif target == "memory":
+            run_change(["systemctl", "disable", "--now", MEMORY_WATCHDOG_UNIT.name], args.dry_run, check=False)
+            remove_path(MEMORY_WATCHDOG_UNIT, args.dry_run)
+            remove_path(MEMORY_WATCHDOG, args.dry_run)
             remove_path(MEMORY_SYSCTL, args.dry_run)
             for key, value in originals.get("memory_sysctls", {}).items():
                 run_change(["sysctl", "-w", f"{key}={value}"], args.dry_run, check=False)
+            run_change(["systemctl", "daemon-reload"], args.dry_run, check=False)
         elif target == "oom":
             original = originals.get("earlyoom_default")
             if original is not None:
                 write_change(EARLYOOM_DEFAULT, original, args.dry_run)
+            for path in OOM_PROTECT_DROPINS.values():
+                restore_file_original(originals, path, args.dry_run)
+            run_change(["systemctl", "daemon-reload"], args.dry_run, check=False)
             prior = originals.get("service.earlyoom.service", {})
             if prior:
                 restore_service("earlyoom.service", prior, args.dry_run)
@@ -2633,6 +2992,25 @@ def undo(args):
                 run_change(["systemctl", "disable", "--now", FWUPD_REFRESH_TIMER], args.dry_run, check=False)
             else:
                 restore_service(FWUPD_REFRESH_TIMER, fwupd_prior, args.dry_run)
+        elif target == "docker":
+            restore_file_original(originals, DOCKER_DAEMON_JSON, args.dry_run)
+            if unit_exists("docker.service"):
+                prior = originals.get("service.docker.service", {})
+                restore_service("docker.service", prior, args.dry_run)
+                if prior.get("active") == "active":
+                    run_change(["systemctl", "try-restart", "docker"], args.dry_run, check=False)
+        elif target == "wifi":
+            restore_file_original(originals, WIFI_POWERSAVE_CONF, args.dry_run)
+            if shutil.which("nmcli"):
+                run_change(["nmcli", "general", "reload"], args.dry_run, check=False)
+        elif target == "persistence":
+            restore_service(PERSISTENCE_UNIT, originals.get(f"service.{PERSISTENCE_UNIT}", {}), args.dry_run)
+        elif target == "kdump":
+            for path in (GRUB_MAIN, KDUMP_GRUB_DROPIN):
+                restore_file_original(originals, path, args.dry_run)
+            run_change(["update-grub"], args.dry_run, check=False)
+            restore_service("kdump-tools.service", originals.get("service.kdump-tools.service", {}), args.dry_run)
+            print("note: GRUB configuration is restored; crashkernel memory remains as currently reserved until reboot")
     if getattr(args, "interrupted_rollback", False):
         files = active_apply.get("files", {})
         restore_managed_files(files, args.dry_run)
@@ -2727,7 +3105,7 @@ def build_parser():
     setup_p.set_defaults(func=setup)
 
     apply_p = sub.add_parser("apply", help="apply selected tweaks (default: same as setup)")
-    apply_p.add_argument("targets", nargs="*", help="tweak names: time cpu gpu memory oom storage display headless services")
+    apply_p.add_argument("targets", nargs="*", help="tweak names: time cpu gpu memory oom storage display headless services docker wifi persistence kdump")
     add_tune_options(apply_p)
     apply_p.add_argument("--remote-payload", action="store_true", help=argparse.SUPPRESS)
     apply_p.set_defaults(func=apply)

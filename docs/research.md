@@ -17,12 +17,16 @@ None of this is a substitute for NVIDIA support or OEM guidance.
 | RTC write / clock latch | Detailed community root-cause analysis | Replace timesyncd with chrony and disable `rtcsync` | Not vendor-confirmed; does not clear an already-latched embedded controller |
 | CPU clock ceiling | Community measurements and GB10 P/E-core topology | Default P-core cap 3000 MHz with `schedutil`; E-cores untouched; `uncapped`/`reset` restore paths | CPU-heavy work can slow; below 2808 MHz hot threads can migrate to E-cores |
 | GPU clock ceiling | Multiple independent community measurements | Default cap 2200 MHz, persistent across boot; `uncapped`/`reset` restore paths | Costs some compute-bound prefill; use 1800-2000 MHz for maximum efficiency or `uncapped` for maximum throughput |
-| Unified-memory pressure | NVIDIA confirms UMA architecture; community shows accounting gaps | Conservative memory watermarks, watermark boost disabled, plus earlyoom | Watermarks reserve memory; earlyoom can be blind to some NVIDIA driver allocations |
+| Unified-memory pressure | NVIDIA confirms UMA architecture; community shows accounting gaps | Conservative memory watermarks, watermark boost disabled, earlyoom, OOM-score protection, and a gated fragmentation watchdog | Watermarks reserve memory; earlyoom can be blind to some NVIDIA driver allocations; compaction can briefly stall |
 | Model-load storage behavior | Multiple community benchmarks | Raise read-ahead on the root disk | Read-ahead does not fix slow mmap fault behavior; model disk may not be the root disk |
 | Display memory reservation | NVIDIA UEFI documentation plus production-cluster measurements | Request 0.5 GB for headless setup or Auto when keeping the desktop | Applies only at next boot; older firmware may ignore it |
 | Headless boot | Community measurements, low technical risk when desired | Explicit interactive/TUI choice using `multi-user.target` | Do not purge desktop packages; display access will not return until the target is changed back |
 | Idle services | Community operational experience | Conservative service modes, with dashboard as an explicit choice | DGX Dashboard is NVIDIA's preferred update interface |
 | Firmware | NVIDIA documentation | Explicit `firmware` command only | Founders Edition guidance does not necessarily apply to partner GB10 systems |
+| Docker runtime | Community hardening projects | Explicit merge-only `docker` target | Restarting Docker can interrupt running containers |
+| Networking | Cluster measurements favour MTU/rail correctness over generic sysctls | Read-only ConnectX-7 MTU/rail diagnostics | No automatic network mutation because remote lockout risk is high |
+| Wi-Fi/persistence | Community operational tuning | Explicit small opt-in targets | Small idle cost/behaviour change; not part of baseline |
+| kdump/crashkernel | Community measurement of reserved memory | Explicit memory-over-crash-diagnostics target | Reboot required; kernel crash dumps are sacrificed |
 | CLI/TUI behavior | Established CLI guidelines | Interactive TUI by default, plain-prompt fallback, complete noninteractive flags | Prompts are never the only way to automate a decision |
 
 ## 1. EFI RTC writes and the GB10 clock latch
@@ -210,7 +214,9 @@ earlyoom kills the process with the largest kernel `oom_score`. It is simple, sm
 - it does not understand Docker/container ownership or workload criticality unless additionally configured;
 - killing the largest process is sometimes exactly desired (the runaway model server) and sometimes harmful (a database, build job, or control-plane process).
 
-The utility implements the requested earlyoom baseline because it is better than nothing and easy to inspect. It deliberately does not claim to solve the UMA livelock problem. Operators running critical multi-tenant workloads should evaluate a dedicated guard such as `gb10-hardening`, test it under their exact kernel/driver/container runtime, and understand what it will kill.
+The utility implements the requested earlyoom baseline because it is better than nothing and easy to inspect. It also adds systemd drop-ins with `OOMScoreAdjust=-1000` for NetworkManager, systemd-resolved, and earlyoom itself. This follows Geeta Chauhan's hardening guide: those services should remain available long enough for the machine to recover, while `sshd` is deliberately not protected because SSH-launched inference processes would inherit the same protection and hide the true memory hog from the OOM killer. The NetworkManager/systemd-resolved protection takes effect when those services restart or at the next boot; rollback removes only the drop-ins managed by this utility.
+
+This still does not solve the UMA livelock problem. Operators running critical multi-tenant workloads should evaluate a dedicated guard such as `gb10-hardening`, test it under their exact kernel/driver/container runtime, and understand what it will kill.
 
 ### Cache drop and memory compaction
 
@@ -227,7 +233,13 @@ Dropping caches can release page cache and reclaimable slab before a large model
 - neither changes memory that is genuinely in use;
 - repeated cache dropping can hurt normal throughput.
 
-The utility therefore exposes this as the explicit one-shot `clean` command rather than installing a periodic timer.
+The utility therefore exposes the full cache-drop plus compaction sequence as the explicit one-shot `clean` command. It does **not** install a periodic cache-drop timer.
+
+Fragmentation is a related but distinct failure mode. A multi-node DeepSeek incident found model loading can exhaust high-order free-memory blocks even while several GiB appear free: order-10 blocks fell to zero, NVIDIA allocation then failed, and loaded nodes livelocked. Writing `1` to `/proc/sys/vm/compact_memory` restored high-order blocks in the report, and one fleet used a conservative trigger of fewer than four order-10 blocks, more than 12 GiB shown in `MemAvailable`, and at most one compaction every 300 seconds.
+
+The memory target installs a small systemd watchdog using those gates with one extra safety correction: because `MemAvailable` itself can overstate usable memory on GB10, the watchdog uses the repository's conservative estimate (`MemAvailable - KReclaimable + SReclaimable`) for the 12 GiB headroom check. It sums order-10 blocks across zones in `/proc/buddyinfo`, does not drop caches, and compacts only when memory still appears plentiful. That distinction matters because compaction during genuine memory pressure can fight reclaim and stall the host. This is a pragmatic mitigation rather than a proof of safety. The service has `OOMScoreAdjust=-1000` so it should survive long enough to observe and report pressure, and `reset memory` removes it with the sysctl file.
+
+Evidence is not uniform about watermark policy. Some hardening guides recommend a larger `min_free_kbytes` or `watermark_scale_factor`; the fragmentation incident reports that both livelocked loaded nodes under its workload. The current defaults therefore remain the existing conservative utility policy rather than an aggressive new escalation. Physical GB10 workload validation is still required before making them more aggressive.
 
 Sources:
 
@@ -237,6 +249,8 @@ Sources:
 - [NVIDIA forum: mitigating OOM freezes on UMA systems](https://forums.developer.nvidia.com/t/mitigating-oom-system-freezes-on-uma-based-single-board-computers/362769)
 - [earlyoom manpage](https://github.com/rfjakob/earlyoom/blob/master/MANPAGE.md)
 - [graphwiz.ai: debugging unified-memory pressure in a two-node vLLM cluster](https://graphwiz.ai/content/ai/dgx-spark-vllm-oom-debugging/)
+- [Geeta Chauhan: Hardening Your DGX Spark for AI Workloads](https://geetachauhan.substack.com/p/hardening-your-dgx-spark-for-ai-workloads)
+- [MiaAI Lab: multi-node fragmentation incident and compaction measurements](https://github.com/MiaAI-Lab/DeepSeek-v4.1-Flash-DGX-Sparks/issues/23)
 
 ## 5. Display Reserved Memory Auto mode
 
@@ -332,7 +346,54 @@ Sources:
 - [NVIDIA forum: memory creep on DGX Spark](https://forums.developer.nvidia.com/t/memory-creep-on-dgx-spark-where-your-128-gb-actually-goes-and-how-to-stop-it/364886)
 - [spark-ds41f recovery notes](https://github.com/christopherowen/spark-ds41f/blob/main/host/recovery/README.md)
 
-## 8. Firmware and OS updates
+## 8. Optional runtime hardening and network diagnostics
+
+These targets are deliberately outside `setup` and the low-impact baseline. They are applied only when named explicitly, for example `sudo sparktuner apply docker persistence wifi`.
+
+### Docker runtime hardening
+
+Community DGX Spark hardening projects converge on a small set of Docker serving defaults:
+
+- NVIDIA as the default container runtime;
+- bounded `json-file` logs (`50m`, three files) so model-serving logs cannot fill the root disk;
+- high `nofile` and unlimited `memlock` defaults for inference servers that open many files or pin memory.
+
+The implementation merges missing keys into `/etc/docker/daemon.json` rather than replacing the file. Existing user values win, including nested values such as a custom runtime argument. Invalid JSON causes a refusal rather than an overwrite because Docker may fail to start if the file is corrupted. Applying the target can restart Docker, so it is not safe as an invisible baseline. Rollback restores the exact prior file or removes the file when it did not exist.
+
+### Wi-Fi power saving and NVIDIA persistence
+
+`dgx-spark-tune` disables NetworkManager Wi-Fi power saving. On GB10 this can reduce latency surprises on systems that genuinely use Wi-Fi, but Wi-Fi remains unsuitable as a cluster-data or reliable control-plane network. The target writes a NetworkManager drop-in only when a Wi-Fi interface is detected, and the note warns that reconnection or reboot may be needed. It is reversible and does not attempt driver-level `iw` mutation.
+
+The same community tuning enables `nvidia-persistenced`, which keeps the NVIDIA driver initialised and reduces repeated first-use latency. The cost is a small resident service and potentially slightly higher idle power. It is therefore an explicit opt-in target rather than part of the baseline.
+
+### kdump and crashkernel memory
+
+Marcin Junczys-Dowmunt measured about 2.125 GiB reserved by `crashkernel=2G` on DGX Spark. Disabling kdump can therefore reclaim substantial unified memory, but it also means kernel crash dumps are unavailable after a panic. That is a supportability trade-off, not a free optimisation.
+
+The explicit `kdump` target disables `kdump-tools.service` when present and removes `crashkernel` tokens only from `GRUB_CMDLINE*` entries in `/etc/default/grub` and `/etc/default/grub.d/kdump-tools.cfg`, then runs `update-grub`. It does not edit arbitrary boot files. Already reserved memory returns only after reboot. Rollback restores the recorded files and service state, then updates GRUB again.
+
+### ConnectX-7 networking diagnostics
+
+Cluster measurements show generic TCP/BBR tuning is not the primary GB10 networking problem. Correct fabric design is:
+
+- MTU 9000 on the ConnectX-7 data interfaces; MTU 1500 can collapse NCCL throughput to a few GB/s;
+- both PCIe/RoCE rails where the design expects them;
+- management traffic separated from the data plane;
+- distinct subnets per rail;
+- cable validation under heat/load, because a marginal cable can pass idle tests and fail when the GPU warms the NIC.
+
+Changing MTU, netplan, routes, or rail subnets automatically can lock out SSH users and break clusters in topology-specific ways. The utility therefore implements read-only diagnostics in `status`: it lists mlx5 interfaces with MTU and operational state, warns when MTU differs from 9000, and notes when only one mlx5 interface is visible. It intentionally performs no network mutation.
+
+Sources:
+
+- [eous/dgx-spark-tune](https://github.com/eous/dgx-spark-tune)
+- [Techno Tim: Ubuntu Server on DGX Spark](https://technotim.com/posts/ubuntu-gb10/)
+- [Marcin Junczys-Dowmunt: Recovering 4.1 GiB of RAM on NVIDIA DGX Spark](https://www.junczys.net/blog/recovering-4-1-gib-dgx-spark/)
+- [sparkrun networking guide](https://sparkrun.dev/getting-started/networking/)
+- [kernelsparks: DGX Spark cluster ports, cables, and topologies](https://kernelsparks.com/posts/dgx-spark-cluster-ports-cables-topologies/)
+- [Kdurazzo dual-DGX Spark configuration guide](https://github.com/Kdurazzo/dual-dgx-spark-config-guide)
+
+## 9. Firmware and OS updates
 
 NVIDIA's official manual update path for DGX Spark Founders Edition is:
 
@@ -372,19 +433,19 @@ Sources:
 - [fwupd upstream timer unit](https://github.com/fwupd/fwupd/blob/main/data/motd/fwupd-refresh.timer)
 - [fwupd upstream refresh service](https://github.com/fwupd/fwupd/blob/main/data/motd/fwupd-refresh.service.in)
 
-## 9. Considered and intentionally omitted
+## 10. Considered and intentionally omitted
 
 ### Network sysctls and BBR
 
-Some tuning projects enable BBR, larger socket buffers, and cluster-network tuning. Those are useful in some multi-node inference deployments but irrelevant or wrong for others. They are workload/network architecture changes, not day-one GB10 correctness fixes.
+Some tuning projects enable BBR, larger socket buffers, and cluster-network tuning. Those are useful in some multi-node inference deployments but irrelevant or wrong for others. They are workload/network architecture changes, not day-one GB10 correctness fixes. The utility limits its built-in networking work to read-only ConnectX-7 diagnostics.
 
 ### GPU clock autotuning
 
 Benchmarking every clock cap can find a machine-specific optimum, but a meaningful benchmark takes time, heats the machine, depends on the exact model and engine, and can still be invalidated by concurrency or ambient temperature. The utility exposes `--gpu` instead of pretending one benchmark fits every workload.
 
-### Service memory reservations and dedicated OOM guards
+### Dedicated OOM killers and SSH/journald reservations
 
-The `gb10-hardening` work suggests protecting SSH/journald and using a dedicated guard can help keep a box reachable. Its own documentation notes that successful tests used particular thresholds and that newer defaults need validation. This utility implements conservative kernel watermarks and earlyoom, but does not implement service-specific memory protection or a custom killing policy.
+The `gb10-hardening` work suggests protecting SSH/journald and using a dedicated guard can help keep a box reachable. Its own documentation notes that successful tests used particular thresholds and that newer defaults need validation. This utility implements conservative kernel watermarks, earlyoom, and OOM-score protection for NetworkManager, systemd-resolved, and earlyoom itself, but does not implement cgroup memory reservations or a custom killing policy. SSH is deliberately not protected because SSH-launched inference processes inherit the adjustment and can hide the real memory hog.
 
 ### Masking update-related services
 
@@ -394,11 +455,15 @@ Masking packagekit, fwupd, telemetry, or udisks2 can reduce background activity 
 
 Swap behavior on a UMA GPU box is complicated. More swap can delay failure but increase thrashing; too little can make allocation failure sharper. There is not enough workload-independent evidence for a universal default.
 
-### Persistence mode
+### Automatic 64 KiB kernel, memory-saver, and display-carveout reclaim
 
-`nvidia-smi -pm 1` is useful on many discrete-GPU servers, but GB10's integrated/power-management behavior is not the same as a PCIe card server, and no strong evidence was found that it belongs in the day-one baseline.
+NVIDIA's 64 KiB kernel packages, `transparent_hugepage=never`, Christopher Owen's patched `nvidia-uvm` memory saver, and display-carveout reclaim projects can each recover meaningful memory. They also carry kernel/module compatibility, Secure Boot signing, exact firmware-layout, bandwidth, or boot-failure risk. They are documented research leads, not automated targets in this utility. They may also overlap with the existing UEFI display-reservation strategy and should not be stacked without physical validation.
 
-## 10. CLI and TUI design practices
+### CPU isolation, IRQ affinity, and automatic fan control
+
+CPU isolation and IRQ affinity evidence conflicts: one guide favours keeping OS/IRQ work on efficiency cores, while another reports better tail latency when mlx5 IRQs are pinned to performance cores. Core numbering differs across machines and kernels. Fan control is firmware-dependent; current EC firmware can ignore it and older firmware reportedly has a dangerous zero-RPM failure mode. Neither is safe to automate without hardware validation.
+
+## 11. CLI and TUI design practices
 
 The interface follows these practical rules from established CLI guidance:
 
@@ -413,7 +478,7 @@ Sources:
 - [Command Line Interface Guidelines](https://clig.dev/)
 - [Vercel CLI design guidelines](https://vercel.com/design/cli)
 
-## 11. Practical validation checklist
+## 12. Practical validation checklist
 
 After applying the selected setup on a real GB10 machine:
 
@@ -424,6 +489,8 @@ nvidia-smi
 systemctl status dgxgb10-gpu.service --no-pager
 systemctl status dgxgb10-cpu.service --no-pager
 systemctl status earlyoom --no-pager
+systemctl status dgxgb10-memory-watchdog.service --no-pager
+systemctl cat NetworkManager.service systemd-resolved.service 2>/dev/null | grep -A2 OOMScoreAdjust || true
 udevadm test /sys/block/nvme0n1 2>&1 | grep read_ahead || true
 cat /sys/block/nvme0n1/queue/read_ahead_kb
 ```

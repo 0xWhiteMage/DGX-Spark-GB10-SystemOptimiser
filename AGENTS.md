@@ -31,6 +31,7 @@ Do not apply changes until the user explicitly approves that exact plan.
 - Prefer `sparktuner setup --dry-run --yes` first and compare its plan with the audit.
 - Use the TUI or explicit flags so the user can opt out of high-impact items such as headless boot and service reduction.
 - Never run the firmware path unless the user separately and explicitly asks for it; firmware is not part of `setup`.
+- Treat `docker` as service-disrupting and `kdump` as boot/crash-diagnostics changing; neither is part of `setup`, so do not apply them without explicit user approval.
 - Interactive setup may contact only the official GitHub repository over HTTPS (`git ls-remote` and raw file download) to compare the installed build with `main`; it must not update without explicit user approval. `--yes`, dry runs, `--no-update-check`, and `SPARKTUNER_NO_UPDATE_CHECK=1` skip the check. Do not approve the update during a verification-only audit.
 - For SSH targets, prefer the user's existing keys/agent. Password mode is optional, uses `sshpass` only on the controller, and must never write the password to disk, shell history, logs, or the remote copy.
 - Do not install extra software on the controller or target without explaining it. Password SSH may require `sshpass` on the controller only.
