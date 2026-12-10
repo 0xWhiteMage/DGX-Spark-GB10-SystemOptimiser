@@ -597,9 +597,15 @@ class UtilityTests(unittest.TestCase):
         self.assertEqual(command[:2], ["git", "ls-remote"])
         self.assertIn("refs/heads/main", command)
 
+    def test_compare_with_main_uses_main_as_base(self):
+        revision = "a" * 40
+        with mock.patch.object(mod, "github_request", return_value=b'{"status":"behind"}') as request:
+            self.assertEqual(mod.compare_with_main(revision), "behind")
+        self.assertIn(f"compare/main...{revision}", request.call_args.args[0])
+
     def test_check_update_compares_metadata_revision(self):
         local = {"source": "installed", "revision": "a" * 40, "path": Path("/tmp/sparktuner"), "root": Path("/tmp"), "branch": None, "dirty": False}
-        with mock.patch.object(mod, "local_source_info", return_value=local), mock.patch.object(mod, "remote_main_revision", return_value="b" * 40):
+        with mock.patch.object(mod, "local_source_info", return_value=local), mock.patch.object(mod, "remote_main_revision", return_value="b" * 40), mock.patch.object(mod, "compare_with_main", return_value="behind"):
             result = mod.check_for_update()
         self.assertEqual(result["status"], "update")
         self.assertEqual(result["remote"], "b" * 40)
@@ -609,6 +615,14 @@ class UtilityTests(unittest.TestCase):
         with mock.patch.object(mod, "local_source_info", return_value=local), mock.patch.object(mod, "remote_main_revision", return_value="b" * 40):
             result = mod.check_for_update()
         self.assertEqual(result["status"], "current")
+
+    def test_check_update_does_not_downgrade_ahead_or_non_main_builds(self):
+        local = {"source": "installed", "revision": "a" * 40, "path": Path("/tmp/sparktuner"), "root": Path("/tmp"), "branch": None, "dirty": False}
+        with mock.patch.object(mod, "local_source_info", return_value=local), mock.patch.object(mod, "remote_main_revision", return_value="b" * 40), mock.patch.object(mod, "compare_with_main", return_value="ahead"):
+            self.assertEqual(mod.check_for_update()["status"], "development")
+        non_main = dict(local, branch="v0.3")
+        with mock.patch.object(mod, "local_source_info", return_value=non_main), mock.patch.object(mod, "remote_main_revision", return_value="b" * 40):
+            self.assertEqual(mod.check_for_update()["status"], "development")
 
     def test_check_update_skips_dirty_checkout(self):
         local = {"source": "checkout", "revision": "a" * 40, "path": Path("/tmp/sparktuner"), "root": Path("/tmp"), "branch": "main", "dirty": True}
@@ -649,7 +663,21 @@ class UtilityTests(unittest.TestCase):
                 self.assertEqual(mod.perform_update(result), "installed")
             self.assertEqual(target.read_bytes(), payload)
             self.assertEqual(target.stat().st_mode & 0o777, 0o755)
-            self.assertEqual(json.loads(metadata.read_text())["revision"], revision)
+            metadata_json = json.loads(metadata.read_text())
+            self.assertEqual(metadata_json["revision"], revision)
+            self.assertEqual(metadata_json["branch"], "main")
+
+    def test_perform_update_checkout_disables_prompts_and_validates_head(self):
+        revision = "c" * 40
+        payload = b"#!/usr/bin/env python3\nprint('ok')\n"
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "sparktuner").write_bytes(payload)
+            git_result = types.SimpleNamespace(returncode=0, stderr="")
+            result = {"remote": revision, "local": {"source": "checkout", "root": root}}
+            with mock.patch.object(mod, "fetch_remote_script", return_value=payload), mock.patch.object(mod.subprocess, "run", return_value=git_result) as run, mock.patch.object(mod, "probe", return_value=types.SimpleNamespace(stdout=revision + "\n")):
+                self.assertEqual(mod.perform_update(result), "checkout")
+            self.assertEqual(run.call_args.kwargs["env"]["GIT_TERMINAL_PROMPT"], "0")
 
     def test_perform_update_rejects_non_script_payload(self):
         with tempfile.TemporaryDirectory() as tmp:
