@@ -1,14 +1,12 @@
 {
   "schemaVersion": 1,
   "label": "repobeagle",
-  "message": "YELLOW",
-  "color": "yellow",
-  "link": "https://github.com/0xWhiteMage/DGX-Spark-GB10-SystemOptimiser/actions/runs/48619585626",
+  "message": "GREEN",
+  "color": "brightgreen",
+  "link": "https://github.com/0xWhiteMage/DGX-Spark-GB10-SystemOptimiser/actions/runs/48620117206",
   "privacy": {
-    "pii": 3,
-    "network": 3,
-    "retention": 1,
-    "uploads": 2,
+    "network": 2,
+    "uploads": 1,
     "transparency": 1
   }
 }
