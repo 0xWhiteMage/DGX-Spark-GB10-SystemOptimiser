@@ -623,6 +623,17 @@ class UtilityTests(unittest.TestCase):
             self.assertEqual(metadata_json["revision"], revision)
             self.assertEqual(metadata_json["branch"], "main")
 
+    def test_perform_update_metadata_failure_does_not_report_update_failure(self):
+        revision = "e" * 40
+        payload = b"#!/usr/bin/env python3\nprint('ok')\n"
+        with tempfile.TemporaryDirectory() as tmp:
+            target = Path(tmp) / "sparktuner"
+            target.write_text("old")
+            result = {"remote": revision, "local": {"source": "installed", "path": target}}
+            with mock.patch.object(mod, "fetch_remote_script", return_value=payload), mock.patch.object(mod, "write_update_metadata", side_effect=OSError("read-only state")):
+                self.assertEqual(mod.perform_update(result), "installed")
+            self.assertEqual(target.read_bytes(), payload)
+
     def test_perform_update_checkout_disables_prompts_and_validates_head(self):
         revision = "c" * 40
         payload = b"#!/usr/bin/env python3\nprint('ok')\n"
