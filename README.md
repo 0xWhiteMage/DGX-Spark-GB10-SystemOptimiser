@@ -89,6 +89,8 @@ sudo sparktuner setup --yes --skip headless,services     # customise noninteract
 
 `sparktweak` and `dgxgb10tweak` remain compatibility aliases; `sparktuner` is the primary command.
 
+Interactive setup opens with a brief branded update check against the GitHub `main` commit. If the installed build differs, it asks before downloading, syntax-checking, and installing the update. Noninteractive `--yes` and dry runs skip it; use `--no-update-check` or `SPARKTUNER_NO_UPDATE_CHECK=1` to opt out.
+
 <a id="safety-first"></a>
 
 ## 🛡️ Safety first
@@ -108,6 +110,7 @@ This utility is designed to tune, not damage. The guardrails are:
 | ✅ EFI care | Display-request immutable flags are restored after writing. |
 | ✅ Remote cleanup | Remote copies are temporary and deleted after use. |
 | ✅ Static safety scan | RepoBeagle scans pushes to `main` and publishes a signed report/badge. |
+| ✅ Consent-based updates | Update checks are interactive-only, use the official GitHub repo, syntax-check the downloaded executable, and never install without approval. |
 
 Still read the trade-offs. `headless`, service reduction, earlyoom, firmware, and display memory can change how you access or update the machine.
 
