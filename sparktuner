@@ -326,12 +326,13 @@ def restore_file_original(originals, path, dry_run):
     key = file_original_key(path)
     if key not in originals:
         print(f"no recorded original for {path}; leaving current file unchanged")
-        return
+        return False
     original = originals[key]
     if original is None:
         remove_path(path, dry_run)
     else:
         write_change(path, original, dry_run)
+    return True
 
 
 def snapshot_managed_files(state, target):
@@ -3006,11 +3007,15 @@ def undo(args):
         elif target == "persistence":
             restore_service(PERSISTENCE_UNIT, originals.get(f"service.{PERSISTENCE_UNIT}", {}), args.dry_run)
         elif target == "kdump":
+            grub_restored = False
             for path in (GRUB_MAIN, KDUMP_GRUB_DROPIN):
-                restore_file_original(originals, path, args.dry_run)
-            run_change(["update-grub"], args.dry_run, check=False)
-            restore_service("kdump-tools.service", originals.get("service.kdump-tools.service", {}), args.dry_run)
-            print("note: GRUB configuration is restored; crashkernel memory remains as currently reserved until reboot")
+                grub_restored = restore_file_original(originals, path, args.dry_run) or grub_restored
+            if grub_restored:
+                run_change(["update-grub"], args.dry_run, check=False)
+            service_prior = originals.get("service.kdump-tools.service", {})
+            restore_service("kdump-tools.service", service_prior, args.dry_run)
+            if grub_restored or service_prior:
+                print("note: GRUB configuration is restored; crashkernel memory remains as currently reserved until reboot")
     if getattr(args, "interrupted_rollback", False):
         files = active_apply.get("files", {})
         restore_managed_files(files, args.dry_run)
