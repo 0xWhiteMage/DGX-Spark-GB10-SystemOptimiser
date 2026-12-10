@@ -309,9 +309,10 @@ def prepare_ssh_connection(args):
     validate_password_auth(password)
     _, hostname = split_ssh_target(args.host)
     if literal_ip(hostname):
-        if not ssh_service_open(hostname):
-            raise SystemExit(f"error: no SSH service detected on {hostname}:22")
-        print(f"ssh service: {hostname}:22 reachable", flush=True)
+        if ssh_service_open(hostname):
+            print(f"ssh service: {hostname}:22 reachable", flush=True)
+        else:
+            print(f"warning: no SSH service detected on {hostname}:22; trying SSH anyway", flush=True)
     return password
 
 
@@ -385,8 +386,19 @@ def discover_ssh_targets():
     return sorted(set(found), key=order.get)
 
 
+
+def controller_script_payload():
+    path = Path(__file__).resolve()
+    payload = path.read_bytes()
+    first_line = payload.splitlines()[0] if payload.splitlines() else b""
+    if b"python" not in first_line.lower():
+        sibling = path.with_name("sparktuner")
+        if sibling.exists():
+            payload = sibling.read_bytes()
+    return payload
+
 def copy_remote_script(host, password=None):
-    payload = Path(__file__).resolve().read_bytes()
+    payload = controller_script_payload()
     remote_copy = 'umask 077; tmp=$(mktemp /tmp/sparktuner.XXXXXX) && cat > "$tmp" && chmod 700 "$tmp" && printf "__SPARKTUNER_TMP__%s\\n" "$tmp"'
     try:
         result = subprocess.run(ssh_command(host, remote_copy, password=password), input=payload, capture_output=True, timeout=15, check=False, **ssh_kwargs(password))

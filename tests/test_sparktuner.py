@@ -226,10 +226,12 @@ class UtilityTests(unittest.TestCase):
         mod.normalize_bare_ip_host(args)
         self.assertEqual(args.host, "nvidia@192.0.2.10")
 
-    def test_literal_ip_requires_ssh_service_on_port_22(self):
+    def test_literal_ip_warns_when_ssh_service_is_not_detected(self):
         args = self.wizard_args(host="nvidia@192.0.2.10")
-        with mock.patch.object(mod.shutil, "which", return_value="/usr/bin/ssh"), mock.patch.object(mod, "ssh_service_open", return_value=False), self.assertRaises(SystemExit):
+        output = io.StringIO()
+        with mock.patch.object(mod.shutil, "which", return_value="/usr/bin/ssh"), mock.patch.object(mod, "ssh_service_open", return_value=False), contextlib.redirect_stdout(output):
             mod.prepare_ssh_connection(args)
+        self.assertIn("no SSH service detected", output.getvalue())
 
     def test_interactive_bare_ip_prompts_for_user_and_password_choice(self):
         args = self.wizard_args()
@@ -238,6 +240,15 @@ class UtilityTests(unittest.TestCase):
             mod.configure_interactive_target(args)
         self.assertEqual(args.host, "nvidia@192.0.2.10")
         self.assertFalse(args.ssh_password_auth)
+
+    def test_remote_payload_uses_python_sibling_from_source_alias(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "sparktweak").write_text('#!/bin/sh\nexec "$(dirname "$0")/sparktuner" "$@"\n')
+            (root / "sparktuner").write_text('#!/usr/bin/env python3\nprint("ok")\n')
+            with mock.patch.object(mod, "__file__", str(root / "sparktweak")):
+                payload = mod.controller_script_payload()
+        self.assertTrue(payload.startswith(b"#!/usr/bin/env python3"))
 
     def test_ssh_probe_parses_linux_gb10(self):
         result = types.SimpleNamespace(returncode=0, stdout="Linux\n--HARDWARE--\nNVIDIA GB10\n", stderr="")
