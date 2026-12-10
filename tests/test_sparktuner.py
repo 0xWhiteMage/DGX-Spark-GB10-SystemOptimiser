@@ -632,6 +632,87 @@ class UtilityTests(unittest.TestCase):
                 mod.perform_update(result)
             self.assertEqual(target.read_text(), "old")
 
+    def test_root_block_device_stops_when_name_cannot_shorten(self):
+        def fake_probe(cmd):
+            if cmd[:3] == ["findmnt", "-n", "-o"]:
+                return types.SimpleNamespace(stdout="/dev/sparktunermissing0\n")
+            return types.SimpleNamespace(stdout="")
+
+        with mock.patch.object(mod, "probe", side_effect=fake_probe):
+            self.assertIsNone(mod.root_block_device())
+
+    def test_tui_adjust_custom_cpu_moves_from_nearest_preset(self):
+        args = types.SimpleNamespace(cpu=2950)
+        self.assertTrue(mod.adjust_setting(args, "cpu", -1))
+        self.assertEqual(args.cpu, 2808)
+
+    def test_apply_memory_surfaces_sysctl_failures(self):
+        state = {}
+        probe_result = types.SimpleNamespace(stdout="1\n")
+        with mock.patch.object(mod, "probe", return_value=probe_result), mock.patch.object(mod, "write_change"), mock.patch.object(mod, "run_change") as run:
+            mod.apply_memory(512, 100, False, state)
+        self.assertTrue(run.call_args_list)
+        self.assertTrue(all(call.kwargs.get("check", True) for call in run.call_args_list))
+
+    def test_cpu_helper_counts_only_successful_clock_writes(self):
+        text = mod.cpu_helper_text()
+        self.assertIn("if printf '%s' \"$TARGET_KHZ\"", text)
+        self.assertIn("failed to write $p/scaling_max_freq", text)
+
+    def test_run_change_warns_when_optional_command_fails(self):
+        result = types.SimpleNamespace(returncode=4, stderr="optional failure\n", stdout="")
+        output = io.StringIO()
+        with mock.patch.object(mod.subprocess, "run", return_value=result), contextlib.redirect_stderr(output):
+            returned = mod.run_change(["example-command"], check=False)
+        self.assertEqual(returned.returncode, 4)
+        self.assertIn("warning: command exited 4", output.getvalue())
+        self.assertIn("optional failure", output.getvalue())
+
+    def test_save_state_uses_unique_atomic_temp_files(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            state_path = Path(tmp) / "state.json"
+            with mock.patch.object(mod, "STATE_PATH", state_path):
+                mod.save_state({"a": 1})
+                mod.save_state({"a": 2})
+            self.assertEqual(json.loads(state_path.read_text())["a"], 2)
+            self.assertEqual(list(Path(tmp).glob("*.tmp")), [])
+            self.assertFalse(list(Path(tmp).glob(".state.json.*")))
+
+    def test_undo_time_restores_chrony_service_without_starting_it(self):
+        originals = {
+            "chrony_conf": "rtcsync\n",
+            "service.chrony.service": {"enabled": "disabled", "active": "inactive"},
+        }
+        args = types.SimpleNamespace(targets=["time"], host=None, dry_run=True)
+        with mock.patch.object(mod, "load_state", return_value={"originals": originals}), mock.patch.object(mod, "restore_service") as restore, mock.patch.object(mod, "run_change") as run:
+            mod.undo(args)
+        restore.assert_any_call("chrony.service", {"enabled": "disabled", "active": "inactive"}, True)
+        commands = [call.args[0] for call in run.call_args_list]
+        self.assertNotIn(["systemctl", "restart", "chrony"], commands)
+
+    def test_undo_oom_removes_new_default_file_and_restarts_active_service(self):
+        originals = {
+            "earlyoom_default": None,
+            "service.earlyoom.service": {"enabled": "enabled", "active": "active"},
+        }
+        args = types.SimpleNamespace(targets=["oom"], host=None, dry_run=True)
+        with mock.patch.object(mod, "load_state", return_value={"originals": originals}), mock.patch.object(mod, "remove_path") as remove, mock.patch.object(mod, "restore_service"), mock.patch.object(mod, "run_change") as run:
+            mod.undo(args)
+        remove.assert_any_call(mod.EARLYOOM_DEFAULT, True)
+        commands = [call.args[0] for call in run.call_args_list]
+        self.assertIn(["systemctl", "restart", "earlyoom"], commands)
+
+    def test_ssh_uses_server_keepalives(self):
+        options = mod.ssh_options()
+        self.assertIn("ServerAliveInterval=5", options)
+        self.assertIn("ServerAliveCountMax=3", options)
+
+    def test_remote_interrupted_undo_uses_sudo_stdin_with_password(self):
+        args = self.wizard_args(dry_run=False)
+        argv = mod.remote_undo_argv("/tmp/sparktuner.remote", [], args, interrupted=True, sudo_password=True)
+        self.assertEqual(argv[:4], ["sudo", "-S", "-p", ""])
+        self.assertIn("--interrupted-rollback", argv)
+
     def test_branding_links_are_present(self):
         self.assertEqual(mod.BRAND_NAME, "DGX Spark / GB10 System Optimiser")
         self.assertEqual(mod.X_URL, "https://x.com/0xWhiteMage")
