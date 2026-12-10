@@ -1,11 +1,11 @@
 {
   "version": "1.204.0",
   "verdict": "YELLOW",
-  "why": "No critical issues; 0 high, 2 medium, 8 low findings worth a look",
+  "why": "No critical issues; 0 high, 5 medium, 8 low findings worth a look",
   "counts": {
     "critical": 0,
     "high": 0,
-    "medium": 2,
+    "medium": 5,
     "low": 8,
     "info": 5
   },
@@ -17,18 +17,18 @@
     "mode": "docker (--network none, read-only)",
     "profile": "balanced",
     "files": 15,
-    "seconds": 6.3,
-    "scanned_at": "2026-12-10T14:48:43Z",
+    "seconds": 9.3,
+    "scanned_at": "2026-12-10T14:49:21Z",
     "tools": {
       "gitleaks": {
         "findings": 0,
-        "seconds": 0.5,
+        "seconds": 0.6,
         "ok": true,
         "version": "8.30.1"
       },
       "semgrep": {
         "findings": 0,
-        "seconds": 2.3,
+        "seconds": 2.2,
         "ok": true,
         "version": "1.187.0"
       },
@@ -39,14 +39,14 @@
         "version": "3.2.0"
       },
       "bandit": {
-        "findings": 3,
-        "seconds": 0.4,
+        "findings": 9,
+        "seconds": 0.3,
         "ok": true,
         "version": "1.9.4"
       },
       "agent-checks": {
         "findings": 12,
-        "seconds": 1.0,
+        "seconds": 0.9,
         "ok": true,
         "files": 15
       },
@@ -69,7 +69,7 @@
       "unowned": {
         "critical": 0,
         "high": 0,
-        "medium": 2,
+        "medium": 5,
         "low": 8,
         "info": 5
       }
@@ -90,7 +90,7 @@
         {
           "value": "forums.developer.nvidia.com",
           "file": "README.md",
-          "line": 348,
+          "line": 351,
           "count": 12,
           "doc": true,
           "test": false,
@@ -110,7 +110,7 @@
         {
           "value": "docs.nvidia.com",
           "file": "README.md",
-          "line": 353,
+          "line": 356,
           "count": 9,
           "doc": true,
           "test": false,
@@ -130,7 +130,7 @@
         {
           "value": "al-engr.com",
           "file": "README.md",
-          "line": 351,
+          "line": 354,
           "count": 4,
           "doc": true,
           "test": false,
@@ -140,7 +140,7 @@
         {
           "value": "adithya-rajendran.com",
           "file": "README.md",
-          "line": 351,
+          "line": 354,
           "count": 2,
           "doc": true,
           "test": false,
@@ -150,7 +150,7 @@
         {
           "value": "kearugalabs.com",
           "file": "README.md",
-          "line": 375,
+          "line": 378,
           "count": 2,
           "doc": true,
           "test": false,
@@ -160,7 +160,7 @@
         {
           "value": "technotim.com",
           "file": "README.md",
-          "line": 355,
+          "line": 358,
           "count": 2,
           "doc": true,
           "test": false,
@@ -276,9 +276,9 @@
     "coverage": {
       "files_total": 15,
       "files_scanned": 7,
-      "bytes_total": 777335,
-      "bytes_scanned": 86311,
-      "bytes_scanned_pct": 11.1,
+      "bytes_total": 824418,
+      "bytes_scanned": 92556,
+      "bytes_scanned_pct": 11.2,
       "skipped": {
         "archive": 0,
         "binary": 0,
@@ -310,7 +310,7 @@
     },
     "evidence": {
       "counts": {
-        "static": 15,
+        "static": 18,
         "manifest": 0,
         "dependency": 0,
         "api": 0,
@@ -447,9 +447,9 @@
     "image_ref": "ghcr.io/javierbits/repobeagle:v1.204.0",
     "image_digest": "ghcr.io/javierbits/repobeagle@sha256:bc569a477bfd856ea512b082ee1ad0e6f7fb29112ae66fc6e8bc727223e0c1a5",
     "toolchain_ref": "f6b2eccc27bb8ced9e67ffef4d128ab5f792b8f5",
-    "run_url": "https://github.com/0xWhiteMage/DGX-Spark-GB10-SystemOptimiser/actions/runs/48572283670",
+    "run_url": "https://github.com/0xWhiteMage/DGX-Spark-GB10-SystemOptimiser/actions/runs/48572387375",
     "scanned_repo": "0xWhiteMage/DGX-Spark-GB10-SystemOptimiser",
-    "scanned_sha": "8de5110dea6175cacca58bf4b87758d3583db23f"
+    "scanned_sha": "7935b5819acdfa1cd3cd37c711c39d7992f11cfd"
   },
   "privacy_summary": {
     "pii": [
@@ -503,6 +503,45 @@
     },
     {
       "tool": "bandit",
+      "severity": "medium",
+      "rule": "Bandit B108",
+      "file": "tests/test_sparktuner.py",
+      "line": 557,
+      "title": "Bandit B108: hardcoded_tmp_directory",
+      "snippet": "556 def test_check_update_compares_metadata_revision(self): 557 local = {\"source\": \"installed\", \"revision\": \"a\" * 40, \"path\": Path(\"/tmp/sparktuner\"), \"root\": P",
+      "meaning": "Probable insecure usage of temp file/directory.",
+      "evidence": "static",
+      "remediation": "read the bandit rule documentation for the flagged call and fix the call site",
+      "owner": "unowned"
+    },
+    {
+      "tool": "bandit",
+      "severity": "medium",
+      "rule": "Bandit B108",
+      "file": "tests/test_sparktuner.py",
+      "line": 564,
+      "title": "Bandit B108: hardcoded_tmp_directory",
+      "snippet": "563 def test_check_update_current_metadata_revision(self): 564 local = {\"source\": \"installed\", \"revision\": \"b\" * 40, \"path\": Path(\"/tmp/sparktuner\"), \"root\": Pa",
+      "meaning": "Probable insecure usage of temp file/directory.",
+      "evidence": "static",
+      "remediation": "read the bandit rule documentation for the flagged call and fix the call site",
+      "owner": "unowned"
+    },
+    {
+      "tool": "bandit",
+      "severity": "medium",
+      "rule": "Bandit B108",
+      "file": "tests/test_sparktuner.py",
+      "line": 570,
+      "title": "Bandit B108: hardcoded_tmp_directory",
+      "snippet": "569 def test_check_update_skips_dirty_checkout(self): 570 local = {\"source\": \"checkout\", \"revision\": \"a\" * 40, \"path\": Path(\"/tmp/sparktuner\"), \"root\": Path(\"/t",
+      "meaning": "Probable insecure usage of temp file/directory.",
+      "evidence": "static",
+      "remediation": "read the bandit rule documentation for the flagged call and fix the call site",
+      "owner": "unowned"
+    },
+    {
+      "tool": "bandit",
       "severity": "low",
       "rule": "Bandit B105",
       "file": "tests/test_sparktuner.py",
@@ -545,7 +584,7 @@
       "severity": "low",
       "rule": "pii-email",
       "file": "sparktuner",
-      "line": 32,
+      "line": 34,
       "title": "pii-email: m***@kearugalabs.com",
       "snippet": "CONTACT_EMAIL = \"m***@kearugalabs.com\"",
       "meaning": "Hardcoded email address (a person's PII or a DSN); check it is intended to be public.",
@@ -649,7 +688,7 @@
       "severity": "info",
       "rule": "external-endpoint",
       "file": "tests/test_sparktuner.py",
-      "line": 546,
+      "line": 622,
       "title": "external-endpoint: kearugalabs.com",
       "snippet": "self.assertEqual(mod.COMPANY_URL, \"https://kearugalabs.com\")",
       "meaning": "Unknown third-party host kearugalabs.com: test fixture URL.",
@@ -661,7 +700,7 @@
       "severity": "info",
       "rule": "external-endpoint",
       "file": "tests/test_sparktuner.py",
-      "line": 545,
+      "line": 621,
       "title": "external-endpoint: x.com",
       "snippet": "self.assertEqual(mod.X_URL, \"https://x.com/0xWhiteMage\")",
       "meaning": "Network destination x.com (known platform/infrastructure).",
@@ -669,7 +708,7 @@
       "owner": "unowned"
     }
   ],
-  "raw_findings_count": 15,
+  "raw_findings_count": 21,
   "notes": [
     "guarddog: no python/npm package manifest at repo root (skipped)",
     "AI review skipped (set BEAGLE_LLM_URL to enable; REPO_GUARD_LLM_URL also accepted)",
