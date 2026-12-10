@@ -6,6 +6,7 @@
   </p>
   <p>
     <a href="https://github.com/0xWhiteMage/DGX-Spark-GB10-SystemOptimiser/actions/workflows/test.yml"><img src="https://github.com/0xWhiteMage/DGX-Spark-GB10-SystemOptimiser/actions/workflows/test.yml/badge.svg" alt="CI"></a>
+    <a href="https://github.com/0xWhiteMage/DGX-Spark-GB10-SystemOptimiser/tree/repobeagle"><img src="https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/0xWhiteMage/DGX-Spark-GB10-SystemOptimiser/repobeagle/badge.json" alt="RepoBeagle security scan"></a>
     <a href="README.md"><img src="https://img.shields.io/badge/version-v0.1-111111?style=for-the-badge" alt="Version"></a>
     <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-green?style=for-the-badge" alt="License: MIT"></a>
     <a href="sparktuner"><img src="https://img.shields.io/badge/python-stdlib%20only-blue?style=for-the-badge&logo=python&logoColor=white" alt="Python stdlib"></a>
@@ -105,6 +106,7 @@ This utility is designed to tune, not damage. The guardrails are:
 | ✅ Uncapped presets | CPU and GPU can be returned to an uncapped state from the same TUI/CLI. |
 | ✅ EFI care | Display-request immutable flags are restored after writing. |
 | ✅ Remote cleanup | Remote copies are temporary and deleted after use. |
+| ✅ Static safety scan | RepoBeagle scans pushes to `main` and publishes a signed report/badge. |
 
 Still read the trade-offs. `headless`, service reduction, earlyoom, firmware, and display memory can change how you access or update the machine.
 

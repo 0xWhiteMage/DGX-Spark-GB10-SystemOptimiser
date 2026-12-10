@@ -1,0 +1,24 @@
+# Generated from RepoBeagle's documented self-scan workflow. Bump the ref and tools-ref together.
+name: repobeagle
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  workflow_dispatch:
+
+jobs:
+  scan:
+    permissions:
+      contents: write        # publish the badge branch
+      statuses: write        # set the repobeagle/scan commit status
+      id-token: write        # keyless-sign the report
+      security-events: write # requested by the reusable workflow even when SARIF upload is unused
+    uses: javierbits/repobeagle/.github/workflows/scan.yml@f6b2eccc27bb8ced9e67ffef4d128ab5f792b8f5 # v1.204.0
+    with:
+      profile: balanced
+      fail-on-red: false
+      privacy-only: false
+      badge-branch: "repobeagle"
+      set-status: true
+      tools-ref: f6b2eccc27bb8ced9e67ffef4d128ab5f792b8f5 # v1.204.0
