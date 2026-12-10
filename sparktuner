@@ -1499,8 +1499,29 @@ def docker_config_text(original):
             raise RuntimeError(f"existing {DOCKER_DAEMON_JSON} is not a JSON object; refusing to overwrite it")
     else:
         config = {}
+    for key in ("runtimes", "log-opts", "default-ulimits"):
+        if key in config and not isinstance(config[key], dict):
+            raise RuntimeError(f"existing {DOCKER_DAEMON_JSON} has a non-object {key!r} value; refusing to merge Docker defaults")
     changed, preserved = merge_missing_defaults(config, DOCKER_DEFAULTS)
     return json.dumps(config, indent=2, sort_keys=True) + "\n", changed, preserved
+
+
+def validate_docker_config(content):
+    dockerd = shutil.which("dockerd")
+    if not dockerd:
+        print("warning: dockerd was not found; Docker configuration could not be validated before writing")
+        return
+    fd, temporary_name = tempfile.mkstemp(prefix="daemon.json.", dir=tempfile.gettempdir())
+    temporary = Path(temporary_name)
+    try:
+        with os.fdopen(fd, "w") as handle:
+            handle.write(content)
+        result = probe([dockerd, "--validate", "--config-file", str(temporary)])
+        if result.returncode:
+            detail = (result.stderr or result.stdout).strip()
+            raise RuntimeError(f"merged Docker configuration is invalid: {detail}")
+    finally:
+        temporary.unlink(missing_ok=True)
 
 
 def nvidia_container_runtime_available():
@@ -1519,10 +1540,12 @@ def apply_docker(dry_run, state):
     original = remember_file_original(state, DOCKER_DAEMON_JSON) or ""
     content, changed, preserved = docker_config_text(original)
     if changed:
+        if not dry_run:
+            validate_docker_config(content)
         write_change(DOCKER_DAEMON_JSON, content, dry_run)
         docker_active = docker_unit and probe(["systemctl", "is-active", "docker.service"]).stdout.strip() == "active"
         if docker_active:
-            run_change(["systemctl", "try-restart", "docker"], dry_run, check=False)
+            run_change(["systemctl", "try-restart", "docker"], dry_run)
             print("note: Docker was restarted so the NVIDIA runtime, log rotation, and ulimit defaults take effect")
         else:
             print("note: Docker GPU runtime, log rotation, and ulimit defaults will apply when Docker next starts")

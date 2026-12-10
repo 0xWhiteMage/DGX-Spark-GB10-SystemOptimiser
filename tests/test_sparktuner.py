@@ -208,6 +208,21 @@ class UtilityTests(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             mod.docker_config_text("{bad json")
 
+    def test_docker_config_rejects_non_object_nested_values(self):
+        with self.assertRaises(RuntimeError):
+            mod.docker_config_text('{"runtimes": null}')
+
+    def test_validate_docker_config_surfaces_validation_failure(self):
+        result = types.SimpleNamespace(returncode=1, stderr="bad config\n", stdout="")
+        with mock.patch.object(mod.shutil, "which", return_value="/usr/bin/dockerd"), mock.patch.object(mod, "probe", return_value=result), self.assertRaises(RuntimeError):
+            mod.validate_docker_config("{}\n")
+
+    def test_apply_docker_validates_before_writing(self):
+        calls = []
+        with mock.patch.object(mod.shutil, "which", return_value="/usr/bin/docker"), mock.patch.object(mod, "nvidia_container_runtime_available", return_value=True), mock.patch.object(mod, "unit_exists", return_value=False), mock.patch.object(mod, "validate_docker_config", side_effect=lambda content: calls.append("validate")), mock.patch.object(mod, "write_change", side_effect=lambda *args, **kwargs: calls.append("write")), mock.patch.object(mod, "probe", return_value=types.SimpleNamespace(stdout="inactive\n")):
+            mod.apply_docker(False, {})
+        self.assertEqual(calls[:2], ["validate", "write"])
+
     def test_apply_docker_requires_nvidia_runtime_before_mutating(self):
         def which(name):
             return "/usr/bin/docker" if name == "docker" else None
@@ -218,11 +233,18 @@ class UtilityTests(unittest.TestCase):
 
     def test_apply_docker_does_not_start_inactive_docker(self):
         state = {}
-        with mock.patch.object(mod.shutil, "which", return_value="/usr/bin/docker"), mock.patch.object(mod, "nvidia_container_runtime_available", return_value=True), mock.patch.object(mod, "unit_exists", return_value=True), mock.patch.object(mod, "unit_state", return_value={"enabled": "enabled", "active": "inactive"}), mock.patch.object(mod, "probe", return_value=types.SimpleNamespace(stdout="inactive\n")), mock.patch.object(mod, "write_change"), mock.patch.object(mod, "run_change") as run:
+        with mock.patch.object(mod.shutil, "which", return_value="/usr/bin/docker"), mock.patch.object(mod, "nvidia_container_runtime_available", return_value=True), mock.patch.object(mod, "unit_exists", return_value=True), mock.patch.object(mod, "unit_state", return_value={"enabled": "enabled", "active": "inactive"}), mock.patch.object(mod, "validate_docker_config"), mock.patch.object(mod, "probe", return_value=types.SimpleNamespace(stdout="inactive\n")), mock.patch.object(mod, "write_change"), mock.patch.object(mod, "run_change") as run:
             mod.apply_docker(False, state)
         commands = [call.args[0] for call in run.call_args_list]
         self.assertNotIn(["systemctl", "try-restart", "docker"], commands)
         self.assertNotIn(["systemctl", "restart", "docker"], commands)
+
+    def test_apply_docker_active_restart_is_checked(self):
+        with mock.patch.object(mod.shutil, "which", return_value="/usr/bin/docker"), mock.patch.object(mod, "nvidia_container_runtime_available", return_value=True), mock.patch.object(mod, "unit_exists", return_value=True), mock.patch.object(mod, "unit_state", return_value={"enabled": "enabled", "active": "active"}), mock.patch.object(mod, "validate_docker_config"), mock.patch.object(mod, "probe", return_value=types.SimpleNamespace(stdout="active\n")), mock.patch.object(mod, "write_change"), mock.patch.object(mod, "run_change") as run:
+            mod.apply_docker(False, {})
+        restart = [call for call in run.call_args_list if call.args[0] == ["systemctl", "try-restart", "docker"]]
+        self.assertTrue(restart)
+        self.assertTrue(restart[0].kwargs.get("check", True))
 
     def test_strip_crashkernel_from_grub_only_changes_cmdline_entries(self):
         original = 'GRUB_CMDLINE_LINUX_DEFAULT="quiet splash crashkernel=2G,high crashkernel=128M,low"\nOTHER="crashkernel=keep"\n'
