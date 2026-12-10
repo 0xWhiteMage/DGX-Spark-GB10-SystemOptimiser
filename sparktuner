@@ -136,6 +136,10 @@ def run_change(cmd, dry_run=False, check=True, passthrough=False):
         stderr = result.stderr
     if result.returncode and check:
         raise RuntimeError(f"command failed ({result.returncode}): {q(cmd)}\n{stderr.strip()}")
+    if result.returncode:
+        detail = stderr.strip().splitlines()
+        suffix = f": {detail[-1][:200]}" if detail else ""
+        print(f"warning: command exited {result.returncode}: {q(cmd)}{suffix}", file=sys.stderr)
     return result
 
 
@@ -297,10 +301,16 @@ def load_state():
 def save_state(state, dry_run=False):
     if not dry_run:
         STATE_PATH.parent.mkdir(parents=True, exist_ok=True)
-        temporary = STATE_PATH.with_suffix(".tmp")
-        temporary.write_text(json.dumps(state, indent=2, sort_keys=True) + "\n")
-        temporary.chmod(0o600)
-        os.replace(temporary, STATE_PATH)
+        fd, temporary_name = tempfile.mkstemp(prefix=f".{STATE_PATH.name}.", dir=STATE_PATH.parent)
+        temporary = Path(temporary_name)
+        try:
+            with os.fdopen(fd, "w") as handle:
+                handle.write(json.dumps(state, indent=2, sort_keys=True) + "\n")
+            temporary.chmod(0o600)
+            os.replace(temporary, STATE_PATH)
+        except Exception:
+            temporary.unlink(missing_ok=True)
+            raise
 
 
 def remember(state, key, value):
@@ -437,6 +447,10 @@ def ssh_options(connect_timeout=4, password_auth=False):
         "NumberOfPasswordPrompts=1",
         "-o",
         "StrictHostKeyChecking=accept-new",
+        "-o",
+        "ServerAliveInterval=5",
+        "-o",
+        "ServerAliveCountMax=3",
     ]
 
 
@@ -691,8 +705,11 @@ def stream_ssh_lines(host, remote_command, password, line_callback, input_text=N
         **kwargs,
     )
     if input_text is not None:
-        process.stdin.write(input_text)
-        process.stdin.close()
+        try:
+            process.stdin.write(input_text)
+            process.stdin.close()
+        except BrokenPipeError:
+            pass
     assert process.stdout is not None
     for line in process.stdout:
         line_callback(line.rstrip("\r\n"))
@@ -724,12 +741,14 @@ def remote_apply(host, targets, args, line_callback=None):
 
 
 
-def remote_undo_argv(remote_path, targets, args, interrupted=False):
+def remote_undo_argv(remote_path, targets, args, interrupted=False, sudo_password=False):
     argv = [remote_path, "undo", *targets]
     if interrupted:
         argv.append("--interrupted-rollback")
     if args.dry_run:
         argv.append("--dry-run")
+    elif sudo_password:
+        argv = ["sudo", "-S", "-p", ""] + argv
     else:
         argv.insert(0, "sudo")
     return argv
@@ -739,13 +758,18 @@ def remote_undo(host, targets, args, interrupted=False):
     password = password_value(args)
     remote_path = copy_remote_script(host, password)
     try:
-        argv = remote_undo_argv(remote_path, targets, args, interrupted=interrupted)
+        sudo_password = interrupted and uses_password_auth(password) and not args.dry_run
+        argv = remote_undo_argv(remote_path, targets, args, interrupted=interrupted, sudo_password=sudo_password)
         remote_command = " ".join(shlex.quote(str(part)) for part in argv)
-        tty = not args.dry_run and sys.stdin.isatty()
         print(f"+ ssh {host} {remote_command}", flush=True)
-        result = subprocess.run(ssh_command(host, remote_command, tty=tty, password=password), check=False, **ssh_kwargs(password))
-        if result.returncode:
-            raise RuntimeError(f"remote undo failed on {host} ({result.returncode})")
+        if sudo_password:
+            returncode = stream_ssh_lines(host, remote_command, password, lambda line: print(line, flush=True), password + "\n")
+        else:
+            tty = not args.dry_run and sys.stdin.isatty()
+            result = subprocess.run(ssh_command(host, remote_command, tty=tty, password=password), check=False, **ssh_kwargs(password))
+            returncode = result.returncode
+        if returncode:
+            raise RuntimeError(f"remote undo failed on {host} ({returncode})")
     finally:
         cleanup = "rm -f -- " + shlex.quote(remote_path)
         subprocess.run(ssh_command(host, cleanup, password=password), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False, **ssh_kwargs(password))
@@ -938,8 +962,11 @@ for p in "$SYS"/policy*; do
         if [ "$minnow" -gt "$TARGET_KHZ" ]; then
             cat "$p/cpuinfo_min_freq" > "$p/scaling_min_freq" 2>/dev/null || true
         fi
-        printf '%s' "$TARGET_KHZ" > "$p/scaling_max_freq"
-        applied=$((applied + 1))
+        if printf '%s' "$TARGET_KHZ" > "$p/scaling_max_freq" 2>/dev/null; then
+            applied=$((applied + 1))
+        else
+            echo "dgxgb10-cpu-cap: failed to write $p/scaling_max_freq" >&2
+        fi
     fi
 done
 echo "dgxgb10-cpu-cap: capped $applied P-core policies at ${TARGET_MHZ} MHz; governor request: $GOVERNOR"
@@ -1151,7 +1178,7 @@ def apply_memory(min_free_mb, watermark, dry_run, state):
         remember(state, "memory_sysctls", originals)
     write_change(MEMORY_SYSCTL, memory_sysctl_text(min_free_mb, watermark), dry_run)
     for key, value in settings.items():
-        run_change(["sysctl", "-w", f"{key}={value}"], dry_run, check=False)
+        run_change(["sysctl", "-w", f"{key}={value}"], dry_run)
     apply_memory_watchdog(dry_run, state)
 
 
@@ -1178,9 +1205,9 @@ def apply_oom(dry_run, state):
     if dry_run:
         print(f"+ set {line} in {EARLYOOM_DEFAULT}")
     else:
-        original = EARLYOOM_DEFAULT.read_text() if EARLYOOM_DEFAULT.exists() else ""
+        original = EARLYOOM_DEFAULT.read_text() if EARLYOOM_DEFAULT.exists() else None
         remember(state, "earlyoom_default", original)
-        EARLYOOM_DEFAULT.write_text(earlyoom_config_text(original))
+        EARLYOOM_DEFAULT.write_text(earlyoom_config_text(original or ""))
     wrote_dropin = False
     for unit, path in OOM_PROTECT_DROPINS.items():
         installed = unit_exists(unit) or (dry_run and unit == "earlyoom.service")
@@ -1208,7 +1235,10 @@ def root_block_device():
     pkname = probe(["lsblk", "-no", "PKNAME", source]).stdout.strip().splitlines()
     name = pkname[0].strip() if pkname and pkname[0].strip() else Path(source).name
     while name and not Path(f"/sys/block/{name}").exists() and len(name) > 1:
-        name = re.sub(r"p?\d+$", "", name)
+        shortened = re.sub(r"p?\d+$", "", name)
+        if shortened == name:
+            break
+        name = shortened
     return name if name and valid_block_name(name) and Path(f"/sys/block/{name}").exists() else None
 
 
@@ -1952,8 +1982,9 @@ def adjust_setting(args, key, direction):
     try:
         index = values.index(current)
     except ValueError:
+        numeric = [value for value in values if isinstance(value, int)]
         try:
-            index = min(range(len(values)), key=lambda i: abs(float(values[i]) - float(current)))
+            index = values.index(min(numeric, key=lambda value: abs(float(value) - float(current))))
         except (TypeError, ValueError):
             index = 0
     setattr(args, attr, values[(index + direction) % len(values)])
@@ -2040,6 +2071,13 @@ def draw_input_panel(stdscr, prompt, attrs):
     return y + 2, x + 2, inner
 
 
+def set_tui_cursor(curses, visible):
+    try:
+        curses.curs_set(1 if visible else 0)
+    except curses.error:
+        pass
+
+
 def tui_text_input(stdscr, prompt, echo=True):
     import curses
 
@@ -2049,13 +2087,13 @@ def tui_text_input(stdscr, prompt, echo=True):
         curses.echo()
     else:
         curses.noecho()
-    curses.curs_set(1)
+    set_tui_cursor(curses, True)
     stdscr.refresh()
     try:
         return stdscr.getstr(row, column, max(1, max_length)).decode(errors="ignore").strip()
     finally:
         curses.noecho()
-        curses.curs_set(0)
+        set_tui_cursor(curses, False)
 
 
 def draw_status_panel(stdscr, message, spinner, attrs):
@@ -2272,7 +2310,7 @@ def tui_discover_targets(stdscr, args, attrs):
 def tui_loop(stdscr, args, specs, ssh_targets):
     import curses
 
-    curses.curs_set(0)
+    set_tui_cursor(curses, False)
     stdscr.keypad(True)
     attrs = init_tui_colors(curses)
     selected = 0
@@ -2921,7 +2959,10 @@ def undo(args):
             else:
                 print(f"+ restore rtcsync in {CHRONY_CONF}")
             restore_service("systemd-timesyncd.service", originals.get("service.systemd-timesyncd.service", {}), args.dry_run)
-            run_change(["systemctl", "restart", "chrony"], args.dry_run, check=False)
+            chrony_prior = originals.get("service.chrony.service", {})
+            restore_service("chrony.service", chrony_prior, args.dry_run)
+            if chrony_prior.get("active") == "active":
+                run_change(["systemctl", "restart", "chrony"], args.dry_run, check=False)
         elif target == "cpu":
             run_change(["systemctl", "disable", "--now", CPU_UNIT.name], args.dry_run, check=False)
             remove_path(CPU_UNIT, args.dry_run)
@@ -2951,15 +2992,20 @@ def undo(args):
                 run_change(["sysctl", "-w", f"{key}={value}"], args.dry_run, check=False)
             run_change(["systemctl", "daemon-reload"], args.dry_run, check=False)
         elif target == "oom":
-            original = originals.get("earlyoom_default")
-            if original is not None:
-                write_change(EARLYOOM_DEFAULT, original, args.dry_run)
+            if "earlyoom_default" in originals:
+                original = originals["earlyoom_default"]
+                if original is None:
+                    remove_path(EARLYOOM_DEFAULT, args.dry_run)
+                else:
+                    write_change(EARLYOOM_DEFAULT, original, args.dry_run)
             for path in OOM_PROTECT_DROPINS.values():
                 restore_file_original(originals, path, args.dry_run)
             run_change(["systemctl", "daemon-reload"], args.dry_run, check=False)
             prior = originals.get("service.earlyoom.service", {})
             if prior:
                 restore_service("earlyoom.service", prior, args.dry_run)
+                if prior.get("active") == "active":
+                    run_change(["systemctl", "restart", "earlyoom"], args.dry_run, check=False)
             else:
                 run_change(["systemctl", "disable", "--now", "earlyoom"], args.dry_run, check=False)
         elif target == "storage":
