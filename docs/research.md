@@ -15,8 +15,8 @@ None of this is a substitute for NVIDIA support or OEM guidance.
 | Area | Evidence | Utility decision | Important caveat |
 | --- | --- | --- | --- |
 | RTC write / clock latch | Detailed community root-cause analysis | Replace timesyncd with chrony and disable `rtcsync` | Not vendor-confirmed; does not clear an already-latched embedded controller |
-| CPU clock ceiling | Community measurements and GB10 P/E-core topology | Default P-core cap 3000 MHz with `schedutil`; E-cores untouched | CPU-heavy work can slow; below 2808 MHz hot threads can migrate to E-cores |
-| GPU clock ceiling | Multiple independent community measurements | Default cap 2200 MHz, persistent across boot | Costs compute-bound prefill; workload-specific validation still required |
+| CPU clock ceiling | Community measurements and GB10 P/E-core topology | Default P-core cap 3000 MHz with `schedutil`; E-cores untouched; `uncapped`/`reset` restore paths | CPU-heavy work can slow; below 2808 MHz hot threads can migrate to E-cores |
+| GPU clock ceiling | Multiple independent community measurements | Default cap 2200 MHz, persistent across boot; `uncapped`/`reset` restore paths | Costs compute-bound prefill; workload-specific validation still required |
 | Unified-memory pressure | NVIDIA confirms UMA architecture; community shows accounting gaps | Conservative memory watermarks plus earlyoom | Watermarks reserve memory; earlyoom can be blind to some NVIDIA driver allocations |
 | Model-load storage behavior | Multiple community benchmarks | Raise read-ahead on the root disk | Read-ahead does not fix slow mmap fault behavior; model disk may not be the root disk |
 | Display memory reservation | NVIDIA UEFI documentation | Request Auto mode through the documented EFI variable | Applies only at next boot; older firmware may ignore it |
@@ -310,13 +310,13 @@ The utility has three explicit service modes:
 | --- | --- |
 | `basic` | Bluetooth, CUPS, cups-browsed, snapd |
 | `standard` | `basic` plus DGX Dashboard and dashboard-admin when the user accepts that choice |
-| `extended` | `standard` plus avahi, ModemManager, apport, multipathd, and rsyslog |
+| `extended` | `standard` plus avahi, ModemManager, and apport |
 
 It does not uninstall snaps or purge snapd. If a workflow uses snap-installed software, keep snapd enabled.
 
 DGX Dashboard is a separate interactive/TUI choice because NVIDIA explicitly recommends it as the primary update path. Community measurements also report that dashboard update checks can consume meaningful memory. That is a real reason to disable it on a manually administered headless node, but doing so shifts responsibility for driver, OS, and firmware updates to the administrator.
 
-Other services mentioned in community debloat lists—packagekit, telemetry, udisks2, PipeWire—are intentionally not in any built-in mode. Some are D-Bus activated, some have update or support implications, PipeWire is per-user, and masking units is more intrusive than disabling them. Advanced users can make that decision explicitly after checking their own use of printing, local discovery, crash reporting, audio, and removable media.
+Other services mentioned in community debloat lists—packagekit, telemetry, udisks2, PipeWire, multipathd, and rsyslog—are intentionally not in any built-in mode. Some are D-Bus activated, some have update, boot/storage, logging, or support implications, PipeWire is per-user, and masking units is more intrusive than disabling them. Advanced users can make that decision explicitly after checking their own use of printing, local discovery, crash reporting, audio, removable media, multipath storage, and system logs.
 
 Firmware and OTA updates may re-enable services. Re-run `sparktuner status` or the desired `apply` command after major updates.
 

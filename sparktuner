@@ -62,8 +62,6 @@ EXTRA_SERVICES = [
     "avahi-daemon.socket",
     "ModemManager.service",
     "apport.service",
-    "multipathd.service",
-    "rsyslog.service",
 ]
 APT_UPDATED = False
 GB10_TOKENS = ("gb10", "dgx spark", "ascent gx10")
@@ -452,6 +450,31 @@ def remote_apply(host, targets, args):
         subprocess.run(ssh_command(host, cleanup, password=password), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False, **ssh_kwargs(password))
 
 
+
+def remote_undo_argv(remote_path, targets, args):
+    argv = [remote_path, "undo", *targets]
+    if args.dry_run:
+        argv.append("--dry-run")
+    else:
+        argv.insert(0, "sudo")
+    return argv
+
+
+def remote_undo(host, targets, args):
+    password = password_value(args)
+    remote_path = copy_remote_script(host, password)
+    try:
+        argv = remote_undo_argv(remote_path, targets, args)
+        remote_command = " ".join(shlex.quote(str(part)) for part in argv)
+        tty = not args.dry_run and sys.stdin.isatty()
+        print(f"+ ssh {host} {remote_command}", flush=True)
+        result = subprocess.run(ssh_command(host, remote_command, tty=tty, password=password), check=False, **ssh_kwargs(password))
+        if result.returncode:
+            raise RuntimeError(f"remote undo failed on {host} ({result.returncode})")
+    finally:
+        cleanup = "rm -f -- " + shlex.quote(remote_path)
+        subprocess.run(ssh_command(host, cleanup, password=password), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False, **ssh_kwargs(password))
+
 def remote_status(host, password=None):
     remote_path = copy_remote_script(host, password)
     try:
@@ -464,18 +487,40 @@ def remote_status(host, password=None):
 
 
 
+
+def parse_cpu_value(value, force=False):
+    if str(value).lower() == "uncapped":
+        return "uncapped"
+    try:
+        mhz = int(value)
+    except (TypeError, ValueError):
+        raise SystemExit("error: --cpu must be uncapped or a MHz value") from None
+    validate_cpu_mhz(mhz, force)
+    return mhz
+
+
+def parse_gpu_value(value):
+    if str(value).lower() == "uncapped":
+        return "uncapped"
+    try:
+        mhz = int(value)
+    except (TypeError, ValueError):
+        raise SystemExit("error: --gpu must be uncapped or a MHz value") from None
+    if not (1800 <= mhz <= 3003):
+        raise SystemExit("error: --gpu must be uncapped or between 1800 and 3003 MHz")
+    return mhz
+
 def validate_tune_options(args):
-    validate_cpu_mhz(args.cpu, args.force)
+    args.cpu = parse_cpu_value(args.cpu, args.force)
+    args.gpu = parse_gpu_value(args.gpu)
     if args.governor not in {"schedutil", "performance", "powersave", "conservative", "ondemand", "userspace"}:
         raise SystemExit("error: unsupported CPU governor")
-    if not (300 <= args.gpu <= 3003):
-        raise SystemExit("error: --gpu must be between 300 and 3003 MHz")
-    if not (128 <= args.min_free_mb <= 8192):
-        raise SystemExit("error: --min-free-mb must be between 128 and 8192")
-    if not (10 <= args.watermark <= 1000):
-        raise SystemExit("error: --watermark must be between 10 and 1000")
-    if not (128 <= args.readahead <= 65536):
-        raise SystemExit("error: --readahead must be between 128 and 65536 KiB")
+    if not (128 <= args.min_free_mb <= 4096):
+        raise SystemExit("error: --min-free-mb must be between 128 and 4096")
+    if not (10 <= args.watermark <= 500):
+        raise SystemExit("error: --watermark must be between 10 and 500")
+    if not (128 <= args.readahead <= 32768):
+        raise SystemExit("error: --readahead must be between 128 and 32768 KiB")
     if args.disk is not None and not valid_block_name(args.disk):
         raise SystemExit("error: invalid --disk name")
     if args.display.lower() not in DISPLAY_CODES:
@@ -549,9 +594,24 @@ WantedBy=multi-user.target
 """
 
 
+def apply_gpu_uncapped(dry_run):
+    smi = shutil.which("nvidia-smi")
+    if not smi and not dry_run:
+        raise RuntimeError("nvidia-smi was not found")
+    if smi or dry_run:
+        run_change([smi or "/usr/bin/nvidia-smi", "-rgc"], dry_run, check=False)
+    for unit in (GPU_UNIT, LEGACY_GPU_UNIT):
+        run_change(["systemctl", "disable", "--now", unit.name], dry_run, check=False)
+        remove_path(unit, dry_run)
+    run_change(["systemctl", "daemon-reload"], dry_run)
+    print("GPU clock cap removed; firmware, power, and thermal limits still apply")
+
+
 def apply_gpu(mhz, dry_run):
-    if not (300 <= mhz <= 3003):
-        raise SystemExit("error: --gpu must be between 300 and 3003 MHz")
+    mhz = parse_gpu_value(mhz)
+    if mhz == "uncapped":
+        apply_gpu_uncapped(dry_run)
+        return
     smi = shutil.which("nvidia-smi")
     if not smi and not dry_run:
         raise RuntimeError("nvidia-smi was not found")
@@ -639,8 +699,30 @@ def validate_cpu_mhz(mhz, force):
         raise SystemExit("error: --cpu below 2808 can shift hot threads to E-cores; use --force if intentional")
 
 
+def apply_cpu_uncapped(dry_run, state):
+    snapshot = cpufreq_snapshot()
+    if snapshot:
+        remember(state, "cpu_policies", snapshot)
+    print("+ remove CPU P-core cap; restore hardware maximum")
+    run_change(["systemctl", "disable", "--now", CPU_UNIT.name], dry_run, check=False)
+    remove_path(CPU_UNIT, dry_run)
+    remove_path(CPU_HELPER, dry_run)
+    for name, row in snapshot.items():
+        if row["hardware_max"] <= 3000000:
+            continue
+        path = Path("/sys/devices/system/cpu/cpufreq") / name / "scaling_max_freq"
+        print(f"+ restore {path} to {row['hardware_max']}")
+        if not dry_run and path.exists():
+            path.write_text(str(row["hardware_max"]))
+    run_change(["systemctl", "daemon-reload"], dry_run)
+    print("CPU clock cap removed; governor is left unchanged")
+
+
 def apply_cpu(mhz, governor, force, dry_run, state):
-    validate_cpu_mhz(mhz, force)
+    mhz = parse_cpu_value(mhz, force)
+    if mhz == "uncapped":
+        apply_cpu_uncapped(dry_run, state)
+        return
     if governor not in {"schedutil", "performance", "powersave", "conservative", "ondemand", "userspace"}:
         raise SystemExit("error: unsupported CPU governor")
     snapshot = cpufreq_snapshot()
@@ -667,10 +749,10 @@ vm.watermark_scale_factor={watermark}
 
 
 def apply_memory(min_free_mb, watermark, dry_run, state):
-    if not (128 <= min_free_mb <= 8192):
-        raise SystemExit("error: --min-free-mb must be between 128 and 8192")
-    if not (10 <= watermark <= 1000):
-        raise SystemExit("error: --watermark must be between 10 and 1000")
+    if not (128 <= min_free_mb <= 4096):
+        raise SystemExit("error: --min-free-mb must be between 128 and 4096")
+    if not (10 <= watermark <= 500):
+        raise SystemExit("error: --watermark must be between 10 and 500")
     settings = {
         "vm.min_free_kbytes": str(min_free_mb * 1024),
         "vm.watermark_scale_factor": str(watermark),
@@ -750,8 +832,8 @@ def choose_storage_device(requested):
 
 
 def apply_storage(kb, device, dry_run, state):
-    if not (128 <= kb <= 65536):
-        raise SystemExit("error: --readahead must be between 128 and 65536 KiB")
+    if not (128 <= kb <= 32768):
+        raise SystemExit("error: --readahead must be between 128 and 32768 KiB")
     name = choose_storage_device(device)
     sysfs = Path(f"/sys/block/{name}/queue/read_ahead_kb")
     try:
@@ -789,6 +871,23 @@ def display_status():
     return mode, size
 
 
+
+def display_request_immutable():
+    result = probe(["lsattr", str(DISPLAY_REQUEST)])
+    parts = result.stdout.split()
+    return bool(parts and "i" in parts[0])
+
+
+def write_display_request(payload, dry_run):
+    unlock = not dry_run and DISPLAY_REQUEST.exists() and display_request_immutable()
+    if dry_run or unlock:
+        run_change(["chattr", "-i", str(DISPLAY_REQUEST)], dry_run, check=False)
+    try:
+        write_bytes_change(DISPLAY_REQUEST, payload, dry_run)
+    finally:
+        if dry_run or unlock:
+            run_change(["chattr", "+i", str(DISPLAY_REQUEST)], dry_run, check=False)
+
 def apply_display(mode_name, dry_run, state):
     key = mode_name.lower()
     if key not in DISPLAY_CODES:
@@ -800,9 +899,8 @@ def apply_display(mode_name, dry_run, state):
         print(f"current display reservation: {DISPLAY_NAMES[current_mode]} ({current_size} MiB)")
     if not dry_run and not DISPLAY_REQUEST.parent.exists():
         raise RuntimeError("EFI variables are not available; display memory cannot be configured from this OS")
-    run_change(["chattr", "-i", str(DISPLAY_REQUEST)], dry_run, check=False)
     payload = b"\x07\x00\x00\x00" + bytes([code])
-    write_bytes_change(DISPLAY_REQUEST, payload, dry_run)
+    write_display_request(payload, dry_run)
     print(f"note: requested {DISPLAY_NAMES[code]}; UEFI applies it once at the next boot")
 
 
@@ -998,18 +1096,18 @@ def choice_specs(args):
         {
             "key": "cpu",
             "title": "CPU P-Core Cap",
-            "benefit": "3000 MHz recommended; less heat",
-            "tradeoff": "Below 2808 MHz, threads use E-cores",
-            "question": f"Cap Cortex-X925 P-cores at {args.cpu} MHz with {args.governor}?",
-            "value": f"{args.cpu} MHz / {args.governor}",
+            "benefit": "Maximum speed; more heat" if str(args.cpu).lower() == "uncapped" else "3000 MHz recommended; less heat",
+            "tradeoff": "Higher power and thermals" if str(args.cpu).lower() == "uncapped" else "Below 2808 MHz, threads use E-cores",
+            "question": "Remove the CPU P-core cap?" if str(args.cpu).lower() == "uncapped" else f"Cap Cortex-X925 P-cores at {args.cpu} MHz with {args.governor}?",
+            "value": "Uncapped" if str(args.cpu).lower() == "uncapped" else f"{args.cpu} MHz / {args.governor}",
         },
         {
             "key": "gpu",
             "title": "GPU Clock Cap",
-            "benefit": "2200 MHz recommended; cooler",
-            "tradeoff": "Prefill can slow; decode unchanged",
-            "question": f"Cap the GPU at {args.gpu} MHz?",
-            "value": f"{args.gpu} MHz",
+            "benefit": "Maximum speed; more heat" if str(args.gpu).lower() == "uncapped" else "2200 MHz recommended; cooler",
+            "tradeoff": "Higher power and thermals" if str(args.gpu).lower() == "uncapped" else "Prefill can slow; decode unchanged",
+            "question": "Remove the GPU clock cap?" if str(args.gpu).lower() == "uncapped" else f"Cap the GPU at {args.gpu} MHz?",
+            "value": "Uncapped" if str(args.gpu).lower() == "uncapped" else f"{args.gpu} MHz",
         },
         {
             "key": "memory",
@@ -1227,8 +1325,8 @@ def draw_ansi_art(stdscr, y, x, rows, color_attrs):
 
 def short_value(spec, args):
     values = {
-        "cpu": f"{args.cpu} MHz",
-        "gpu": f"{args.gpu} MHz",
+        "cpu": "Uncapped" if str(args.cpu).lower() == "uncapped" else f"{args.cpu} MHz",
+        "gpu": "Uncapped" if str(args.gpu).lower() == "uncapped" else f"{args.gpu} MHz",
         "memory": f"{args.min_free_mb} MiB",
         "oom": "5% / 3%",
         "display": "Auto" if args.display.lower() == "auto" else f"{args.display} GB",
@@ -1241,8 +1339,8 @@ def short_value(spec, args):
 
 
 TUI_ADJUST_STEPS = {
-    "cpu": ("cpu", [2808, 3000, 3200, 3400, 3900]),
-    "gpu": ("gpu", [1800, 2000, 2200, 2400, 2600, 3003]),
+    "cpu": ("cpu", [2808, 3000, 3200, 3400, 3900, "uncapped"]),
+    "gpu": ("gpu", [1800, 2000, 2200, 2400, 2600, 3003, "uncapped"]),
     "memory": ("min_free_mb", [256, 512, 1024, 2048]),
     "display": ("display", ["auto", "0.5", "1", "2", "4"]),
     "services": ("services", ["basic", "standard", "extended"]),
@@ -1307,6 +1405,16 @@ def tui_text_input(stdscr, prompt, echo=True):
     finally:
         curses.noecho()
         curses.curs_set(0)
+
+
+def dynamic_spec_copy(spec, args):
+    value = getattr(args, spec["key"], None)
+    if spec["key"] not in {"cpu", "gpu"} or str(value).lower() != "uncapped":
+        return spec
+    copy = dict(spec)
+    copy["benefit"] = "Maximum speed; more heat"
+    copy["tradeoff"] = "Higher power and thermals"
+    return copy
 
 def tui_loop(stdscr, args, specs, ssh_targets):
     import curses
@@ -1401,7 +1509,7 @@ def tui_loop(stdscr, args, specs, ssh_targets):
         baseline_text = "Baseline: " + " · ".join(baseline) if baseline else "Baseline skipped"
         tui_write(stdscr, body_y + (10 if compact_body else 11), right_x, baseline_text, good)
 
-        spec = specs[selected]
+        spec = dynamic_spec_copy(specs[selected], args)
         write_labeled(stdscr, body_y + (11 if compact_body else 13), right_x, "Benefit", spec["benefit"], right_width, curses.A_BOLD | good)
         write_labeled(stdscr, body_y + (13 if compact_body else 15), right_x, "Trade-off", spec["tradeoff"], right_width, curses.A_BOLD | warn)
 
@@ -1655,8 +1763,12 @@ def restore_service(unit, prior, dry_run):
 
 
 def undo(args):
-    require_root(args.dry_run)
     targets = expand_targets(args.targets)
+    if args.host:
+        validate_remote_target(args)
+        remote_undo(args.host, targets, args)
+        return
+    require_root(args.dry_run)
     state = load_state()
     originals = state.get("originals", {})
     for target in targets:
@@ -1723,8 +1835,7 @@ def undo(args):
             if mode not in DISPLAY_NAMES:
                 mode = 3
             payload = b"\x07\x00\x00\x00" + bytes([mode])
-            run_change(["chattr", "-i", str(DISPLAY_REQUEST)], args.dry_run, check=False)
-            write_bytes_change(DISPLAY_REQUEST, payload, args.dry_run)
+            write_display_request(payload, args.dry_run)
             print(f"note: requested prior display mode {DISPLAY_NAMES[mode]}; reboot required")
         elif target == "headless":
             target_name = originals.get("default_target") or "graphical.target"
@@ -1744,11 +1855,11 @@ def add_tune_options(parser):
     parser.add_argument("--keep-dashboard", action="store_true", help="do not disable DGX Dashboard")
     parser.add_argument("--allow-non-gb10", action="store_true")
     parser.add_argument("--force", action="store_true", help="allow unusually low CPU caps")
-    parser.add_argument("--gpu", "--gpu-max-mhz", type=int, default=2200, help="GPU ceiling in MHz (default: 2200)")
-    parser.add_argument("--cpu", "--cpu-mhz", type=int, default=3000, help="P-core ceiling in MHz (default: 3000)")
+    parser.add_argument("--gpu", "--gpu-max-mhz", default="2200", help="GPU ceiling in MHz, or uncapped (default: 2200)")
+    parser.add_argument("--cpu", "--cpu-mhz", default="3000", help="P-core ceiling in MHz, or uncapped (default: 3000)")
     parser.add_argument("--governor", default="schedutil", help="CPU governor (default: schedutil)")
     parser.add_argument("--disk", "--readahead-device", help="disk for readahead, such as nvme0n1")
-    parser.add_argument("--readahead", "--readahead-kb", type=int, default=8192, help="disk readahead in KiB (default: 8192)")
+    parser.add_argument("--readahead", "--readahead-kb", type=int, default=8192, help="disk readahead in KiB, 128-32768 (default: 8192)")
     parser.add_argument("--min-free-mb", type=int, default=512, help="kernel free-memory floor in MiB (default: 512)")
     parser.add_argument("--watermark", type=int, default=100, help="vm.watermark_scale_factor (default: 100)")
     parser.add_argument("--display", default="auto", help="display reservation: auto, 0.5, 1, 2, or 4 GB")
@@ -1786,10 +1897,14 @@ def build_parser():
     firmware_p.add_argument("--dry-run", action="store_true")
     firmware_p.set_defaults(func=lambda args: (require_root(args.dry_run), firmware_update(args.dry_run)))
 
-    for name in ("undo", "revert"):
+    for name in ("undo", "revert", "reset"):
         undo_p = sub.add_parser(name, help="best-effort rollback of managed changes")
         undo_p.add_argument("targets", nargs="*", help="tweak names; default is the setup set")
         undo_p.add_argument("--dry-run", action="store_true")
+        undo_p.add_argument("--host", help="SSH target, user@host or a bare IP")
+        undo_p.add_argument("--ssh-user", help="SSH username when --host is a bare IP address")
+        undo_p.add_argument("--ssh-password", dest="ssh_password_auth", action="store_true", help="prompt for an SSH password (requires sshpass)")
+        undo_p.add_argument("--allow-non-gb10", action="store_true")
         undo_p.set_defaults(func=undo)
     return parser
 

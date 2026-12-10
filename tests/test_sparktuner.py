@@ -191,7 +191,7 @@ class UtilityTests(unittest.TestCase):
         with mock.patch.object(mod, "prepare_target") as prepare, self.assertRaises(SystemExit):
             mod.apply(args)
         prepare.assert_not_called()
-        for field, value in (("gpu", 4000), ("cpu", 2600), ("min_free_mb", 1), ("watermark", 0), ("readahead", 1), ("services", "aggressive")):
+        for field, value in (("gpu", 4000), ("gpu", 1700), ("cpu", 2600), ("min_free_mb", 1), ("watermark", 0), ("watermark", 501), ("readahead", 1), ("readahead", 32769), ("min_free_mb", 4097), ("services", "aggressive")):
             args = self.wizard_args()
             setattr(args, field, value)
             with self.assertRaises(SystemExit, msg=field):
@@ -249,6 +249,68 @@ class UtilityTests(unittest.TestCase):
             with mock.patch.object(mod, "__file__", str(root / "sparktweak")):
                 payload = mod.controller_script_payload()
         self.assertTrue(payload.startswith(b"#!/usr/bin/env python3"))
+
+    def test_uncapped_cpu_gpu_parse_and_adjust(self):
+        args = self.wizard_args(cpu="uncapped", gpu="uncapped")
+        mod.validate_tune_options(args)
+        self.assertEqual(args.cpu, "uncapped")
+        self.assertEqual(args.gpu, "uncapped")
+        args = types.SimpleNamespace(cpu=3900, gpu=3003, min_free_mb=512, display="auto", services="standard")
+        mod.adjust_setting(args, "cpu", 1)
+        mod.adjust_setting(args, "gpu", 1)
+        self.assertEqual(args.cpu, "uncapped")
+        self.assertEqual(args.gpu, "uncapped")
+
+    def test_uncapped_cpu_gpu_dry_run_removes_persistent_caps(self):
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            mod.apply_gpu("uncapped", True)
+            mod.apply_cpu("uncapped", "schedutil", False, True, {})
+        text = output.getvalue()
+        self.assertIn("-rgc", text)
+        self.assertIn("remove CPU P-core cap", text)
+        self.assertIn("remove /etc/systemd/system/dgxgb10-gpu.service", text)
+        self.assertIn("remove /etc/systemd/system/dgxgb10-cpu.service", text)
+
+    def test_extended_services_avoid_multipath_and_syslog(self):
+        extended = mod.selected_services("extended", keep_dashboard=False)
+        self.assertNotIn("rsyslog.service", extended)
+        self.assertNotIn("multipathd.service", extended)
+
+    def test_display_write_restores_immutable_flag(self):
+        calls = []
+        def record(cmd, *args, **kwargs):
+            calls.append(cmd)
+            return types.SimpleNamespace(returncode=0)
+        with tempfile.TemporaryDirectory() as tmp:
+            request = Path(tmp) / "request"
+            request.write_bytes(b"old")
+            with mock.patch.object(mod, "DISPLAY_REQUEST", request), mock.patch.object(mod, "display_request_immutable", return_value=True), mock.patch.object(mod, "run_change", side_effect=record), mock.patch.object(mod, "write_bytes_change"):
+                mod.write_display_request(b"payload", False)
+        self.assertEqual(calls[0][:2], ["chattr", "-i"])
+        self.assertEqual(calls[-1][:2], ["chattr", "+i"])
+
+    def test_remote_undo_argv_uses_sudo_only_for_real_undo(self):
+        args = self.wizard_args(dry_run=True)
+        argv = mod.remote_undo_argv("/tmp/sparktuner.remote", ["cpu"], args)
+        self.assertEqual(argv, ["/tmp/sparktuner.remote", "undo", "cpu", "--dry-run"])
+        args.dry_run = False
+        argv = mod.remote_undo_argv("/tmp/sparktuner.remote", ["gpu"], args)
+        self.assertEqual(argv, ["sudo", "/tmp/sparktuner.remote", "undo", "gpu"])
+
+    def test_uncapped_tui_copy_updates_dynamically(self):
+        args = self.wizard_args(cpu="uncapped")
+        spec = {"key": "cpu", "benefit": "old", "tradeoff": "old"}
+        updated = mod.dynamic_spec_copy(spec, args)
+        self.assertEqual(updated["benefit"], "Maximum speed; more heat")
+        args.cpu = 3000
+        self.assertIs(mod.dynamic_spec_copy(spec, args), spec)
+
+    def test_reset_alias_supports_remote_undo_flags(self):
+        args = mod.build_parser().parse_args(["reset", "cpu", "--host", "user@spark", "--ssh-password"])
+        self.assertIs(args.func, mod.undo)
+        self.assertEqual(args.host, "user@spark")
+        self.assertTrue(args.ssh_password_auth)
 
     def test_ssh_probe_parses_linux_gb10(self):
         result = types.SimpleNamespace(returncode=0, stdout="Linux\n--HARDWARE--\nNVIDIA GB10\n", stderr="")
