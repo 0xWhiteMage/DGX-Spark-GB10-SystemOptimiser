@@ -41,6 +41,8 @@ MEMORY_SYSCTL = Path("/etc/sysctl.d/99-dgxgb10-memory.conf")
 READAHEAD_RULE = Path("/etc/udev/rules.d/99-dgxgb10-readahead.rules")
 DISPLAY_REQUEST = Path("/sys/firmware/efi/efivars/NvidiaDispFrmSizeRequest-284e19b9-235f-4aab-ae4c-190456d1bd76")
 DISPLAY_STATUS = Path("/sys/firmware/efi/efivars/NvidiaDispFrmStatus-284e19b9-235f-4aab-ae4c-190456d1bd76")
+FWUPD_REFRESH_TIMER = "fwupd-refresh.timer"
+FWUPD_REFRESH_DROPIN = Path("/etc/systemd/system/fwupd-refresh.timer.d/10-sparktuner-schedule.conf")
 
 MANAGED_FILES = {
     "time": (CHRONY_CONF,),
@@ -78,7 +80,6 @@ BASE_SERVICES = [
     "snapd.snap-repair.timer",
 ]
 DASHBOARD_SERVICES = ["dgx-dashboard.service", "dgx-dashboard-admin.service"]
-UPDATE_SERVICES = ["fwupd-refresh.timer"]
 EXTRA_SERVICES = [
     "avahi-daemon.service",
     "avahi-daemon.socket",
@@ -487,6 +488,7 @@ def remote_argv(remote_path, targets, args, streaming=False, sudo_password=False
     argv.extend(["--gpu", str(args.gpu), "--cpu", str(args.cpu), "--governor", args.governor])
     argv.extend(["--readahead", str(args.readahead), "--min-free-mb", str(args.min_free_mb), "--watermark", str(args.watermark)])
     argv.extend(["--display", args.display, "--services", args.services])
+    argv.extend(["--firmware-refresh-time", getattr(args, "firmware_refresh_time", "06:00")])
     if args.disk:
         argv.extend(["--disk", args.disk])
     for skip in args.skip or []:
@@ -607,6 +609,15 @@ def parse_gpu_value(value):
         raise SystemExit("error: --gpu must be uncapped or between 1800 and 3003 MHz")
     return mhz
 
+def parse_firmware_refresh_time(value):
+    text = str(value).strip().lower()
+    if text == "vendor":
+        return "vendor"
+    if re.fullmatch(r"([01]\d|2[0-3]):[0-5]\d", text):
+        return text
+    raise SystemExit("error: --firmware-refresh-time must be vendor or HH:MM")
+
+
 def validate_tune_options(args):
     args.cpu = parse_cpu_value(args.cpu, args.force)
     args.gpu = parse_gpu_value(args.gpu)
@@ -627,6 +638,7 @@ def validate_tune_options(args):
         raise SystemExit("error: --display must be auto, 0.5, 1, 2, or 4")
     if args.services not in {"basic", "standard", "extended"}:
         raise SystemExit("error: --services must be basic, standard, or extended")
+    args.firmware_refresh_time = parse_firmware_refresh_time(args.firmware_refresh_time)
 
 
 def prepare_target(args):
@@ -1019,16 +1031,46 @@ def apply_headless(dry_run, state):
 
 def selected_services(mode, keep_dashboard):
     services = list(BASE_SERVICES)
-    if mode in {"standard", "extended"}:
-        services.extend(UPDATE_SERVICES)
-        if not keep_dashboard:
-            services.extend(DASHBOARD_SERVICES)
+    if mode in {"standard", "extended"} and not keep_dashboard:
+        services.extend(DASHBOARD_SERVICES)
     if mode == "extended":
         services.extend(EXTRA_SERVICES)
     return services
 
 
-def apply_services(mode, keep_dashboard, dry_run, state):
+def firmware_refresh_dropin_content(refresh_time):
+    return (
+        "# Managed by sparktuner. Remove with: sparktuner undo services\n"
+        "[Timer]\n"
+        "OnCalendar=\n"
+        f"OnCalendar=*-*-* {refresh_time}:00\n"
+        "RandomizedDelaySec=0\n"
+        "Persistent=true\n"
+    )
+
+
+def apply_firmware_refresh(refresh_time, dry_run, state):
+    if not unit_exists(FWUPD_REFRESH_TIMER):
+        print(f"skip {FWUPD_REFRESH_TIMER}: not installed")
+        return
+    remember(state, f"service.{FWUPD_REFRESH_TIMER}", unit_state(FWUPD_REFRESH_TIMER))
+    if refresh_time != "vendor":
+        try:
+            original_dropin = FWUPD_REFRESH_DROPIN.read_text() if FWUPD_REFRESH_DROPIN.exists() else None
+        except OSError:
+            original_dropin = None
+        remember(state, "fwupd_refresh_dropin", original_dropin)
+        write_change(FWUPD_REFRESH_DROPIN, firmware_refresh_dropin_content(refresh_time), dry_run)
+        run_change(["systemctl", "daemon-reload"], dry_run)
+    run_change(["systemctl", "enable", "--now", FWUPD_REFRESH_TIMER], dry_run)
+    if refresh_time != "vendor":
+        run_change(["systemctl", "restart", FWUPD_REFRESH_TIMER], dry_run)
+        print(f"note: firmware metadata refresh is scheduled daily at {refresh_time}")
+    else:
+        print("note: firmware metadata refresh remains on the vendor fwupd timer")
+
+
+def apply_services(mode, keep_dashboard, refresh_time, dry_run, state):
     if mode not in {"basic", "standard", "extended"}:
         raise SystemExit("error: --services must be basic, standard, or extended")
     for unit in selected_services(mode, keep_dashboard):
@@ -1037,6 +1079,7 @@ def apply_services(mode, keep_dashboard, dry_run, state):
             continue
         remember(state, f"service.{unit}", unit_state(unit))
         run_change(["systemctl", "disable", "--now", unit], dry_run, check=False)
+    apply_firmware_refresh(refresh_time, dry_run, state)
     if keep_dashboard:
         print("note: DGX Dashboard left enabled")
 
@@ -1251,7 +1294,7 @@ def choice_specs(args):
         {
             "key": "services",
             "title": "Idle Service Reduction",
-            "benefit": "Standard recommended; less overhead",
+            "benefit": "Standard recommended; firmware checks stay",
             "tradeoff": "Bluetooth, printing, snaps stop",
             "question": "Disable idle services?",
             "value": args.services,
@@ -1438,7 +1481,7 @@ def short_value(spec, args):
         "oom": "5% / 3%",
         "display": "Auto" if args.display.lower() == "auto" else f"{args.display} GB",
         "headless": "Multi-user",
-        "services": args.services.capitalize(),
+        "services": args.services.capitalize() if getattr(args, "firmware_refresh_time", "06:00") == "vendor" else f"{args.services.capitalize()} · {args.firmware_refresh_time}",
         "dashboard": "Off",
     }
     return values.get(spec["key"], spec["value"])
@@ -1627,7 +1670,7 @@ def dynamic_spec_copy(spec, args):
         elif args.services == "extended":
             copy["benefit"] = "Maximum debloat; more breakage"
         else:
-            copy["benefit"] = "Balanced debloat; less overhead"
+            copy["benefit"] = "Balanced debloat; firmware checks stay"
         copy["tradeoff"] = "Bluetooth, printing, snaps stop"
     return copy if copy != spec else spec
 
@@ -2053,7 +2096,7 @@ def apply_targets(targets, args):
                 elif target == "headless":
                     apply_headless(args.dry_run, state)
                 elif target == "services":
-                    apply_services(args.services, args.keep_dashboard, args.dry_run, state)
+                    apply_services(args.services, args.keep_dashboard, args.firmware_refresh_time, args.dry_run, state)
                 elif target == "firmware":
                     firmware_update(args.dry_run)
             finally:
@@ -2169,7 +2212,7 @@ def print_status():
         print("display: reservation status unavailable")
     print("headless: default target=" + (probe(["systemctl", "get-default"]).stdout.strip() or "unknown"))
     rows = []
-    for unit in selected_services("extended", False):
+    for unit in [*selected_services("extended", False), FWUPD_REFRESH_TIMER]:
         if unit_exists(unit):
             state = unit_state(unit)
             rows.append(f"{unit}={state['enabled']}/{state['active']}")
@@ -2307,6 +2350,18 @@ def undo(args):
         elif target == "services":
             for unit in reversed(selected_services("extended", False)):
                 restore_service(unit, originals.get(f"service.{unit}", {}), args.dry_run)
+            if "fwupd_refresh_dropin" in originals:
+                original_dropin = originals["fwupd_refresh_dropin"]
+                if original_dropin is None:
+                    remove_path(FWUPD_REFRESH_DROPIN, args.dry_run)
+                else:
+                    write_change(FWUPD_REFRESH_DROPIN, original_dropin, args.dry_run)
+                run_change(["systemctl", "daemon-reload"], args.dry_run)
+            fwupd_prior = originals.get(f"service.{FWUPD_REFRESH_TIMER}", {})
+            if fwupd_prior.get("enabled") in {"disabled", "indirect", "generated", "transient"}:
+                run_change(["systemctl", "disable", "--now", FWUPD_REFRESH_TIMER], args.dry_run, check=False)
+            else:
+                restore_service(FWUPD_REFRESH_TIMER, fwupd_prior, args.dry_run)
     if getattr(args, "interrupted_rollback", False):
         files = active_apply.get("files", {})
         restore_managed_files(files, args.dry_run)
@@ -2379,6 +2434,7 @@ def add_tune_options(parser):
     parser.add_argument("--watermark", type=int, default=100, help="vm.watermark_scale_factor (default: 100)")
     parser.add_argument("--display", default=None, help="display reservation: auto, 0.5, 1, 2, or 4 GB (default: 0.5 headless, auto desktop)")
     parser.add_argument("--services", default="standard", help="basic, standard, or extended (default: standard)")
+    parser.add_argument("--firmware-refresh-time", default="06:00", help="fwupd metadata refresh time: HH:MM or vendor (default: 06:00)")
     parser.add_argument("--host", help="SSH target, user@host or a bare IP; uses ssh config, keys, agent, or password auth")
     parser.add_argument("--ssh-user", help="SSH username when --host is a bare IP address")
     parser.add_argument("--ssh-password", dest="ssh_password_auth", action="store_true", help="prompt for an SSH password (requires sshpass)")

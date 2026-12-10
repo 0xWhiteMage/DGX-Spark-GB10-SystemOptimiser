@@ -33,6 +33,58 @@ class UtilityTests(unittest.TestCase):
         self.assertNotIn("firmware", mod.expand_targets(["setup"]))
         self.assertNotIn("firmware", mod.expand_targets(["all"]))
 
+    def test_firmware_refresh_time_validation(self):
+        args = mod.build_parser().parse_args(["setup"])
+        mod.validate_tune_options(args)
+        self.assertEqual(args.firmware_refresh_time, "06:00")
+        args = mod.build_parser().parse_args(["setup", "--firmware-refresh-time", "06:30"])
+        mod.validate_tune_options(args)
+        self.assertEqual(args.firmware_refresh_time, "06:30")
+        args = mod.build_parser().parse_args(["setup", "--firmware-refresh-time", "25:30"])
+        with self.assertRaises(SystemExit):
+            mod.validate_tune_options(args)
+
+    def test_remote_argv_passes_firmware_refresh_time(self):
+        args = self.wizard_args(host="user@dgx", firmware_refresh_time="06:30")
+        argv = mod.remote_argv("/tmp/sparktuner.remote", ["services"], args)
+        index = argv.index("--firmware-refresh-time")
+        self.assertEqual(argv[index + 1], "06:30")
+
+    def test_firmware_refresh_dropin_schedules_exact_daily_time(self):
+        content = mod.firmware_refresh_dropin_content("06:30")
+        self.assertIn("OnCalendar=\nOnCalendar=*-*-* 06:30:00", content)
+        self.assertIn("RandomizedDelaySec=0", content)
+        self.assertIn("Managed by sparktuner", content)
+
+    def test_apply_services_keeps_fwupd_timer_enabled(self):
+        state = {}
+        with mock.patch.object(mod, "unit_exists", return_value=True), mock.patch.object(mod, "unit_state", return_value={"enabled": "enabled", "active": "active"}), mock.patch.object(mod, "run_change") as run:
+            mod.apply_services("standard", False, "vendor", True, state)
+        commands = [call.args[0] for call in run.call_args_list]
+        self.assertIn(["systemctl", "enable", "--now", mod.FWUPD_REFRESH_TIMER], commands)
+        self.assertNotIn(["systemctl", "disable", "--now", mod.FWUPD_REFRESH_TIMER], commands)
+
+    def test_apply_services_writes_custom_fwupd_schedule(self):
+        state = {}
+        with mock.patch.object(mod, "unit_exists", return_value=True), mock.patch.object(mod, "unit_state", return_value={"enabled": "enabled", "active": "active"}), mock.patch.object(mod, "run_change") as run, mock.patch.object(mod, "write_change") as write:
+            mod.apply_services("standard", False, "06:30", True, state)
+        write.assert_called_once_with(mod.FWUPD_REFRESH_DROPIN, mod.firmware_refresh_dropin_content("06:30"), True)
+        commands = [call.args[0] for call in run.call_args_list]
+        self.assertIn(["systemctl", "restart", mod.FWUPD_REFRESH_TIMER], commands)
+
+    def test_undo_services_restores_fwupd_schedule_and_timer(self):
+        originals = {
+            "fwupd_refresh_dropin": None,
+            f"service.{mod.FWUPD_REFRESH_TIMER}": {"enabled": "disabled", "active": "inactive"},
+        }
+        args = types.SimpleNamespace(targets=["services"], host=None, dry_run=True)
+        with mock.patch.object(mod, "load_state", return_value={"originals": originals}), mock.patch.object(mod, "remove_path") as remove, mock.patch.object(mod, "run_change") as run:
+            mod.undo(args)
+        remove.assert_called_once_with(mod.FWUPD_REFRESH_DROPIN, True)
+        commands = [call.args[0] for call in run.call_args_list]
+        self.assertIn(["systemctl", "daemon-reload"], commands)
+        self.assertIn(["systemctl", "disable", "--now", mod.FWUPD_REFRESH_TIMER], commands)
+
     def test_skip_and_keep_desktop(self):
         targets = mod.apply_skips(mod.SETUP, ["services,display"], keep_desktop=True)
         self.assertNotIn("services", targets)
@@ -76,7 +128,8 @@ class UtilityTests(unittest.TestCase):
         basic = mod.selected_services("basic", keep_dashboard=False)
         extended = mod.selected_services("extended", keep_dashboard=False)
         self.assertIn("dgx-dashboard.service", standard)
-        self.assertIn("fwupd-refresh.timer", standard)
+        self.assertNotIn("fwupd-refresh.timer", standard)
+        self.assertNotIn("fwupd-refresh.timer", extended)
         self.assertIn("snapd.snap-repair.timer", basic)
         self.assertNotIn("dgx-dashboard.service", basic)
         self.assertIn("avahi-daemon.service", extended)
@@ -112,6 +165,7 @@ class UtilityTests(unittest.TestCase):
             watermark=100,
             display="auto",
             services="standard",
+            firmware_refresh_time="06:00",
             host=None,
             dry_run=True,
             allow_non_gb10=True,
