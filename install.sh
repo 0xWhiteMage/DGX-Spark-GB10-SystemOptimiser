@@ -6,6 +6,7 @@ install -m 0755 "$root/sparktuner" /usr/local/sbin/sparktuner
 ln -sf sparktuner /usr/local/sbin/sparktweak
 ln -sf sparktuner /usr/local/sbin/dgxgb10tweak
 revision="$(git -C "$root" rev-parse HEAD 2>/dev/null || true)"
+branch="$(git -C "$root" branch --show-current 2>/dev/null || true)"
 if [ -n "$(git -C "$root" status --porcelain 2>/dev/null || true)" ]; then
   revision=""
 fi
@@ -14,7 +15,12 @@ case "$revision" in
 esac
 if [ -n "$revision" ]; then
   mkdir -p /var/lib/dgxgb10tweak
-  printf '{"revision":"%s"}\n' "$revision" > /var/lib/dgxgb10tweak/install.json.tmp
+  python3 - "$revision" "$branch" <<'PY' > /var/lib/dgxgb10tweak/install.json.tmp
+import json
+import sys
+
+print(json.dumps({"revision": sys.argv[1], "branch": sys.argv[2]}))
+PY
   chmod 0600 /var/lib/dgxgb10tweak/install.json.tmp
   mv /var/lib/dgxgb10tweak/install.json.tmp /var/lib/dgxgb10tweak/install.json
 fi

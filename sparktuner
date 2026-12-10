@@ -216,17 +216,41 @@ def local_source_info():
     revision = metadata.get("revision", "")
     if valid_revision(revision):
         info["revision"] = revision
+    branch = metadata.get("branch", "")
+    if isinstance(branch, str) and branch:
+        info["branch"] = branch
     return info
+
+
+def compare_with_main(revision):
+    if not valid_revision(revision):
+        return "unknown"
+    try:
+        payload = json.loads(github_request(f"https://api.github.com/repos/{REPO_SLUG}/compare/main...{revision}", timeout=1.5))
+    except Exception:  # noqa: BLE001 - update ancestry checks are best-effort
+        return "unknown"
+    return payload.get("status") or "unknown"
 
 
 def check_for_update():
     try:
         local = local_source_info()
         remote = remote_main_revision()
-        if local["source"] == "checkout" and (local["branch"] != "main" or local["dirty"]):
+        if local["branch"] and local["branch"] != "main":
+            return {"status": "development", "local": local, "remote": remote}
+        if local["source"] == "checkout" and local["dirty"]:
             return {"status": "development", "local": local, "remote": remote}
         if local["revision"]:
-            status = "current" if local["revision"] == remote else "update"
+            if local["revision"] == remote:
+                status = "current"
+            else:
+                comparison = compare_with_main(local["revision"])
+                if comparison == "behind":
+                    status = "update"
+                elif comparison in {"ahead", "diverged"}:
+                    status = "development"
+                else:
+                    return {"status": "unknown", "error": "could not determine whether the installed revision is behind main", "local": local, "remote": remote}
         else:
             status = "current" if local["path"].read_bytes() == fetch_remote_script(remote) else "update"
         return {"status": status, "local": local, "remote": remote}
@@ -249,7 +273,7 @@ def write_update_metadata(revision):
     fd, temporary_name = tempfile.mkstemp(prefix="install.", dir=UPDATE_METADATA.parent)
     try:
         with os.fdopen(fd, "w") as temporary:
-            temporary.write(json.dumps({"revision": revision}, indent=2) + "\n")
+            temporary.write(json.dumps({"revision": revision, "branch": "main"}, indent=2) + "\n")
         os.chmod(temporary_name, 0o600)
         os.replace(temporary_name, UPDATE_METADATA)
     finally:
@@ -259,23 +283,38 @@ def write_update_metadata(revision):
             pass
 
 
+def validated_update_payload(revision):
+    payload = fetch_remote_script(revision)
+    if not payload.startswith(b"#!/usr/bin/env python3"):
+        raise RuntimeError("downloaded update did not look like sparktuner")
+    compile(payload, "sparktuner", "exec")
+    return payload
+
+
 def perform_update(result):
     revision = result["remote"]
     local = result["local"]
     if local["source"] == "checkout":
+        validated_update_payload(revision)
         command = ["git", "-C", str(local["root"]), "pull", "--ff-only"]
-        completed = subprocess.run(command, text=True, capture_output=True, timeout=30, check=False)
+        env = os.environ.copy()
+        env["GIT_TERMINAL_PROMPT"] = "0"
+        completed = subprocess.run(command, text=True, capture_output=True, timeout=30, check=False, env=env)
         if completed.returncode:
             raise RuntimeError(completed.stderr.strip() or "git pull failed")
+        head = probe(["git", "-C", str(local["root"]), "rev-parse", "HEAD"]).stdout.strip()
+        if head != revision:
+            ancestry = subprocess.run(["git", "-C", str(local["root"]), "merge-base", "--is-ancestor", revision, "HEAD"], check=False)
+            if ancestry.returncode:
+                raise RuntimeError("git pull completed but the checkout does not contain the expected main revision")
+        script = local["root"] / "sparktuner"
+        compile(script.read_bytes(), "sparktuner", "exec")
         return "checkout"
 
     target = local["path"]
     if not os.access(target.parent, os.W_OK):
         raise RuntimeError(f"{target.parent} is not writable; rerun with sudo")
-    payload = fetch_remote_script(revision)
-    if not payload.startswith(b"#!/usr/bin/env python3"):
-        raise RuntimeError("downloaded update did not look like sparktuner")
-    compile(payload, "sparktuner", "exec")
+    payload = validated_update_payload(revision)
     fd, temporary_name = tempfile.mkstemp(prefix="sparktuner.", dir=target.parent)
     try:
         with os.fdopen(fd, "wb") as temporary:
