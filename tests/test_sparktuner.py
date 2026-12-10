@@ -239,6 +239,12 @@ class UtilityTests(unittest.TestCase):
         self.assertIn("crashkernelx=2G", updated)
         self.assertNotIn(" crashkernel=", updated)
 
+    def test_strip_crashkernel_removes_empty_assignment(self):
+        original = 'GRUB_CMDLINE_LINUX_DEFAULT="quiet crashkernel="\n'
+        updated, changed = mod.strip_crashkernel_from_grub(original)
+        self.assertTrue(changed)
+        self.assertNotIn("crashkernel", updated)
+
     def test_wifi_powersave_config_disables_powersave(self):
         self.assertIn("wifi.powersave = 2", mod.wifi_powersave_text())
 
@@ -336,6 +342,12 @@ class UtilityTests(unittest.TestCase):
         self.assertIn('EARLYOOM_ARGS="-m 5,3 -s 100,100"', text)
         self.assertNotIn('EARLYOOM_ARGS="old"', text)
 
+    def test_earlyoom_config_is_idempotent(self):
+        once = mod.earlyoom_config_text("OTHER=1\n")
+        twice = mod.earlyoom_config_text(once)
+        self.assertEqual(twice, once)
+        self.assertEqual(twice.count("# Managed by dgxgb10tweak"), 1)
+
     def wizard_args(self, **overrides):
         args = types.SimpleNamespace(
             skip=None,
@@ -421,6 +433,9 @@ class UtilityTests(unittest.TestCase):
         self.assertEqual(args.gpu, 2000)
         mod.adjust_setting(args, "display", 1)
         self.assertEqual(args.display, "0.5")
+        args.display = "0.5gb"
+        mod.adjust_setting(args, "display", 1)
+        self.assertEqual(args.display, "1")
         mod.adjust_setting(args, "services", -1)
         self.assertEqual(args.services, "basic")
         self.assertFalse(mod.adjust_setting(args, "headless", 1))
@@ -504,6 +519,12 @@ class UtilityTests(unittest.TestCase):
         self.assertNotIn(TEST_ONLY_CREDENTIAL, command)
         self.assertEqual(mod.ssh_kwargs(TEST_ONLY_CREDENTIAL)["env"]["SSHPASS"], TEST_ONLY_CREDENTIAL)
 
+    def test_password_ssh_forces_password_methods(self):
+        options = mod.ssh_options(password_auth=True)
+        self.assertIn("PreferredAuthentications=password,keyboard-interactive", options)
+        self.assertIn("PubkeyAuthentication=no", options)
+        self.assertIn("PasswordAuthentication=yes", options)
+
     def test_ctrl_c_exits_cleanly(self):
         stderr = io.StringIO()
         with mock.patch.object(mod.sys, "argv", ["sparktuner", "status"]), mock.patch.object(mod, "print_status", side_effect=KeyboardInterrupt), contextlib.redirect_stderr(stderr), self.assertRaises(SystemExit) as raised:
@@ -580,6 +601,19 @@ class UtilityTests(unittest.TestCase):
                 mod.write_display_request(b"payload", False)
         self.assertEqual(calls[0][:2], ["chattr", "-i"])
         self.assertEqual(calls[-1][:2], ["chattr", "+i"])
+
+    def test_new_display_request_is_made_immutable(self):
+        calls = []
+        def record(cmd, *args, **kwargs):
+            calls.append(cmd)
+            return types.SimpleNamespace(returncode=0)
+        with tempfile.TemporaryDirectory() as tmp:
+            request = Path(tmp) / "request"
+            def create(_path, payload, _dry_run):
+                request.write_bytes(payload)
+            with mock.patch.object(mod, "DISPLAY_REQUEST", request), mock.patch.object(mod, "run_change", side_effect=record), mock.patch.object(mod, "write_bytes_change", side_effect=create):
+                mod.write_display_request(b"payload", False)
+        self.assertEqual(calls, [["chattr", "+i", str(request)]])
 
     def test_remote_undo_argv_uses_sudo_only_for_real_undo(self):
         args = self.wizard_args(dry_run=True)

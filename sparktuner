@@ -438,7 +438,7 @@ def uses_password_auth(password):
 
 
 def ssh_options(connect_timeout=4, password_auth=False):
-    return [
+    options = [
         "-o",
         f"BatchMode={'no' if password_auth else 'yes'}",
         "-o",
@@ -452,6 +452,18 @@ def ssh_options(connect_timeout=4, password_auth=False):
         "-o",
         "ServerAliveCountMax=3",
     ]
+    if password_auth:
+        options.extend([
+            "-o",
+            "PreferredAuthentications=password,keyboard-interactive",
+            "-o",
+            "PubkeyAuthentication=no",
+            "-o",
+            "PasswordAuthentication=yes",
+            "-o",
+            "KbdInteractiveAuthentication=yes",
+        ])
+    return options
 
 
 def ssh_command(host, remote_command, connect_timeout=4, tty=False, password=None):
@@ -1205,8 +1217,14 @@ EARLYOOM_ARGS = "-m 5,3 -s 100,100"
 
 def earlyoom_config_text(original):
     line = f'EARLYOOM_ARGS="{EARLYOOM_ARGS}"'
-    lines = [ln for ln in original.splitlines() if not re.match(r"^\s*EARLYOOM_ARGS=", ln)]
-    lines += ["", "# Managed by dgxgb10tweak: SIGTERM at 5% memory, SIGKILL at 3%; ignore swap.", line]
+    managed_comment = "# Managed by dgxgb10tweak: SIGTERM at 5% memory, SIGKILL at 3%; ignore swap."
+    lines = [
+        ln for ln in original.splitlines()
+        if not re.match(r"^\s*EARLYOOM_ARGS=", ln) and ln.strip() != managed_comment
+    ]
+    while lines and not lines[-1].strip():
+        lines.pop()
+    lines += ["", managed_comment, line]
     return "\n".join(lines).strip() + "\n"
 
 
@@ -1310,6 +1328,10 @@ DISPLAY_CODES = {"auto": 0, "0.5": 1, "0.5gb": 1, "1": 2, "1gb": 2, "2": 3, "2gb
 DISPLAY_NAMES = {0: "Auto", 1: "0.5 GB", 2: "1 GB", 3: "2 GB", 5: "4 GB"}
 
 
+def display_value(value):
+    return str(value).lower().removesuffix("gb")
+
+
 def display_status():
     try:
         raw = DISPLAY_STATUS.read_bytes()
@@ -1330,7 +1352,8 @@ def display_request_immutable():
 
 
 def write_display_request(payload, dry_run):
-    unlock = not dry_run and DISPLAY_REQUEST.exists() and display_request_immutable()
+    existed = DISPLAY_REQUEST.exists()
+    unlock = not dry_run and existed and display_request_immutable()
     if dry_run or unlock:
         run_change(["chattr", "-i", str(DISPLAY_REQUEST)], dry_run, check=False)
     try:
@@ -1338,6 +1361,8 @@ def write_display_request(payload, dry_run):
     finally:
         if dry_run or unlock:
             run_change(["chattr", "+i", str(DISPLAY_REQUEST)], dry_run, check=False)
+    if not dry_run and not existed and DISPLAY_REQUEST.exists():
+        run_change(["chattr", "+i", str(DISPLAY_REQUEST)], dry_run, check=False)
 
 def apply_display(mode_name, dry_run, state):
     key = mode_name.lower()
@@ -1541,7 +1566,7 @@ def strip_crashkernel_from_grub(text):
     changed = False
     for line in text.splitlines(keepends=True):
         if line.lstrip().startswith("GRUB_CMDLINE"):
-            updated = re.sub(r"(^|[\"'\s])crashkernel(?:=[^\s\"']+)?(?=$|[\"'\s])", r"\1", line)
+            updated = re.sub(r"(^|[\"'\s])crashkernel(?:=[^\s\"']*)?(?=$|[\"'\s])", r"\1", line)
             changed = changed or updated != line
             line = updated
         lines.append(line)
@@ -1976,7 +2001,7 @@ def short_value(spec, args):
         "gpu": "Uncapped" if str(args.gpu).lower() == "uncapped" else f"{args.gpu} MHz",
         "memory": f"{args.min_free_mb} MiB",
         "oom": "5% / 3%",
-        "display": "Auto" if args.display.lower() == "auto" else f"{args.display} GB",
+        "display": "Auto" if display_value(args.display) == "auto" else f"{display_value(args.display)} GB",
         "headless": "Multi-user",
         "services": args.services.capitalize() if getattr(args, "firmware_refresh_time", "06:00") == "vendor" else f"{args.services.capitalize()} · {args.firmware_refresh_time}",
         "dashboard": "Off",
@@ -2000,7 +2025,7 @@ def adjust_setting(args, key, direction):
     attr, values = TUI_ADJUST_STEPS[key]
     current = getattr(args, attr)
     if key == "display":
-        current = str(current).lower()
+        current = display_value(current)
     try:
         index = values.index(current)
     except ValueError:
@@ -2164,9 +2189,9 @@ def dynamic_spec_copy(spec, args):
     elif key == "memory":
         copy["benefit"] = f"{args.min_free_mb} MiB floor plus fragmentation watchdog"
     elif key == "display":
-        if str(args.display).lower() == "auto":
+        if display_value(args.display) == "auto":
             copy["benefit"] = "Auto adapts; best with monitor"
-        elif str(args.display) == "0.5":
+        elif display_value(args.display) == "0.5":
             copy["benefit"] = "0.5 GB headless; frees ~1.6 GiB"
             copy["tradeoff"] = "Text console only; apply at boot"
     elif key == "services":
@@ -2459,9 +2484,9 @@ def tui_loop(stdscr, args, specs, ssh_targets):
             if not disabled:
                 enabled[current] = not enabled[current]
                 if current == "headless" and not getattr(args, "display_explicit", False) and not getattr(args, "display_touched", False):
-                    if enabled[current] and str(args.display).lower() == "auto":
+                    if enabled[current] and display_value(args.display) == "auto":
                         args.display = "0.5"
-                    elif not enabled[current] and str(args.display) == "0.5":
+                    elif not enabled[current] and display_value(args.display) == "0.5":
                         args.display = "auto"
         elif key in (ord("t"), ord("T")):
             if len(target_options) > 1:
