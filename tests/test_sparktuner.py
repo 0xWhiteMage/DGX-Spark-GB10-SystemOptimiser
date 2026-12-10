@@ -72,6 +72,19 @@ class UtilityTests(unittest.TestCase):
         commands = [call.args[0] for call in run.call_args_list]
         self.assertIn(["systemctl", "restart", mod.FWUPD_REFRESH_TIMER], commands)
 
+    def test_vendor_fwupd_schedule_removes_sparktuner_dropin(self):
+        state = {}
+        with tempfile.TemporaryDirectory() as tmp:
+            dropin = Path(tmp) / "10-sparktuner-schedule.conf"
+            dropin.write_text("old schedule\n")
+            with mock.patch.object(mod, "FWUPD_REFRESH_DROPIN", dropin), mock.patch.object(mod, "unit_exists", return_value=True), mock.patch.object(mod, "unit_state", return_value={"enabled": "enabled", "active": "active"}), mock.patch.object(mod, "run_change") as run, mock.patch.object(mod, "remove_path") as remove:
+                mod.apply_services("standard", False, "vendor", True, state)
+        remove.assert_called_once_with(dropin, True)
+        self.assertEqual(state["originals"]["fwupd_refresh_dropin"], "old schedule\n")
+        commands = [call.args[0] for call in run.call_args_list]
+        self.assertIn(["systemctl", "daemon-reload"], commands)
+        self.assertIn(["systemctl", "restart", mod.FWUPD_REFRESH_TIMER], commands)
+
     def test_undo_services_restores_fwupd_schedule_and_timer(self):
         originals = {
             "fwupd_refresh_dropin": None,

@@ -1054,17 +1054,24 @@ def apply_firmware_refresh(refresh_time, dry_run, state):
         print(f"skip {FWUPD_REFRESH_TIMER}: not installed")
         return
     remember(state, f"service.{FWUPD_REFRESH_TIMER}", unit_state(FWUPD_REFRESH_TIMER))
+    try:
+        original_dropin = FWUPD_REFRESH_DROPIN.read_text() if FWUPD_REFRESH_DROPIN.exists() else None
+    except OSError:
+        original_dropin = None
+    remember(state, "fwupd_refresh_dropin", original_dropin)
+    schedule_changed = False
     if refresh_time != "vendor":
-        try:
-            original_dropin = FWUPD_REFRESH_DROPIN.read_text() if FWUPD_REFRESH_DROPIN.exists() else None
-        except OSError:
-            original_dropin = None
-        remember(state, "fwupd_refresh_dropin", original_dropin)
         write_change(FWUPD_REFRESH_DROPIN, firmware_refresh_dropin_content(refresh_time), dry_run)
+        schedule_changed = True
+    elif FWUPD_REFRESH_DROPIN.exists():
+        remove_path(FWUPD_REFRESH_DROPIN, dry_run)
+        schedule_changed = True
+    if schedule_changed:
         run_change(["systemctl", "daemon-reload"], dry_run)
     run_change(["systemctl", "enable", "--now", FWUPD_REFRESH_TIMER], dry_run)
-    if refresh_time != "vendor":
+    if schedule_changed:
         run_change(["systemctl", "restart", FWUPD_REFRESH_TIMER], dry_run)
+    if refresh_time != "vendor":
         print(f"note: firmware metadata refresh is scheduled daily at {refresh_time}")
     else:
         print("note: firmware metadata refresh remains on the vendor fwupd timer")
