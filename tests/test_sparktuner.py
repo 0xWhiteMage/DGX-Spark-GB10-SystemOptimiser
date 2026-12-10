@@ -41,6 +41,10 @@ class UtilityTests(unittest.TestCase):
         self.assertIn("-lgc 0,2200", text)
         self.assertIn("WantedBy=multi-user.target", text)
 
+    def test_gpu_default_is_balanced_2200(self):
+        args = mod.build_parser().parse_args(["setup"])
+        self.assertEqual(args.gpu, "2200")
+
     def test_cpu_validation_protects_e_core_boundary(self):
         mod.validate_cpu_mhz(3000, force=False)
         with self.assertRaises(SystemExit):

@@ -2,7 +2,7 @@
   <h1>⚡ DGX Spark / GB10 System Optimiser</h1>
   <p>
     <strong>by thewhitemage.</strong> · <strong>v0.1</strong><br>
-    One careful command to tune NVIDIA DGX Spark and GB10 systems — with explicit trade-offs, safe defaults, and a way back.
+    Tune NVIDIA DGX Spark and GB10 systems for more usable memory, lower thermals, and fewer background interruptions — in one guided, reversible setup.
   </p>
   <p>
     <a href="https://github.com/0xWhiteMage/DGX-Spark-GB10-SystemOptimiser/actions/workflows/test.yml"><img src="https://github.com/0xWhiteMage/DGX-Spark-GB10-SystemOptimiser/actions/workflows/test.yml/badge.svg" alt="CI"></a>
@@ -19,6 +19,7 @@
     <a href="mailto:mage@kearugalabs.com"><img src="https://img.shields.io/badge/Email-mage%40kearugalabs.com-444444?style=for-the-badge&logo=maildotru&logoColor=white" alt="Email"></a>
   </p>
   <p>
+    <a href="#what-you-get">Benefits</a> ·
     <a href="#quick-start">Quick start</a> ·
     <a href="#safety-first">Safety</a> ·
     <a href="#guided-tui">TUI</a> ·
@@ -32,17 +33,33 @@
 ---
 
 <p align="center">
-  <img src="docs/screenshots/tui-usage.gif" width="88%" alt="recorded sparktuner TUI usage">
+  <img src="docs/screenshots/tui-usage.gif" width="88%" alt="guided DGX Spark and GB10 optimisation demo">
 </p>
 <p align="center">
-  <sub>Recorded usage: type an IP target, tune values, adjust service mode, and watch the in-TUI apply progress.</sub>
+  <sub>Tune for a cooler, cleaner Spark: target by IP, choose the trade-offs, watch each step, and revert anytime.</sub>
 </p>
 <details>
-<summary>Compact 80×24 layout</summary>
+<summary>View the compact 80×24 layout</summary>
 <p align="center">
   <img src="docs/screenshots/tui-compact.png" width="82%" alt="compact guided TUI layout">
 </p>
 </details>
+
+<a id="what-you-get"></a>
+
+## ✨ What you get
+
+| You want | This utility gives you |
+| --- | --- |
+| 🚀 A faster path to a tuned Spark | One guided setup instead of copying commands from scattered posts. |
+| 🧠 More memory headroom | Headless boot and a 0.5 GB display reservation; a production eight-Spark baseline measured about +2.0 GiB versus the stock desktop setup, with steadier memory watermarks on top. |
+| 🌡️ Lower heat and wasted power | Balanced 2200 MHz GPU / 3000 MHz P-core caps, with 1800 MHz available for maximum efficiency and `uncapped` always available. |
+| 🧹 Fewer background services | Safe reduction of idle desktop, dashboard, snap refresh, and update-check services without purging packages. |
+| 📦 Easier large-model loading | Persistent NVMe read-ahead, memory reserves, and earlyoom protection for memory-pressure spikes. |
+| 🌐 Control across your network | Run locally or target a Spark by name/IP over SSH with keys, agent, or optional password authentication. |
+| 🛟 Confidence to experiment | Dry-run mode, visible trade-offs, live in-TUI progress, safe value bounds, `uncapped`, and best-effort `reset`. |
+
+Evidence, measurements, exclusions, and source links live in [docs/research.md](docs/research.md).
 
 <a id="quick-start"></a>
 
@@ -165,7 +182,7 @@ The agent should stop after verification unless you explicitly approve an apply 
 | `time` | automatic baseline | chrony, no `rtcsync` | Keeps NTP time but stops the kernel's periodic EFI RTC write associated with the GB10 clock-latch investigation. | `reset time` |
 | `storage` | automatic baseline | root disk, 8192 KiB | Raises sequential read-ahead and persists it through udev. | `--disk nvme0n1 --readahead 8192`; `reset storage` |
 | `cpu` | asked | `3000` MHz, `schedutil` | Caps only Cortex-X925 P-core policies; E-cores are not capped. | `--cpu 3000`, `--cpu uncapped`; `reset cpu` |
-| `gpu` | asked | `1800` MHz | Applies `nvidia-smi -lgc 0,1800` now and at boot. | `--gpu 2200`, `--gpu uncapped`; `reset gpu` |
+| `gpu` | asked | `2200` MHz | Applies `nvidia-smi -lgc 0,2200` now and at boot. | `--gpu 1800`, `--gpu uncapped`; `reset gpu` |
 | `memory` | asked | 512 MiB floor, watermark 100, boost off | Gives kswapd a larger, steadier free-memory reserve for sudden unified-memory GPU allocations. | `--min-free-mb 512 --watermark 100`; `reset memory` |
 | `oom` | asked | 5% TERM / 3% KILL | Installs earlyoom as a last-line defense against memory-pressure hangs. | edit `/etc/default/earlyoom`; `reset oom` |
 | `display` | asked | `0.5` GB headless / `auto` desktop | Requests the UEFI display reservation. Headless servers use 0.5 GB by default; desktop/keep-desktop setups use Auto. Applies at next boot. | `--display auto` or `--display 0.5`; `reset display` + reboot |
@@ -181,7 +198,7 @@ TUI ←/→ presets:
 | Setting | Presets | Recommended | Stock / maximum |
 | --- | --- | --- | --- |
 | CPU P-core cap | 2808 / 3000 / 3200 / 3400 / 3900 MHz / Uncapped | 3000 MHz | Uncapped |
-| GPU clock cap | 1800 / 2000 / 2200 / 2400 / 2600 / 3003 MHz / Uncapped | 1800 MHz | Uncapped |
+| GPU clock cap | 1800 / 2000 / 2200 / 2400 / 2600 / 3003 MHz / Uncapped | 2200 MHz | Uncapped |
 | Memory reserve | 256 / 512 / 1024 / 2048 MiB | 512 MiB | 2048 MiB preset |
 | Display memory | Auto / 0.5 / 1 / 2 / 4 GB | 0.5 GB headless / Auto desktop | Auto |
 | Service reduction | basic / standard / extended | standard | basic |
@@ -246,7 +263,7 @@ sudo sparktuner setup --gpu 2000 --cpu 3000 --disk nvme0n1
 
 # Apply or reapply only one thing.
 sudo sparktuner apply cpu
-sudo sparktuner apply gpu --gpu 1800
+sudo sparktuner apply gpu --gpu 2200
 ```
 
 Service modes:
@@ -305,7 +322,7 @@ This performs `sync`, writes `3` to `drop_caches`, and requests memory compactio
 Important caveats:
 
 - `setup` is server-oriented and includes `headless` plus service disabling. Use `--keep-desktop` or `--skip` if that is not what you want.
-- The 1800 MHz GPU default is the community energy sweet spot. Choose 2200 MHz or higher when prefill/compute throughput matters more than power and heat.
+- The 2200 MHz GPU default is the recommended balance of throughput, power, and heat. Choose 1800–2000 MHz for maximum efficiency when some prefill slowdown is acceptable, or higher/`uncapped` when compute throughput matters most.
 - The 3000 MHz CPU default is the community P-core efficiency point. E-cores are deliberately not capped.
 - earlyoom is not a complete unified-memory watchdog; NVIDIA driver allocations can distort the memory accounting it uses.
 - Larger read-ahead helps sequential eager/no-mmap model loads. It does not fix mmap page-fault overhead.

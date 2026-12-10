@@ -16,7 +16,7 @@ None of this is a substitute for NVIDIA support or OEM guidance.
 | --- | --- | --- | --- |
 | RTC write / clock latch | Detailed community root-cause analysis | Replace timesyncd with chrony and disable `rtcsync` | Not vendor-confirmed; does not clear an already-latched embedded controller |
 | CPU clock ceiling | Community measurements and GB10 P/E-core topology | Default P-core cap 3000 MHz with `schedutil`; E-cores untouched; `uncapped`/`reset` restore paths | CPU-heavy work can slow; below 2808 MHz hot threads can migrate to E-cores |
-| GPU clock ceiling | Multiple independent community measurements | Default cap 1800 MHz, persistent across boot; `uncapped`/`reset` restore paths | Costs compute-bound prefill; use 2200+ MHz when throughput matters more than power |
+| GPU clock ceiling | Multiple independent community measurements | Default cap 2200 MHz, persistent across boot; `uncapped`/`reset` restore paths | Costs some compute-bound prefill; use 1800-2000 MHz for maximum efficiency or `uncapped` for maximum throughput |
 | Unified-memory pressure | NVIDIA confirms UMA architecture; community shows accounting gaps | Conservative memory watermarks, watermark boost disabled, plus earlyoom | Watermarks reserve memory; earlyoom can be blind to some NVIDIA driver allocations |
 | Model-load storage behavior | Multiple community benchmarks | Raise read-ahead on the root disk | Read-ahead does not fix slow mmap fault behavior; model disk may not be the root disk |
 | Display memory reservation | NVIDIA UEFI documentation plus production-cluster measurements | Request 0.5 GB for headless setup or Auto when keeping the desktop | Applies only at next boot; older firmware may ignore it |
@@ -99,22 +99,22 @@ Sources:
 Community testing reports that GB10 does not expose conventional discrete-GPU power-limit or fan-control knobs through `nvidia-smi`; those fields can report `[N/A]`. The graphics clock lock still works:
 
 ```bash
-nvidia-smi -lgc 0,1800   # cap at 1800 MHz without imposing a meaningful minimum
+nvidia-smi -lgc 0,2200   # cap at 2200 MHz without imposing a meaningful minimum
 nvidia-smi -rgc          # reset the lock
 ```
 
-The first value is a minimum clock. `0,1800` follows the community energy-efficiency recipe and avoids forcing high idle clocks. Some owners use `300,1800`; the practical difference is mainly whether a low floor is imposed.
+The first value is a minimum clock. `0,2200` follows the project's balanced-performance recipe and avoids forcing high idle clocks. Some owners use `300,2200`; the practical difference is mainly whether a low floor is imposed.
 
-### Why 1800 MHz is the default
+### Why 2200 MHz is the default
 
-A recent NVIDIA forum optimization thread reports that 1800 MHz is the top of the GPU energy sweet spot on GB10: decode remains near stock in memory-bandwidth-bound serving, while wall power and watt-hours per token improve. Compute-bound prefill still scales with clock. Earlier controlled two-node vLLM measurements at 2200 MHz reported:
+The project default follows the maintainer's recommended balance of throughput, power, and heat: 2200 MHz. Controlled two-node vLLM measurements at 2200 MHz reported:
 
 | Configuration | Peak temperature | Mean GPU power | Decode throughput | Cold 35k prefill |
 | --- | ---: | ---: | ---: | ---: |
 | Stock | 90 °C | 63.1 W | 73.3 tok/s | 17.96 s |
 | 2200 MHz cap | 78 °C | 40.1 W | 72.5 tok/s | 18.66 s |
 
-In that test, decode was memory-bandwidth-bound and changed little, while compute-bound prefill became about 4% slower. A broader community synthesis found similar results: 2100-2200 MHz often removes most thermal throttling and reduces power substantially, with small single-stream decode cost but measurable prefill/compute cost. The utility defaults to 1800 MHz because newer owner measurements identify it as the stronger efficiency point; operators optimizing prefill, diffusion, video, or compute-heavy work should tune up to 2000-2400 MHz, use `uncapped`, or benchmark their own workload.
+In that test, decode was memory-bandwidth-bound and changed little, while compute-bound prefill became about 4% slower. A broader community synthesis found similar results: 2100-2200 MHz often removes most thermal throttling and reduces power substantially, with small single-stream decode cost but measurable prefill/compute cost. A newer NVIDIA forum optimization thread reports that 1800 MHz is the top of the GPU energy sweet spot: decode remains near stock in memory-bandwidth-bound serving, while wall power and watt-hours per token improve further. Because compute-bound prefill still scales with clock, the utility treats 1800-2000 MHz as maximum-efficiency options rather than the default; operators optimizing diffusion, video, long-context prefill, or other compute-heavy work can tune upward, use `uncapped`, or benchmark their own workload.
 
 Important context:
 
