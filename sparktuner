@@ -2236,6 +2236,7 @@ def tui_apply_screen(stdscr, args, targets):
             events.put(("error", str(exc) or exc.__class__.__name__))
 
     worker = threading.Thread(target=work, daemon=True)
+    args.cancel_apply = threading.Event()
     args.apply_worker = worker
     worker.start()
     current = None
@@ -2341,8 +2342,11 @@ def apply_targets(targets, args):
         state["active_apply"] = {"targets": journal}
         save_state(state)
     completed = False
+    cancel = getattr(args, "cancel_apply", None)
     try:
         for target in targets:
+            if cancel is not None and cancel.is_set():
+                raise KeyboardInterrupt
             print(f"\n== {target} ==")
             journal.append(target)
             snapshot_managed_files(state, target)
@@ -2769,6 +2773,9 @@ def main():
         else:
             args.func(args)
     except KeyboardInterrupt:
+        cancel = getattr(args, "cancel_apply", None)
+        if cancel is not None:
+            cancel.set()
         worker = getattr(args, "apply_worker", None)
         if worker and worker.is_alive():
             print("\nInterrupted; waiting for the current step to stop...", file=sys.stderr, flush=True)
