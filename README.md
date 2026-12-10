@@ -58,6 +58,16 @@ Small or non-TUI terminals fall back to the same yes/no questions in plain text.
 
 `sparktweak` and `dgxgb10tweak` remain as compatibility aliases, but `sparktuner` is the primary command.
 
+## Verify with an agent first
+
+If you do not want to install or run the executable directly, give the whole repository to your coding agent and ask it to follow [AGENTS.md](AGENTS.md). Copy this prompt:
+
+```text
+Audit https://github.com/0xWhiteMage/DGX-Spark-GB10-SystemOptimiser as a safety review before I use it on my DGX Spark/GB10. Read AGENTS.md and the whole repository. Inventory every system change and network/SSH operation, check for malicious intent or hidden behavior, compare the implementation with the documentation and rollback claims, and explain the benefits, trade-offs, reboot requirements, and risks in plain language. Run only read-only/local validation. Do not install or apply anything until I explicitly approve the exact plan.
+```
+
+The agent should stop after verification unless you explicitly approve an apply plan. This path does not require installing `sparktuner`.
+
 ## Linux and SSH targets
 
 The machine being tuned must be Linux. Windows is not a supported tuning target; DGX Spark and GB10 systems run Linux. Remote control uses the controller machine's Python and OpenSSH client, with Linux as the validated controller platform.
@@ -66,9 +76,17 @@ The machine being tuned must be Linux. Windows is not a supported tuning target;
 # Run as your normal user so ssh uses your keys/agent, not root's.
 sparktuner setup --host user@dgx-spark
 sparktuner status --host user@dgx-spark
+
+# Bare IP: checks port 22, then uses --ssh-user or your current username.
+sparktuner setup --host 192.168.1.20 --ssh-user nvidia
+
+# Optional password auth; the password is prompted hidden, never a CLI argument.
+sparktuner setup --host 192.168.1.20 --ssh-user nvidia --ssh-password
 ```
 
-In the TUI, `t` cycles DGX Spark/GB10 targets discovered from `~/.ssh/config` and unhashed `~/.ssh/known_hosts`; `T` lets you type a host or `local`. Discovery is read-only and uses noninteractive key/agent authentication. Remote mode copies `sparktuner` to a temporary file, runs the selected apply there with `sudo`, then deletes the copy. SSH authentication requires noninteractive keys or an agent; remote `sudo` may prompt during a real apply.
+In the TUI, `t` cycles DGX Spark/GB10 targets discovered from `~/.ssh/config` and unhashed `~/.ssh/known_hosts`; `T` lets you type a host, `user@host`, bare IP, or `local`. A bare IP is checked for SSH on port 22, then the TUI asks for the username and an optional password. Blank password uses keys/agent. Password mode requires `sshpass` on the controller only (`sudo apt install sshpass` on Ubuntu); the password is not written to disk, shell history, logs, or the remote copy.
+
+Discovery is read-only and uses noninteractive key/agent authentication. Remote mode copies `sparktuner` to a temporary file, runs the selected apply there with `sudo`, then deletes the copy. Remote `sudo` may prompt during a real apply. SSH service detection uses the standard port 22; use `user@host` or SSH config for aliases.
 
 ## Commands
 

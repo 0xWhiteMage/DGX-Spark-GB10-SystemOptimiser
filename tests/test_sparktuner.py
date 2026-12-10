@@ -140,7 +140,7 @@ class UtilityTests(unittest.TestCase):
 
     def test_interactive_dashboard_no_sets_keep_flag(self):
         args = self.wizard_args()
-        answers = iter(["", "", "", "", "", "", "", "n", ""])
+        answers = iter(["", "", "", "", "", "", "", "", "n", ""])
         with mock.patch("builtins.input", side_effect=lambda _prompt: next(answers)), contextlib.redirect_stdout(io.StringIO()):
             mod.interactive_setup(args)
         self.assertTrue(args.keep_dashboard)
@@ -213,6 +213,31 @@ class UtilityTests(unittest.TestCase):
         self.assertIn("BatchMode=yes", command)
         self.assertIn("StrictHostKeyChecking=accept-new", command)
         self.assertEqual(command[-3:], ["--", "user@dgx", "uname -s"])
+
+    def test_password_ssh_uses_sshpass_without_batchmode(self):
+        command = mod.ssh_command("user@dgx", "uname -s", password="dummy-password")
+        self.assertEqual(command[:2], ["sshpass", "-e"])
+        self.assertIn("BatchMode=no", command)
+        self.assertNotIn("dummy-password", command)
+        self.assertEqual(mod.ssh_kwargs("dummy-password")["env"]["SSHPASS"], "dummy-password")
+
+    def test_bare_ip_target_gets_configured_username(self):
+        args = types.SimpleNamespace(host="192.0.2.10", ssh_user="nvidia")
+        mod.normalize_bare_ip_host(args)
+        self.assertEqual(args.host, "nvidia@192.0.2.10")
+
+    def test_literal_ip_requires_ssh_service_on_port_22(self):
+        args = self.wizard_args(host="nvidia@192.0.2.10")
+        with mock.patch.object(mod.shutil, "which", return_value="/usr/bin/ssh"), mock.patch.object(mod, "ssh_service_open", return_value=False), self.assertRaises(SystemExit):
+            mod.prepare_ssh_connection(args)
+
+    def test_interactive_bare_ip_prompts_for_user_and_password_choice(self):
+        args = self.wizard_args()
+        answers = iter(["192.0.2.10", "nvidia", "n"])
+        with mock.patch("builtins.input", side_effect=lambda _prompt: next(answers)), mock.patch.object(mod, "ssh_service_open", return_value=True), contextlib.redirect_stdout(io.StringIO()):
+            mod.configure_interactive_target(args)
+        self.assertEqual(args.host, "nvidia@192.0.2.10")
+        self.assertFalse(args.ssh_password_auth)
 
     def test_ssh_probe_parses_linux_gb10(self):
         result = types.SimpleNamespace(returncode=0, stdout="Linux\n--HARDWARE--\nNVIDIA GB10\n", stderr="")

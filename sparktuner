@@ -3,12 +3,15 @@
 
 import argparse
 import ctypes
+import getpass
+import ipaddress
 import json
 import os
 import platform
 import re
 import shlex
 import shutil
+import socket
 import subprocess
 import sys
 import textwrap
@@ -183,24 +186,89 @@ def check_platform(args):
         print("warning: proceeding on unrecognized hardware because --allow-non-gb10 was supplied")
 
 
-def ssh_options(connect_timeout=4):
+def uses_password_auth(password):
+    return password is not None and password != ""
+
+
+def ssh_options(connect_timeout=4, password_auth=False):
     return [
         "-o",
-        "BatchMode=yes",
+        f"BatchMode={'no' if password_auth else 'yes'}",
         "-o",
         f"ConnectTimeout={connect_timeout}",
+        "-o",
+        "NumberOfPasswordPrompts=1",
         "-o",
         "StrictHostKeyChecking=accept-new",
     ]
 
 
-def ssh_command(host, remote_command, connect_timeout=4, tty=False):
-    cmd = ["ssh"]
+def ssh_command(host, remote_command, connect_timeout=4, tty=False, password=None):
+    password_auth = uses_password_auth(password)
+    cmd = ["sshpass", "-e"] if password_auth else []
+    cmd.append("ssh")
     if tty:
         cmd.append("-t")
-    cmd.extend(ssh_options(connect_timeout))
+    cmd.extend(ssh_options(connect_timeout, password_auth))
     cmd.extend(["--", host, remote_command])
     return cmd
+
+
+def ssh_kwargs(password):
+    if not uses_password_auth(password):
+        return {}
+    env = os.environ.copy()
+    env["SSHPASS"] = password
+    return {"env": env}
+
+
+def split_ssh_target(target):
+    if "@" in target:
+        user, hostname = target.rsplit("@", 1)
+        return user or None, hostname
+    return None, target
+
+
+def literal_ip(hostname):
+    try:
+        ipaddress.ip_address(hostname.strip("[]"))
+        return True
+    except ValueError:
+        return False
+
+
+def ssh_service_open(hostname, timeout=1.5):
+    try:
+        with socket.create_connection((hostname.strip("[]"), 22), timeout=timeout):
+            return True
+    except OSError:
+        return False
+
+
+def normalize_bare_ip_host(args):
+    user, hostname = split_ssh_target(args.host.strip())
+    if user is None and literal_ip(hostname):
+        user = getattr(args, "ssh_user", None) or getpass.getuser()
+        args.host = f"{user}@{hostname}"
+    else:
+        args.host = args.host.strip()
+
+
+def password_value(args):
+    return getattr(args, "ssh_password_text", None)
+
+
+def ensure_ssh_password(args):
+    if not getattr(args, "ssh_password_auth", False) or password_value(args) is not None:
+        return
+    if not sys.stdin.isatty():
+        raise SystemExit("error: --ssh-password requires an interactive terminal; use key/agent SSH for automation")
+    args.ssh_password_text = getpass.getpass(f"SSH password for {args.host}: ")
+
+
+def validate_password_auth(password):
+    if uses_password_auth(password) and not shutil.which("sshpass"):
+        raise SystemExit("error: password SSH requires sshpass on this controller; install sshpass or use key/agent authentication")
 
 
 SSH_PROBE_SCRIPT = (
@@ -210,10 +278,10 @@ SSH_PROBE_SCRIPT = (
 )
 
 
-def ssh_probe_host(host, connect_timeout=4):
-    cmd = ssh_command(host, SSH_PROBE_SCRIPT, connect_timeout)
+def ssh_probe_host(host, connect_timeout=4, password=None):
+    cmd = ssh_command(host, SSH_PROBE_SCRIPT, connect_timeout, password=password)
     try:
-        result = subprocess.run(cmd, text=True, capture_output=True, timeout=connect_timeout + 4, check=False)
+        result = subprocess.run(cmd, text=True, capture_output=True, timeout=connect_timeout + 4, check=False, **ssh_kwargs(password))
     except (OSError, subprocess.TimeoutExpired) as exc:
         return {"host": host, "linux": False, "detected": False, "description": "", "error": str(exc)}
     if result.returncode:
@@ -232,14 +300,29 @@ def ssh_probe_host(host, connect_timeout=4):
     }
 
 
-def validate_remote_target(args):
+def prepare_ssh_connection(args):
     if not shutil.which("ssh"):
         raise SystemExit("error: ssh is required for --host remote tuning")
+    normalize_bare_ip_host(args)
+    ensure_ssh_password(args)
+    password = password_value(args)
+    validate_password_auth(password)
+    _, hostname = split_ssh_target(args.host)
+    if literal_ip(hostname):
+        if not ssh_service_open(hostname):
+            raise SystemExit(f"error: no SSH service detected on {hostname}:22")
+        print(f"ssh service: {hostname}:22 reachable", flush=True)
+    return password
+
+
+def validate_remote_target(args):
+    password = prepare_ssh_connection(args)
     host = args.host
-    print(f"remote target: {host} (checking key/agent access)", flush=True)
-    info = ssh_probe_host(host)
+    auth_note = "password" if uses_password_auth(password) else "key/agent"
+    print(f"remote target: {host} ({auth_note} auth)", flush=True)
+    info = ssh_probe_host(host, password=password)
     if info["error"]:
-        raise SystemExit(f"error: cannot reach {host} with noninteractive SSH keys/agent: {info['error']}")
+        raise SystemExit(f"error: cannot reach {host} with SSH {auth_note} authentication: {info['error']}")
     if not info["linux"]:
         raise SystemExit(f"error: remote target {host} is not Linux; sparktuner targets Linux DGX Spark/GB10 systems")
     print(f"remote platform: {info['description']}", flush=True)
@@ -302,11 +385,11 @@ def discover_ssh_targets():
     return sorted(set(found), key=order.get)
 
 
-def copy_remote_script(host):
+def copy_remote_script(host, password=None):
     payload = Path(__file__).resolve().read_bytes()
     remote_copy = 'umask 077; tmp=$(mktemp /tmp/sparktuner.XXXXXX) && cat > "$tmp" && chmod 700 "$tmp" && printf "__SPARKTUNER_TMP__%s\\n" "$tmp"'
     try:
-        result = subprocess.run(ssh_command(host, remote_copy), input=payload, capture_output=True, timeout=15, check=False)
+        result = subprocess.run(ssh_command(host, remote_copy, password=password), input=payload, capture_output=True, timeout=15, check=False, **ssh_kwargs(password))
     except (OSError, subprocess.TimeoutExpired) as exc:
         raise RuntimeError(f"could not copy sparktuner to {host}: {exc}") from exc
     stdout = result.stdout.decode(errors="ignore")
@@ -342,29 +425,30 @@ def remote_argv(remote_path, targets, args):
 
 
 def remote_apply(host, targets, args):
-    remote_path = copy_remote_script(host)
+    password = password_value(args)
+    remote_path = copy_remote_script(host, password)
     try:
         argv = remote_argv(remote_path, targets, args)
         remote_command = " ".join(shlex.quote(str(part)) for part in argv)
         tty = not args.dry_run and sys.stdin.isatty()
         print(f"+ ssh {host} {remote_command}", flush=True)
-        result = subprocess.run(ssh_command(host, remote_command, tty=tty), check=False)
+        result = subprocess.run(ssh_command(host, remote_command, tty=tty, password=password), check=False, **ssh_kwargs(password))
         if result.returncode:
             raise RuntimeError(f"remote apply failed on {host} ({result.returncode})")
     finally:
         cleanup = "rm -f -- " + shlex.quote(remote_path)
-        subprocess.run(ssh_command(host, cleanup), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+        subprocess.run(ssh_command(host, cleanup, password=password), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False, **ssh_kwargs(password))
 
 
-def remote_status(host):
-    remote_path = copy_remote_script(host)
+def remote_status(host, password=None):
+    remote_path = copy_remote_script(host, password)
     try:
-        result = subprocess.run(ssh_command(host, shlex.quote(remote_path) + " status"), check=False)
+        result = subprocess.run(ssh_command(host, shlex.quote(remote_path) + " status", password=password), check=False, **ssh_kwargs(password))
         if result.returncode:
             raise RuntimeError(f"remote status failed on {host} ({result.returncode})")
     finally:
         cleanup = "rm -f -- " + shlex.quote(remote_path)
-        subprocess.run(ssh_command(host, cleanup), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+        subprocess.run(ssh_command(host, cleanup, password=password), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False, **ssh_kwargs(password))
 
 
 
@@ -822,17 +906,52 @@ def wizard_intro(args):
     print(styled(f"\n{BRAND_NAME} v{VERSION}", "1"))
     print(f"{BRAND_BYLINE} · {X_URL} · {COMPANY_URL} · {CONTACT_EMAIL}")
     wizard_rule()
-    if args.host:
-        print(f"Target: {args.host} (SSH)")
-    else:
-        description, _, _ = detect_hardware()
-        print(f"Platform: {description}")
     print("Low-impact baseline:")
     print("  • time     stop EFI RTC writes; keep NTP time")
     print("  • storage  8192 KiB read-ahead for faster model loads")
     print("\nEnter accepts the capitalized answer. Flags can skip or override every choice.")
     if args.skip:
         print("Already skipped: " + ", ".join(split_names(args.skip)))
+
+
+def configure_interactive_target(args):
+    current = args.host or "local"
+    try:
+        entered = input(f"SSH target/IP, or local [{current}]: ").strip()
+    except EOFError:
+        raise SystemExit("aborted") from None
+    if not entered:
+        return
+    if entered.lower() in {"local", "none"}:
+        args.host = None
+        args.ssh_password_text = None
+        args.ssh_password_auth = False
+        return
+    user, hostname = split_ssh_target(entered)
+    if user is None and literal_ip(hostname):
+        service_note = "SSH service detected on port 22" if ssh_service_open(hostname) else "warning: no SSH service detected on port 22"
+        print(service_note)
+        default_user = getpass.getuser()
+        try:
+            user = input(f"SSH user for {hostname} [{default_user}]: ").strip() or default_user
+        except EOFError:
+            raise SystemExit("aborted") from None
+        entered = f"{user}@{hostname}"
+    args.host = entered
+    args.ssh_password_text = None
+    args.ssh_password_auth = False
+    if ask_yes_no("Use SSH password instead of keys/agent?", False):
+        password = getpass.getpass(f"SSH password for {entered}: ")
+        args.ssh_password_text = password or None
+        args.ssh_password_auth = bool(password)
+
+
+def wizard_target_line(args):
+    if args.host:
+        print(f"Target: {args.host} (SSH)")
+    else:
+        description, _, _ = detect_hardware()
+        print(f"Platform: {description}")
 
 
 def ask_yes_no(question, default=True):
@@ -928,6 +1047,8 @@ def interactive_setup(args):
     if args.keep_desktop:
         skipped.add("headless")
     wizard_intro(args)
+    configure_interactive_target(args)
+    wizard_target_line(args)
     chosen = {"time", "storage"} - skipped
 
     for spec in choice_specs(args):
@@ -1154,6 +1275,27 @@ def write_labeled(stdscr, y, x, label, text, width, label_attr):
         tui_write(stdscr, y + index, x + 10, line)
 
 
+
+def tui_text_input(stdscr, prompt, echo=True):
+    import curses
+
+    height, width = stdscr.getmaxyx()
+    row = height - 1
+    stdscr.move(row, 0)
+    stdscr.clrtoeol()
+    tui_write(stdscr, row, 0, prompt)
+    if echo:
+        curses.echo()
+    else:
+        curses.noecho()
+    curses.curs_set(1)
+    stdscr.refresh()
+    try:
+        return stdscr.getstr(row, min(len(prompt), width - 12), max(1, width - len(prompt) - 2)).decode(errors="ignore").strip()
+    finally:
+        curses.noecho()
+        curses.curs_set(0)
+
 def tui_loop(stdscr, args, specs, ssh_targets):
     import curses
 
@@ -1217,6 +1359,8 @@ def tui_loop(stdscr, args, specs, ssh_targets):
             target_note = f"{len(ssh_targets)} SSH GB10"
         else:
             target_note = "No SSH GB10"
+        if uses_password_auth(password_value(args)):
+            target_note += " · Password"
         tui_write(stdscr, body_y, right_x, f"Target: {target_label}  ·  {target_note}", curses.A_BOLD | accent)
         selected_count = sum(1 for spec in specs if enabled[spec["key"]] and not tui_spec_disabled(spec, enabled, args))
         tui_write(stdscr, body_y + 1, right_x, f"Recommendations · {selected_count}/{len(specs)}", curses.A_BOLD)
@@ -1271,24 +1415,25 @@ def tui_loop(stdscr, args, specs, ssh_targets):
             if key == ord("t") and len(target_options) > 1:
                 target_index = (target_index + 1) % len(target_options)
                 args.host = target_options[target_index]
+                args.ssh_password_text = None
+                args.ssh_password_auth = False
             else:
-                prompt = "SSH target, or local (empty keeps current): "
-                row = height - 1
-                stdscr.move(row, 0)
-                stdscr.clrtoeol()
-                tui_write(stdscr, row, 0, prompt, accent)
-                curses.echo()
-                curses.curs_set(1)
-                stdscr.refresh()
-                try:
-                    entered = stdscr.getstr(row, min(len(prompt), width - 12), max(1, width - len(prompt) - 2)).decode(errors="ignore").strip()
-                finally:
-                    curses.noecho()
-                    curses.curs_set(0)
+                entered = tui_text_input(stdscr, "SSH target/IP, or local (empty keeps current): ")
                 if entered.lower() in {"local", "none"}:
                     target_index = 0
                     args.host = None
+                    args.ssh_password_text = None
+                    args.ssh_password_auth = False
                 elif entered:
+                    user, hostname = split_ssh_target(entered)
+                    if user is None and literal_ip(hostname):
+                        service_note = "SSH detected" if ssh_service_open(hostname) else "No SSH on port 22"
+                        default_user = getpass.getuser()
+                        user = tui_text_input(stdscr, f"{service_note}; user for {hostname} [{default_user}]: ") or default_user
+                        entered = f"{user}@{hostname}"
+                    password = tui_text_input(stdscr, "SSH password (blank = keys/agent): ", echo=False)
+                    args.ssh_password_text = password or None
+                    args.ssh_password_auth = bool(password)
                     if entered not in target_options:
                         target_options.append(entered)
                     target_index = target_options.index(entered)
@@ -1596,7 +1741,9 @@ def add_tune_options(parser):
     parser.add_argument("--watermark", type=int, default=100, help="vm.watermark_scale_factor (default: 100)")
     parser.add_argument("--display", default="auto", help="display reservation: auto, 0.5, 1, 2, or 4 GB")
     parser.add_argument("--services", default="standard", help="basic, standard, or extended (default: standard)")
-    parser.add_argument("--host", help="SSH target, such as user@dgx-spark; uses your ssh config, keys, and agent")
+    parser.add_argument("--host", help="SSH target, user@host or a bare IP; uses ssh config, keys, agent, or password auth")
+    parser.add_argument("--ssh-user", help="SSH username when --host is a bare IP address")
+    parser.add_argument("--ssh-password", dest="ssh_password_auth", action="store_true", help="prompt for an SSH password (requires sshpass)")
 
 
 def build_parser():
@@ -1605,7 +1752,9 @@ def build_parser():
     sub = parser.add_subparsers(dest="command", required=True)
 
     status_p = sub.add_parser("status", help="show current tuning status")
-    status_p.add_argument("--host", help="SSH target, such as user@dgx-spark")
+    status_p.add_argument("--host", help="SSH target, user@host or a bare IP")
+    status_p.add_argument("--ssh-user", help="SSH username when --host is a bare IP address")
+    status_p.add_argument("--ssh-password", dest="ssh_password_auth", action="store_true", help="prompt for an SSH password (requires sshpass)")
 
     setup_p = sub.add_parser("setup", help="apply the recommended one-shot setup")
     add_tune_options(setup_p)
@@ -1640,7 +1789,7 @@ def main():
     try:
         if args.command == "status":
             if args.host:
-                remote_status(args.host)
+                remote_status(args.host, prepare_ssh_connection(args))
             else:
                 print_status()
         else:
