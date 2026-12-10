@@ -111,6 +111,7 @@ This utility is designed to tune, not damage. The guardrails are:
 | ✅ Remote cleanup | Remote copies are temporary and deleted after use. |
 | ✅ Static safety scan | RepoBeagle scans pushes to `main` and publishes a signed report/badge. |
 | ✅ Consent-based updates | Update checks are interactive-only, use the official GitHub repo, syntax-check the downloaded executable, and never install without approval. |
+| ✅ No telemetry | The utility does not collect analytics or upload local system data; see [PRIVACY.md](PRIVACY.md). |
 
 Still read the trade-offs. `headless`, service reduction, earlyoom, firmware, and display memory can change how you access or update the machine.
 

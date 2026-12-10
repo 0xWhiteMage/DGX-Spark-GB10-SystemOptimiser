@@ -16,8 +16,10 @@ spec = importlib.util.spec_from_loader("sparktuner", loader)
 mod = importlib.util.module_from_spec(spec)
 loader.exec_module(mod)
 
-REMOTE_TEST_PATH = str(Path(tempfile.gettempdir()) / "sparktuner.remote")
-TEST_SSH_PASSWORD = "test-only-credential"
+REMOTE_TEST_ROOT = Path(tempfile.gettempdir())
+REMOTE_TEST_PATH = str(REMOTE_TEST_ROOT / "sparktuner.remote")
+REMOTE_TEST_INSTALL_PATH = REMOTE_TEST_ROOT / "sparktuner"
+TEST_ONLY_CREDENTIAL = "test-only-credential"
 
 
 class UtilityTests(unittest.TestCase):
@@ -47,7 +49,7 @@ class UtilityTests(unittest.TestCase):
 
     def test_remote_argv_passes_firmware_refresh_time(self):
         args = self.wizard_args(host="user@dgx", firmware_refresh_time="06:30")
-        argv = mod.remote_argv("/tmp/sparktuner.remote", ["services"], args)
+        argv = mod.remote_argv(REMOTE_TEST_PATH, ["services"], args)
         index = argv.index("--firmware-refresh-time")
         self.assertEqual(argv[index + 1], "06:30")
 
@@ -338,11 +340,11 @@ class UtilityTests(unittest.TestCase):
         self.assertEqual(command[-3:], ["--", "user@dgx", "uname -s"])
 
     def test_password_ssh_uses_sshpass_without_batchmode(self):
-        command = mod.ssh_command("user@dgx", "uname -s", password=TEST_SSH_PASSWORD)
+        command = mod.ssh_command("user@dgx", "uname -s", password=TEST_ONLY_CREDENTIAL)
         self.assertEqual(command[:2], ["sshpass", "-e"])
         self.assertIn("BatchMode=no", command)
-        self.assertNotIn(TEST_SSH_PASSWORD, command)
-        self.assertEqual(mod.ssh_kwargs(TEST_SSH_PASSWORD)["env"]["SSHPASS"], TEST_SSH_PASSWORD)
+        self.assertNotIn(TEST_ONLY_CREDENTIAL, command)
+        self.assertEqual(mod.ssh_kwargs(TEST_ONLY_CREDENTIAL)["env"]["SSHPASS"], TEST_ONLY_CREDENTIAL)
 
     def test_password_ssh_forces_password_methods(self):
         options = mod.ssh_options(password_auth=True)
@@ -562,7 +564,7 @@ class UtilityTests(unittest.TestCase):
 
     def test_remote_interrupted_undo_flag(self):
         args = self.wizard_args(dry_run=False)
-        argv = mod.remote_undo_argv("/tmp/sparktuner.remote", [], args, interrupted=True)
+        argv = mod.remote_undo_argv(REMOTE_TEST_PATH, [], args, interrupted=True)
         self.assertIn("--interrupted-rollback", argv)
 
     def test_restore_service_can_disable_and_stop(self):
@@ -604,20 +606,20 @@ class UtilityTests(unittest.TestCase):
         self.assertIn(f"compare/main...{revision}", request.call_args.args[0])
 
     def test_check_update_compares_metadata_revision(self):
-        local = {"source": "installed", "revision": "a" * 40, "path": Path("/tmp/sparktuner"), "root": Path("/tmp"), "branch": None, "dirty": False}
+        local = {"source": "installed", "revision": "a" * 40, "path": REMOTE_TEST_INSTALL_PATH, "root": REMOTE_TEST_ROOT, "branch": None, "dirty": False}
         with mock.patch.object(mod, "local_source_info", return_value=local), mock.patch.object(mod, "remote_main_revision", return_value="b" * 40), mock.patch.object(mod, "compare_with_main", return_value="behind"):
             result = mod.check_for_update()
         self.assertEqual(result["status"], "update")
         self.assertEqual(result["remote"], "b" * 40)
 
     def test_check_update_current_metadata_revision(self):
-        local = {"source": "installed", "revision": "b" * 40, "path": Path("/tmp/sparktuner"), "root": Path("/tmp"), "branch": None, "dirty": False}
+        local = {"source": "installed", "revision": "b" * 40, "path": REMOTE_TEST_INSTALL_PATH, "root": REMOTE_TEST_ROOT, "branch": None, "dirty": False}
         with mock.patch.object(mod, "local_source_info", return_value=local), mock.patch.object(mod, "remote_main_revision", return_value="b" * 40):
             result = mod.check_for_update()
         self.assertEqual(result["status"], "current")
 
     def test_check_update_does_not_downgrade_ahead_or_non_main_builds(self):
-        local = {"source": "installed", "revision": "a" * 40, "path": Path("/tmp/sparktuner"), "root": Path("/tmp"), "branch": None, "dirty": False}
+        local = {"source": "installed", "revision": "a" * 40, "path": REMOTE_TEST_INSTALL_PATH, "root": REMOTE_TEST_ROOT, "branch": None, "dirty": False}
         with mock.patch.object(mod, "local_source_info", return_value=local), mock.patch.object(mod, "remote_main_revision", return_value="b" * 40), mock.patch.object(mod, "compare_with_main", return_value="ahead"):
             self.assertEqual(mod.check_for_update()["status"], "development")
         non_main = dict(local, branch="v0.3")
@@ -625,7 +627,7 @@ class UtilityTests(unittest.TestCase):
             self.assertEqual(mod.check_for_update()["status"], "development")
 
     def test_check_update_skips_dirty_checkout(self):
-        local = {"source": "checkout", "revision": "a" * 40, "path": Path("/tmp/sparktuner"), "root": Path("/tmp"), "branch": "main", "dirty": True}
+        local = {"source": "checkout", "revision": "a" * 40, "path": REMOTE_TEST_INSTALL_PATH, "root": REMOTE_TEST_ROOT, "branch": "main", "dirty": True}
         with mock.patch.object(mod, "local_source_info", return_value=local), mock.patch.object(mod, "remote_main_revision", return_value="b" * 40):
             result = mod.check_for_update()
         self.assertEqual(result["status"], "development")
@@ -776,7 +778,7 @@ class UtilityTests(unittest.TestCase):
 
     def test_remote_interrupted_undo_uses_sudo_stdin_with_password(self):
         args = self.wizard_args(dry_run=False)
-        argv = mod.remote_undo_argv("/tmp/sparktuner.remote", [], args, interrupted=True, sudo_password=True)
+        argv = mod.remote_undo_argv(REMOTE_TEST_PATH, [], args, interrupted=True, sudo_password=True)
         self.assertEqual(argv[:4], ["sudo", "-S", "-p", ""])
         self.assertIn("--interrupted-rollback", argv)
 

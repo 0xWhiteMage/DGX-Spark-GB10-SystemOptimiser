@@ -1,0 +1,27 @@
+# Privacy
+
+DGX Spark / GB10 System Optimiser is a local command-line utility. It does not collect analytics, telemetry, crash reports, usage metrics, or user profiles, and it does not upload local system data to the author.
+
+## Network access
+
+Network access happens only for the task the user starts:
+
+- GitHub is contacted for the interactive update check and for an approved update download. This check is skipped for noninteractive `--yes` runs and dry runs, and can be disabled with `--no-update-check` or `SPARKTUNER_NO_UPDATE_CHECK=1`.
+- SSH is used only for hosts explicitly selected or entered by the user.
+- Ubuntu, NVIDIA, and firmware infrastructure may be contacted by the operating system's package or firmware tools when the corresponding optimisation is explicitly applied.
+
+Those services see the normal network metadata required to make the connection, such as the connecting IP address. The utility does not add tracking parameters or a separate analytics endpoint.
+
+## Credentials
+
+OpenSSH keys and agents remain under OpenSSH's control. If a password is entered for SSH, it is passed transiently to `sshpass` through its environment and is not written to rollback state, install metadata, logs, or the remote payload. When streaming remote sudo output is required, the same password may be sent to the remote sudo prompt during that invocation.
+
+## Local state
+
+Rollback and update metadata are stored locally under `/var/lib/dgxgb10tweak` with restrictive permissions where the platform permits it. This state records system values needed for undo operations and the installed Git revision; it does not store SSH passwords. It is retained until the user runs `undo`, applies another optimisation that refreshes it, or deletes it manually.
+
+## Uploads and retention
+
+The utility has no server-side upload surface and no author-operated data store. There is therefore no remote retention period to configure. Local rollback state remains on the machine until the user removes or replaces it as described above.
+
+Contact: [mage@kearugalabs.com](mailto:mage@kearugalabs.com)
