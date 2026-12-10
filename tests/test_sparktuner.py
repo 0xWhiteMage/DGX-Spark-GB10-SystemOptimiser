@@ -632,7 +632,7 @@ class UtilityTests(unittest.TestCase):
 
     def test_apply_memory_surfaces_sysctl_failures(self):
         state = {}
-        probe_result = types.SimpleNamespace(stdout="1\n")
+        probe_result = types.SimpleNamespace(stdout="1\n", returncode=1)
         with mock.patch.object(mod, "probe", return_value=probe_result), mock.patch.object(mod, "write_change"), mock.patch.object(mod, "run_change") as run:
             mod.apply_memory(512, 100, False, state)
         self.assertTrue(run.call_args_list)
@@ -696,6 +696,49 @@ class UtilityTests(unittest.TestCase):
         argv = mod.remote_undo_argv("/tmp/sparktuner.remote", [], args, interrupted=True, sudo_password=True)
         self.assertEqual(argv[:4], ["sudo", "-S", "-p", ""])
         self.assertIn("--interrupted-rollback", argv)
+
+    def test_earlyoom_config_replaces_indented_existing_assignment(self):
+        text = mod.earlyoom_config_text('  EARLYOOM_ARGS="old"\nFOO=1\n')
+        self.assertNotIn('EARLYOOM_ARGS="old"', text)
+        self.assertEqual(text.count("EARLYOOM_ARGS="), 1)
+
+    def test_undo_cpu_restores_max_before_min(self):
+        originals = {"cpu_policies": {"policy0": {"scaling_min": 3500000, "scaling_max": 3900000, "governor": "schedutil"}}}
+        args = types.SimpleNamespace(targets=["cpu"], host=None, dry_run=True)
+        output = io.StringIO()
+        with mock.patch.object(mod, "load_state", return_value={"originals": originals}), contextlib.redirect_stdout(output):
+            mod.undo(args)
+        text = output.getvalue()
+        self.assertLess(text.index("scaling_max_freq"), text.index("scaling_min_freq"))
+
+    def test_undo_gpu_restores_recorded_locked_clock(self):
+        originals = {"gpu_locked_clock": 2000}
+        args = types.SimpleNamespace(targets=["gpu"], host=None, dry_run=True)
+        with mock.patch.object(mod, "load_state", return_value={"originals": originals}), mock.patch.object(mod.shutil, "which", return_value="/usr/bin/nvidia-smi"), mock.patch.object(mod, "run_change") as run:
+            mod.undo(args)
+        commands = [call.args[0] for call in run.call_args_list]
+        self.assertIn(["/usr/bin/nvidia-smi", "-lgc", "0,2000"], commands)
+
+    def test_gpu_locked_clock_parser_accepts_numeric_output(self):
+        result = types.SimpleNamespace(stdout="2200\n")
+        with mock.patch.object(mod, "probe", return_value=result):
+            self.assertEqual(mod.gpu_locked_clock_mhz("/usr/bin/nvidia-smi"), 2200)
+
+    def test_undo_memory_restores_recorded_sysctl_file(self):
+        key = mod.file_original_key(mod.MEMORY_SYSCTL)
+        originals = {key: "vm.min_free_kbytes=1\n", "memory_sysctls": {}}
+        args = types.SimpleNamespace(targets=["memory"], host=None, dry_run=True)
+        with mock.patch.object(mod, "load_state", return_value={"originals": originals}), mock.patch.object(mod, "restore_file_original") as restore:
+            mod.undo(args)
+        restore.assert_any_call(originals, mod.MEMORY_SYSCTL, True)
+
+    def test_undo_storage_restores_recorded_udev_rule(self):
+        key = mod.file_original_key(mod.READAHEAD_RULE)
+        originals = {key: "original rule\n", "readahead_kb.nvme0n1": 128}
+        args = types.SimpleNamespace(targets=["storage"], host=None, dry_run=True)
+        with mock.patch.object(mod, "load_state", return_value={"originals": originals}), mock.patch.object(mod, "restore_file_original") as restore:
+            mod.undo(args)
+        restore.assert_any_call(originals, mod.READAHEAD_RULE, True)
 
     def test_branding_links_are_present(self):
         self.assertEqual(mod.BRAND_NAME, "DGX Spark / GB10 System Optimiser")
