@@ -263,6 +263,14 @@ class UtilityTests(unittest.TestCase):
         self.assertNotIn("dummy-password", command)
         self.assertEqual(mod.ssh_kwargs("dummy-password")["env"]["SSHPASS"], "dummy-password")
 
+    def test_ctrl_c_exits_cleanly(self):
+        stderr = io.StringIO()
+        with mock.patch.object(mod.sys, "argv", ["sparktuner", "status"]), mock.patch.object(mod, "print_status", side_effect=KeyboardInterrupt), contextlib.redirect_stderr(stderr), self.assertRaises(SystemExit) as raised:
+            mod.main()
+        self.assertEqual(raised.exception.code, 130)
+        self.assertIn("Interrupted;", stderr.getvalue())
+        self.assertNotIn("Traceback", stderr.getvalue())
+
     def test_bare_ip_target_gets_configured_username(self):
         args = types.SimpleNamespace(host="192.0.2.10", ssh_user="nvidia")
         mod.normalize_bare_ip_host(args)

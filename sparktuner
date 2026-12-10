@@ -2297,6 +2297,9 @@ def main():
                 print_status()
         else:
             args.func(args)
+    except KeyboardInterrupt:
+        print("\nInterrupted; completed steps remain applied.", file=sys.stderr)
+        raise SystemExit(130) from None
     except (RuntimeError, OSError, subprocess.CalledProcessError) as exc:
         raise SystemExit(f"error: {exc}") from exc
 
