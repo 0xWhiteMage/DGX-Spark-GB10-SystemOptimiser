@@ -740,6 +740,19 @@ class UtilityTests(unittest.TestCase):
             mod.undo(args)
         restore.assert_any_call(originals, mod.READAHEAD_RULE, True)
 
+    def test_undo_display_without_record_does_not_write_efi(self):
+        args = types.SimpleNamespace(targets=["display"], host=None, dry_run=True)
+        with mock.patch.object(mod, "load_state", return_value={"originals": {}}), mock.patch.object(mod, "write_display_request") as write_efi:
+            mod.undo(args)
+        write_efi.assert_not_called()
+
+    def test_undo_headless_without_record_does_not_change_default_target(self):
+        args = types.SimpleNamespace(targets=["headless"], host=None, dry_run=True)
+        with mock.patch.object(mod, "load_state", return_value={"originals": {}}), mock.patch.object(mod, "run_change") as run:
+            mod.undo(args)
+        commands = [call.args[0] for call in run.call_args_list]
+        self.assertNotIn(["systemctl", "set-default", "graphical.target"], commands)
+
     def test_branding_links_are_present(self):
         self.assertEqual(mod.BRAND_NAME, "DGX Spark / GB10 System Optimiser")
         self.assertEqual(mod.X_URL, "https://x.com/0xWhiteMage")

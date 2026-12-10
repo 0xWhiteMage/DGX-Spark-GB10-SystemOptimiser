@@ -1305,7 +1305,7 @@ def firmware_update(dry_run):
     run_change(["fwupdmgr", "refresh"], dry_run, passthrough=True)
     result = run_change(["fwupdmgr", "upgrade"], dry_run, check=False, passthrough=True)
     if result.returncode:
-        print("warning: fwupdmgr upgrade exited nonzero; see fwupdmgr output above")
+        raise RuntimeError(f"fwupdmgr upgrade failed ({result.returncode}); see fwupdmgr output above")
     print("note: NVIDIA documents this path for DGX Spark Founders Edition; OEM GB10 systems may use maker-specific firmware channels")
 
 
@@ -2716,15 +2716,22 @@ def undo(args):
                     if not args.dry_run and path.exists():
                         path.write_text(str(value))
         elif target == "display":
-            mode = originals.get("display_mode", 3)
-            if mode not in DISPLAY_NAMES:
-                mode = 3
-            payload = b"\x07\x00\x00\x00" + bytes([mode])
-            write_display_request(payload, args.dry_run)
-            print(f"note: requested prior display mode {DISPLAY_NAMES[mode]}; reboot required")
+            if "display_mode" not in originals:
+                print("no recorded display apply; leaving the EFI display request unchanged")
+            else:
+                mode = originals["display_mode"]
+                if mode not in DISPLAY_NAMES:
+                    print("recorded display mode is invalid; leaving the EFI display request unchanged")
+                else:
+                    payload = b"\x07\x00\x00\x00" + bytes([mode])
+                    write_display_request(payload, args.dry_run)
+                    print(f"note: requested prior display mode {DISPLAY_NAMES[mode]}; reboot required")
         elif target == "headless":
-            target_name = originals.get("default_target") or "graphical.target"
-            run_change(["systemctl", "set-default", target_name], args.dry_run)
+            target_name = originals.get("default_target")
+            if not target_name:
+                print("no recorded headless apply; leaving the systemd default target unchanged")
+            else:
+                run_change(["systemctl", "set-default", target_name], args.dry_run)
         elif target == "services":
             for unit in reversed(selected_services("extended", False)):
                 restore_service(unit, originals.get(f"service.{unit}", {}), args.dry_run)
