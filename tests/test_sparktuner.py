@@ -148,7 +148,7 @@ class UtilityTests(unittest.TestCase):
         self.assertIn("dgxgb10-memory-watchdog", unit)
         self.assertIn("OOMScoreAdjust=-1000", unit)
 
-    def test_memory_watchdog_parses_order10_and_conservative_available(self):
+    def test_memory_watchdog_parses_and_compacts_on_first_boot(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
             watchdog_file = root / "watchdog_fixture"
@@ -168,6 +168,22 @@ class UtilityTests(unittest.TestCase):
             fixture.MEMINFO = meminfo
             self.assertEqual(fixture.order10_free_blocks(), 5)
             self.assertEqual(fixture.conservative_available_kb(), 12000000)
+
+            buddyinfo.write_text(
+                "Node 0, zone   Normal 1 2 3 4 5 6 7 8 9 10 1\n"
+                "Node 0, zone    DMA32 1 2 3 4 5 6 7 8 9 10 1\n"
+            )
+            meminfo.write_text("MemAvailable:    22000000 kB\nKReclaimable:     9000000 kB\nSReclaimable:     1000000 kB\n")
+            compact = root / "compact_memory"
+            fixture.COMPACT = compact
+
+            def stop_loop(seconds):
+                raise KeyboardInterrupt
+
+            fixture.time = types.SimpleNamespace(monotonic=lambda: 100.0, sleep=stop_loop)
+            with self.assertRaises(KeyboardInterrupt):
+                fixture.main()
+            self.assertEqual(compact.read_text(), "1")
 
     def test_apply_memory_installs_fragmentation_watchdog(self):
         state = {}

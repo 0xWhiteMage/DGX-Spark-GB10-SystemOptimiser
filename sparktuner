@@ -1084,7 +1084,7 @@ def conservative_available_kb():
 
 
 def main():
-    last_compact = 0.0
+    last_compact = float("-inf")
     while True:
         try:
             order10 = order10_free_blocks()
