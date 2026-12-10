@@ -1503,21 +1503,29 @@ def docker_config_text(original):
     return json.dumps(config, indent=2, sort_keys=True) + "\n", changed, preserved
 
 
+def nvidia_container_runtime_available():
+    return shutil.which("nvidia-container-runtime") is not None or Path("/usr/bin/nvidia-container-runtime").exists()
+
+
 def apply_docker(dry_run, state):
     if not dry_run and not shutil.which("docker"):
         print("skip docker hardening: docker is not installed")
         return
-    if unit_exists("docker.service"):
+    if not dry_run and not nvidia_container_runtime_available():
+        raise RuntimeError("nvidia-container-runtime was not found; install NVIDIA container toolkit before applying Docker GPU defaults")
+    docker_unit = unit_exists("docker.service")
+    if docker_unit:
         remember(state, "service.docker.service", unit_state("docker.service"))
     original = remember_file_original(state, DOCKER_DAEMON_JSON) or ""
     content, changed, preserved = docker_config_text(original)
     if changed:
         write_change(DOCKER_DAEMON_JSON, content, dry_run)
-        if unit_exists("docker.service"):
-            run_change(["systemctl", "restart", "docker"], dry_run, check=False)
+        docker_active = docker_unit and probe(["systemctl", "is-active", "docker.service"]).stdout.strip() == "active"
+        if docker_active:
+            run_change(["systemctl", "try-restart", "docker"], dry_run, check=False)
             print("note: Docker was restarted so the NVIDIA runtime, log rotation, and ulimit defaults take effect")
         else:
-            print("note: restart Docker so the NVIDIA runtime, log rotation, and ulimit defaults take effect")
+            print("note: Docker GPU runtime, log rotation, and ulimit defaults will apply when Docker next starts")
     else:
         print("docker hardening already present")
     if preserved:
