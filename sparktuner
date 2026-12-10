@@ -309,7 +309,10 @@ def perform_update(result):
             os.unlink(temporary_name)
         except FileNotFoundError:
             pass
-    write_update_metadata(revision)
+    try:
+        write_update_metadata(revision)
+    except OSError as exc:
+        print(f"warning: updated executable but could not write install metadata: {exc}")
     return "installed"
 
 
