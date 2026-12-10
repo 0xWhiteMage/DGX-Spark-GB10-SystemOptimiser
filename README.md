@@ -32,12 +32,6 @@
 ---
 
 <p align="center">
-  <img src="docs/screenshots/tui-setup.png" width="88%" alt="centered guided TUI with whitemage terminal art">
-</p>
-<p align="center">
-  <sub>The guided interface: compact target/status bar, minimal color hierarchy, White Mage art, recommendations, trade-offs, and safe presets.</sub>
-</p>
-<p align="center">
   <img src="docs/screenshots/tui-usage.gif" width="88%" alt="recorded sparktuner TUI usage">
 </p>
 <p align="center">
