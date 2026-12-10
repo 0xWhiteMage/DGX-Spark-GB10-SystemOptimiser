@@ -63,7 +63,6 @@ BASE_SERVICES = [
     "snapd.snap-repair.timer",
 ]
 DASHBOARD_SERVICES = ["dgx-dashboard.service", "dgx-dashboard-admin.service"]
-UPDATE_SERVICES = ["fwupd-refresh.timer"]
 EXTRA_SERVICES = [
     "avahi-daemon.service",
     "avahi-daemon.socket",
@@ -965,10 +964,8 @@ def apply_headless(dry_run, state):
 
 def selected_services(mode, keep_dashboard):
     services = list(BASE_SERVICES)
-    if mode in {"standard", "extended"}:
-        services.extend(UPDATE_SERVICES)
-        if not keep_dashboard:
-            services.extend(DASHBOARD_SERVICES)
+    if mode in {"standard", "extended"} and not keep_dashboard:
+        services.extend(DASHBOARD_SERVICES)
     if mode == "extended":
         services.extend(EXTRA_SERVICES)
     return services

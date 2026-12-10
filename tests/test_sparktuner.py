@@ -14,6 +14,9 @@ spec = importlib.util.spec_from_loader("sparktuner", loader)
 mod = importlib.util.module_from_spec(spec)
 loader.exec_module(mod)
 
+REMOTE_TEST_PATH = str(Path(tempfile.gettempdir()) / "sparktuner.remote")
+TEST_SSH_PASSWORD = "test-only-credential"
+
 
 class UtilityTests(unittest.TestCase):
     def test_default_is_one_shot_setup(self):
@@ -72,7 +75,8 @@ class UtilityTests(unittest.TestCase):
         basic = mod.selected_services("basic", keep_dashboard=False)
         extended = mod.selected_services("extended", keep_dashboard=False)
         self.assertIn("dgx-dashboard.service", standard)
-        self.assertIn("fwupd-refresh.timer", standard)
+        self.assertNotIn("fwupd-refresh.timer", standard)
+        self.assertNotIn("fwupd-refresh.timer", extended)
         self.assertIn("snapd.snap-repair.timer", basic)
         self.assertNotIn("dgx-dashboard.service", basic)
         self.assertIn("avahi-daemon.service", extended)
@@ -214,25 +218,25 @@ class UtilityTests(unittest.TestCase):
 
     def test_remote_argv_uses_sudo_only_for_real_apply(self):
         args = self.wizard_args(host="user@dgx", dry_run=True)
-        argv = mod.remote_argv("/tmp/sparktuner.remote", ["cpu", "gpu"], args)
-        self.assertEqual(argv[:4], ["/tmp/sparktuner.remote", "apply", "cpu", "gpu"])
+        argv = mod.remote_argv(REMOTE_TEST_PATH, ["cpu", "gpu"], args)
+        self.assertEqual(argv[:4], [REMOTE_TEST_PATH, "apply", "cpu", "gpu"])
         self.assertNotIn("sudo", argv)
         args.dry_run = False
-        argv = mod.remote_argv("/tmp/sparktuner.remote", ["cpu"], args)
+        argv = mod.remote_argv(REMOTE_TEST_PATH, ["cpu"], args)
         self.assertEqual(argv[0], "sudo")
         self.assertIn("--cpu", argv)
 
     def test_streaming_remote_argv_uses_noninteractive_or_stdin_sudo(self):
         args = self.wizard_args(host="user@dgx", dry_run=False)
-        argv = mod.remote_argv("/tmp/sparktuner.remote", ["cpu"], args, streaming=True)
-        self.assertEqual(argv[:3], ["sudo", "-n", "/tmp/sparktuner.remote"])
-        argv = mod.remote_argv("/tmp/sparktuner.remote", ["cpu"], args, streaming=True, sudo_password=True)
-        self.assertEqual(argv[:5], ["sudo", "-S", "-p", "", "/tmp/sparktuner.remote"])
+        argv = mod.remote_argv(REMOTE_TEST_PATH, ["cpu"], args, streaming=True)
+        self.assertEqual(argv[:3], ["sudo", "-n", REMOTE_TEST_PATH])
+        argv = mod.remote_argv(REMOTE_TEST_PATH, ["cpu"], args, streaming=True, sudo_password=True)
+        self.assertEqual(argv[:5], ["sudo", "-S", "-p", "", REMOTE_TEST_PATH])
 
     def test_remote_payload_is_hidden_but_passed_to_remote_apply(self):
         args = mod.build_parser().parse_args(["apply", "cpu", "--remote-payload"])
         self.assertTrue(args.remote_payload)
-        remote = mod.remote_argv("/tmp/sparktuner.remote", ["cpu"], args)
+        remote = mod.remote_argv(REMOTE_TEST_PATH, ["cpu"], args)
         self.assertIn("--remote-payload", remote)
         self.assertFalse(mod.build_parser().parse_args(["apply", "cpu"]).remote_payload)
 
@@ -257,11 +261,11 @@ class UtilityTests(unittest.TestCase):
         self.assertEqual(command[-3:], ["--", "user@dgx", "uname -s"])
 
     def test_password_ssh_uses_sshpass_without_batchmode(self):
-        command = mod.ssh_command("user@dgx", "uname -s", password="dummy-password")
+        command = mod.ssh_command("user@dgx", "uname -s", password=TEST_SSH_PASSWORD)
         self.assertEqual(command[:2], ["sshpass", "-e"])
         self.assertIn("BatchMode=no", command)
-        self.assertNotIn("dummy-password", command)
-        self.assertEqual(mod.ssh_kwargs("dummy-password")["env"]["SSHPASS"], "dummy-password")
+        self.assertNotIn(TEST_SSH_PASSWORD, command)
+        self.assertEqual(mod.ssh_kwargs(TEST_SSH_PASSWORD)["env"]["SSHPASS"], TEST_SSH_PASSWORD)
 
     def test_bare_ip_target_gets_configured_username(self):
         args = types.SimpleNamespace(host="192.0.2.10", ssh_user="nvidia")
@@ -334,11 +338,11 @@ class UtilityTests(unittest.TestCase):
 
     def test_remote_undo_argv_uses_sudo_only_for_real_undo(self):
         args = self.wizard_args(dry_run=True)
-        argv = mod.remote_undo_argv("/tmp/sparktuner.remote", ["cpu"], args)
-        self.assertEqual(argv, ["/tmp/sparktuner.remote", "undo", "cpu", "--dry-run"])
+        argv = mod.remote_undo_argv(REMOTE_TEST_PATH, ["cpu"], args)
+        self.assertEqual(argv, [REMOTE_TEST_PATH, "undo", "cpu", "--dry-run"])
         args.dry_run = False
-        argv = mod.remote_undo_argv("/tmp/sparktuner.remote", ["gpu"], args)
-        self.assertEqual(argv, ["sudo", "/tmp/sparktuner.remote", "undo", "gpu"])
+        argv = mod.remote_undo_argv(REMOTE_TEST_PATH, ["gpu"], args)
+        self.assertEqual(argv, ["sudo", REMOTE_TEST_PATH, "undo", "gpu"])
 
     def test_uncapped_tui_copy_updates_dynamically(self):
         args = self.wizard_args(cpu="uncapped")
@@ -362,9 +366,11 @@ class UtilityTests(unittest.TestCase):
         self.assertTrue(info["detected"])
 
     def test_copy_remote_script_parses_temp_path(self):
-        result = types.SimpleNamespace(returncode=0, stdout=b"__SPARKTUNER_TMP__/tmp/sparktuner.abc123\n", stderr=b"")
+        remote_path = str(Path(tempfile.gettempdir()) / "sparktuner.abc123")
+        stdout = f"__SPARKTUNER_TMP__{remote_path}\n".encode()
+        result = types.SimpleNamespace(returncode=0, stdout=stdout, stderr=b"")
         with mock.patch.object(mod.subprocess, "run", return_value=result):
-            self.assertEqual(mod.copy_remote_script("user@dgx"), "/tmp/sparktuner.abc123")
+            self.assertEqual(mod.copy_remote_script("user@dgx"), remote_path)
 
     def test_ssh_candidates_read_config_and_known_hosts(self):
         with tempfile.TemporaryDirectory() as tmp:
