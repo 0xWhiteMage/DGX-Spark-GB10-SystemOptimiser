@@ -5,6 +5,19 @@ root="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
 install -m 0755 "$root/sparktuner" /usr/local/sbin/sparktuner
 ln -sf sparktuner /usr/local/sbin/sparktweak
 ln -sf sparktuner /usr/local/sbin/dgxgb10tweak
+revision="$(git -C "$root" rev-parse HEAD 2>/dev/null || true)"
+if [ -n "$(git -C "$root" status --porcelain 2>/dev/null || true)" ]; then
+  revision=""
+fi
+case "$revision" in
+  *[!0-9a-f]*|"") revision="" ;;
+esac
+if [ -n "$revision" ]; then
+  mkdir -p /var/lib/dgxgb10tweak
+  printf '{"revision":"%s"}\n' "$revision" > /var/lib/dgxgb10tweak/install.json.tmp
+  chmod 0600 /var/lib/dgxgb10tweak/install.json.tmp
+  mv /var/lib/dgxgb10tweak/install.json.tmp /var/lib/dgxgb10tweak/install.json
+fi
 echo "installed DGX Spark / GB10 System Optimiser as /usr/local/sbin/sparktuner"
 echo "compatibility aliases: /usr/local/sbin/sparktweak and /usr/local/sbin/dgxgb10tweak"
 echo "run: sudo sparktuner setup"

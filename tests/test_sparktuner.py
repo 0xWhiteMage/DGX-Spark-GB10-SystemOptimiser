@@ -540,6 +540,82 @@ class UtilityTests(unittest.TestCase):
             self.assertEqual(memory_path.read_text(), "sysctl-before")
             self.assertEqual(memory_path.stat().st_mode & 0o777, 0o600)
 
+    def test_update_revision_validation(self):
+        self.assertTrue(mod.valid_revision("a" * 40))
+        self.assertFalse(mod.valid_revision("abc123"))
+        self.assertFalse(mod.valid_revision("g" * 40))
+
+    def test_remote_main_revision_uses_git_ls_remote(self):
+        result = types.SimpleNamespace(returncode=0, stdout="a" * 40 + "\trefs/heads/main\n", stderr="")
+        with mock.patch.object(mod.shutil, "which", return_value="/usr/bin/git"), mock.patch.object(mod.subprocess, "run", return_value=result) as run:
+            self.assertEqual(mod.remote_main_revision(), "a" * 40)
+        command = run.call_args.args[0]
+        self.assertEqual(command[:2], ["git", "ls-remote"])
+        self.assertIn("refs/heads/main", command)
+
+    def test_check_update_compares_metadata_revision(self):
+        local = {"source": "installed", "revision": "a" * 40, "path": Path("/tmp/sparktuner"), "root": Path("/tmp"), "branch": None, "dirty": False}
+        with mock.patch.object(mod, "local_source_info", return_value=local), mock.patch.object(mod, "remote_main_revision", return_value="b" * 40):
+            result = mod.check_for_update()
+        self.assertEqual(result["status"], "update")
+        self.assertEqual(result["remote"], "b" * 40)
+
+    def test_check_update_current_metadata_revision(self):
+        local = {"source": "installed", "revision": "b" * 40, "path": Path("/tmp/sparktuner"), "root": Path("/tmp"), "branch": None, "dirty": False}
+        with mock.patch.object(mod, "local_source_info", return_value=local), mock.patch.object(mod, "remote_main_revision", return_value="b" * 40):
+            result = mod.check_for_update()
+        self.assertEqual(result["status"], "current")
+
+    def test_check_update_skips_dirty_checkout(self):
+        local = {"source": "checkout", "revision": "a" * 40, "path": Path("/tmp/sparktuner"), "root": Path("/tmp"), "branch": "main", "dirty": True}
+        with mock.patch.object(mod, "local_source_info", return_value=local), mock.patch.object(mod, "remote_main_revision", return_value="b" * 40):
+            result = mod.check_for_update()
+        self.assertEqual(result["status"], "development")
+
+    def test_check_update_content_fallback(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "sparktuner"
+            path.write_bytes(b"local")
+            local = {"source": "installed", "revision": None, "path": path, "root": Path(tmp), "branch": None, "dirty": False}
+            with mock.patch.object(mod, "local_source_info", return_value=local), mock.patch.object(mod, "remote_main_revision", return_value="b" * 40), mock.patch.object(mod, "fetch_remote_script", return_value=b"local"):
+                self.assertEqual(mod.check_for_update()["status"], "current")
+            with mock.patch.object(mod, "local_source_info", return_value=local), mock.patch.object(mod, "remote_main_revision", return_value="b" * 40), mock.patch.object(mod, "fetch_remote_script", return_value=b"remote"):
+                self.assertEqual(mod.check_for_update()["status"], "update")
+
+    def test_update_check_skips_automation(self):
+        args = self.wizard_args(dry_run=False)
+        args.yes = True
+        args.no_update_check = False
+        args.remote_payload = False
+        self.assertFalse(mod.should_check_updates(args))
+        args.yes = False
+        self.assertTrue(mod.should_check_updates(args))
+        args.no_update_check = True
+        self.assertFalse(mod.should_check_updates(args))
+
+    def test_perform_update_installs_validated_script_and_metadata(self):
+        revision = "c" * 40
+        payload = b"#!/usr/bin/env python3\nprint('ok')\n"
+        with tempfile.TemporaryDirectory() as tmp:
+            target = Path(tmp) / "sparktuner"
+            target.write_text("old")
+            metadata = Path(tmp) / "install.json"
+            result = {"remote": revision, "local": {"source": "installed", "path": target}}
+            with mock.patch.object(mod, "fetch_remote_script", return_value=payload), mock.patch.object(mod, "UPDATE_METADATA", metadata):
+                self.assertEqual(mod.perform_update(result), "installed")
+            self.assertEqual(target.read_bytes(), payload)
+            self.assertEqual(target.stat().st_mode & 0o777, 0o755)
+            self.assertEqual(json.loads(metadata.read_text())["revision"], revision)
+
+    def test_perform_update_rejects_non_script_payload(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            target = Path(tmp) / "sparktuner"
+            target.write_text("old")
+            result = {"remote": "d" * 40, "local": {"source": "installed", "path": target}}
+            with mock.patch.object(mod, "fetch_remote_script", return_value=b"not python"), self.assertRaises(RuntimeError):
+                mod.perform_update(result)
+            self.assertEqual(target.read_text(), "old")
+
     def test_branding_links_are_present(self):
         self.assertEqual(mod.BRAND_NAME, "DGX Spark / GB10 System Optimiser")
         self.assertEqual(mod.X_URL, "https://x.com/0xWhiteMage")

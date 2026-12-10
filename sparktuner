@@ -18,9 +18,11 @@ import signal
 import socket
 import subprocess
 import sys
+import tempfile
 import textwrap
 import threading
 import time
+import urllib.request
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 
@@ -30,7 +32,11 @@ BRAND_BYLINE = "by thewhitemage"
 X_URL = "https://x.com/0xWhiteMage"
 COMPANY_URL = "https://kearugalabs.com"
 CONTACT_EMAIL = "mage@kearugalabs.com"
+REPO_SLUG = "0xWhiteMage/DGX-Spark-GB10-SystemOptimiser"
+REPO_URL = f"https://github.com/{REPO_SLUG}"
+RAW_URL = f"https://raw.githubusercontent.com/{REPO_SLUG}"
 STATE_PATH = Path("/var/lib/dgxgb10tweak/state.json")
+UPDATE_METADATA = Path("/var/lib/dgxgb10tweak/install.json")
 CHRONY_CONF = Path("/etc/chrony/chrony.conf")
 EARLYOOM_DEFAULT = Path("/etc/default/earlyoom")
 GPU_UNIT = Path("/etc/systemd/system/dgxgb10-gpu.service")
@@ -135,6 +141,133 @@ def write_bytes_change(path, content, dry_run=False):
 def require_root(dry_run):
     if not dry_run and os.geteuid() != 0:
         raise SystemExit("error: run this command as root (or use --dry-run to inspect the plan)")
+
+
+def github_request(url, timeout=2):
+    request = urllib.request.Request(url, headers={"Accept": "application/vnd.github+json", "User-Agent": f"sparktuner/{VERSION}"})
+    with urllib.request.urlopen(request, timeout=timeout) as response:
+        return response.read(2_000_000)
+
+
+def valid_revision(text):
+    return re.fullmatch(r"[0-9a-f]{40}", text or "") is not None
+
+
+def remote_main_revision():
+    if shutil.which("git"):
+        command = ["git", "ls-remote", f"{REPO_URL}.git", "refs/heads/main"]
+        env = os.environ.copy()
+        env["GIT_TERMINAL_PROMPT"] = "0"
+        result = subprocess.run(command, text=True, capture_output=True, timeout=3, check=False, env=env)
+        if result.returncode == 0:
+            revision = result.stdout.split()[0] if result.stdout.split() else ""
+            if valid_revision(revision):
+                return revision
+        raise RuntimeError(result.stderr.strip() or "git ls-remote did not return main")
+    payload = json.loads(github_request(f"https://api.github.com/repos/{REPO_SLUG}/commits/main", timeout=1.5))
+    revision = payload.get("sha", "")
+    if not valid_revision(revision):
+        raise RuntimeError("GitHub did not return a valid main revision")
+    return revision
+
+
+def fetch_remote_script(revision):
+    return github_request(f"{RAW_URL}/{revision}/sparktuner", timeout=4)
+
+
+def local_source_info():
+    script = Path(__file__).resolve()
+    root = script.parent
+    info = {"path": script, "root": root, "source": "installed", "revision": None, "branch": None, "dirty": False}
+    if (root / ".git").exists():
+        revision = probe(["git", "-C", str(root), "rev-parse", "HEAD"]).stdout.strip()
+        info.update(
+            source="checkout",
+            revision=revision if valid_revision(revision) else None,
+            branch=probe(["git", "-C", str(root), "branch", "--show-current"]).stdout.strip(),
+            dirty=bool(probe(["git", "-C", str(root), "status", "--porcelain"]).stdout.strip()),
+        )
+        return info
+    try:
+        metadata = json.loads(UPDATE_METADATA.read_text())
+    except (OSError, json.JSONDecodeError):
+        metadata = {}
+    revision = metadata.get("revision", "")
+    if valid_revision(revision):
+        info["revision"] = revision
+    return info
+
+
+def check_for_update():
+    try:
+        local = local_source_info()
+        remote = remote_main_revision()
+        if local["source"] == "checkout" and (local["branch"] != "main" or local["dirty"]):
+            return {"status": "development", "local": local, "remote": remote}
+        if local["revision"]:
+            status = "current" if local["revision"] == remote else "update"
+        else:
+            status = "current" if local["path"].read_bytes() == fetch_remote_script(remote) else "update"
+        return {"status": status, "local": local, "remote": remote}
+    except Exception as exc:  # noqa: BLE001 - update checks are best-effort
+        return {"status": "unknown", "error": str(exc)}
+
+
+def should_check_updates(args):
+    return (
+        not getattr(args, "dry_run", False)
+        and not getattr(args, "yes", False)
+        and not getattr(args, "no_update_check", False)
+        and not getattr(args, "remote_payload", False)
+        and os.environ.get("SPARKTUNER_NO_UPDATE_CHECK") != "1"
+    )
+
+
+def write_update_metadata(revision):
+    UPDATE_METADATA.parent.mkdir(parents=True, exist_ok=True)
+    fd, temporary_name = tempfile.mkstemp(prefix="install.", dir=UPDATE_METADATA.parent)
+    try:
+        with os.fdopen(fd, "w") as temporary:
+            temporary.write(json.dumps({"revision": revision}, indent=2) + "\n")
+        os.chmod(temporary_name, 0o600)
+        os.replace(temporary_name, UPDATE_METADATA)
+    finally:
+        try:
+            os.unlink(temporary_name)
+        except FileNotFoundError:
+            pass
+
+
+def perform_update(result):
+    revision = result["remote"]
+    local = result["local"]
+    if local["source"] == "checkout":
+        command = ["git", "-C", str(local["root"]), "pull", "--ff-only"]
+        completed = subprocess.run(command, text=True, capture_output=True, timeout=30, check=False)
+        if completed.returncode:
+            raise RuntimeError(completed.stderr.strip() or "git pull failed")
+        return "checkout"
+
+    target = local["path"]
+    if not os.access(target.parent, os.W_OK):
+        raise RuntimeError(f"{target.parent} is not writable; rerun with sudo")
+    payload = fetch_remote_script(revision)
+    if not payload.startswith(b"#!/usr/bin/env python3"):
+        raise RuntimeError("downloaded update did not look like sparktuner")
+    compile(payload, "sparktuner", "exec")
+    fd, temporary_name = tempfile.mkstemp(prefix="sparktuner.", dir=target.parent)
+    try:
+        with os.fdopen(fd, "wb") as temporary:
+            temporary.write(payload)
+        os.chmod(temporary_name, 0o755)
+        os.replace(temporary_name, target)
+    finally:
+        try:
+            os.unlink(temporary_name)
+        except FileNotFoundError:
+            pass
+    write_update_metadata(revision)
+    return "installed"
 
 
 def load_state():
@@ -1682,6 +1815,126 @@ def dynamic_spec_copy(spec, args):
     return copy if copy != spec else spec
 
 
+def draw_update_screen(stdscr, attrs, art_colors, frame, title, details=(), footer="", spinning=True):
+    stdscr.erase()
+    height, width = stdscr.getmaxyx()
+    art = WHITEMAGE_ART_MINI
+    art_width = max(len(row) for row in art)
+    top = max(1, (height - len(art) - 8) // 2)
+    draw_ansi_art(stdscr, top, max(1, (width - art_width) // 2), art, art_colors)
+    row = top + len(art) + 1
+    tui_center(stdscr, row, f"{BRAND_NAME}  v{VERSION}", attrs["accent"] | attrs["bold"])
+    spinner = SPINNER_FRAMES[frame % len(SPINNER_FRAMES)]
+    tui_center(stdscr, row + 2, f"{spinner} {title}" if spinning else title, attrs["secondary"] | attrs["bold"])
+    for index, detail in enumerate(details):
+        tui_center(stdscr, row + 3 + index, detail, attrs["muted"] if index else attrs["primary"])
+    if footer:
+        tui_center(stdscr, height - 1, footer, attrs["accent"])
+    stdscr.refresh()
+
+
+def tui_update_gate(stdscr, args, attrs):
+    import curses
+
+    art_colors = ansi_color_attrs(curses, (WHITEMAGE_ART_MINI,))
+    if not should_check_updates(args) or getattr(args, "update_check_done", False):
+        return None
+    args.update_check_done = True
+    events = queue.Queue(maxsize=1)
+
+    def check():
+        events.put(check_for_update())
+
+    worker = threading.Thread(target=check, daemon=True)
+    worker.start()
+    frame = 0
+    started = time.monotonic()
+    stdscr.timeout(80)
+    while worker.is_alive() and time.monotonic() - started < 2.4:
+        draw_update_screen(stdscr, attrs, art_colors, frame, "Checking GitHub main", ("comparing the installed build with the latest commit",), "Esc skips")
+        key = stdscr.getch()
+        if key == 27 and time.monotonic() - started > 0.35:
+            return None
+        frame += 1
+    if worker.is_alive():
+        draw_update_screen(stdscr, attrs, art_colors, frame, "Network is slow", ("continuing without the update check",), "", spinning=False)
+        time.sleep(0.45)
+        return None
+    worker.join()
+    try:
+        result = events.get_nowait()
+    except queue.Empty:
+        return None
+
+    status = result.get("status")
+    remote_short = result.get("remote", "")[:7]
+    if status == "current":
+        draw_update_screen(stdscr, attrs, art_colors, frame, "Latest main installed", (remote_short, "starting optimiser"), "", spinning=False)
+        time.sleep(0.45)
+        return None
+    if status != "update":
+        return None
+
+    local_revision = result["local"].get("revision") or "unknown"
+    prompt = f"{local_revision[:7]} → {remote_short} on GitHub main"
+    while True:
+        draw_update_screen(stdscr, attrs, art_colors, frame, "Update available", (prompt, "U update now · Enter continue with this version"), "updates are syntax-checked before replacing the executable", spinning=False)
+        stdscr.timeout(-1)
+        key = stdscr.getch()
+        if key in (ord("u"), ord("U"), ord("y"), ord("Y")):
+            break
+        if key in (10, 13, curses.KEY_ENTER, 27, ord("n"), ord("N"), ord("q"), ord("Q")):
+            return None
+
+    update_events = queue.Queue(maxsize=1)
+
+    def update():
+        try:
+            update_events.put(("done", perform_update(result)))
+        except Exception as exc:  # noqa: BLE001 - shown in the TUI
+            update_events.put(("error", str(exc)))
+
+    updater = threading.Thread(target=update, daemon=True)
+    updater.start()
+    frame = 0
+    stdscr.timeout(80)
+    while updater.is_alive():
+        draw_update_screen(stdscr, attrs, art_colors, frame, "Updating from GitHub main", ("downloading and syntax-checking the latest build",), "keep this terminal open")
+        frame += 1
+    updater.join()
+    kind, payload = update_events.get_nowait()
+    if kind == "error":
+        draw_update_screen(stdscr, attrs, art_colors, frame, "Update failed", (payload, "continuing with the installed version"), "press any key", spinning=False)
+        stdscr.timeout(-1)
+        stdscr.getch()
+        return None
+    draw_update_screen(stdscr, attrs, art_colors, frame, "Update installed", ("restart sparktuner to use the new build",), "press any key to close", spinning=False)
+    stdscr.timeout(-1)
+    stdscr.getch()
+    return "updated"
+
+
+def plain_update_gate(args):
+    if not should_check_updates(args) or getattr(args, "update_check_done", False) or not sys.stdin.isatty():
+        return
+    args.update_check_done = True
+    print("checking GitHub main for updates...", end="\r", flush=True)
+    result = check_for_update()
+    print(" " * 44, end="\r")
+    if result.get("status") != "update":
+        return
+    answer = input(f"update available ({result.get('remote', '')[:7]}); update now? [y/N] ").strip().lower()
+    if answer not in {"y", "yes"}:
+        return
+    try:
+        perform_update(result)
+    except Exception as exc:  # noqa: BLE001 - best-effort user-facing update
+        print(f"update failed: {exc}; continuing with the installed version")
+        return
+    print("update installed; rerun sparktuner to use the new build")
+    raise SystemExit(0)
+
+
 def tui_discover_targets(stdscr, args, attrs):
     if args.host:
         return [args.host]
@@ -2033,6 +2286,8 @@ def tui_session(stdscr, args, specs):
     import curses
 
     attrs = init_tui_colors(curses)
+    if tui_update_gate(stdscr, args, attrs) == "updated":
+        return "updated"
     ssh_targets = tui_discover_targets(stdscr, args, attrs)
     result = tui_loop(stdscr, args, specs, ssh_targets)
     if result is None or result == "fallback":
@@ -2047,14 +2302,19 @@ def tui_session(stdscr, args, specs):
     return {"enabled": result, "targets": targets, "applied": applied}
 
 
+def fallback_interactive_setup(args):
+    plain_update_gate(args)
+    return interactive_setup(args), False
+
+
 def tui_setup(args):
     try:
         import curses
     except ImportError:
-        return interactive_setup(args), False
+        return fallback_interactive_setup(args)
     size = shutil.get_terminal_size((80, 24))
     if size.columns < 76 or size.lines < 24:
-        return interactive_setup(args), False
+        return fallback_interactive_setup(args)
     skipped = set(split_names(args.skip))
     if args.keep_desktop:
         skipped.add("headless")
@@ -2062,9 +2322,11 @@ def tui_setup(args):
     try:
         result = curses.wrapper(lambda stdscr: tui_session(stdscr, args, specs))
     except curses.error:
-        return interactive_setup(args), False
+        return fallback_interactive_setup(args)
     if result == "fallback":
-        return interactive_setup(args), False
+        return fallback_interactive_setup(args)
+    if result == "updated":
+        raise SystemExit(0)
     if result is None:
         raise SystemExit("aborted")
     applied = result["applied"]
@@ -2143,11 +2405,13 @@ def setup(args):
         validate_remote_target(args)
         validated_host = initial_host
     args.validated_host = validated_host
-    if sys.stdin.isatty() and sys.stdout.isatty() and not args.yes and not getattr(args, "no_tui", False):
+    use_tui = sys.stdin.isatty() and sys.stdout.isatty() and not args.yes and not getattr(args, "no_tui", False)
+    if use_tui:
         targets, applied_in_tui = tui_setup(args)
         if applied_in_tui:
             return
     elif sys.stdin.isatty() and not args.yes:
+        plain_update_gate(args)
         targets = interactive_setup(args)
     else:
         targets = apply_skips(SETUP, args.skip, args.keep_desktop)
@@ -2427,6 +2691,7 @@ def add_tune_options(parser):
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--yes", "-y", action="store_true", help="accept recommended answers without prompting")
     parser.add_argument("--no-tui", action="store_true", help="use plain yes/no prompts instead of the TUI")
+    parser.add_argument("--no-update-check", action="store_true", help="skip the interactive GitHub update check")
     parser.add_argument("--skip", action="append", help="skip tweak names, comma-separated or repeated")
     parser.add_argument("--keep-desktop", action="store_true", help="do not switch to headless boot")
     parser.add_argument("--keep-dashboard", action="store_true", help="do not disable DGX Dashboard")

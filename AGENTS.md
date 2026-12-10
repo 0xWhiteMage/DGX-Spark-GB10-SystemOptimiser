@@ -7,7 +7,7 @@ Use this file when a user gives you this repository and asks you to verify it be
 Before applying anything:
 
 1. Read the whole repository, especially `sparktuner`, `install.sh`, both alias wrappers, `README.md`, `docs/research.md`, tests, and CI workflow.
-2. Inventory every state-changing command, file write, package installation, service change, sysctl/udev/systemd change, UEFI variable write, SSH operation, and network operation.
+2. Inventory every state-changing command, file write, package installation, service change, sysctl/udev/systemd change, UEFI variable write, SSH operation, self-update write, and network operation.
 3. Confirm the code matches the documented behavior. Look for credential collection or exfiltration, hidden network endpoints, unexpected persistence, destructive filesystem operations, obfuscated payloads, unsafe shell interpolation, and changes outside the documented paths.
 4. Check the rollback claims against the actual state captured in `/var/lib/dgxgb10tweak/state.json`; call rollback best-effort, not complete.
 5. Run read-only validation where possible: compile the Python file, run tests, inspect `--help`, and run `setup --dry-run --yes --allow-non-gb10` on a non-production machine. Do not treat a dry run on non-GB10 hardware as hardware validation.
@@ -31,6 +31,7 @@ Do not apply changes until the user explicitly approves that exact plan.
 - Prefer `sparktuner setup --dry-run --yes` first and compare its plan with the audit.
 - Use the TUI or explicit flags so the user can opt out of high-impact items such as headless boot and service reduction.
 - Never run the firmware path unless the user separately and explicitly asks for it; firmware is not part of `setup`.
+- Interactive setup may contact only the official GitHub repository over HTTPS (`git ls-remote` and raw file download) to compare the installed build with `main`; it must not update without explicit user approval. `--yes`, dry runs, `--no-update-check`, and `SPARKTUNER_NO_UPDATE_CHECK=1` skip the check. Do not approve the update during a verification-only audit.
 - For SSH targets, prefer the user's existing keys/agent. Password mode is optional, uses `sshpass` only on the controller, and must never write the password to disk, shell history, logs, or the remote copy.
 - Do not install extra software on the controller or target without explaining it. Password SSH may require `sshpass` on the controller only.
 - Do not bypass sudo, firmware, secure-boot, enterprise, or OEM safety controls.
