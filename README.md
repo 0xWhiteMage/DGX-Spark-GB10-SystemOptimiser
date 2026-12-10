@@ -35,13 +35,13 @@
   <img src="docs/screenshots/tui-setup.png" width="88%" alt="centered guided TUI with whitemage terminal art">
 </p>
 <p align="center">
-  <sub>The default guided interface: monochrome White Mage art, target selection, recommendations, trade-offs, and safe presets.</sub>
+  <sub>The guided interface: compact target/status bar, minimal color hierarchy, White Mage art, recommendations, trade-offs, and safe presets.</sub>
 </p>
 <p align="center">
   <img src="docs/screenshots/tui-usage.gif" width="88%" alt="recorded sparktuner TUI usage">
 </p>
 <p align="center">
-  <sub>Recorded usage: navigate CPU/GPU to uncapped presets, adjust service mode, and preview a dry run.</sub>
+  <sub>Recorded usage: type an IP target, tune values, adjust service mode, and watch the in-TUI apply progress.</sub>
 </p>
 <details>
 <summary>Compact 80×24 layout</summary>
@@ -109,11 +109,11 @@ On a normal terminal, `setup` opens the TUI:
 | ← / → | Tune CPU, GPU, memory, display, or service values |
 | Space | Toggle a recommendation |
 | `t` | Cycle detected SSH GB10 targets |
-| `T` | Type a host, `user@host`, bare IP, or `local` |
+| `i` | Type a host, `user@host`, bare IP, or `local` |
 | Enter | Apply the visible selection |
 | `q` | Quit before mutation |
 
-Small terminals fall back to plain yes/no prompts with the same choices.
+Bare IPs are checked for SSH before prompting for a username/password. Applying stays inside the TUI: an indeterminate spinner, per-step status, and bounded live output replace the raw shell drop. Color is used sparingly for hierarchy and state. Small terminals fall back to plain yes/no prompts with the same choices.
 
 <a id="linux-and-ssh-targets"></a>
 
@@ -134,7 +134,7 @@ sparktuner setup --host 192.168.1.20 --ssh-user nvidia --ssh-password
 
 Password mode requires `sshpass` on the controller only (`sudo apt install sshpass` on Ubuntu). The password is not written to disk, shell history, logs, or the remote copy. Blank password uses keys/agent. Bare-IP detection uses standard SSH port 22 and warns rather than blocking valid SSH-config custom ports.
 
-Remote mode copies `sparktuner` to a temporary file, runs the selected command there with `sudo`, then deletes the copy. Remote `sudo` may prompt during a real apply.
+Remote mode copies `sparktuner` to a temporary file, runs the selected command there with `sudo`, then deletes the copy. In the TUI it uses non-interactive sudo for key auth, or the entered SSH password as the sudo password. If those differ, run a normal non-TUI apply so sudo can prompt.
 
 <a id="verify-with-an-agent-first"></a>
 
@@ -171,10 +171,10 @@ The agent should stop after verification unless you explicitly approve an apply 
 | `time` | automatic baseline | chrony, no `rtcsync` | Keeps NTP time but stops the kernel's periodic EFI RTC write associated with the GB10 clock-latch investigation. | `reset time` |
 | `storage` | automatic baseline | root disk, 8192 KiB | Raises sequential read-ahead and persists it through udev. | `--disk nvme0n1 --readahead 8192`; `reset storage` |
 | `cpu` | asked | `3000` MHz, `schedutil` | Caps only Cortex-X925 P-core policies; E-cores are not capped. | `--cpu 3000`, `--cpu uncapped`; `reset cpu` |
-| `gpu` | asked | `2200` MHz | Applies `nvidia-smi -lgc 0,2200` now and at boot. | `--gpu 2000`, `--gpu uncapped`; `reset gpu` |
-| `memory` | asked | 512 MiB floor, watermark 100 | Gives kswapd a larger free-memory reserve for sudden unified-memory GPU allocations. | `--min-free-mb 512 --watermark 100`; `reset memory` |
+| `gpu` | asked | `1800` MHz | Applies `nvidia-smi -lgc 0,1800` now and at boot. | `--gpu 2200`, `--gpu uncapped`; `reset gpu` |
+| `memory` | asked | 512 MiB floor, watermark 100, boost off | Gives kswapd a larger, steadier free-memory reserve for sudden unified-memory GPU allocations. | `--min-free-mb 512 --watermark 100`; `reset memory` |
 | `oom` | asked | 5% TERM / 3% KILL | Installs earlyoom as a last-line defense against memory-pressure hangs. | edit `/etc/default/earlyoom`; `reset oom` |
-| `display` | asked | `auto` | Requests UEFI display memory Auto mode; headless boots can reclaim about 1.5 GiB. Applies at next boot. | `--display auto`; `reset display` + reboot |
+| `display` | asked | `0.5` GB headless / `auto` desktop | Requests the UEFI display reservation. Headless servers use 0.5 GB by default; desktop/keep-desktop setups use Auto. Applies at next boot. | `--display auto` or `--display 0.5`; `reset display` + reboot |
 | `headless` | asked | `multi-user.target` | Boots without starting the desktop; packages remain installed. | `--keep-desktop`; `reset headless` + reboot |
 | `services` | asked | `standard` | Disables unused desktop/background services. | `--services basic\|standard\|extended`; `reset services` |
 | `firmware` | manual only | manual | Runs `fwupdmgr refresh` and `fwupdmgr upgrade`. | no rollback |
@@ -187,9 +187,9 @@ TUI ←/→ presets:
 | Setting | Presets | Recommended | Stock / maximum |
 | --- | --- | --- | --- |
 | CPU P-core cap | 2808 / 3000 / 3200 / 3400 / 3900 MHz / Uncapped | 3000 MHz | Uncapped |
-| GPU clock cap | 1800 / 2000 / 2200 / 2400 / 2600 / 3003 MHz / Uncapped | 2200 MHz | Uncapped |
+| GPU clock cap | 1800 / 2000 / 2200 / 2400 / 2600 / 3003 MHz / Uncapped | 1800 MHz | Uncapped |
 | Memory reserve | 256 / 512 / 1024 / 2048 MiB | 512 MiB | 2048 MiB preset |
-| Display memory | Auto / 0.5 / 1 / 2 / 4 GB | Auto | Auto |
+| Display memory | Auto / 0.5 / 1 / 2 / 4 GB | 0.5 GB headless / Auto desktop | Auto |
 | Service reduction | basic / standard / extended | standard | basic |
 
 CLI safety bounds:
@@ -259,8 +259,8 @@ Service modes:
 
 | Mode | Services disabled when installed |
 | --- | --- |
-| `basic` | Bluetooth, CUPS, cups-browsed, snapd |
-| `standard` | `basic` plus DGX Dashboard and dashboard-admin |
+| `basic` | Bluetooth, CUPS, cups-browsed, snapd core, and snap repair timer |
+| `standard` | `basic` plus fwupd refresh timer, DGX Dashboard, and dashboard-admin |
 | `extended` | `standard` plus avahi, ModemManager, and apport |
 
 `extended` intentionally avoids boot/storage/logging-critical services such as multipathd and rsyslog.
@@ -311,7 +311,7 @@ This performs `sync`, writes `3` to `drop_caches`, and requests memory compactio
 Important caveats:
 
 - `setup` is server-oriented and includes `headless` plus service disabling. Use `--keep-desktop` or `--skip` if that is not what you want.
-- The 2200 MHz GPU default is the balanced community point. Lower caps can save more power but cost more prefill/compute time.
+- The 1800 MHz GPU default is the community energy sweet spot. Choose 2200 MHz or higher when prefill/compute throughput matters more than power and heat.
 - The 3000 MHz CPU default is the community P-core efficiency point. E-cores are deliberately not capped.
 - earlyoom is not a complete unified-memory watchdog; NVIDIA driver allocations can distort the memory accounting it uses.
 - Larger read-ahead helps sequential eager/no-mmap model loads. It does not fix mmap page-fault overhead.

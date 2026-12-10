@@ -56,6 +56,7 @@ class UtilityTests(unittest.TestCase):
         text = mod.memory_sysctl_text(512, 100)
         self.assertIn("vm.min_free_kbytes=524288", text)
         self.assertIn("vm.watermark_scale_factor=100", text)
+        self.assertIn("vm.watermark_boost_factor=0", text)
 
     def test_display_codes(self):
         self.assertEqual(mod.DISPLAY_CODES["auto"], 0)
@@ -67,6 +68,8 @@ class UtilityTests(unittest.TestCase):
         basic = mod.selected_services("basic", keep_dashboard=False)
         extended = mod.selected_services("extended", keep_dashboard=False)
         self.assertIn("dgx-dashboard.service", standard)
+        self.assertIn("fwupd-refresh.timer", standard)
+        self.assertIn("snapd.snap-repair.timer", basic)
         self.assertNotIn("dgx-dashboard.service", basic)
         self.assertIn("avahi-daemon.service", extended)
         self.assertNotIn("dgx-dashboard.service", mod.selected_services("standard", keep_dashboard=True))
@@ -197,6 +200,14 @@ class UtilityTests(unittest.TestCase):
             with self.assertRaises(SystemExit, msg=field):
                 mod.validate_tune_options(args)
 
+    def test_display_default_depends_on_headless_orientation(self):
+        args = self.wizard_args(display=None, keep_desktop=False)
+        mod.validate_tune_options(args)
+        self.assertEqual(args.display, "0.5")
+        args = self.wizard_args(display=None, keep_desktop=True)
+        mod.validate_tune_options(args)
+        self.assertEqual(args.display, "auto")
+
     def test_remote_argv_uses_sudo_only_for_real_apply(self):
         args = self.wizard_args(host="user@dgx", dry_run=True)
         argv = mod.remote_argv("/tmp/sparktuner.remote", ["cpu", "gpu"], args)
@@ -206,6 +217,33 @@ class UtilityTests(unittest.TestCase):
         argv = mod.remote_argv("/tmp/sparktuner.remote", ["cpu"], args)
         self.assertEqual(argv[0], "sudo")
         self.assertIn("--cpu", argv)
+
+    def test_streaming_remote_argv_uses_noninteractive_or_stdin_sudo(self):
+        args = self.wizard_args(host="user@dgx", dry_run=False)
+        argv = mod.remote_argv("/tmp/sparktuner.remote", ["cpu"], args, streaming=True)
+        self.assertEqual(argv[:3], ["sudo", "-n", "/tmp/sparktuner.remote"])
+        argv = mod.remote_argv("/tmp/sparktuner.remote", ["cpu"], args, streaming=True, sudo_password=True)
+        self.assertEqual(argv[:5], ["sudo", "-S", "-p", "", "/tmp/sparktuner.remote"])
+
+    def test_remote_payload_is_hidden_but_passed_to_remote_apply(self):
+        args = mod.build_parser().parse_args(["apply", "cpu", "--remote-payload"])
+        self.assertTrue(args.remote_payload)
+        remote = mod.remote_argv("/tmp/sparktuner.remote", ["cpu"], args)
+        self.assertIn("--remote-payload", remote)
+        self.assertFalse(mod.build_parser().parse_args(["apply", "cpu"]).remote_payload)
+
+    def test_line_writer_buffers_partial_lines(self):
+        lines = []
+        writer = mod.LineWriter(lines.append)
+        writer.write("one\ntw")
+        self.assertEqual(lines, ["one"])
+        writer.write("o\n")
+        writer.flush()
+        self.assertEqual(lines, ["one", "two"])
+
+    def test_ellipsize_marks_clipped_output(self):
+        self.assertEqual(mod.ellipsize("abcdef", 5), "abcd…")
+        self.assertEqual(mod.ellipsize("abc", 5), "abc")
 
     def test_ssh_candidates_ignore_globs_and_hashes(self):
         self.assertIsInstance(mod.ssh_candidates(), list)

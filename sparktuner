@@ -2,12 +2,14 @@
 """Safety-conscious system tuning for NVIDIA DGX Spark and other GB10 machines."""
 
 import argparse
+import contextlib
 import ctypes
 import getpass
 import ipaddress
 import json
 import os
 import platform
+import queue
 import re
 import shlex
 import shutil
@@ -15,6 +17,8 @@ import socket
 import subprocess
 import sys
 import textwrap
+import threading
+import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 
@@ -55,8 +59,11 @@ BASE_SERVICES = [
     "cups-browsed.service",
     "snapd.service",
     "snapd.socket",
+    "snapd.seeded.service",
+    "snapd.snap-repair.timer",
 ]
 DASHBOARD_SERVICES = ["dgx-dashboard.service", "dgx-dashboard-admin.service"]
+UPDATE_SERVICES = ["fwupd-refresh.timer"]
 EXTRA_SERVICES = [
     "avahi-daemon.service",
     "avahi-daemon.socket",
@@ -152,9 +159,14 @@ def apt_install(packages, dry_run):
     if dry_run:
         return
     if not APT_UPDATED:
-        subprocess.run(["apt-get", "update"], check=True, env=env)
+        print("+ apt-get update")
+        result = subprocess.run(["apt-get", "update"], text=True, capture_output=True, check=False, env=env)
+        if result.returncode:
+            raise RuntimeError("apt-get update failed: " + result.stderr.strip()[-500:])
         APT_UPDATED = True
-    subprocess.run(["apt-get", "install", "-y", *packages], check=True, env=env)
+    result = subprocess.run(["apt-get", "install", "-y", *packages], text=True, capture_output=True, check=False, env=env)
+    if result.returncode:
+        raise RuntimeError("apt-get install failed: " + result.stderr.strip()[-500:])
 
 
 def detect_hardware():
@@ -410,8 +422,8 @@ def copy_remote_script(host, password=None):
     return marker.removeprefix("__SPARKTUNER_TMP__")
 
 
-def remote_argv(remote_path, targets, args):
-    argv = [remote_path, "apply", *targets, "--yes"]
+def remote_argv(remote_path, targets, args, streaming=False, sudo_password=False):
+    argv = [remote_path, "apply", *targets, "--yes", "--remote-payload"]
     if args.dry_run:
         argv.append("--dry-run")
     if args.allow_non_gb10:
@@ -430,21 +442,54 @@ def remote_argv(remote_path, targets, args):
     for skip in args.skip or []:
         argv.extend(["--skip", skip])
     if not args.dry_run:
-        argv.insert(0, "sudo")
+        if streaming:
+            sudo_argv = ["sudo", "-S", "-p", ""] if sudo_password else ["sudo", "-n"]
+            argv = sudo_argv + argv
+        else:
+            argv.insert(0, "sudo")
     return argv
 
 
-def remote_apply(host, targets, args):
+def stream_ssh_lines(host, remote_command, password, line_callback, input_text=None):
+    command = ssh_command(host, remote_command, tty=False, password=password)
+    kwargs = ssh_kwargs(password)
+    process = subprocess.Popen(
+        command,
+        stdin=subprocess.PIPE if input_text is not None else subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        bufsize=1,
+        **kwargs,
+    )
+    if input_text is not None:
+        process.stdin.write(input_text)
+        process.stdin.close()
+    assert process.stdout is not None
+    for line in process.stdout:
+        line_callback(line.rstrip("\r\n"))
+    return process.wait()
+
+
+def remote_apply(host, targets, args, line_callback=None):
     password = password_value(args)
     remote_path = copy_remote_script(host, password)
     try:
-        argv = remote_argv(remote_path, targets, args)
+        streaming = line_callback is not None
+        sudo_password = uses_password_auth(password) and not args.dry_run
+        argv = remote_argv(remote_path, targets, args, streaming=streaming, sudo_password=sudo_password)
         remote_command = " ".join(shlex.quote(str(part)) for part in argv)
-        tty = not args.dry_run and sys.stdin.isatty()
-        print(f"+ ssh {host} {remote_command}", flush=True)
-        result = subprocess.run(ssh_command(host, remote_command, tty=tty, password=password), check=False, **ssh_kwargs(password))
-        if result.returncode:
-            raise RuntimeError(f"remote apply failed on {host} ({result.returncode})")
+        if streaming:
+            line_callback(f"+ ssh {host} {remote_command}")
+            input_text = password + "\n" if sudo_password else None
+            returncode = stream_ssh_lines(host, remote_command, password, line_callback, input_text)
+        else:
+            tty = not args.dry_run and sys.stdin.isatty()
+            print(f"+ ssh {host} {remote_command}", flush=True)
+            result = subprocess.run(ssh_command(host, remote_command, tty=tty, password=password), check=False, **ssh_kwargs(password))
+            returncode = result.returncode
+        if returncode:
+            raise RuntimeError(f"remote apply failed on {host} ({returncode})")
     finally:
         cleanup = "rm -f -- " + shlex.quote(remote_path)
         subprocess.run(ssh_command(host, cleanup, password=password), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False, **ssh_kwargs(password))
@@ -513,6 +558,9 @@ def parse_gpu_value(value):
 def validate_tune_options(args):
     args.cpu = parse_cpu_value(args.cpu, args.force)
     args.gpu = parse_gpu_value(args.gpu)
+    args.display_explicit = args.display is not None
+    if args.display is None:
+        args.display = "auto" if args.keep_desktop else "0.5"
     if args.governor not in {"schedutil", "performance", "powersave", "conservative", "ondemand", "userspace"}:
         raise SystemExit("error: unsupported CPU governor")
     if not (128 <= args.min_free_mb <= 4096):
@@ -745,6 +793,7 @@ def memory_sysctl_text(min_free_mb, watermark):
     return f"""# Managed by dgxgb10tweak. Larger free-memory watermarks let kswapd prepare for UMA GPU allocations.
 vm.min_free_kbytes={min_free_mb * 1024}
 vm.watermark_scale_factor={watermark}
+vm.watermark_boost_factor=0
 """
 
 
@@ -756,6 +805,7 @@ def apply_memory(min_free_mb, watermark, dry_run, state):
     settings = {
         "vm.min_free_kbytes": str(min_free_mb * 1024),
         "vm.watermark_scale_factor": str(watermark),
+        "vm.watermark_boost_factor": "0",
     }
     originals = {}
     for key in settings:
@@ -914,8 +964,10 @@ def apply_headless(dry_run, state):
 
 def selected_services(mode, keep_dashboard):
     services = list(BASE_SERVICES)
-    if mode in {"standard", "extended"} and not keep_dashboard:
-        services.extend(DASHBOARD_SERVICES)
+    if mode in {"standard", "extended"}:
+        services.extend(UPDATE_SERVICES)
+        if not keep_dashboard:
+            services.extend(DASHBOARD_SERVICES)
     if mode == "extended":
         services.extend(EXTRA_SERVICES)
     return services
@@ -1104,7 +1156,7 @@ def choice_specs(args):
         {
             "key": "gpu",
             "title": "GPU Clock Cap",
-            "benefit": "Maximum speed; more heat" if str(args.gpu).lower() == "uncapped" else "2200 MHz recommended; cooler",
+            "benefit": "Maximum speed; more heat" if str(args.gpu).lower() == "uncapped" else "1800 MHz sweet spot; coolest",
             "tradeoff": "Higher power and thermals" if str(args.gpu).lower() == "uncapped" else "Prefill can slow; decode unchanged",
             "question": "Remove the GPU clock cap?" if str(args.gpu).lower() == "uncapped" else f"Cap the GPU at {args.gpu} MHz?",
             "value": "Uncapped" if str(args.gpu).lower() == "uncapped" else f"{args.gpu} MHz",
@@ -1378,22 +1430,78 @@ def clipped_wrap(text, width, limit):
     return lines
 
 
+SPINNER_FRAMES = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"
+
+
+def init_tui_colors(curses):
+    attrs = {"primary": 0, "secondary": 0, "muted": curses.A_DIM, "inverse": curses.A_REVERSE, "accent": 0, "good": 0, "warn": 0, "error": 0, "bold": curses.A_BOLD}
+    if not curses.has_colors():
+        return attrs
+    curses.start_color()
+    curses.use_default_colors()
+    modern = curses.COLORS >= 256
+    curses.init_pair(1, 255 if modern else curses.COLOR_WHITE, -1)
+    curses.init_pair(2, 250 if modern else curses.COLOR_WHITE, -1)
+    curses.init_pair(3, 244 if modern else curses.COLOR_WHITE, -1)
+    curses.init_pair(4, curses.COLOR_BLACK, curses.COLOR_WHITE)
+    curses.init_pair(5, 81 if modern else curses.COLOR_CYAN, -1)
+    curses.init_pair(6, 114 if modern else curses.COLOR_GREEN, -1)
+    curses.init_pair(7, 222 if modern else curses.COLOR_YELLOW, -1)
+    curses.init_pair(8, 203 if modern else curses.COLOR_RED, -1)
+    attrs.update(
+        primary=curses.color_pair(1),
+        secondary=curses.color_pair(2),
+        muted=curses.color_pair(3) | curses.A_DIM,
+        inverse=curses.color_pair(4),
+        accent=curses.color_pair(5),
+        good=curses.color_pair(6),
+        warn=curses.color_pair(7),
+        error=curses.color_pair(8),
+    )
+    return attrs
+
+
 def write_labeled(stdscr, y, x, label, text, width, label_attr):
     lines = clipped_wrap(text, width - 10, 2)
     tui_write(stdscr, y, x, label, label_attr)
     for index, line in enumerate(lines):
         tui_write(stdscr, y + index, x + 10, line)
+    return len(lines)
 
+
+def ellipsize(text, width):
+    if len(text) <= width:
+        return text
+    return text[: max(1, width - 1)] + "…"
+
+
+def tui_write_segments(stdscr, y, x, segments):
+    column = x
+    for text, attr in segments:
+        tui_write(stdscr, y, column, text, attr)
+        column += len(text)
+
+
+def draw_input_panel(stdscr, prompt, attrs):
+    height, width = stdscr.getmaxyx()
+    box_width = min(68, width - 8)
+    x = max(2, (width - box_width) // 2)
+    y = max(1, height - 6)
+    inner = box_width - 4
+    border = attrs["muted"]
+    tui_write(stdscr, y, x, "╭" + "─" * (box_width - 2) + "╮", border)
+    tui_write(stdscr, y + 1, x, "│" + " " * (box_width - 2) + "│", border)
+    tui_write(stdscr, y + 2, x, "│" + " " * (box_width - 2) + "│", border)
+    tui_write(stdscr, y + 3, x, "╰" + "─" * (box_width - 2) + "╯", border)
+    tui_write(stdscr, y + 1, x + 2, prompt[:inner], attrs["accent"] | attrs["bold"])
+    return y + 2, x + 2, inner
 
 
 def tui_text_input(stdscr, prompt, echo=True):
     import curses
 
-    height, width = stdscr.getmaxyx()
-    row = height - 1
-    stdscr.move(row, 0)
-    stdscr.clrtoeol()
-    tui_write(stdscr, row, 0, prompt)
+    attrs = init_tui_colors(curses)
+    row, column, max_length = draw_input_panel(stdscr, prompt, attrs)
     if echo:
         curses.echo()
     else:
@@ -1401,26 +1509,100 @@ def tui_text_input(stdscr, prompt, echo=True):
     curses.curs_set(1)
     stdscr.refresh()
     try:
-        return stdscr.getstr(row, min(len(prompt), width - 12), max(1, width - len(prompt) - 2)).decode(errors="ignore").strip()
+        return stdscr.getstr(row, column, max(1, max_length)).decode(errors="ignore").strip()
     finally:
         curses.noecho()
         curses.curs_set(0)
 
 
+def draw_status_panel(stdscr, message, spinner, attrs):
+    height, _ = stdscr.getmaxyx()
+    text = f"{spinner} {message}"
+    tui_center(stdscr, height - 3, text, attrs["accent"] | attrs["bold"])
+    stdscr.refresh()
+
+
+def tui_probe_ssh_service(stdscr, hostname, attrs):
+    result = {}
+
+    def probe_service():
+        result["open"] = ssh_service_open(hostname)
+
+    worker = threading.Thread(target=probe_service, daemon=True)
+    worker.start()
+    frame = 0
+    while worker.is_alive():
+        draw_status_panel(stdscr, f"checking SSH on {hostname}:22", SPINNER_FRAMES[frame % len(SPINNER_FRAMES)], attrs)
+        frame += 1
+        time.sleep(0.08)
+    worker.join()
+    return result.get("open", False)
+
+
 def dynamic_spec_copy(spec, args):
-    value = getattr(args, spec["key"], None)
-    if spec["key"] not in {"cpu", "gpu"} or str(value).lower() != "uncapped":
-        return spec
     copy = dict(spec)
-    copy["benefit"] = "Maximum speed; more heat"
-    copy["tradeoff"] = "Higher power and thermals"
-    return copy
+    key = spec["key"]
+    if key in {"cpu", "gpu"} and str(getattr(args, key)).lower() == "uncapped":
+        copy["benefit"] = "Maximum speed; more heat"
+        copy["tradeoff"] = "Higher power and thermals"
+    elif key == "gpu":
+        clock = int(args.gpu)
+        copy["benefit"] = "1800 MHz sweet spot; coolest" if clock == 1800 else f"{clock} MHz; more compute"
+        copy["tradeoff"] = "Prefill can slow; decode unchanged" if clock <= 2200 else "More heat and power"
+    elif key == "memory":
+        copy["benefit"] = f"{args.min_free_mb} MiB floor; boost off"
+    elif key == "display":
+        if str(args.display).lower() == "auto":
+            copy["benefit"] = "Auto adapts; best with monitor"
+        elif str(args.display) == "0.5":
+            copy["benefit"] = "0.5 GB headless; frees ~1.6 GiB"
+            copy["tradeoff"] = "Text console only; apply at boot"
+    elif key == "services":
+        if args.services == "basic":
+            copy["benefit"] = "Lowest risk; least savings"
+        elif args.services == "extended":
+            copy["benefit"] = "Maximum debloat; more breakage"
+        else:
+            copy["benefit"] = "Balanced debloat; less overhead"
+        copy["tradeoff"] = "Bluetooth, printing, snaps stop"
+    return copy if copy != spec else spec
+
+
+def tui_discover_targets(stdscr, args, attrs):
+    if args.host:
+        return [args.host]
+    result = []
+    errors = []
+
+    def scan():
+        try:
+            result.extend(discover_ssh_targets())
+        except Exception as exc:  # noqa: BLE001 - discovery is best-effort
+            errors.append(str(exc))
+
+    worker = threading.Thread(target=scan, daemon=True)
+    worker.start()
+    frame = 0
+    while worker.is_alive():
+        stdscr.erase()
+        height, _ = stdscr.getmaxyx()
+        top = max(1, height // 2 - 4)
+        tui_center(stdscr, top, f"{BRAND_NAME}  v{VERSION}", attrs["accent"] | attrs["bold"])
+        tui_center(stdscr, top + 2, f"{SPINNER_FRAMES[frame % len(SPINNER_FRAMES)]} Scanning SSH targets", attrs["secondary"])
+        tui_center(stdscr, top + 3, "OpenSSH config and known hosts", attrs["muted"])
+        stdscr.refresh()
+        frame += 1
+        time.sleep(0.08)
+    worker.join()
+    return result
+
 
 def tui_loop(stdscr, args, specs, ssh_targets):
     import curses
 
     curses.curs_set(0)
     stdscr.keypad(True)
+    attrs = init_tui_colors(curses)
     selected = 0
     enabled = {spec["key"]: spec["enabled"] for spec in specs}
     target_options = [None] + list(ssh_targets)
@@ -1428,14 +1610,6 @@ def tui_loop(stdscr, args, specs, ssh_targets):
         target_options.append(args.host)
     target_index = target_options.index(args.host) if args.host in target_options else 0
     args.host = target_options[target_index]
-    if curses.has_colors():
-        curses.start_color()
-        curses.use_default_colors()
-        modern = curses.COLORS >= 256
-        curses.init_pair(1, 255 if modern else curses.COLOR_WHITE, -1)
-        curses.init_pair(2, 250 if modern else curses.COLOR_WHITE, -1)
-        curses.init_pair(3, 244 if modern else curses.COLOR_WHITE, -1)
-        curses.init_pair(4, curses.COLOR_BLACK, curses.COLOR_WHITE)
     art_colors = ansi_color_attrs(curses, (WHITEMAGE_ART_MINI, WHITEMAGE_ART_MEDIUM))
 
     while True:
@@ -1443,10 +1617,13 @@ def tui_loop(stdscr, args, specs, ssh_targets):
         height, width = stdscr.getmaxyx()
         if height < 24 or width < 76:
             return "fallback"
-        accent = curses.color_pair(1) if curses.has_colors() else 0
-        good = curses.color_pair(2) if curses.has_colors() else 0
-        warn = curses.color_pair(3) if curses.has_colors() else 0
-        inverse = curses.color_pair(4) if curses.has_colors() else curses.A_REVERSE
+        accent = attrs["accent"]
+        primary = attrs["primary"]
+        secondary = attrs["secondary"]
+        muted = attrs["muted"]
+        good = attrs["good"]
+        warn = attrs["warn"]
+        inverse = attrs["inverse"]
 
         art = WHITEMAGE_ART_MEDIUM if width >= 96 else WHITEMAGE_ART_MINI
         art_width = max(len(row) for row in art)
@@ -1465,27 +1642,39 @@ def tui_loop(stdscr, args, specs, ssh_targets):
         top = max(0, (height - block_height - 1) // 2)
         body_y = top + header_height
 
-        title = f"{BRAND_NAME}  v{VERSION}"
-        tui_center(stdscr, top, title, curses.A_BOLD | accent)
-        tui_center(stdscr, top + 1, f"{BRAND_BYLINE}  ·  x.com/0xWhiteMage  ·  KearugaLabs", good)
+        tui_center(stdscr, top, f"{BRAND_NAME}  v{VERSION}", curses.A_BOLD | accent)
+        tui_center(stdscr, top + 1, f"{BRAND_BYLINE}  ·  x.com/0xWhiteMage  ·  KearugaLabs", secondary)
         rule_width = min(width - 8, 72)
-        tui_center(stdscr, top + 2, "─" * rule_width, curses.A_DIM)
+        tui_center(stdscr, top + 2, "─" * rule_width, muted)
 
         art_y = body_y + max(0, (body_height - art_height) // 2)
         draw_ansi_art(stdscr, art_y, content_x, art, art_colors)
 
-        target_label = args.host or "Local"
-        if ssh_targets:
-            target_note = f"{len(ssh_targets)} SSH GB10"
-        else:
-            target_note = "No SSH GB10"
-        if uses_password_auth(password_value(args)):
-            target_note += " · Password"
-        tui_write(stdscr, body_y, right_x, f"Target: {target_label}  ·  {target_note}", curses.A_BOLD | accent)
         selected_count = sum(1 for spec in specs if enabled[spec["key"]] and not tui_spec_disabled(spec, enabled, args))
-        tui_write(stdscr, body_y + 1, right_x, f"Recommendations · {selected_count}/{len(specs)}", curses.A_BOLD)
+        count_text = f"{selected_count}/{len(specs)}"
+        count_x = right_x + right_width - len(count_text)
+        target_label = args.host or "Local"
+        note_parts = []
+        if args.host and args.host not in ssh_targets:
+            note_parts.append("Manual")
+        elif ssh_targets:
+            note_parts.append(f"{len(ssh_targets)} found")
+        if uses_password_auth(password_value(args)):
+            note_parts.append("Password")
+        target_note = " · ".join(note_parts)
+        note_width = len(target_note) + 2 if target_note else 0
+        host_width = max(4, count_x - right_x - len("Target: ") - note_width - 1)
+        shown_host = target_label if len(target_label) <= host_width else "…" + target_label[-host_width + 1:]
+        segments = [("Target: ", curses.A_BOLD | accent), (shown_host, curses.A_BOLD | primary)]
+        if target_note:
+            segments.append((" · " + target_note, muted))
+        tui_write_segments(stdscr, body_y, right_x, segments)
+        tui_write(stdscr, body_y, count_x, count_text, curses.A_BOLD | accent)
+
         title_width = max(16, right_width - 18)
         value_width = right_width - title_width - 8
+        tui_write(stdscr, body_y + 1, right_x, "Use  Setting", muted)
+        tui_write(stdscr, body_y + 1, right_x + right_width - 5, "Value", muted)
         for index, spec in enumerate(specs):
             row = body_y + index + 2
             key = spec["key"]
@@ -1497,7 +1686,7 @@ def tui_loop(stdscr, args, specs, ssh_targets):
             if dashboard_unavailable:
                 state = "N/A"
             marker = "›" if index == selected else " "
-            attr = inverse if index == selected else 0
+            attr = inverse if index == selected else primary
             if disabled:
                 attr |= curses.A_DIM
             title = spec["title"][:title_width]
@@ -1507,14 +1696,18 @@ def tui_loop(stdscr, args, specs, ssh_targets):
 
         baseline = [name for name in ("time", "storage") if name not in set(split_names(args.skip))]
         baseline_text = "Baseline: " + " · ".join(baseline) if baseline else "Baseline skipped"
-        tui_write(stdscr, body_y + (10 if compact_body else 11), right_x, baseline_text, good)
+        tui_write(stdscr, body_y + 10, right_x, baseline_text, muted)
+        tui_write(stdscr, body_y + 11, right_x, "─" * min(right_width, 46), muted)
 
         spec = dynamic_spec_copy(specs[selected], args)
-        write_labeled(stdscr, body_y + (11 if compact_body else 13), right_x, "Benefit", spec["benefit"], right_width, curses.A_BOLD | good)
-        write_labeled(stdscr, body_y + (13 if compact_body else 15), right_x, "Trade-off", spec["tradeoff"], right_width, curses.A_BOLD | warn)
+        benefit_y = body_y + 12
+        benefit_lines = write_labeled(stdscr, benefit_y, right_x, "Benefit", spec["benefit"], right_width, curses.A_BOLD | good)
+        write_labeled(stdscr, benefit_y + benefit_lines, right_x, "Trade-off", spec["tradeoff"], right_width, curses.A_BOLD | warn)
 
-        footer = "↑↓ Move · ←→ Tune · Space Toggle · T Target · Enter Apply · Q Quit"
-        tui_center(stdscr, height - 1, footer, curses.A_DIM | accent)
+        footer = "↑↓ Move · ←→ Tune · Space Toggle · I IP/Host · T Cycle · Enter Apply · Q Quit"
+        if width < 92:
+            footer = "↑↓ Move · ←→ Tune · Space Toggle · I IP · Enter Apply · Q Quit"
+        tui_center(stdscr, height - 1, footer, muted)
         stdscr.refresh()
 
         key = stdscr.getch()
@@ -1522,77 +1715,246 @@ def tui_loop(stdscr, args, specs, ssh_targets):
             selected = (selected - 1) % len(specs)
         elif key in (curses.KEY_DOWN, ord("j")):
             selected = (selected + 1) % len(specs)
-        elif key in (curses.KEY_LEFT, ord("h")):
-            adjust_setting(args, specs[selected]["key"], -1)
-        elif key in (curses.KEY_RIGHT, ord("l")):
-            adjust_setting(args, specs[selected]["key"], 1)
+        elif key in (curses.KEY_LEFT, curses.KEY_RIGHT, ord("h"), ord("l")):
+            direction = -1 if key in (curses.KEY_LEFT, ord("h")) else 1
+            current_key = specs[selected]["key"]
+            if adjust_setting(args, current_key, direction) and current_key == "display":
+                args.display_touched = True
         elif key == ord(" "):
             current = specs[selected]["key"]
             disabled = tui_spec_disabled(specs[selected], enabled, args)
             if not disabled:
                 enabled[current] = not enabled[current]
+                if current == "headless" and not getattr(args, "display_explicit", False) and not getattr(args, "display_touched", False):
+                    if enabled[current] and str(args.display).lower() == "auto":
+                        args.display = "0.5"
+                    elif not enabled[current] and str(args.display) == "0.5":
+                        args.display = "auto"
         elif key in (ord("t"), ord("T")):
-            if key == ord("t") and len(target_options) > 1:
+            if len(target_options) > 1:
                 target_index = (target_index + 1) % len(target_options)
                 args.host = target_options[target_index]
                 args.ssh_password_text = None
                 args.ssh_password_auth = False
-            else:
-                entered = tui_text_input(stdscr, "SSH target/IP, or local (empty keeps current): ")
-                if entered.lower() in {"local", "none"}:
-                    target_index = 0
-                    args.host = None
-                    args.ssh_password_text = None
-                    args.ssh_password_auth = False
-                elif entered:
-                    user, hostname = split_ssh_target(entered)
-                    if user is None and literal_ip(hostname):
-                        service_note = "SSH detected" if ssh_service_open(hostname) else "No SSH on port 22"
-                        default_user = getpass.getuser()
-                        user = tui_text_input(stdscr, f"{service_note}; user for {hostname} [{default_user}]: ") or default_user
-                        entered = f"{user}@{hostname}"
-                    password = tui_text_input(stdscr, "SSH password (blank = keys/agent): ", echo=False)
-                    args.ssh_password_text = password or None
-                    args.ssh_password_auth = bool(password)
-                    if entered not in target_options:
-                        target_options.append(entered)
-                    target_index = target_options.index(entered)
-                    args.host = entered
+        elif key in (ord("i"), ord("I")):
+            entered = tui_text_input(stdscr, "IP, user@host, or local (empty keeps current)")
+            if entered.lower() in {"local", "none"}:
+                target_index = 0
+                args.host = None
+                args.ssh_password_text = None
+                args.ssh_password_auth = False
+            elif entered:
+                user, hostname = split_ssh_target(entered)
+                if user is None and literal_ip(hostname):
+                    service_open = tui_probe_ssh_service(stdscr, hostname, attrs)
+                    service_note = "SSH detected" if service_open else "No SSH on port 22"
+                    default_user = getpass.getuser()
+                    user = tui_text_input(stdscr, f"{service_note}; user for {hostname} [{default_user}]") or default_user
+                    entered = f"{user}@{hostname}"
+                password = tui_text_input(stdscr, "SSH password (blank = keys/agent)", echo=False)
+                args.ssh_password_text = password or None
+                args.ssh_password_auth = bool(password)
+                if entered not in target_options:
+                    target_options.append(entered)
+                target_index = target_options.index(entered)
+                args.host = entered
         elif key in (ord("\n"), ord("\r"), curses.KEY_ENTER, ord("a"), ord("A")):
             return enabled
         elif key in (ord("q"), ord("Q"), 27):
             return None
 
 
+class LineWriter:
+    def __init__(self, callback):
+        self.callback = callback
+        self.pending = ""
+
+    def write(self, text):
+        self.pending += text
+        while "\n" in self.pending:
+            line, self.pending = self.pending.split("\n", 1)
+            self.callback(line)
+        return len(text)
+
+    def flush(self):
+        if self.pending:
+            self.callback(self.pending)
+            self.pending = ""
+
+
+def draw_apply_frame(stdscr, args, targets, statuses, log_lines, spinner, finished, error, attrs):
+    import curses
+
+    stdscr.erase()
+    height, width = stdscr.getmaxyx()
+    accent = attrs["accent"]
+    primary = attrs["primary"]
+    secondary = attrs["secondary"]
+    muted = attrs["muted"]
+    good = attrs["good"]
+    warn = attrs["warn"]
+    error_attr = attrs["error"]
+
+    mode = "Dry run" if args.dry_run else "Applying"
+    running_index = next((index for index, target in enumerate(targets) if statuses[target] == "running"), None)
+    complete_count = sum(1 for target in targets if statuses[target] == "done")
+    step_text = f"Step {running_index + 1}/{len(targets)}" if running_index is not None else f"{complete_count}/{len(targets)} steps"
+    complete_text = "Dry run complete" if args.dry_run else "Apply complete"
+    state_text = "Failed" if error else (complete_text if finished else f"{spinner} {mode}")
+    state_attr = error_attr if error else (good if finished else accent)
+
+    tui_center(stdscr, 1, f"{BRAND_NAME}  v{VERSION}", curses.A_BOLD | accent)
+    target_text = args.host or "Local"
+    summary = f"{state_text} · Target {target_text} · {step_text}"
+    tui_center(stdscr, 2, summary, curses.A_BOLD | state_attr)
+    tui_center(stdscr, 3, "─" * min(width - 8, 78), muted)
+
+    content_width = min(width - 6, 88)
+    content_x = max(2, (width - content_width) // 2)
+    steps_width = 27 if width >= 88 else 23
+    log_x = content_x + steps_width + 3
+    log_width = max(20, content_x + content_width - log_x)
+    top = 5
+    tui_write(stdscr, top, content_x, "Steps", curses.A_BOLD | secondary)
+    tui_write(stdscr, top, log_x, "Live output", curses.A_BOLD | secondary)
+
+    icons = {"pending": ("•", muted), "running": (spinner, accent), "done": ("✓", good), "error": ("✗", error_attr)}
+    for index, target in enumerate(targets):
+        row = top + 1 + index
+        if row >= height - 3:
+            break
+        icon, attr = icons[statuses[target]]
+        tui_write(stdscr, row, content_x, f"{icon} {target}", attr | (curses.A_BOLD if statuses[target] == "running" else 0))
+
+    visible_log = [ANSI_SGR_RE.sub("", line) for line in log_lines if line.strip()]
+    log_rows = max(3, height - top - 4)
+    for index, line in enumerate(visible_log[-log_rows:]):
+        row = top + 1 + index
+        if row >= height - 2:
+            break
+        attr = error_attr if "error:" in line.lower() or "failed" in line.lower() else primary
+        tui_write(stdscr, row, log_x, ellipsize(line, log_width), attr)
+
+    if finished:
+        footer = "Enter/Q close"
+        footer_attr = good if not error else error_attr
+    else:
+        footer = ("Dry run" if args.dry_run else "Applying") + " — keep this terminal open"
+        footer_attr = warn
+    tui_center(stdscr, height - 1, footer, footer_attr)
+    stdscr.refresh()
+
+
+def tui_apply_screen(stdscr, args, targets):
+    import curses
+
+    attrs = init_tui_colors(curses)
+    events = queue.Queue()
+    statuses = {target: "pending" for target in targets}
+    log_lines = []
+
+    def emit(line):
+        events.put(("line", line))
+
+    def work():
+        writer = LineWriter(emit)
+        try:
+            with contextlib.redirect_stdout(writer), contextlib.redirect_stderr(writer):
+                perform_apply(targets, args, line_callback=emit, validated_host=getattr(args, "validated_host", None))
+            writer.flush()
+            events.put(("done", ""))
+        except BaseException as exc:  # noqa: BLE001 - worker must report SystemExit and runtime failures
+            writer.flush()
+            events.put(("error", str(exc) or exc.__class__.__name__))
+
+    worker = threading.Thread(target=work, daemon=True)
+    worker.start()
+    current = None
+    finished = False
+    error = ""
+    frame = 0
+    stdscr.timeout(80)
+
+    while True:
+        while True:
+            try:
+                kind, payload = events.get_nowait()
+            except queue.Empty:
+                break
+            if kind == "line":
+                line = payload.rstrip()
+                log_lines.append(line)
+                match = re.fullmatch(r"== ([a-z-]+) ==", line.strip())
+                if match and match.group(1) in statuses:
+                    if current and statuses.get(current) == "running":
+                        statuses[current] = "done"
+                    current = match.group(1)
+                    statuses[current] = "running"
+            elif kind == "done":
+                if current and statuses.get(current) == "running":
+                    statuses[current] = "done"
+                finished = True
+            elif kind == "error":
+                if current and statuses.get(current) == "running":
+                    statuses[current] = "error"
+                error = payload
+                log_lines.extend(payload.splitlines())
+                finished = True
+
+        spinner = SPINNER_FRAMES[frame % len(SPINNER_FRAMES)]
+        draw_apply_frame(stdscr, args, targets, statuses, log_lines, spinner, finished, error, attrs)
+        frame += 1
+        if finished:
+            stdscr.timeout(-1)
+            stdscr.getch()
+            return {"success": not error, "error": error}
+        key = stdscr.getch()
+        if key == -1:
+            continue
+
+
+def tui_session(stdscr, args, specs):
+    import curses
+
+    attrs = init_tui_colors(curses)
+    ssh_targets = tui_discover_targets(stdscr, args, attrs)
+    result = tui_loop(stdscr, args, specs, ssh_targets)
+    if result is None or result == "fallback":
+        return result
+    args.keep_dashboard = not result.get("dashboard", False)
+    skipped = set(split_names(args.skip))
+    chosen = ({"time", "storage"} - skipped) | {key for key, value in result.items() if value and key != "dashboard"}
+    targets = [target for target in SETUP if target in chosen]
+    if not targets:
+        raise SystemExit("aborted: nothing selected")
+    applied = tui_apply_screen(stdscr, args, targets)
+    return {"enabled": result, "targets": targets, "applied": applied}
+
+
 def tui_setup(args):
     try:
         import curses
     except ImportError:
-        return interactive_setup(args)
+        return interactive_setup(args), False
     size = shutil.get_terminal_size((80, 24))
     if size.columns < 76 or size.lines < 24:
-        return interactive_setup(args)
+        return interactive_setup(args), False
     skipped = set(split_names(args.skip))
     if args.keep_desktop:
         skipped.add("headless")
     specs = tui_choice_specs(args, skipped)
-    ssh_targets = [args.host] if args.host else discover_ssh_targets()
     try:
-        result = curses.wrapper(lambda stdscr: tui_loop(stdscr, args, specs, ssh_targets))
+        result = curses.wrapper(lambda stdscr: tui_session(stdscr, args, specs))
     except curses.error:
-        return interactive_setup(args)
+        return interactive_setup(args), False
     if result == "fallback":
-        return interactive_setup(args)
+        return interactive_setup(args), False
     if result is None:
         raise SystemExit("aborted")
-    args.keep_dashboard = not result.get("dashboard", False)
-    chosen = ({"time", "storage"} - skipped) | {key for key, value in result.items() if value and key != "dashboard"}
-    targets = [target for target in SETUP if target in chosen]
-    print("\nSelected setup: " + ", ".join(targets))
-    if not targets:
-        raise SystemExit("aborted: nothing selected")
-    return targets
-
+    applied = result["applied"]
+    if not applied["success"]:
+        raise SystemExit("apply failed: " + applied["error"])
+    return result["targets"], True
 
 def apply_targets(targets, args):
     state = load_state()
@@ -1623,32 +1985,40 @@ def apply_targets(targets, args):
             save_state(state, args.dry_run)
 
 
+def perform_apply(targets, args, line_callback=None, validated_host=None):
+    if args.host:
+        if args.host != validated_host:
+            validate_remote_target(args)
+        remote_apply(args.host, targets, args, line_callback=line_callback)
+        print(f"\nDone. Run `sparktuner status --host {args.host}` to verify; reboot the remote machine for display-memory and headless changes.")
+        return
+    if platform.system() != "Linux":
+        raise SystemExit("error: local tuning is Linux-only; use --host user@machine to control a Linux DGX Spark/GB10 over SSH")
+    require_root(args.dry_run)
+    check_platform(args)
+    apply_targets(targets, args)
+    if not getattr(args, "remote_payload", False):
+        print("\nDone. Run `sparktuner status` to verify; reboot for display-memory and headless changes.")
+
+
 def setup(args):
     validate_tune_options(args)
     initial_host = args.host
+    validated_host = None
     if initial_host:
         validate_remote_target(args)
+        validated_host = initial_host
+    args.validated_host = validated_host
     if sys.stdin.isatty() and sys.stdout.isatty() and not args.yes and not getattr(args, "no_tui", False):
-        targets = tui_setup(args)
+        targets, applied_in_tui = tui_setup(args)
+        if applied_in_tui:
+            return
     elif sys.stdin.isatty() and not args.yes:
         targets = interactive_setup(args)
     else:
         targets = apply_skips(SETUP, args.skip, args.keep_desktop)
         confirm_plan(targets, args)
-    if args.host:
-        if args.host != initial_host:
-            validate_remote_target(args)
-        remote_apply(args.host, targets, args)
-    else:
-        if platform.system() != "Linux":
-            raise SystemExit("error: local tuning is Linux-only; use --host user@machine to control a Linux DGX Spark/GB10 over SSH")
-        require_root(args.dry_run)
-        check_platform(args)
-        apply_targets(targets, args)
-    if args.host:
-        print(f"\nDone. Run `sparktuner status --host {args.host}` to verify; reboot the remote machine for display-memory and headless changes.")
-    else:
-        print("\nDone. Run `sparktuner status` to verify; reboot for display-memory and headless changes.")
+    perform_apply(targets, args, validated_host=validated_host if args.host == initial_host else None)
 
 
 def apply(args):
@@ -1656,14 +2026,7 @@ def apply(args):
     prepare_target(args)
     targets = apply_skips(expand_targets(args.targets), args.skip, args.keep_desktop)
     confirm_plan(targets, args)
-    if args.host:
-        remote_apply(args.host, targets, args)
-    else:
-        apply_targets(targets, args)
-    if args.host:
-        print(f"\nDone. Run `sparktuner status --host {args.host}` to verify; some changes require a reboot.")
-    else:
-        print("\nDone. Run `sparktuner status` to verify; some changes require a reboot.")
+    perform_apply(targets, args, validated_host=args.host if args.host else None)
 
 
 def rtc_status():
@@ -1707,7 +2070,7 @@ def print_status():
         print("cpu: " + (caps or "no P-core policies detected"))
     else:
         print("cpu: cpufreq not available")
-    for key in ("vm.min_free_kbytes", "vm.watermark_scale_factor"):
+    for key in ("vm.min_free_kbytes", "vm.watermark_scale_factor", "vm.watermark_boost_factor"):
         print(f"{key}: {probe(['sysctl', '-n', key]).stdout.strip() or 'unknown'}")
     print("oom: earlyoom=" + (probe(["systemctl", "is-active", "earlyoom"]).stdout.strip() or "unknown"))
     try:
@@ -1855,14 +2218,14 @@ def add_tune_options(parser):
     parser.add_argument("--keep-dashboard", action="store_true", help="do not disable DGX Dashboard")
     parser.add_argument("--allow-non-gb10", action="store_true")
     parser.add_argument("--force", action="store_true", help="allow unusually low CPU caps")
-    parser.add_argument("--gpu", "--gpu-max-mhz", default="2200", help="GPU ceiling in MHz, or uncapped (default: 2200)")
+    parser.add_argument("--gpu", "--gpu-max-mhz", default="1800", help="GPU ceiling in MHz, or uncapped (default: 1800)")
     parser.add_argument("--cpu", "--cpu-mhz", default="3000", help="P-core ceiling in MHz, or uncapped (default: 3000)")
     parser.add_argument("--governor", default="schedutil", help="CPU governor (default: schedutil)")
     parser.add_argument("--disk", "--readahead-device", help="disk for readahead, such as nvme0n1")
     parser.add_argument("--readahead", "--readahead-kb", type=int, default=8192, help="disk readahead in KiB, 128-32768 (default: 8192)")
     parser.add_argument("--min-free-mb", type=int, default=512, help="kernel free-memory floor in MiB (default: 512)")
     parser.add_argument("--watermark", type=int, default=100, help="vm.watermark_scale_factor (default: 100)")
-    parser.add_argument("--display", default="auto", help="display reservation: auto, 0.5, 1, 2, or 4 GB")
+    parser.add_argument("--display", default=None, help="display reservation: auto, 0.5, 1, 2, or 4 GB (default: 0.5 headless, auto desktop)")
     parser.add_argument("--services", default="standard", help="basic, standard, or extended (default: standard)")
     parser.add_argument("--host", help="SSH target, user@host or a bare IP; uses ssh config, keys, agent, or password auth")
     parser.add_argument("--ssh-user", help="SSH username when --host is a bare IP address")
@@ -1886,6 +2249,7 @@ def build_parser():
     apply_p = sub.add_parser("apply", help="apply selected tweaks (default: same as setup)")
     apply_p.add_argument("targets", nargs="*", help="tweak names: time cpu gpu memory oom storage display headless services")
     add_tune_options(apply_p)
+    apply_p.add_argument("--remote-payload", action="store_true", help=argparse.SUPPRESS)
     apply_p.set_defaults(func=apply)
 
     for name in ("clean", "maintain"):
