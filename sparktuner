@@ -585,6 +585,7 @@ def prepare_target(args):
         raise SystemExit("error: local tuning is Linux-only; use --host user@machine to control a Linux DGX Spark/GB10 over SSH")
     require_root(args.dry_run)
     check_platform(args)
+    args.target_prepared = True
 
 
 def disable_rtcsync_text(original):
@@ -790,7 +791,7 @@ def apply_cpu(mhz, governor, force, dry_run, state):
 
 
 def memory_sysctl_text(min_free_mb, watermark):
-    return f"""# Managed by dgxgb10tweak. Larger free-memory watermarks let kswapd prepare for UMA GPU allocations.
+    return f"""# Managed by dgxgb10tweak. Larger, steadier free-memory watermarks let kswapd prepare for UMA GPU allocations.
 vm.min_free_kbytes={min_free_mb * 1024}
 vm.watermark_scale_factor={watermark}
 vm.watermark_boost_factor=0
@@ -1516,9 +1517,18 @@ def tui_text_input(stdscr, prompt, echo=True):
 
 
 def draw_status_panel(stdscr, message, spinner, attrs):
-    height, _ = stdscr.getmaxyx()
-    text = f"{spinner} {message}"
-    tui_center(stdscr, height - 3, text, attrs["accent"] | attrs["bold"])
+    height, width = stdscr.getmaxyx()
+    box_width = min(68, width - 8)
+    x = max(2, (width - box_width) // 2)
+    y = max(1, height - 6)
+    inner = box_width - 4
+    border = attrs["muted"]
+    tui_write(stdscr, y, x, "╭" + "─" * (box_width - 2) + "╮", border)
+    tui_write(stdscr, y + 1, x, "│" + " " * (box_width - 2) + "│", border)
+    tui_write(stdscr, y + 2, x, "│" + " " * (box_width - 2) + "│", border)
+    tui_write(stdscr, y + 3, x, "╰" + "─" * (box_width - 2) + "╯", border)
+    tui_write(stdscr, y + 1, x + 2, "Please wait"[:inner], attrs["accent"] | attrs["bold"])
+    tui_write(stdscr, y + 2, x + 2, ellipsize(f"{spinner} {message}", inner), attrs["primary"])
     stdscr.refresh()
 
 
@@ -1650,8 +1660,9 @@ def tui_loop(stdscr, args, specs, ssh_targets):
         art_y = body_y + max(0, (body_height - art_height) // 2)
         draw_ansi_art(stdscr, art_y, content_x, art, art_colors)
 
+        selectable_count = sum(1 for spec in specs if not tui_spec_disabled(spec, enabled, args))
         selected_count = sum(1 for spec in specs if enabled[spec["key"]] and not tui_spec_disabled(spec, enabled, args))
-        count_text = f"{selected_count}/{len(specs)}"
+        count_text = f"{selected_count}/{selectable_count}"
         count_x = right_x + right_width - len(count_text)
         target_label = args.host or "Local"
         note_parts = []
@@ -1994,8 +2005,9 @@ def perform_apply(targets, args, line_callback=None, validated_host=None):
         return
     if platform.system() != "Linux":
         raise SystemExit("error: local tuning is Linux-only; use --host user@machine to control a Linux DGX Spark/GB10 over SSH")
-    require_root(args.dry_run)
-    check_platform(args)
+    if not getattr(args, "target_prepared", False):
+        require_root(args.dry_run)
+        check_platform(args)
     apply_targets(targets, args)
     if not getattr(args, "remote_payload", False):
         print("\nDone. Run `sparktuner status` to verify; reboot for display-memory and headless changes.")
