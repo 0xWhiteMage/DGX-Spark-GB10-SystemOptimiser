@@ -1157,8 +1157,8 @@ def choice_specs(args):
         {
             "key": "gpu",
             "title": "GPU Clock Cap",
-            "benefit": "Maximum speed; more heat" if str(args.gpu).lower() == "uncapped" else "1800 MHz sweet spot; coolest",
-            "tradeoff": "Higher power and thermals" if str(args.gpu).lower() == "uncapped" else "Prefill can slow; decode unchanged",
+            "benefit": "Maximum speed; more heat" if str(args.gpu).lower() == "uncapped" else "2200 MHz balanced; less heat",
+            "tradeoff": "Higher power and thermals" if str(args.gpu).lower() == "uncapped" else "Small prefill cost; decode similar",
             "question": "Remove the GPU clock cap?" if str(args.gpu).lower() == "uncapped" else f"Cap the GPU at {args.gpu} MHz?",
             "value": "Uncapped" if str(args.gpu).lower() == "uncapped" else f"{args.gpu} MHz",
         },
@@ -1557,8 +1557,8 @@ def dynamic_spec_copy(spec, args):
         copy["tradeoff"] = "Higher power and thermals"
     elif key == "gpu":
         clock = int(args.gpu)
-        copy["benefit"] = "1800 MHz sweet spot; coolest" if clock == 1800 else f"{clock} MHz; more compute"
-        copy["tradeoff"] = "Prefill can slow; decode unchanged" if clock <= 2200 else "More heat and power"
+        copy["benefit"] = "2200 MHz balanced; less heat" if clock == 2200 else ("1800 MHz efficient; slower prefill" if clock == 1800 else f"{clock} MHz; more compute")
+        copy["tradeoff"] = "Prefill slows more; decode similar" if clock == 1800 else ("Small prefill cost; decode similar" if clock <= 2200 else "More heat and power")
     elif key == "memory":
         copy["benefit"] = f"{args.min_free_mb} MiB floor; boost off"
     elif key == "display":
@@ -2230,7 +2230,7 @@ def add_tune_options(parser):
     parser.add_argument("--keep-dashboard", action="store_true", help="do not disable DGX Dashboard")
     parser.add_argument("--allow-non-gb10", action="store_true")
     parser.add_argument("--force", action="store_true", help="allow unusually low CPU caps")
-    parser.add_argument("--gpu", "--gpu-max-mhz", default="1800", help="GPU ceiling in MHz, or uncapped (default: 1800)")
+    parser.add_argument("--gpu", "--gpu-max-mhz", default="2200", help="GPU ceiling in MHz, or uncapped (default: 2200)")
     parser.add_argument("--cpu", "--cpu-mhz", default="3000", help="P-core ceiling in MHz, or uncapped (default: 3000)")
     parser.add_argument("--governor", default="schedutil", help="CPU governor (default: schedutil)")
     parser.add_argument("--disk", "--readahead-device", help="disk for readahead, such as nvme0n1")
