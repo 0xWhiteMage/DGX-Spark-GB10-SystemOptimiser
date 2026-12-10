@@ -1849,6 +1849,7 @@ def draw_apply_frame(stdscr, args, targets, statuses, log_lines, spinner, finish
     if finished:
         footer = "Enter/Q close"
         footer_attr = good if not error else error_attr
+        tui_center(stdscr, height - 2, "crafted by thewhitemage · @0xWhiteMage · KearugaLabs", muted)
     else:
         footer = ("Dry run" if args.dry_run else "Applying") + " — keep this terminal open"
         footer_attr = warn
