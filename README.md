@@ -55,7 +55,7 @@
 | 🚀 A faster path to a tuned Spark | One guided setup instead of copying commands from scattered posts. |
 | 🧠 More memory headroom | Headless boot and a 0.5 GB display reservation; a production eight-Spark baseline measured about +2.0 GiB versus the stock desktop setup, with steadier memory watermarks on top. |
 | 🌡️ Lower heat and wasted power | Balanced 2200 MHz GPU / 3000 MHz P-core caps, with 1800 MHz available for maximum efficiency and `uncapped` always available. |
-| 🧹 Fewer background services | Safe reduction of idle desktop, dashboard, snap refresh, and update-check services without purging packages. |
+| 🧹 Fewer background services | Safe reduction of idle desktop, dashboard update-check, and snap refresh services without purging packages. |
 | 📦 Easier large-model loading | Persistent NVMe read-ahead, memory reserves, and earlyoom protection for memory-pressure spikes. |
 | 🌐 Control across your network | Run locally or target a Spark by name/IP over SSH with keys, agent, or optional password authentication. |
 | 🛟 Confidence to experiment | Dry-run mode, visible trade-offs, live in-TUI progress, safe value bounds, `uncapped`, and best-effort `reset`. |
@@ -190,7 +190,7 @@ The agent should stop after verification unless you explicitly approve an apply 
 | `oom` | asked | 5% TERM / 3% KILL | Installs earlyoom as a last-line defence against memory-pressure hangs. | edit `/etc/default/earlyoom`; `reset oom` |
 | `display` | asked | `0.5` GB headless / `auto` desktop | Requests the UEFI display reservation. Headless servers use 0.5 GB by default; desktop/keep-desktop setups use Auto. Applies at next boot. | `--display auto` or `--display 0.5`; `reset display` + reboot |
 | `headless` | asked | `multi-user.target` | Boots without starting the desktop; packages remain installed. | `--keep-desktop`; `reset headless` + reboot |
-| `services` | asked | `standard` | Disables unused desktop/background services. | `--services basic\|standard\|extended`; `reset services` |
+| `services` | asked | `standard` | Disables unused desktop/background services and schedules firmware metadata refresh. | `--services basic\|standard\|extended`; `reset services` |
 | `firmware` | manual only | manual | Runs `fwupdmgr refresh` and `fwupdmgr upgrade`. | no rollback |
 | `clean` | manual only | manual | Drops caches and compacts memory once before a large load. | no persistent change |
 
@@ -215,6 +215,7 @@ CLI safety bounds:
 | Memory floor | 128–4096 MiB |
 | Watermark | 10–500 |
 | Read-ahead | 128–32768 KiB |
+| Firmware refresh time | HH:MM, or `vendor` |
 | Display | `auto`, `0.5`, `1`, `2`, or `4` GB |
 
 The highest MHz entries are still caps. `uncapped` is the true stock clock-ceiling removal; firmware, power, and thermal limits still apply.
@@ -250,7 +251,7 @@ sparktuner reset cpu gpu --host user@spark
 | `oom` | `sudo sparktuner reset oom` | Restores the prior earlyoom config/service state; package remains installed. |
 | `display` | `sudo sparktuner reset display` | Requests the recorded display mode; reboot required. |
 | `headless` | `sudo sparktuner reset headless` | Restores the prior default boot target; reboot required. |
-| `services` | `sudo sparktuner reset services` | Re-enables/starts services that were previously enabled/active. |
+| `services` | `sudo sparktuner reset services` | Re-enables/starts previously enabled/active services and restores the prior fwupd refresh schedule. |
 
 ## 🧰 Common customizations
 
@@ -264,6 +265,9 @@ sudo sparktuner setup --skip memory,services
 # Lower-power GPU cap, custom model disk, and explicit CPU cap.
 sudo sparktuner setup --gpu 2000 --cpu 3000 --disk nvme0n1
 
+# Move the daily firmware-metadata refresh to 07:30.
+sudo sparktuner setup --firmware-refresh-time 07:30
+
 # Apply or reapply only one thing.
 sudo sparktuner apply cpu
 sudo sparktuner apply gpu --gpu 2200
@@ -274,10 +278,12 @@ Service modes:
 | Mode | Services disabled when installed |
 | --- | --- |
 | `basic` | Bluetooth, CUPS, cups-browsed, snapd core, and snap repair timer |
-| `standard` | `basic` plus fwupd refresh timer, DGX Dashboard, and dashboard-admin |
+| `standard` | `basic` plus DGX Dashboard and dashboard-admin |
 | `extended` | `standard` plus avahi, ModemManager, and apport |
 
 `extended` intentionally avoids boot/storage/logging-critical services such as multipathd and rsyslog.
+
+`fwupd-refresh.timer` is kept enabled so firmware metadata does not become stale. It is already a non-resident systemd timer: it starts a `Type=oneshot` refresh service, which exits after checking. The optimiser schedules that timer daily at 06:00 by default; use `--firmware-refresh-time HH:MM` to choose the local time or `--firmware-refresh-time vendor` to keep the distro schedule.
 
 ## 🔁 What needs a reboot?
 
@@ -348,6 +354,7 @@ This utility packages community research; it does not claim those discoveries as
 | NVMe read-ahead 8192 | sumitg, NVIDIA forum | [Slow mmap/model-loading thread, post 11](https://forums.developer.nvidia.com/t/very-slow-mmap-on-dgx-spark-that-affects-model-loading-questions-to-nvidia/349886/11) |
 | Headless boot and idle-service reduction | jetspark · Techno Tim ([@TechnoTimLive](https://x.com/TechnoTimLive)) · Sggin1 | [Let's optimize DGX Spark](https://forums.developer.nvidia.com/t/lets-optimize-dgx-spark/387929) · [Ubuntu Server on DGX Spark](https://technotim.com/posts/ubuntu-gb10/) · [Memory creep on DGX Spark](https://forums.developer.nvidia.com/t/memory-creep-on-dgx-spark-where-your-128-gb-actually-goes-and-how-to-stop-it/364886) |
 | Clean memory: cache drop and compaction | Christopher Owen ([@christopherowen](https://x.com/christopherowen)) | [spark-ds41f](https://github.com/christopherowen/spark-ds41f) |
+| Firmware metadata refresh scheduling | Peter Morris ([@MrPeterLMorris](https://x.com/MrPeterLMorris)) | Community scheduling feedback |
 | Firmware update path | NVIDIA | [OS and Component Update Guide](https://docs.nvidia.com/dgx/dgx-spark/os-and-component-update.html) · [DGX Spark release notes](https://docs.nvidia.com/dgx/dgx-spark/release-notes.html) |
 
 † The `trevtravtrev` X account appears likely to belong to the sparktuner author, but that attribution is not confirmed, so only the GitHub source is linked.

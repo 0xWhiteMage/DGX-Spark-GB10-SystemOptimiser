@@ -312,14 +312,16 @@ The utility has three explicit service modes:
 | Mode | Meaning |
 | --- | --- |
 | `basic` | Bluetooth, CUPS, cups-browsed, snapd core/socket/seeded units, and the snap repair timer |
-| `standard` | `basic` plus the fwupd refresh timer and, when the user accepts that choice, DGX Dashboard/dashboard-admin |
+| `standard` | `basic` plus, when the user accepts that choice, DGX Dashboard/dashboard-admin |
 | `extended` | `standard` plus avahi, ModemManager, and apport |
 
 It does not uninstall snaps or purge snapd. If a workflow uses snap-installed software, keep snapd enabled.
 
 DGX Dashboard is a separate interactive/TUI choice because NVIDIA explicitly recommends it as the primary update path. Community measurements also report that dashboard update checks can consume meaningful memory. That is a real reason to disable it on a manually administered headless node, but doing so shifts responsibility for driver, OS, and firmware updates to the administrator.
 
-Other services mentioned in community debloat lists—packagekit, telemetry, udisks2, PipeWire, multipathd, and rsyslog—are intentionally not in any built-in mode. Some are D-Bus activated, some have update, boot/storage, logging, or support implications, PipeWire is per-user, and masking units is more intrusive than disabling them. Advanced users can make that decision explicitly after checking their own use of printing, local discovery, crash reporting, audio, removable media, multipath storage, and system logs.
+`fwupd-refresh.timer` is intentionally not disabled in any mode. Production cluster operators sometimes turn it off and refresh metadata manually, but stale metadata can hide new BIOS/firmware updates from typical users. The upstream timer is also not a memory-resident service: its unit uses a systemd timer to run `fwupd-refresh.service`, which is `Type=oneshot` and exits after `fwupdmgr refresh`. The utility keeps that vendor mechanism enabled and manages only its schedule through a systemd drop-in. The default is daily at 06:00 local time with no randomized delay; users can choose another `HH:MM` or keep the distro's hourly randomized cadence with `--firmware-refresh-time vendor`.
+
+Other services mentioned in community debloat lists—packagekit, telemetry, udisks2, PipeWire, multipathd, and rsyslog—are intentionally not in any built-in mode. Some are D-Bus activated, some have update, boot/storage, logging, or support implications, PipeWire is per-user, and masking units is more intrusive than disabling them. Advanced users can make that decision explicitly after checking their own use of printing, local discovery, crash reporting, audio, removable media, multipath storage, firmware metadata, and system logs.
 
 Firmware and OTA updates may re-enable services. Re-run `sparktuner status` or the desired `apply` command after major updates.
 
@@ -360,13 +362,15 @@ As of the release notes checked during this research, NVIDIA listed these curren
 
 Those versions apply to DGX Spark Founders Edition; NVIDIA explicitly warns that partner GB10 systems may not receive updates at the same time. Do not assume an ASUS, Dell, Lenovo, or other GB10 machine uses the same cadence or payload.
 
-The utility keeps fwupd installed and exposes `fwupdmgr refresh` and `fwupdmgr upgrade` through `sudo sparktuner firmware`. In `standard` service mode it disables only the background `fwupd-refresh.timer`; manual firmware updates remain available. It does not include firmware in `all`, because "apply every tuning" should not silently perform a firmware update.
+The utility keeps fwupd installed and exposes `fwupdmgr refresh` and `fwupdmgr upgrade` through `sudo sparktuner firmware`. It does not include firmware in `all`, because "apply every tuning" should not silently perform a firmware update.
 
 Sources:
 
 - [NVIDIA OS and Component Update Guide](https://docs.nvidia.com/dgx/dgx-spark/os-and-component-update.html)
 - [NVIDIA DGX Spark release notes](https://docs.nvidia.com/dgx/dgx-spark/release-notes.html)
 - [NVIDIA custom installation notes mentioning fwupdtool/fwupdmgr](https://docs.nvidia.com/dgx/dgx-spark/enterprise-custom-install.html)
+- [fwupd upstream timer unit](https://github.com/fwupd/fwupd/blob/main/data/motd/fwupd-refresh.timer)
+- [fwupd upstream refresh service](https://github.com/fwupd/fwupd/blob/main/data/motd/fwupd-refresh.service.in)
 
 ## 9. Considered and intentionally omitted
 
