@@ -1,11 +1,11 @@
 {
   "version": "1.204.0",
   "verdict": "YELLOW",
-  "why": "No critical issues; 0 high, 5 medium, 8 low findings worth a look",
+  "why": "No critical issues; 0 high, 7 medium, 8 low findings worth a look",
   "counts": {
     "critical": 0,
     "high": 0,
-    "medium": 5,
+    "medium": 7,
     "low": 8,
     "info": 5
   },
@@ -17,8 +17,8 @@
     "mode": "docker (--network none, read-only)",
     "profile": "balanced",
     "files": 15,
-    "seconds": 8.5,
-    "scanned_at": "2026-12-10T14:51:08Z",
+    "seconds": 9.3,
+    "scanned_at": "2026-12-10T18:44:10Z",
     "tools": {
       "gitleaks": {
         "findings": 0,
@@ -28,7 +28,7 @@
       },
       "semgrep": {
         "findings": 0,
-        "seconds": 2.1,
+        "seconds": 2.2,
         "ok": true,
         "version": "1.187.0"
       },
@@ -39,14 +39,14 @@
         "version": "3.2.0"
       },
       "bandit": {
-        "findings": 9,
-        "seconds": 0.4,
+        "findings": 12,
+        "seconds": 0.3,
         "ok": true,
         "version": "1.9.4"
       },
       "agent-checks": {
         "findings": 12,
-        "seconds": 0.9,
+        "seconds": 1.0,
         "ok": true,
         "files": 15
       },
@@ -69,7 +69,7 @@
       "unowned": {
         "critical": 0,
         "high": 0,
-        "medium": 5,
+        "medium": 7,
         "low": 8,
         "info": 5
       }
@@ -276,9 +276,9 @@
     "coverage": {
       "files_total": 15,
       "files_scanned": 7,
-      "bytes_total": 826287,
-      "bytes_scanned": 92556,
-      "bytes_scanned_pct": 11.2,
+      "bytes_total": 847609,
+      "bytes_scanned": 106091,
+      "bytes_scanned_pct": 12.5,
       "skipped": {
         "archive": 0,
         "binary": 0,
@@ -310,7 +310,7 @@
     },
     "evidence": {
       "counts": {
-        "static": 18,
+        "static": 20,
         "manifest": 0,
         "dependency": 0,
         "api": 0,
@@ -447,9 +447,9 @@
     "image_ref": "ghcr.io/javierbits/repobeagle:v1.204.0",
     "image_digest": "ghcr.io/javierbits/repobeagle@sha256:bc569a477bfd856ea512b082ee1ad0e6f7fb29112ae66fc6e8bc727223e0c1a5",
     "toolchain_ref": "f6b2eccc27bb8ced9e67ffef4d128ab5f792b8f5",
-    "run_url": "https://github.com/0xWhiteMage/DGX-Spark-GB10-SystemOptimiser/actions/runs/48572753135",
+    "run_url": "https://github.com/0xWhiteMage/DGX-Spark-GB10-SystemOptimiser/actions/runs/48619585626",
     "scanned_repo": "0xWhiteMage/DGX-Spark-GB10-SystemOptimiser",
-    "scanned_sha": "f08a043539412ce775ae3b553a55fb9c8a9678cb"
+    "scanned_sha": "9677107aa53e8e7053452b91e3aef233c70e107a"
   },
   "privacy_summary": {
     "pii": [
@@ -480,9 +480,9 @@
       "severity": "medium",
       "rule": "Bandit B108",
       "file": "tests/test_sparktuner.py",
-      "line": 49,
+      "line": 50,
       "title": "Bandit B108: hardcoded_tmp_directory",
-      "snippet": "48 args = self.wizard_args(host=\"user@dgx\", firmware_refresh_time=\"06:30\") 49 argv = mod.remote_argv(\"/tmp/sparktuner.remote\", [\"services\"], args) 50 index = ar",
+      "snippet": "49 args = self.wizard_args(host=\"user@dgx\", firmware_refresh_time=\"06:30\") 50 argv = mod.remote_argv(\"/tmp/sparktuner.remote\", [\"services\"], args) 51 index = ar",
       "meaning": "Probable insecure usage of temp file/directory.",
       "evidence": "static",
       "remediation": "read the bandit rule documentation for the flagged call and fix the call site",
@@ -493,9 +493,9 @@
       "severity": "medium",
       "rule": "Bandit B108",
       "file": "tests/test_sparktuner.py",
-      "line": 521,
+      "line": 565,
       "title": "Bandit B108: hardcoded_tmp_directory",
-      "snippet": "520 args = self.wizard_args(dry_run=False) 521 argv = mod.remote_undo_argv(\"/tmp/sparktuner.remote\", [], args, interrupted=True) 522 self.assertIn(\"--interrupte",
+      "snippet": "564 args = self.wizard_args(dry_run=False) 565 argv = mod.remote_undo_argv(\"/tmp/sparktuner.remote\", [], args, interrupted=True) 566 self.assertIn(\"--interrupte",
       "meaning": "Probable insecure usage of temp file/directory.",
       "evidence": "static",
       "remediation": "read the bandit rule documentation for the flagged call and fix the call site",
@@ -506,9 +506,9 @@
       "severity": "medium",
       "rule": "Bandit B108",
       "file": "tests/test_sparktuner.py",
-      "line": 557,
+      "line": 607,
       "title": "Bandit B108: hardcoded_tmp_directory",
-      "snippet": "556 def test_check_update_compares_metadata_revision(self): 557 local = {\"source\": \"installed\", \"revision\": \"a\" * 40, \"path\": Path(\"/tmp/sparktuner\"), \"root\": P",
+      "snippet": "606 def test_check_update_compares_metadata_revision(self): 607 local = {\"source\": \"installed\", \"revision\": \"a\" * 40, \"path\": Path(\"/tmp/sparktuner\"), \"root\": P",
       "meaning": "Probable insecure usage of temp file/directory.",
       "evidence": "static",
       "remediation": "read the bandit rule documentation for the flagged call and fix the call site",
@@ -519,9 +519,9 @@
       "severity": "medium",
       "rule": "Bandit B108",
       "file": "tests/test_sparktuner.py",
-      "line": 564,
+      "line": 614,
       "title": "Bandit B108: hardcoded_tmp_directory",
-      "snippet": "563 def test_check_update_current_metadata_revision(self): 564 local = {\"source\": \"installed\", \"revision\": \"b\" * 40, \"path\": Path(\"/tmp/sparktuner\"), \"root\": Pa",
+      "snippet": "613 def test_check_update_current_metadata_revision(self): 614 local = {\"source\": \"installed\", \"revision\": \"b\" * 40, \"path\": Path(\"/tmp/sparktuner\"), \"root\": Pa",
       "meaning": "Probable insecure usage of temp file/directory.",
       "evidence": "static",
       "remediation": "read the bandit rule documentation for the flagged call and fix the call site",
@@ -532,9 +532,35 @@
       "severity": "medium",
       "rule": "Bandit B108",
       "file": "tests/test_sparktuner.py",
-      "line": 570,
+      "line": 620,
       "title": "Bandit B108: hardcoded_tmp_directory",
-      "snippet": "569 def test_check_update_skips_dirty_checkout(self): 570 local = {\"source\": \"checkout\", \"revision\": \"a\" * 40, \"path\": Path(\"/tmp/sparktuner\"), \"root\": Path(\"/t",
+      "snippet": "619 def test_check_update_does_not_downgrade_ahead_or_non_main_builds(self): 620 local = {\"source\": \"installed\", \"revision\": \"a\" * 40, \"path\": Path(\"/tmp/sparkt",
+      "meaning": "Probable insecure usage of temp file/directory.",
+      "evidence": "static",
+      "remediation": "read the bandit rule documentation for the flagged call and fix the call site",
+      "owner": "unowned"
+    },
+    {
+      "tool": "bandit",
+      "severity": "medium",
+      "rule": "Bandit B108",
+      "file": "tests/test_sparktuner.py",
+      "line": 628,
+      "title": "Bandit B108: hardcoded_tmp_directory",
+      "snippet": "627 def test_check_update_skips_dirty_checkout(self): 628 local = {\"source\": \"checkout\", \"revision\": \"a\" * 40, \"path\": Path(\"/tmp/sparktuner\"), \"root\": Path(\"/t",
+      "meaning": "Probable insecure usage of temp file/directory.",
+      "evidence": "static",
+      "remediation": "read the bandit rule documentation for the flagged call and fix the call site",
+      "owner": "unowned"
+    },
+    {
+      "tool": "bandit",
+      "severity": "medium",
+      "rule": "Bandit B108",
+      "file": "tests/test_sparktuner.py",
+      "line": 779,
+      "title": "Bandit B108: hardcoded_tmp_directory",
+      "snippet": "778 args = self.wizard_args(dry_run=False) 779 argv = mod.remote_undo_argv(\"/tmp/sparktuner.remote\", [], args, interrupted=True, sudo_password=True) 780 self.as",
       "meaning": "Probable insecure usage of temp file/directory.",
       "evidence": "static",
       "remediation": "read the bandit rule documentation for the flagged call and fix the call site",
@@ -545,9 +571,9 @@
       "severity": "low",
       "rule": "Bandit B105",
       "file": "tests/test_sparktuner.py",
-      "line": 19,
+      "line": 20,
       "title": "Bandit B105: hardcoded_password_string",
-      "snippet": "18 REMOTE_TEST_PATH = str(Path(tempfile.gettempdir()) / \"sparktuner.remote\") 19 TEST_SSH_PASSWORD = \"test-only-credential\" 20",
+      "snippet": "19 REMOTE_TEST_PATH = str(Path(tempfile.gettempdir()) / \"sparktuner.remote\") 20 TEST_SSH_PASSWORD = \"test-only-credential\" 21",
       "meaning": "Possible hardcoded password: 'test-only-credential'",
       "evidence": "static",
       "remediation": "read the bandit rule documentation for the flagged call and fix the call site",
@@ -688,7 +714,7 @@
       "severity": "info",
       "rule": "external-endpoint",
       "file": "tests/test_sparktuner.py",
-      "line": 622,
+      "line": 842,
       "title": "external-endpoint: kearugalabs.com",
       "snippet": "self.assertEqual(mod.COMPANY_URL, \"https://kearugalabs.com\")",
       "meaning": "Unknown third-party host kearugalabs.com: test fixture URL.",
@@ -700,7 +726,7 @@
       "severity": "info",
       "rule": "external-endpoint",
       "file": "tests/test_sparktuner.py",
-      "line": 621,
+      "line": 841,
       "title": "external-endpoint: x.com",
       "snippet": "self.assertEqual(mod.X_URL, \"https://x.com/0xWhiteMage\")",
       "meaning": "Network destination x.com (known platform/infrastructure).",
@@ -708,7 +734,7 @@
       "owner": "unowned"
     }
   ],
-  "raw_findings_count": 21,
+  "raw_findings_count": 24,
   "notes": [
     "guarddog: no python/npm package manifest at repo root (skipped)",
     "AI review skipped (set BEAGLE_LLM_URL to enable; REPO_GUARD_LLM_URL also accepted)",
