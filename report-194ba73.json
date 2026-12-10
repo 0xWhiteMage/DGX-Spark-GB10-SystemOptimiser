@@ -1,0 +1,656 @@
+{
+  "version": "1.204.0",
+  "verdict": "GREEN",
+  "why": "No significant findings from any scanner",
+  "counts": {
+    "critical": 0,
+    "high": 0,
+    "medium": 0,
+    "low": 8,
+    "info": 5
+  },
+  "meta": {
+    "target": ".",
+    "ref": null,
+    "commit": null,
+    "fetched_via": "local path (copied)",
+    "mode": "docker (--network none, read-only)",
+    "profile": "balanced",
+    "files": 15,
+    "seconds": 7.4,
+    "scanned_at": "2026-12-10T14:45:45Z",
+    "tools": {
+      "gitleaks": {
+        "findings": 0,
+        "seconds": 0.4,
+        "ok": true,
+        "version": "8.30.1"
+      },
+      "semgrep": {
+        "findings": 0,
+        "seconds": 1.8,
+        "ok": true,
+        "version": "1.187.0"
+      },
+      "guarddog": {
+        "findings": 0,
+        "seconds": 0.0,
+        "ok": true,
+        "version": "3.2.0"
+      },
+      "bandit": {
+        "findings": 1,
+        "seconds": 0.3,
+        "ok": true,
+        "version": "1.9.4"
+      },
+      "agent-checks": {
+        "findings": 12,
+        "seconds": 0.7,
+        "ok": true,
+        "files": 15
+      },
+      "osv-scanner": {
+        "findings": 0,
+        "seconds": 0.1,
+        "ok": true,
+        "version": "2.7.0"
+      }
+    },
+    "suppressed": 0,
+    "suppressions": [],
+    "pii_redacted": true,
+    "privacy_mode": "full",
+    "ruleset": "92559dde022f",
+    "ruleset_version": "1.0.0",
+    "complete": true,
+    "cache": "miss",
+    "owners": {
+      "unowned": {
+        "critical": 0,
+        "high": 0,
+        "medium": 0,
+        "low": 8,
+        "info": 5
+      }
+    },
+    "capabilities": {
+      "files": 15,
+      "network": [
+        {
+          "value": "github.com",
+          "file": "README.md",
+          "line": 8,
+          "count": 21,
+          "doc": true,
+          "test": false,
+          "verified": false,
+          "source": "static"
+        },
+        {
+          "value": "forums.developer.nvidia.com",
+          "file": "README.md",
+          "line": 341,
+          "count": 12,
+          "doc": true,
+          "test": false,
+          "verified": false,
+          "source": "static"
+        },
+        {
+          "value": "img.shields.io",
+          "file": "README.md",
+          "line": 9,
+          "count": 10,
+          "doc": true,
+          "test": false,
+          "verified": false,
+          "source": "static"
+        },
+        {
+          "value": "docs.nvidia.com",
+          "file": "README.md",
+          "line": 346,
+          "count": 9,
+          "doc": true,
+          "test": false,
+          "verified": false,
+          "source": "static"
+        },
+        {
+          "value": "x.com",
+          "file": "README.md",
+          "line": 16,
+          "count": 6,
+          "doc": true,
+          "test": false,
+          "verified": false,
+          "source": "static"
+        },
+        {
+          "value": "al-engr.com",
+          "file": "README.md",
+          "line": 344,
+          "count": 4,
+          "doc": true,
+          "test": false,
+          "verified": false,
+          "source": "static"
+        },
+        {
+          "value": "adithya-rajendran.com",
+          "file": "README.md",
+          "line": 344,
+          "count": 2,
+          "doc": true,
+          "test": false,
+          "verified": false,
+          "source": "static"
+        },
+        {
+          "value": "kearugalabs.com",
+          "file": "README.md",
+          "line": 367,
+          "count": 2,
+          "doc": true,
+          "test": false,
+          "verified": false,
+          "source": "static"
+        },
+        {
+          "value": "technotim.com",
+          "file": "README.md",
+          "line": 348,
+          "count": 2,
+          "doc": true,
+          "test": false,
+          "verified": false,
+          "source": "static"
+        },
+        {
+          "value": "0xwhitemage.github.io",
+          "file": "README.md",
+          "line": 15,
+          "count": 1,
+          "doc": true,
+          "test": false,
+          "verified": false,
+          "source": "static"
+        },
+        {
+          "value": "clig.dev",
+          "file": "docs/research.md",
+          "line": 409,
+          "count": 1,
+          "doc": true,
+          "test": false,
+          "verified": false,
+          "source": "static"
+        },
+        {
+          "value": "git.harivan.sh",
+          "file": "docs/research.md",
+          "line": 292,
+          "count": 1,
+          "doc": true,
+          "test": false,
+          "verified": false,
+          "source": "static"
+        },
+        {
+          "value": "graphwiz.ai",
+          "file": "docs/research.md",
+          "line": 239,
+          "count": 1,
+          "doc": true,
+          "test": false,
+          "verified": false,
+          "source": "static"
+        },
+        {
+          "value": "huggingface.co",
+          "file": "README.md",
+          "line": 17,
+          "count": 1,
+          "doc": true,
+          "test": false,
+          "verified": false,
+          "source": "static"
+        },
+        {
+          "value": "ko-fi.com",
+          "file": "README.md",
+          "line": 19,
+          "count": 1,
+          "doc": true,
+          "test": false,
+          "verified": false,
+          "source": "static"
+        },
+        {
+          "value": "modelscope.ai",
+          "file": "README.md",
+          "line": 18,
+          "count": 1,
+          "doc": true,
+          "test": false,
+          "verified": false,
+          "source": "static"
+        },
+        {
+          "value": "raw.githubusercontent.com",
+          "file": "README.md",
+          "line": 9,
+          "count": 1,
+          "doc": true,
+          "test": false,
+          "verified": false,
+          "source": "static"
+        },
+        {
+          "value": "thermal.zctechnologies.org",
+          "file": "docs/research.md",
+          "line": 136,
+          "count": 1,
+          "doc": true,
+          "test": false,
+          "verified": false,
+          "source": "static"
+        },
+        {
+          "value": "vercel.com",
+          "file": "docs/research.md",
+          "line": 410,
+          "count": 1,
+          "doc": true,
+          "test": false,
+          "verified": false,
+          "source": "static"
+        }
+      ],
+      "filesystem": [],
+      "processes": [],
+      "environment": [],
+      "storage": []
+    },
+    "coverage": {
+      "files_total": 15,
+      "files_scanned": 7,
+      "bytes_total": 756236,
+      "bytes_scanned": 74723,
+      "bytes_scanned_pct": 9.9,
+      "skipped": {
+        "archive": 0,
+        "binary": 0,
+        "oversize": 0,
+        "unreadable": 0,
+        "unsupported": 8
+      },
+      "unscanned_extensions": [
+        [
+          "(none)",
+          5
+        ],
+        [
+          ".png",
+          2
+        ],
+        [
+          ".gif",
+          1
+        ]
+      ],
+      "languages": {
+        "inspected": {
+          "Python": 1,
+          "Shell": 1
+        },
+        "no_rules": {}
+      }
+    },
+    "evidence": {
+      "counts": {
+        "static": 13,
+        "manifest": 0,
+        "dependency": 0,
+        "api": 0,
+        "trace": 0
+      },
+      "strongest": "static",
+      "required": null,
+      "sufficient": true
+    },
+    "privacy_summary": {
+      "pii": [
+        "m***@kearugalabs.com",
+        "docs: 1 address(es) in README.md",
+        "docs: 1 address(es) in tests/test_sparktuner.py"
+      ],
+      "network": [
+        "third-party requests with no Referrer-Policy",
+        "kearugalabs.com",
+        "x.com"
+      ],
+      "retention": [
+        "data collected but no retention/expiry setting found"
+      ],
+      "uploads": [
+        "uploads accepted with no size cap found",
+        "file upload"
+      ],
+      "transparency": [
+        "no privacy policy file"
+      ]
+    },
+    "privacy_profile": "Privacy profile: 0 tracker vendor(s), 2 third-party host(s), 3 PII item(s)",
+    "checks": {
+      "gha-curl-pipe-shell": {
+        "evaluated": true,
+        "files": 15,
+        "hits": 0,
+        "suppressed": 0,
+        "negative": "no workflow pipes a downloaded script into a shell",
+        "family": "agent",
+        "documented": false
+      },
+      "gha-unpinned-action": {
+        "evaluated": true,
+        "files": 15,
+        "hits": 0,
+        "suppressed": 0,
+        "negative": "no action is referenced by a moving tag/branch instead of a commit SHA",
+        "family": "agent",
+        "documented": false
+      },
+      "gha-pwn-request": {
+        "evaluated": true,
+        "files": 15,
+        "hits": 0,
+        "suppressed": 0,
+        "negative": "no pull_request_target/workflow_run workflow checks out the PR head with secrets",
+        "family": "agent",
+        "documented": false
+      },
+      "npm lifecycle script 'postinstall' runs automatically on install": {
+        "evaluated": true,
+        "files": 15,
+        "hits": 0,
+        "suppressed": 0,
+        "negative": "no npm lifecycle hook runs automatically on install",
+        "family": "agent",
+        "documented": false
+      },
+      "Download-and-execute": {
+        "evaluated": true,
+        "files": 15,
+        "hits": 0,
+        "suppressed": 0,
+        "negative": "no installer/script is downloaded and executed",
+        "family": "agent",
+        "documented": false
+      },
+      "gguf-chat-template-command": {
+        "evaluated": true,
+        "files": 15,
+        "hits": 0,
+        "suppressed": 0,
+        "negative": "no GGUF chat template makes the model print a shell command",
+        "family": "agent",
+        "documented": false
+      },
+      "Code reads secrets/credentials near a network call": {
+        "evaluated": true,
+        "files": 15,
+        "hits": 0,
+        "suppressed": 0,
+        "negative": "no credential file is read next to a network sink",
+        "family": "agent",
+        "documented": false
+      },
+      "import-time-network": {
+        "evaluated": true,
+        "files": 15,
+        "hits": 0,
+        "suppressed": 0,
+        "negative": "no network call runs at module scope",
+        "family": "privacy",
+        "documented": true
+      },
+      "third-party-script": {
+        "evaluated": true,
+        "files": 15,
+        "hits": 0,
+        "suppressed": 0,
+        "negative": "no script is loaded from a third-party host",
+        "family": "privacy",
+        "documented": true
+      },
+      "cookie-flags": {
+        "evaluated": true,
+        "files": 15,
+        "hits": 0,
+        "suppressed": 0,
+        "negative": "no cookie is written without Secure/SameSite where it matters",
+        "family": "privacy",
+        "documented": true
+      },
+      "pii-in-url": {
+        "evaluated": true,
+        "files": 15,
+        "hits": 0,
+        "suppressed": 0,
+        "negative": "no PII is placed in URL query parameters",
+        "family": "privacy",
+        "documented": true
+      }
+    },
+    "image_ref": "ghcr.io/javierbits/repobeagle:v1.204.0",
+    "image_digest": "ghcr.io/javierbits/repobeagle@sha256:bc569a477bfd856ea512b082ee1ad0e6f7fb29112ae66fc6e8bc727223e0c1a5",
+    "toolchain_ref": "f6b2eccc27bb8ced9e67ffef4d128ab5f792b8f5",
+    "run_url": "https://github.com/0xWhiteMage/DGX-Spark-GB10-SystemOptimiser/actions/runs/48571659733",
+    "scanned_repo": "0xWhiteMage/DGX-Spark-GB10-SystemOptimiser",
+    "scanned_sha": "194ba739512b6139d0597697810bee55abc5f2f2"
+  },
+  "privacy_summary": {
+    "pii": [
+      "m***@kearugalabs.com",
+      "docs: 1 address(es) in README.md",
+      "docs: 1 address(es) in tests/test_sparktuner.py"
+    ],
+    "network": [
+      "third-party requests with no Referrer-Policy",
+      "kearugalabs.com",
+      "x.com"
+    ],
+    "retention": [
+      "data collected but no retention/expiry setting found"
+    ],
+    "uploads": [
+      "uploads accepted with no size cap found",
+      "file upload"
+    ],
+    "transparency": [
+      "no privacy policy file"
+    ]
+  },
+  "ai_review": null,
+  "findings": [
+    {
+      "tool": "bandit",
+      "severity": "low",
+      "rule": "Bandit B105",
+      "file": "tests/test_sparktuner.py",
+      "line": 18,
+      "title": "Bandit B105: hardcoded_password_string",
+      "snippet": "17 REMOTE_TEST_PATH = str(Path(tempfile.gettempdir()) / \"sparktuner.remote\") 18 TEST_SSH_PASSWORD = \"test-only-credential\" 19",
+      "meaning": "Possible hardcoded password: 'test-only-credential'",
+      "evidence": "static",
+      "remediation": "read the bandit rule documentation for the flagged call and fix the call site",
+      "owner": "unowned"
+    },
+    {
+      "tool": "agent-checks",
+      "severity": "low",
+      "rule": "gha-write-permissions",
+      "file": ".github/workflows/repobeagle.yml",
+      "line": 13,
+      "title": "gha-write-permissions: workflow token has write permissions",
+      "snippet": "contents: write # publish the badge branch",
+      "meaning": "A compromised step can push code or publish packages.",
+      "evidence": "static",
+      "remediation": "add a least-privilege `permissions:` block to the workflow",
+      "owner": "unowned"
+    },
+    {
+      "tool": "agent-checks",
+      "severity": "low",
+      "rule": "gha-write-permissions",
+      "file": ".github/workflows/repobeagle.yml",
+      "line": 15,
+      "title": "gha-write-permissions: workflow token has write permissions",
+      "snippet": "id-token: write # keyless-sign the report",
+      "meaning": "A compromised step can push code or publish packages.",
+      "evidence": "static",
+      "remediation": "add a least-privilege `permissions:` block to the workflow",
+      "owner": "unowned"
+    },
+    {
+      "tool": "privacy",
+      "severity": "low",
+      "rule": "pii-email",
+      "file": "sparktuner",
+      "line": 30,
+      "title": "pii-email: m***@kearugalabs.com",
+      "snippet": "CONTACT_EMAIL = \"m***@kearugalabs.com\"",
+      "meaning": "Hardcoded email address (a person's PII or a DSN); check it is intended to be public.",
+      "evidence": "static",
+      "remediation": "move the value to config/env, or mark it as an example so the rule can ignore it",
+      "owner": "unowned"
+    },
+    {
+      "tool": "privacy",
+      "severity": "low",
+      "rule": "data-retention",
+      "file": "(repo)",
+      "line": 0,
+      "title": "data-retention: data collected but no retention/expiry setting found",
+      "snippet": "no retention/ttl/expiry/delete_after value in the repo",
+      "meaning": "Personal data is collected but nothing says when it is deleted; check the privacy policy.",
+      "evidence": "static",
+      "remediation": "set an explicit retention period and delete the data when it ends",
+      "owner": "unowned"
+    },
+    {
+      "tool": "privacy",
+      "severity": "low",
+      "rule": "upload-limit",
+      "file": "(repo)",
+      "line": 0,
+      "title": "upload-limit: uploads accepted with no size cap found",
+      "snippet": "no max file/body size setting in the repo",
+      "meaning": "Unbounded request bodies can carry more data than intended; check the server/framework default.",
+      "evidence": "static",
+      "remediation": "state and enforce the upload size/type limit",
+      "owner": "unowned"
+    },
+    {
+      "tool": "privacy",
+      "severity": "low",
+      "rule": "referrer-policy",
+      "file": "(repo)",
+      "line": 0,
+      "title": "referrer-policy: third-party requests with no Referrer-Policy",
+      "snippet": "no Referrer-Policy header or <meta name=referrer>",
+      "meaning": "By default the full page URL (including path and query) is sent as Referer to third parties.",
+      "evidence": "static",
+      "remediation": "send `Referrer-Policy: strict-origin-when-cross-origin` (or `no-referrer`)",
+      "owner": "unowned"
+    },
+    {
+      "tool": "privacy",
+      "severity": "low",
+      "rule": "privacy-doc",
+      "file": "(repo)",
+      "line": 0,
+      "title": "privacy-doc: no privacy policy file",
+      "snippet": "expected PRIVACY.md or PrivacyInfo.xcprivacy",
+      "meaning": "The repo collects/transmits data but ships no privacy policy/manifest file.",
+      "evidence": "static",
+      "remediation": "add a PRIVACY.md/policy (or link one) and state what is collected",
+      "owner": "unowned"
+    },
+    {
+      "tool": "privacy",
+      "severity": "info",
+      "rule": "pii-email",
+      "file": "README.md",
+      "line": 1,
+      "title": "pii-email: docs: 1 address(es) in README.md",
+      "snippet": "m***@kearugalabs.com",
+      "meaning": "Docs publish these email addresses (contact/maintainer info); confirm they are meant to be public.",
+      "evidence": "static",
+      "remediation": "move the value to config/env, or mark it as an example so the rule can ignore it",
+      "owner": "unowned"
+    },
+    {
+      "tool": "privacy",
+      "severity": "info",
+      "rule": "pii-email",
+      "file": "tests/test_sparktuner.py",
+      "line": 1,
+      "title": "pii-email: docs: 1 address(es) in tests/test_sparktuner.py",
+      "snippet": "m***@kearugalabs.com",
+      "meaning": "Docs publish these email addresses (contact/maintainer info); confirm they are meant to be public.",
+      "evidence": "static",
+      "remediation": "move the value to config/env, or mark it as an example so the rule can ignore it",
+      "owner": "unowned"
+    },
+    {
+      "tool": "privacy",
+      "severity": "info",
+      "rule": "upload-surface",
+      "file": ".github/workflows/repobeagle.yml",
+      "line": 16,
+      "title": "upload-surface: file upload",
+      "snippet": "security-events: write # requested by the reusable workflow even when SARIF upload is unused",
+      "meaning": "Accepts user-supplied files or request bodies: data enters the service.",
+      "evidence": "static",
+      "remediation": "check where the uploaded file is stored and who can read it",
+      "owner": "unowned"
+    },
+    {
+      "tool": "privacy",
+      "severity": "info",
+      "rule": "external-endpoint",
+      "file": "tests/test_sparktuner.py",
+      "line": 389,
+      "title": "external-endpoint: kearugalabs.com",
+      "snippet": "self.assertEqual(mod.COMPANY_URL, \"https://kearugalabs.com\")",
+      "meaning": "Unknown third-party host kearugalabs.com: test fixture URL.",
+      "evidence": "static",
+      "owner": "unowned"
+    },
+    {
+      "tool": "privacy",
+      "severity": "info",
+      "rule": "external-endpoint",
+      "file": "tests/test_sparktuner.py",
+      "line": 388,
+      "title": "external-endpoint: x.com",
+      "snippet": "self.assertEqual(mod.X_URL, \"https://x.com/0xWhiteMage\")",
+      "meaning": "Network destination x.com (known platform/infrastructure).",
+      "evidence": "static",
+      "owner": "unowned"
+    }
+  ],
+  "raw_findings_count": 13,
+  "notes": [
+    "guarddog: no python/npm package manifest at repo root (skipped)",
+    "AI review skipped (set BEAGLE_LLM_URL to enable; REPO_GUARD_LLM_URL also accepted)",
+    "owners: no CODEOWNERS found; every finding is unowned"
+  ],
+  "recommended_actions": [
+    "No red flags found by static analysis. Still pin versions and install in a venv/container.",
+    "Static scanning can't prove safety; it does not observe runtime behavior."
+  ]
+}
