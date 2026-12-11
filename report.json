@@ -1,5 +1,5 @@
 {
-  "version": "1.204.0",
+  "version": "1.205.0",
   "verdict": "GREEN",
   "why": "No significant findings from any scanner",
   "counts": {
@@ -17,20 +17,20 @@
     "mode": "docker (--network none, read-only)",
     "profile": "balanced",
     "files": 17,
-    "seconds": 8.7,
-    "scanned_at": "2026-12-10T18:46:37Z",
+    "seconds": 7.9,
+    "scanned_at": "2026-12-11T17:00:32Z",
     "tools": {
       "gitleaks": {
         "findings": 0,
-        "seconds": 0.6,
+        "seconds": 0.4,
         "ok": true,
         "version": "8.30.1"
       },
       "semgrep": {
         "findings": 0,
-        "seconds": 1.7,
+        "seconds": 1.9,
         "ok": true,
-        "version": "1.187.0"
+        "version": "1.188.0"
       },
       "guarddog": {
         "findings": 0,
@@ -40,13 +40,13 @@
       },
       "bandit": {
         "findings": 0,
-        "seconds": 0.4,
+        "seconds": 0.3,
         "ok": true,
         "version": "1.9.4"
       },
       "agent-checks": {
         "findings": 13,
-        "seconds": 0.9,
+        "seconds": 0.7,
         "ok": true,
         "files": 17
       },
@@ -470,12 +470,12 @@
         "documented": true
       }
     },
-    "image_ref": "ghcr.io/javierbits/repobeagle:v1.204.0",
-    "image_digest": "ghcr.io/javierbits/repobeagle@sha256:bc569a477bfd856ea512b082ee1ad0e6f7fb29112ae66fc6e8bc727223e0c1a5",
-    "toolchain_ref": "f6b2eccc27bb8ced9e67ffef4d128ab5f792b8f5",
-    "run_url": "https://github.com/0xWhiteMage/DGX-Spark-GB10-SystemOptimiser/actions/runs/48620117206",
+    "image_ref": "ghcr.io/javierbits/repobeagle:v1.205.0",
+    "image_digest": "ghcr.io/javierbits/repobeagle@sha256:3c8d2d88be8508a71d4c941e9fcf4b911150b5bd13423e9f95b361ec6f0528f2",
+    "toolchain_ref": "04f272460f6c36b5debb90ce8a03b927800a9bae",
+    "run_url": "https://github.com/0xWhiteMage/DGX-Spark-GB10-SystemOptimiser/actions/runs/48831267755",
     "scanned_repo": "0xWhiteMage/DGX-Spark-GB10-SystemOptimiser",
-    "scanned_sha": "a6af159e200fae997c9a0691a16097180ee7efab"
+    "scanned_sha": "2099383edf3b38292496cb509a555ebebfb6fc0c"
   },
   "privacy_summary": {
     "network": [
