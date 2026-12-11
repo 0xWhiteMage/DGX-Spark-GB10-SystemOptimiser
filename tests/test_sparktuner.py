@@ -147,8 +147,11 @@ class UtilityTests(unittest.TestCase):
         self.assertNotIn("fwupd-refresh.timer", standard)
         self.assertNotIn("fwupd-refresh.timer", extended)
         self.assertIn("snapd.snap-repair.timer", basic)
+        self.assertIn("cups.path", basic)
         self.assertNotIn("dgx-dashboard.service", basic)
         self.assertIn("avahi-daemon.service", extended)
+        self.assertIn("gnome-remote-desktop.service", extended)
+        self.assertNotIn("gnome-remote-desktop.service", standard)
         self.assertNotIn("dgx-dashboard.service", mod.selected_services("standard", keep_dashboard=True))
 
     def test_block_name_validation(self):
@@ -166,8 +169,37 @@ class UtilityTests(unittest.TestCase):
         text = mod.earlyoom_config_text("# local note\nOTHER=1\nEARLYOOM_ARGS=\"old\"\n")
         self.assertIn("# local note", text)
         self.assertIn("OTHER=1", text)
-        self.assertIn('EARLYOOM_ARGS="-m 5,3 -s 100,100"', text)
+        self.assertIn("-m 5,3 -s 100,100", text)
+        self.assertIn("--prefer", text)
+        self.assertIn("--avoid", text)
         self.assertNotIn('EARLYOOM_ARGS="old"', text)
+
+    def test_earlyoom_config_preserves_existing_prefer_avoid(self):
+        original = 'EARLYOOM_ARGS="-m 2 -s 80 --prefer \'foo\' --avoid \'bar\'"\n'
+        text = mod.earlyoom_config_text(original)
+        self.assertIn("--prefer foo", text)
+        self.assertIn("--avoid bar", text)
+        self.assertNotIn("vllm", text)
+        self.assertIn("-m 5,3 -s 100,100", text)
+
+    def test_earlyoom_config_adds_service_protection_defaults(self):
+        text = mod.earlyoom_config_text("")
+        self.assertIn("--prefer", text)
+        self.assertIn("--avoid", text)
+        self.assertIn("systemd", text)
+        self.assertIn("sshd", text)
+
+    def test_earlyoom_config_replaces_old_managed_comment(self):
+        text = mod.earlyoom_config_text("# Managed by dgxgb10tweak: SIGTERM at 5% memory, SIGKILL at 3%; ignore swap.\n")
+        self.assertEqual(text.count("# Managed by dgxgb10tweak:"), 1)
+
+    def test_earlyoom_config_rejects_shell_unsafe_existing_args(self):
+        with self.assertRaises(SystemExit):
+            mod.earlyoom_config_text('EARLYOOM_ARGS="--avoid \'$(id)\'"\n')
+
+    def test_earlyoom_config_accepts_regex_anchors_and_backslashes(self):
+        text = mod.earlyoom_config_text('EARLYOOM_ARGS="--avoid \'(^|/)\\bsshd\\b$\'"\n')
+        self.assertIn("\\bsshd\\b$", text)
 
     def test_earlyoom_config_is_idempotent(self):
         once = mod.earlyoom_config_text("OTHER=1\n")
@@ -194,6 +226,8 @@ class UtilityTests(unittest.TestCase):
             force=False,
             disk=None,
             readahead=8192,
+            coherent_mode=None,
+            protect_oom_score=False,
         )
         for key, value in overrides.items():
             setattr(args, key, value)
@@ -843,12 +877,206 @@ class UtilityTests(unittest.TestCase):
         self.assertEqual(mod.X_URL, "https://x.com/0xWhiteMage")
         self.assertEqual(mod.COMPANY_URL, "https://kearugalabs.com")
         self.assertEqual(mod.CONTACT_EMAIL, "mage@kearugalabs.com")
-        self.assertEqual(mod.VERSION, "0.2")
+        self.assertEqual(mod.VERSION, "0.3")
         for art in (mod.WHITEMAGE_ART_MINI, mod.WHITEMAGE_ART_MEDIUM):
             self.assertGreaterEqual(len(art), 10)
             self.assertTrue(any(color is not None for row in art for _, color in row))
             self.assertTrue(any(char in "▀▄" for row in art for char, _ in row))
             self.assertTrue(any(char == " " and color is None for row in art for char, color in row))
+
+    def test_display_apply_skips_without_efi_vars(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            request = Path(tmp) / "request"
+            status = Path(tmp) / "status"
+            with mock.patch.object(mod, "DISPLAY_REQUEST", request), mock.patch.object(mod, "DISPLAY_STATUS", status), mock.patch.object(mod, "write_display_request") as write:
+                mod.apply_display("0.5", True, {})
+        write.assert_not_called()
+
+    def test_display_apply_writes_when_status_var_exists(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            request = Path(tmp) / "request"
+            status = Path(tmp) / "status"
+            status.write_bytes(b"\x07\x00\x00\x00\x01\x00\x02\x00\x00")
+            with mock.patch.object(mod, "DISPLAY_REQUEST", request), mock.patch.object(mod, "DISPLAY_STATUS", status), mock.patch.object(mod, "write_display_request") as write:
+                mod.apply_display("0.5", True, {})
+        write.assert_called_once()
+
+    def test_cppc_apply_is_noop_when_enabled(self):
+        with mock.patch.object(mod, "cppc_mode", return_value="Y"), mock.patch.object(mod, "write_change") as write:
+            mod.apply_cppc(True, {})
+        write.assert_not_called()
+
+    def test_cppc_apply_writes_when_disabled(self):
+        with mock.patch.object(mod, "cppc_mode", return_value="N"), mock.patch.object(mod.shutil, "which", return_value="/usr/sbin/update-initramfs"), mock.patch.object(mod, "remember_file_original"), mock.patch.object(mod, "write_change") as write, mock.patch.object(mod, "run_change") as run:
+            mod.apply_cppc(False, {})
+        self.assertIn("auto_sel_mode=1", write.call_args.args[1])
+        self.assertIn(["update-initramfs", "-u"], [call.args[0] for call in run.call_args_list])
+
+    def test_apply_headless_blocks_loaded_fan_module_without_daemon(self):
+        with mock.patch.object(mod, "fan_control_state", return_value=(True, {}, False)), mock.patch.object(mod, "firmware_versions", return_value={}), mock.patch.object(mod, "fan_rpms", return_value=[]), mock.patch.object(mod, "hottest_thermal_c", return_value=None):
+            with self.assertRaises(SystemExit):
+                mod.apply_headless(False, {}, force=False)
+
+    def test_apply_headless_dry_run_warns_without_blocking(self):
+        output = io.StringIO()
+        with mock.patch.object(mod, "fan_control_state", return_value=(True, {}, False)), mock.patch.object(mod, "firmware_versions", return_value={}), mock.patch.object(mod, "fan_rpms", return_value=[]), mock.patch.object(mod, "hottest_thermal_c", return_value=None), mock.patch.object(mod, "probe", return_value=types.SimpleNamespace(stdout="graphical.target\n")), mock.patch.object(mod, "run_change") as run, contextlib.redirect_stdout(output):
+            mod.apply_headless(True, {}, force=False)
+        self.assertIn("warning:", output.getvalue())
+        self.assertIn(["systemctl", "set-default", "multi-user.target"], [call.args[0] for call in run.call_args_list])
+
+    def test_apply_headless_force_proceeds_with_warning(self):
+        with mock.patch.object(mod, "fan_control_state", return_value=(True, {}, False)), mock.patch.object(mod, "firmware_versions", return_value={}), mock.patch.object(mod, "fan_rpms", return_value=[]), mock.patch.object(mod, "hottest_thermal_c", return_value=None), mock.patch.object(mod, "probe", return_value=types.SimpleNamespace(stdout="graphical.target\n")), mock.patch.object(mod, "run_change") as run:
+            mod.apply_headless(True, {}, force=True)
+        self.assertIn(["systemctl", "set-default", "multi-user.target"], [call.args[0] for call in run.call_args_list])
+
+    def test_apply_targets_preflights_headless_before_state_or_mutation(self):
+        args = self.wizard_args(targets=["headless"], dry_run=False)
+        with mock.patch.object(mod, "headless_fan_check", side_effect=SystemExit("blocked")), mock.patch.object(mod, "apply_headless") as apply, mock.patch.object(mod, "load_state") as load:
+            with self.assertRaises(SystemExit):
+                mod.apply_targets(["headless"], args)
+        apply.assert_not_called()
+        load.assert_not_called()
+
+    def test_protect_apply_writes_service_and_slice_dropins(self):
+        with mock.patch.object(mod, "unit_exists", return_value=True), mock.patch.object(mod, "unit_state", return_value={"enabled": "enabled", "active": "active"}), mock.patch.object(mod, "remember_file_original"), mock.patch.object(mod, "write_change") as write, mock.patch.object(mod, "run_change") as run:
+            mod.apply_protect(True, {}, False)
+        paths = [call.args[0] for call in write.call_args_list]
+        self.assertIn(mod.PROTECT_SSH_DROPIN, paths)
+        self.assertIn(mod.PROTECT_JOURNALD_DROPIN, paths)
+        self.assertIn(mod.PROTECT_USER_SLICE_DROPIN, paths)
+        self.assertIn("MemoryMin=256M", write.call_args_list[0].args[1])
+        self.assertIn("MemoryLow=1G", write.call_args_list[-1].args[1])
+        self.assertIn(["systemctl", "daemon-reload"], [call.args[0] for call in run.call_args_list])
+
+    def test_undo_protect_restores_dropins(self):
+        args = types.SimpleNamespace(targets=["protect"], host=None, dry_run=True)
+        with mock.patch.object(mod, "load_state", return_value={"originals": {}}), mock.patch.object(mod, "restore_file_original") as restore, mock.patch.object(mod, "run_change") as run:
+            mod.undo(args)
+        self.assertEqual(restore.call_count, 3)
+        self.assertIn(["systemctl", "daemon-reload"], [call.args[0] for call in run.call_args_list])
+
+    def test_applied_protect_names_use_unit_directories(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            paths = []
+            for unit in ("ssh.service", "systemd-journald.service", "user.slice"):
+                path = Path(tmp) / f"{unit}.d" / "10-sparktuner-protect.conf"
+                path.parent.mkdir(parents=True)
+                path.write_text("[Service]\n")
+                paths.append(path)
+            with mock.patch.dict(mod.MANAGED_FILES, {"protect": tuple(paths)}):
+                self.assertEqual(
+                    mod.applied_protect_names(),
+                    ["ssh.service", "systemd-journald.service", "user.slice"],
+                )
+
+    def test_driver_apply_writes_modprobe_and_regenerates_initramfs(self):
+        with mock.patch.object(mod.shutil, "which", return_value="/usr/sbin/update-initramfs"), mock.patch.object(mod, "remember_file_original"), mock.patch.object(mod, "write_change") as write, mock.patch.object(mod, "run_change") as run:
+            mod.apply_driver("numa", False, {})
+        self.assertIn("options nvidia NVreg_CoherentGPUMemoryMode=numa", write.call_args.args[1])
+        self.assertIn(["update-initramfs", "-u"], [call.args[0] for call in run.call_args_list])
+
+    def test_driver_apply_restores_modprobe_when_initramfs_fails(self):
+        failure = RuntimeError("command failed (1): update-initramfs -u")
+        with mock.patch.object(mod.shutil, "which", return_value="/usr/sbin/update-initramfs"), mock.patch.object(mod, "remember_file_original"), mock.patch.object(mod, "write_change"), mock.patch.object(mod, "restore_file_original") as restore, mock.patch.object(mod, "run_change", side_effect=[failure, types.SimpleNamespace(returncode=0)]) as run:
+            with self.assertRaises(RuntimeError):
+                mod.apply_driver("numa", False, {"originals": {}})
+        restore.assert_called_once()
+        self.assertEqual(run.call_count, 2)
+
+    def test_driver_apply_driver_mode_removes_managed_file(self):
+        with mock.patch.object(mod, "COHERENT_CONF") as conf, mock.patch.object(mod.shutil, "which", return_value="/usr/sbin/update-initramfs") as which, mock.patch.object(mod, "remember_file_original") as remember, mock.patch.object(mod, "remove_path") as remove, mock.patch.object(mod, "regenerate_initramfs") as regen:
+            conf.exists.return_value = True
+            mod.apply_driver("driver", False, {})
+        remember.assert_called_once()
+        remove.assert_called_once_with(conf, False)
+        regen.assert_called_once()
+        which.assert_called_once()
+
+    def test_driver_apply_driver_mode_without_file_is_noop(self):
+        output = io.StringIO()
+        with mock.patch.object(mod, "COHERENT_CONF") as conf, mock.patch.object(mod.shutil, "which") as which, mock.patch.object(mod, "remove_path") as remove, mock.patch.object(mod, "regenerate_initramfs") as regen, contextlib.redirect_stdout(output):
+            conf.exists.return_value = False
+            mod.apply_driver("driver", False, {})
+        which.assert_not_called()
+        remove.assert_not_called()
+        regen.assert_not_called()
+        self.assertIn("no managed file", output.getvalue())
+
+    def test_driver_dry_run_requires_update_initramfs(self):
+        with mock.patch.object(mod.shutil, "which", return_value=None):
+            with self.assertRaises(RuntimeError):
+                mod.apply_driver("numa", True, {})
+
+    def test_driver_requires_explicit_mode(self):
+        with self.assertRaises(SystemExit):
+            mod.apply_driver(None, True, {})
+
+    def test_driver_target_requires_mode_before_platform_checks(self):
+        args = self.wizard_args(targets=["driver"])
+        with self.assertRaises(SystemExit):
+            mod.validate_tune_options(args)
+
+    def test_undo_driver_regenerates_initramfs(self):
+        args = types.SimpleNamespace(targets=["driver"], host=None, dry_run=True)
+        with mock.patch.object(mod, "load_state", return_value={"originals": {}}), mock.patch.object(mod, "restore_file_original", return_value=True), mock.patch.object(mod, "run_change") as run:
+            mod.undo(args)
+        self.assertIn(["update-initramfs", "-u"], [call.args[0] for call in run.call_args_list])
+
+    def test_memory_tui_includes_4096(self):
+        self.assertIn(4096, mod.TUI_ADJUST_STEPS["memory"][1])
+
+    def test_memory_cost_warning_for_large_watermarks(self):
+        output = io.StringIO()
+        with mock.patch.object(mod, "memory_watermark_estimate", return_value=(131072, 8000, 12000)), mock.patch.object(mod, "probe", return_value=types.SimpleNamespace(stdout="1\n")), mock.patch.object(mod, "remember"), mock.patch.object(mod, "remember_file_original"), mock.patch.object(mod, "write_change"), mock.patch.object(mod, "run_change"), contextlib.redirect_stdout(output):
+            mod.apply_memory(4096, 300, True, {})
+        self.assertIn("warning:", output.getvalue())
+
+    def test_doctor_subcommand_is_available(self):
+        args = mod.build_parser().parse_args(["doctor"])
+        self.assertIs(args.func, mod.doctor)
+
+    def test_firmware_versions_parses_ec_and_uefi(self):
+        payload = json.dumps({"Devices": [{"Name": "Embedded Controller", "Version": "0x02000006"}, {"Name": "UEFI Device Firmware", "Version": "0x03000007"}]})
+        with mock.patch.object(mod.shutil, "which", return_value="/usr/bin/fwupdmgr"), mock.patch.object(mod, "probe", return_value=types.SimpleNamespace(returncode=0, stdout=payload)):
+            versions = mod.firmware_versions()
+        self.assertEqual(versions["ec"], "0x02000006")
+        self.assertEqual(versions["uefi_fw"], "0x03000007")
+
+    def test_version_number_parses_hex_and_dotted_versions(self):
+        self.assertEqual(mod.version_number("0x03000D07"), mod.EC_FAN_FIX_VERSION)
+        self.assertEqual(mod.version_number("3.13.7"), mod.EC_FAN_FIX_VERSION)
+        self.assertEqual(mod.version_number("2.0.0.6"), 0x02000006)
+        self.assertLess(mod.version_number("3.13.6"), mod.EC_FAN_FIX_VERSION)
+        self.assertIsNone(mod.version_number("Not Supported"))
+        self.assertIsNone(mod.version_number(None))
+        self.assertIsNone(mod.version_number("3.13"))
+
+    def test_apply_headless_warns_for_dotted_ec_with_fan_daemon(self):
+        output = io.StringIO()
+        fan_units = {"dgx-fan-control.service": {"enabled": "enabled", "active": "active"}}
+        with mock.patch.object(mod, "firmware_versions", return_value={"ec": "3.13.7"}), mock.patch.object(mod, "fan_rpms", return_value=[2050]), mock.patch.object(mod, "hottest_thermal_c", return_value=55.0), mock.patch.object(mod, "probe", return_value=types.SimpleNamespace(stdout="graphical.target\n")), mock.patch.object(mod, "run_change"), contextlib.redirect_stdout(output):
+            mod.apply_headless(True, {}, force=False, fan_units=fan_units)
+        self.assertIn("EC 3.13.7+", output.getvalue())
+
+    def test_earlyoom_merged_args_preserves_unknown_flags(self):
+        args = mod.earlyoom_merged_args(["-r", "60", "--dryrun", "-m", "2", "-s", "80"])
+        self.assertIn("--dryrun", args)
+        self.assertIn("60", args)
+        self.assertIn("-m", args)
+        self.assertIn("5,3", args)
+
+    def test_earlyoom_merged_args_preserves_explicitly_empty_prefer(self):
+        args = mod.earlyoom_merged_args(["--prefer", ""])
+        prefer_index = args.index("--prefer")
+        self.assertEqual(args[prefer_index + 1], "")
+        self.assertNotIn(mod.EARLYOOM_PREFER, args)
+
+    def test_remote_argv_passes_driver_and_protect_options(self):
+        args = self.wizard_args(coherent_mode="numa", protect_oom_score=True)
+        argv = mod.remote_argv(REMOTE_TEST_PATH, ["driver", "protect"], args)
+        self.assertIn("--coherent-mode", argv)
+        self.assertIn("numa", argv)
+        self.assertIn("--protect-oom-score", argv)
 
 
 if __name__ == "__main__":

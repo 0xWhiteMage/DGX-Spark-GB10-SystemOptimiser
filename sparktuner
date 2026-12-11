@@ -26,7 +26,7 @@ import urllib.request
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 
-VERSION = "0.2"
+VERSION = "0.3"
 BRAND_NAME = "DGX Spark / GB10 System Optimiser"
 BRAND_BYLINE = "by thewhitemage"
 X_URL = "https://x.com/0xWhiteMage"
@@ -49,6 +49,12 @@ DISPLAY_REQUEST = Path("/sys/firmware/efi/efivars/NvidiaDispFrmSizeRequest-284e1
 DISPLAY_STATUS = Path("/sys/firmware/efi/efivars/NvidiaDispFrmStatus-284e19b9-235f-4aab-ae4c-190456d1bd76")
 FWUPD_REFRESH_TIMER = "fwupd-refresh.timer"
 FWUPD_REFRESH_DROPIN = Path("/etc/systemd/system/fwupd-refresh.timer.d/10-sparktuner-schedule.conf")
+PROTECT_SSH_DROPIN = Path("/etc/systemd/system/ssh.service.d/10-sparktuner-protect.conf")
+PROTECT_JOURNALD_DROPIN = Path("/etc/systemd/system/systemd-journald.service.d/10-sparktuner-protect.conf")
+PROTECT_USER_SLICE_DROPIN = Path("/etc/systemd/system/user.slice.d/10-sparktuner-protect.conf")
+COHERENT_CONF = Path("/etc/modprobe.d/zz-dgxgb10-coherent.conf")
+CPPC_CONF = Path("/etc/modprobe.d/zz-dgxgb10-cppc.conf")
+CPPC_MODE_PATH = Path("/sys/module/cppc_cpufreq/parameters/auto_sel_mode")
 
 MANAGED_FILES = {
     "time": (CHRONY_CONF,),
@@ -57,6 +63,9 @@ MANAGED_FILES = {
     "memory": (MEMORY_SYSCTL,),
     "oom": (EARLYOOM_DEFAULT,),
     "storage": (READAHEAD_RULE,),
+    "protect": (PROTECT_SSH_DROPIN, PROTECT_JOURNALD_DROPIN, PROTECT_USER_SLICE_DROPIN),
+    "driver": (COHERENT_CONF,),
+    "cppc": (CPPC_CONF,),
 }
 MANAGED_UNITS = {
     "cpu": (CPU_UNIT.name,),
@@ -65,7 +74,7 @@ MANAGED_UNITS = {
 
 SETUP = ["time", "cpu", "gpu", "memory", "oom", "storage", "display", "headless", "services"]
 CORE = ["time", "cpu", "gpu", "memory", "oom", "storage", "display"]
-SIMPLE_TWEAKS = {"time", "cpu", "gpu", "memory", "oom", "storage", "display", "headless", "services", "firmware"}
+SIMPLE_TWEAKS = {"time", "cpu", "gpu", "memory", "oom", "storage", "display", "headless", "services", "firmware", "protect", "driver", "cppc"}
 ALIASES = {
     "time-sync": "time",
     "gpu-clock-cap": "gpu",
@@ -79,6 +88,7 @@ BASE_SERVICES = [
     "bluetooth.service",
     "cups.service",
     "cups.socket",
+    "cups.path",
     "cups-browsed.service",
     "snapd.service",
     "snapd.socket",
@@ -91,14 +101,15 @@ EXTRA_SERVICES = [
     "avahi-daemon.socket",
     "ModemManager.service",
     "apport.service",
+    "gnome-remote-desktop.service",
 ]
 APT_UPDATED = False
 GB10_TOKENS = ("gb10", "dgx spark", "ascent gx10")
 
 
-def probe(cmd):
+def probe(cmd, timeout=20):
     try:
-        return subprocess.run(cmd, text=True, capture_output=True, timeout=20, check=False)
+        return subprocess.run(cmd, text=True, capture_output=True, timeout=timeout, check=False)
     except (OSError, subprocess.TimeoutExpired) as exc:
         return subprocess.CompletedProcess(cmd, 127, "", str(exc))
 
@@ -716,6 +727,10 @@ def remote_argv(remote_path, targets, args, streaming=False, sudo_password=False
     argv.extend(["--readahead", str(args.readahead), "--min-free-mb", str(args.min_free_mb), "--watermark", str(args.watermark)])
     argv.extend(["--display", args.display, "--services", args.services])
     argv.extend(["--firmware-refresh-time", getattr(args, "firmware_refresh_time", "06:00")])
+    if getattr(args, "coherent_mode", None):
+        argv.extend(["--coherent-mode", args.coherent_mode])
+    if getattr(args, "protect_oom_score", False):
+        argv.append("--protect-oom-score")
     if args.disk:
         argv.extend(["--disk", args.disk])
     for skip in args.skip or []:
@@ -875,6 +890,10 @@ def validate_tune_options(args):
         raise SystemExit("error: --display must be auto, 0.5, 1, 2, or 4")
     if args.services not in {"basic", "standard", "extended"}:
         raise SystemExit("error: --services must be basic, standard, or extended")
+    if getattr(args, "coherent_mode", None) not in {None, "numa", "driver"}:
+        raise SystemExit("error: --coherent-mode must be numa or driver")
+    if "driver" in getattr(args, "targets", []) and not getattr(args, "coherent_mode", None):
+        raise SystemExit("error: apply driver requires --coherent-mode numa or driver")
     args.firmware_refresh_time = parse_firmware_refresh_time(args.firmware_refresh_time)
 
 
@@ -1102,6 +1121,11 @@ def apply_cpu(mhz, governor, force, dry_run, state):
         remember(state, "cpu_policies", snapshot)
     elif not dry_run:
         raise RuntimeError("no cpufreq policies were found")
+    mode = cppc_mode()
+    if mode == "N":
+        print("warning: cppc auto_sel_mode is N; the delivered P-core clock may stay at its floor. DGX OS 7.6 enables auto_sel_mode=1")
+    elif mode is None:
+        print("note: this kernel does not expose cppc auto_sel_mode; delivered clocks may be firmware-managed")
     if dry_run and not snapshot:
         print("+ detect GB10 P-core cpufreq policies")
     write_change(CPU_HELPER, cpu_helper_text(), dry_run, mode=0o755)
@@ -1121,11 +1145,24 @@ vm.watermark_boost_factor=0
 """
 
 
+def memory_watermark_estimate(min_free_mb, watermark):
+    total_mb = meminfo_value("MemTotal") // 1024
+    if not total_mb:
+        return None
+    low = min_free_mb + total_mb * watermark / 10000
+    high = min_free_mb + 2 * total_mb * watermark / 10000
+    return total_mb, low, high
+
+
 def apply_memory(min_free_mb, watermark, dry_run, state):
     if not (128 <= min_free_mb <= 4096):
         raise SystemExit("error: --min-free-mb must be between 128 and 4096")
     if not (10 <= watermark <= 500):
         raise SystemExit("error: --watermark must be between 10 and 500")
+    estimate = memory_watermark_estimate(min_free_mb, watermark)
+    if estimate and (min_free_mb >= 1024 or watermark >= 200):
+        total_mb, low, high = estimate
+        print(f"warning: {min_free_mb} MiB floor with watermark scale {watermark} implies ~{low:.0f}-{high:.0f} MiB of watermark headroom on {total_mb} MiB RAM; workloads and MemAvailable lose that memory")
     settings = {
         "vm.min_free_kbytes": str(min_free_mb * 1024),
         "vm.watermark_scale_factor": str(watermark),
@@ -1145,14 +1182,88 @@ def apply_memory(min_free_mb, watermark, dry_run, state):
 
 
 EARLYOOM_ARGS = "-m 5,3 -s 100,100"
+EARLYOOM_AVOID = r"(^|/)(systemd|sshd|systemd-logind|dbus-daemon|NetworkManager)$"
+EARLYOOM_PREFER = r"(^|/)(vllm|VLLM|sglang|llama-server|llama-cli|ollama|tritonserver|python3?(\.[0-9]+)?)$"
+
+
+def earlyoom_token_is_safe(token):
+    if any(char in token for char in ('"', "'", "`")):
+        return False
+    if re.search(r"\$(?:[A-Za-z0-9_{(@*#?$!-])", token):
+        return False
+    if re.search(r"\\(?:[\\`\"$])", token):
+        return False
+    return True
+
+
+def earlyoom_existing_args(original):
+    match = re.search(r"(?m)^\s*EARLYOOM_ARGS=(.*)$", original or "")
+    if not match:
+        return []
+    value = match.group(1).strip()
+    if len(value) >= 2 and value[0] == value[-1] and value[0] in "\"'":
+        value = value[1:-1]
+    try:
+        tokens = shlex.split(value)
+    except ValueError:
+        tokens = value.split()
+    for token in tokens:
+        if not earlyoom_token_is_safe(token):
+            raise SystemExit(
+                "error: existing EARLYOOM_ARGS contains a shell-unsafe token; "
+                "edit /etc/default/earlyoom manually and retry"
+            )
+    return tokens
+
+
+def earlyoom_merged_args(existing):
+    other = []
+    prefer = None
+    avoid = None
+    index = 0
+    while index < len(existing):
+        token = existing[index]
+        if token in {"-m", "-s"}:
+            index += 2 if index + 1 < len(existing) else 1
+            continue
+        if re.fullmatch(r"-[ms].+", token):
+            index += 1
+            continue
+        if token in {"--prefer", "--avoid"}:
+            value = existing[index + 1] if index + 1 < len(existing) else ""
+            if token == "--prefer":
+                prefer = value
+            else:
+                avoid = value
+            index += 2
+            continue
+        if token.startswith("--prefer="):
+            prefer = token.split("=", 1)[1]
+            index += 1
+            continue
+        if token.startswith("--avoid="):
+            avoid = token.split("=", 1)[1]
+            index += 1
+            continue
+        other.append(token)
+        index += 1
+    args = [*EARLYOOM_ARGS.split(), *other]
+    args.extend(["--prefer", prefer if prefer is not None else EARLYOOM_PREFER])
+    args.extend(["--avoid", avoid if avoid is not None else EARLYOOM_AVOID])
+    return args
+
+
+def earlyoom_args_line(original):
+    args = earlyoom_merged_args(earlyoom_existing_args(original))
+    return 'EARLYOOM_ARGS="' + " ".join(shlex.quote(part) for part in args) + '"'
 
 
 def earlyoom_config_text(original):
-    line = f'EARLYOOM_ARGS="{EARLYOOM_ARGS}"'
-    managed_comment = "# Managed by dgxgb10tweak: SIGTERM at 5% memory, SIGKILL at 3%; ignore swap."
+    managed_comment = "# Managed by dgxgb10tweak: SIGTERM at 5% memory, SIGKILL at 3%; ignore swap; protect system services."
+    line = earlyoom_args_line(original)
     lines = [
         ln for ln in original.splitlines()
-        if not re.match(r"^\s*EARLYOOM_ARGS=", ln) and ln.strip() != managed_comment
+        if not re.match(r"^\s*EARLYOOM_ARGS=", ln) and not ln.startswith("# Managed by dgxgb10tweak:")
     ]
     while lines and not lines[-1].strip():
         lines.pop()
@@ -1161,15 +1272,20 @@ def earlyoom_config_text(original):
 
 
 def apply_oom(dry_run, state):
+    oomd = unit_state("systemd-oomd.service")
+    if oomd.get("active") == "active":
+        print("warning: systemd-oomd is active; running it alongside earlyoom can kill the same processes twice")
     if unit_exists("earlyoom.service"):
         remember(state, "service.earlyoom.service", unit_state("earlyoom.service"))
+    existing = EARLYOOM_DEFAULT.read_text() if EARLYOOM_DEFAULT.exists() else None
+    earlyoom_args_line(existing or "")
     if not (shutil.which("earlyoom") or Path("/usr/sbin/earlyoom").exists()):
         apt_install(["earlyoom"], dry_run)
-    line = f'EARLYOOM_ARGS="{EARLYOOM_ARGS}"'
+    original = EARLYOOM_DEFAULT.read_text() if EARLYOOM_DEFAULT.exists() else None
+    line = earlyoom_args_line(original or "")
     if dry_run:
         print(f"+ set {line} in {EARLYOOM_DEFAULT}")
     else:
-        original = EARLYOOM_DEFAULT.read_text() if EARLYOOM_DEFAULT.exists() else None
         remember(state, "earlyoom_default", original)
         EARLYOOM_DEFAULT.write_text(earlyoom_config_text(original or ""))
     run_change(["systemctl", "enable", "--now", "earlyoom"], dry_run)
@@ -1280,28 +1396,257 @@ def write_display_request(payload, dry_run):
     if not dry_run and not existed and DISPLAY_REQUEST.exists():
         run_change(["chattr", "+i", str(DISPLAY_REQUEST)], dry_run, check=False)
 
+def display_supported():
+    return DISPLAY_REQUEST.exists() or DISPLAY_STATUS.exists()
+
+
 def apply_display(mode_name, dry_run, state):
     key = mode_name.lower()
     if key not in DISPLAY_CODES:
         raise SystemExit("error: --display must be auto, 0.5, 1, 2, or 4")
+    if not display_supported():
+        print("skip display: this firmware does not expose the NvidiaDispFrm* EFI variables")
+        return
     code = DISPLAY_CODES[key]
     current_mode, current_size = display_status()
     if current_mode in DISPLAY_NAMES:
         remember(state, "display_mode", current_mode)
         print(f"current display reservation: {DISPLAY_NAMES[current_mode]} ({current_size} MiB)")
-    if not dry_run and not DISPLAY_REQUEST.parent.exists():
-        raise RuntimeError("EFI variables are not available; display memory cannot be configured from this OS")
     payload = b"\x07\x00\x00\x00" + bytes([code])
     write_display_request(payload, dry_run)
     print(f"note: requested {DISPLAY_NAMES[code]}; UEFI applies it once at the next boot")
 
 
-def apply_headless(dry_run, state):
+FAN_CONTROL_UNITS = ("dgx-fan-control.service", "dgx-fan-daemon.service")
+FAN_MODULE_PATH = Path("/sys/module/dgx_ec_fan_control")
+EC_FAN_FIX_VERSION = 0x03000D07
+
+
+def firmware_versions():
+    fwupd = shutil.which("fwupdmgr")
+    if not fwupd:
+        return {}
+    result = probe([fwupd, "get-devices", "--json"], timeout=5)
+    if result.returncode or not result.stdout.strip():
+        return {}
+    try:
+        data = json.loads(result.stdout)
+    except ValueError:
+        return {}
+    if not isinstance(data, dict):
+        return {}
+    versions = {}
+    uefi = []
+    for device in data.get("Devices", []):
+        if not isinstance(device, dict):
+            continue
+        name = str(device.get("Name", ""))
+        version = device.get("Version")
+        if not version:
+            continue
+        if name == "Embedded Controller":
+            versions["ec"] = str(version)
+        elif name == "UEFI Device Firmware":
+            uefi.append(str(version))
+        elif name == "UEFI dbx":
+            versions["dbx"] = str(version)
+    if uefi:
+        versions["uefi_fw"] = ",".join(dict.fromkeys(uefi))
+    return versions
+
+
+def version_number(text):
+    text = str(text).strip()
+    try:
+        return int(text, 0)
+    except ValueError:
+        pass
+    parts = text.split(".")
+    if len(parts) not in (3, 4) or not all(part.isdigit() for part in parts):
+        return None
+    numbers = [int(part) for part in parts]
+    if len(numbers) == 3:
+        numbers.insert(1, 0)
+    if any(number > 0xFF for number in numbers):
+        return None
+    return (numbers[0] << 24) | (numbers[1] << 16) | (numbers[2] << 8) | numbers[3]
+
+
+def fan_control_state():
+    module = FAN_MODULE_PATH.exists()
+    units = {unit: unit_state(unit) for unit in FAN_CONTROL_UNITS if unit_exists(unit)}
+    return module, units, any(state.get("active") == "active" for state in units.values())
+
+
+def fan_rpms():
+    rpms = []
+    for path in sorted(Path("/sys/class/hwmon").glob("hwmon*/fan*_input")):
+        try:
+            rpms.append(int(path.read_text().strip()))
+        except (OSError, ValueError):
+            pass
+    return rpms
+
+
+def hottest_thermal_c():
+    temps = []
+    for path in sorted(Path("/sys/class/thermal").glob("thermal_zone*/temp")):
+        try:
+            temps.append(int(path.read_text().strip()) / 1000)
+        except (OSError, ValueError):
+            pass
+    return max(temps) if temps else None
+
+
+def headless_fan_check(dry_run, force):
+    module, fan_units, fan_active = fan_control_state()
+    if module and not fan_active:
+        message = "dgx_ec_fan_control is loaded without an active fan daemon; reboot or use --force before switching to headless"
+        if not dry_run and not force:
+            raise SystemExit("error: " + message)
+        print("warning: " + message)
+    return fan_units
+
+
+def apply_headless(dry_run, state, force=False, fan_units=None):
+    if fan_units is None:
+        fan_units = headless_fan_check(dry_run, force)
+    versions = firmware_versions() if fan_units else {}
+    ec = version_number(versions.get("ec"))
+    if ec is not None and ec >= EC_FAN_FIX_VERSION and fan_units:
+        print("warning: EC 3.13.7+ changed the fan override path; verify the fan daemon still controls fans in headless mode")
+    rpms = fan_rpms()
+    hottest = hottest_thermal_c()
+    if rpms and max(rpms) == 0 and hottest is not None and hottest >= 70:
+        print(f"warning: fan tachometer reads 0 RPM at {hottest:.0f} C; check cooling before headless boot")
     current = probe(["systemctl", "get-default"]).stdout.strip()
     if current:
         remember(state, "default_target", current)
     run_change(["systemctl", "set-default", "multi-user.target"], dry_run)
     print("note: this takes effect at the next boot; desktop packages remain installed")
+
+
+def protect_service_content(oom_score=False):
+    lines = [
+        "# Managed by sparktuner. Remove with: sparktuner undo protect",
+        "[Service]",
+        "MemoryMin=256M",
+        "CPUWeight=1000",
+        "IOWeight=1000",
+    ]
+    if oom_score:
+        lines.append("OOMScoreAdjust=-1000")
+    return "\n".join(lines) + "\n"
+
+
+def protect_user_slice_content():
+    return (
+        "# Managed by sparktuner. Remove with: sparktuner undo protect\n"
+        "[Slice]\n"
+        "MemoryLow=1G\n"
+    )
+
+
+def apply_protect(dry_run, state, oom_score=False):
+    if unit_exists("ssh.service"):
+        remember_file_original(state, PROTECT_SSH_DROPIN)
+        write_change(PROTECT_SSH_DROPIN, protect_service_content(oom_score), dry_run)
+        if unit_state("ssh.service").get("active") != "active":
+            print("note: ssh.service is not active; if ssh.socket is enabled, new sessions may still be socket-activated")
+    else:
+        print("skip ssh.service: not installed")
+    if unit_exists("systemd-journald.service"):
+        remember_file_original(state, PROTECT_JOURNALD_DROPIN)
+        write_change(PROTECT_JOURNALD_DROPIN, protect_service_content(oom_score), dry_run)
+    else:
+        print("skip systemd-journald.service: not installed")
+    remember_file_original(state, PROTECT_USER_SLICE_DROPIN)
+    write_change(PROTECT_USER_SLICE_DROPIN, protect_user_slice_content(), dry_run)
+    run_change(["systemctl", "daemon-reload"], dry_run)
+    print("note: MemoryMin/CPUWeight/IOWeight apply when each unit next starts; no services were restarted")
+
+
+def coherent_conf_content():
+    return (
+        "# Managed by sparktuner. Remove with: sparktuner undo driver\n"
+        "options nvidia NVreg_CoherentGPUMemoryMode=numa\n"
+    )
+
+
+def regenerate_initramfs(state, path, dry_run):
+    try:
+        run_change(["update-initramfs", "-u"], dry_run)
+    except (OSError, RuntimeError):
+        print(f"warning: initramfs regeneration failed; restoring {path}")
+        restore_file_original(state.get("originals", {}), path, dry_run)
+        run_change(["update-initramfs", "-u"], dry_run, check=False)
+        raise
+
+
+def apply_driver(mode, dry_run, state):
+    if mode not in {"numa", "driver"}:
+        raise SystemExit("error: apply driver requires --coherent-mode numa or driver")
+    if mode == "driver":
+        if not COHERENT_CONF.exists():
+            print("coherent memory mode is already the driver default; no managed file to remove")
+            return
+        if not shutil.which("update-initramfs"):
+            raise RuntimeError("update-initramfs was not found; cannot restore the driver default")
+        remember_file_original(state, COHERENT_CONF)
+        remove_path(COHERENT_CONF, dry_run)
+        regenerate_initramfs(state, COHERENT_CONF, dry_run)
+        print("note: coherent memory mode returned to the driver default; reboot required")
+        print("note: verify after reboot with: grep CoherentGPUMemoryMode /proc/driver/nvidia/params")
+        return
+    if not shutil.which("update-initramfs"):
+        raise RuntimeError("update-initramfs was not found; cannot persist a driver module option")
+    remember_file_original(state, COHERENT_CONF)
+    write_change(COHERENT_CONF, coherent_conf_content(), dry_run)
+    regenerate_initramfs(state, COHERENT_CONF, dry_run)
+    print("note: coherent memory mode set to numa; reboot required")
+    print("note: verify after reboot with: grep CoherentGPUMemoryMode /proc/driver/nvidia/params")
+
+
+def coherent_mode():
+    try:
+        text = Path("/proc/driver/nvidia/params").read_text()
+    except OSError:
+        return "unknown"
+    for line in text.splitlines():
+        if line.startswith("CoherentGPUMemoryMode:"):
+            value = line.split(":", 1)[1].strip().strip('"')
+            return value or "driver"
+    return "unknown"
+
+
+def cppc_mode():
+    try:
+        return CPPC_MODE_PATH.read_text().strip()
+    except OSError:
+        return None
+
+
+def apply_cppc(dry_run, state):
+    mode = cppc_mode()
+    if mode == "Y":
+        print("cppc auto_sel_mode is already enabled; no change")
+        return
+    if mode is None:
+        print("skip cppc: this kernel does not expose auto_sel_mode; update to DGX OS 7.6 or newer")
+        return
+    if mode not in {"N", "0"}:
+        print(f"skip cppc: unexpected auto_sel_mode value {mode!r}")
+        return
+    if not shutil.which("update-initramfs"):
+        raise RuntimeError("update-initramfs was not found; cannot persist a cppc module option")
+    remember_file_original(state, CPPC_CONF)
+    content = (
+        "# Managed by sparktuner. Remove with: sparktuner undo cppc\n"
+        "options cppc_cpufreq auto_sel_mode=1\n"
+    )
+    write_change(CPPC_CONF, content, dry_run)
+    regenerate_initramfs(state, CPPC_CONF, dry_run)
+    print("note: cppc auto_sel_mode=1 will apply after reboot")
 
 
 def selected_services(mode, keep_dashboard):
@@ -1773,7 +2118,7 @@ def short_value(spec, args):
 TUI_ADJUST_STEPS = {
     "cpu": ("cpu", [2808, 3000, 3200, 3400, 3900, "uncapped"]),
     "gpu": ("gpu", [1800, 2000, 2200, 2400, 2600, 3003, "uncapped"]),
-    "memory": ("min_free_mb", [256, 512, 1024, 2048]),
+    "memory": ("min_free_mb", [256, 512, 1024, 2048, 4096]),
     "display": ("display", ["auto", "0.5", "1", "2", "4"]),
     "services": ("services", ["basic", "standard", "extended"]),
 }
@@ -2486,6 +2831,9 @@ def tui_setup(args):
     return result["targets"], True
 
 def apply_targets(targets, args):
+    headless_fan_units = None
+    if "headless" in targets:
+        headless_fan_units = headless_fan_check(args.dry_run, args.force)
     state = load_state()
     journal = []
     if not args.dry_run:
@@ -2517,9 +2865,15 @@ def apply_targets(targets, args):
                 elif target == "display":
                     apply_display(args.display, args.dry_run, state)
                 elif target == "headless":
-                    apply_headless(args.dry_run, state)
+                    apply_headless(args.dry_run, state, args.force, headless_fan_units)
                 elif target == "services":
                     apply_services(args.services, args.keep_dashboard, args.firmware_refresh_time, args.dry_run, state)
+                elif target == "protect":
+                    apply_protect(args.dry_run, state, getattr(args, "protect_oom_score", False))
+                elif target == "driver":
+                    apply_driver(getattr(args, "coherent_mode", None), args.dry_run, state)
+                elif target == "cppc":
+                    apply_cppc(args.dry_run, state)
                 elif target == "firmware":
                     firmware_update(args.dry_run)
             finally:
@@ -2601,6 +2955,48 @@ def meminfo_value(name):
     return 0
 
 
+def earlyoom_args_from_file():
+    try:
+        text = EARLYOOM_DEFAULT.read_text()
+    except OSError:
+        return "not configured"
+    match = re.search(r"(?m)^\s*(EARLYOOM_ARGS=.*)$", text)
+    return match.group(1).strip() if match else "not configured"
+
+
+def competing_tuners():
+    units = (
+        "power-profiles-daemon.service",
+        "tuned.service",
+        "cpufrequtils.service",
+        "jetspark-cpu-clock-cap.service",
+        "dgx-fan-control.service",
+        "dgx-fan-daemon.service",
+    )
+    found = [unit for unit in units if unit_exists(unit)]
+    legacy = Path("/etc/systemd/system/jetspark-cpu-clock-cap.service")
+    if legacy.exists() and legacy.name not in found:
+        found.append(legacy.name)
+    return found
+
+
+def gpu_status(smi):
+    fields = (
+        "clocks.current.graphics,pstate,clocks_throttle_reasons.active,"
+        "clocks_throttle_reasons.sw_power_cap,clocks_throttle_reasons.hw_slowdown,"
+        "clocks_throttle_reasons.sw_thermal_slowdown,clocks_throttle_reasons.hw_thermal_slowdown,"
+        "clocks_throttle_reasons.hw_power_brake_slowdown,power.draw,temperature.gpu"
+    )
+    result = probe([smi, "--query-gpu=" + fields, "--format=csv,noheader"])
+    if result.returncode:
+        return probe([smi, "--query-gpu=name,clocks.current.graphics,temperature.gpu,power.draw", "--format=csv,noheader"]).stdout.strip()
+    return result.stdout.strip()
+
+
+def applied_protect_names():
+    return [path.parent.name.removesuffix(".d") for path in MANAGED_FILES["protect"] if path.exists()]
+
+
 def print_status():
     description, gpu, detected = detect_hardware()
     print(f"platform: {description} ({'GB10-like' if detected else 'not recognized as GB10'})")
@@ -2608,10 +3004,12 @@ def print_status():
     rtc_note = "unknown"
     if sta_unsync is not None:
         rtc_note = "RTC writes disarmed" if sta_unsync else "RTC writes may be armed after NTP sync"
-    print(f"time: kernel status {raw}; {rtc_note}; chrony={probe(['systemctl', 'is-active', 'chrony']).stdout.strip() or 'unknown'}")
+    tracking = probe(["chronyc", "tracking"]).stdout
+    leap = next((line.strip() for line in tracking.splitlines() if "Leap status" in line), "")
+    print(f"time: kernel status {raw}; {rtc_note}; chrony={probe(['systemctl', 'is-active', 'chrony']).stdout.strip() or 'unknown'}" + (f"; {leap}" if leap else ""))
     smi = shutil.which("nvidia-smi")
     if smi:
-        out = probe([smi, "--query-gpu=name,clocks.current.graphics,temperature.gpu,power.draw", "--format=csv,noheader"]).stdout.strip()
+        out = gpu_status(smi)
         print("gpu: " + (out or gpu or "present, query unavailable"))
     else:
         print("gpu: nvidia-smi not found")
@@ -2622,17 +3020,27 @@ def print_status():
         print("cpu: " + (caps or "no P-core policies detected"))
     else:
         print("cpu: cpufreq not available")
+    mode = cppc_mode()
+    print("cppc: auto_sel_mode=" + (mode if mode is not None else "unavailable"))
     for key in ("vm.min_free_kbytes", "vm.watermark_scale_factor", "vm.watermark_boost_factor"):
         print(f"{key}: {probe(['sysctl', '-n', key]).stdout.strip() or 'unknown'}")
-    print("oom: earlyoom=" + (probe(["systemctl", "is-active", "earlyoom"]).stdout.strip() or "unknown"))
+    oomd = unit_state("systemd-oomd.service")
+    print(
+        "oom: earlyoom="
+        + (probe(["systemctl", "is-active", "earlyoom"]).stdout.strip() or "unknown")
+        + "; systemd-oomd=" + (oomd.get("active") or "unknown")
+    )
+    print("oom args: " + earlyoom_args_from_file())
     try:
         device = choose_storage_device(None)
         print(f"storage: {device} readahead={Path(f'/sys/block/{device}/queue/read_ahead_kb').read_text().strip()} KiB")
     except (SystemExit, OSError):
         print("storage: readahead device unknown")
-    mode, size = display_status()
-    if mode in DISPLAY_NAMES:
-        print(f"display: {DISPLAY_NAMES[mode]}, reserved {size} MiB")
+    display_mode, size = display_status()
+    if display_mode in DISPLAY_NAMES:
+        print(f"display: {DISPLAY_NAMES[display_mode]}, reserved {size} MiB")
+    elif not display_supported():
+        print("display: unsupported by this firmware (no NvidiaDispFrm* EFI variables)")
     else:
         print("display: reservation status unavailable")
     print("headless: default target=" + (probe(["systemctl", "get-default"]).stdout.strip() or "unknown"))
@@ -2642,11 +3050,76 @@ def print_status():
             state = unit_state(unit)
             rows.append(f"{unit}={state['enabled']}/{state['active']}")
     print("services: " + (", ".join(rows) if rows else "no managed services installed"))
+    versions = firmware_versions()
+    if versions:
+        parts = [f"{key}={value}" for key, value in sorted(versions.items())]
+        print("firmware: " + ", ".join(parts))
+    module, fan_units, fan_active = fan_control_state()
+    rpms = fan_rpms()
+    hottest = hottest_thermal_c()
+    fan_bits = [f"module={'loaded' if module else 'absent'}", f"daemon={'active' if fan_active else 'inactive' if fan_units else 'absent'}"]
+    if rpms:
+        fan_bits.append("rpm=" + ",".join(str(value) for value in rpms))
+    if hottest is not None:
+        fan_bits.append(f"hottest={hottest:.0f}C")
+    print("fan: " + "; ".join(fan_bits))
+    print("driver: coherent-memory=" + coherent_mode())
+    protect_files = applied_protect_names()
+    print("protect: " + (", ".join(protect_files) if protect_files else "off"))
+    tuners = competing_tuners()
+    if tuners:
+        print("tuners: " + ", ".join(tuners))
     mem_available = meminfo_value("MemAvailable")
     if mem_available:
         conservative = mem_available - meminfo_value("KReclaimable") + meminfo_value("SReclaimable")
-        print(f"memory: MemAvailable={mem_available // 1024} MiB; conservative estimate={max(conservative, 0) // 1024} MiB")
-    print("\nchecks: chronyc tracking | grep 'Leap status'; nvidia-smi")
+        print(f"memory: MemAvailable={mem_available // 1024} MiB; conservative estimate={max(conservative, 0) // 1024} MiB (TrueAvailable)")
+    print("\nchecks: chronyc tracking | grep 'Leap status'; nvidia-smi -q -d PERFORMANCE")
+
+
+def doctor(args):
+    print_status()
+    findings = []
+    smi = shutil.which("nvidia-smi")
+    if smi:
+        result = probe([smi, "--query-gpu=clocks.current.graphics,pstate,power.draw,temperature.gpu,clocks_throttle_reasons.active", "--format=csv,noheader"])
+        fields = [part.strip() for part in result.stdout.strip().split(",")]
+        if result.returncode == 0 and len(fields) >= 5:
+            try:
+                clock = float(fields[0].split()[0])
+                power = float(fields[2].split()[0])
+                pstate = fields[1]
+                if pstate == "P0" and clock < 1400 and power < 20:
+                    findings.append(
+                        f"GPU is P0 at {clock:.0f} MHz and {power:.0f} W; this can be the USB-PD clock-latch symptom. "
+                        "Unplug wall power and the Spark for 60 s, then retry."
+                    )
+            except (ValueError, IndexError):
+                pass
+    mode = cppc_mode()
+    if mode == "N":
+        findings.append("cppc auto_sel_mode is N; P-core clocks may sit at their floor. DGX OS 7.6 enables auto_sel_mode=1.")
+    module, fan_units, fan_active = fan_control_state()
+    if module and not fan_active:
+        findings.append("dgx_ec_fan_control is loaded without an active fan daemon; reboot or restore the fan daemon.")
+    rpms = fan_rpms()
+    hottest = hottest_thermal_c()
+    if rpms and max(rpms) == 0 and hottest is not None and hottest >= 70:
+        findings.append(f"fan tachometer reads 0 RPM at {hottest:.0f} C; check cooling before running a load.")
+    oomd = unit_state("systemd-oomd.service")
+    if oomd.get("active") == "active":
+        findings.append("systemd-oomd is active; if earlyoom is also enabled, decide which OOM killer should own the box.")
+    available = meminfo_value("MemAvailable") - meminfo_value("KReclaimable") + meminfo_value("SReclaimable")
+    if available and available < 8 * 1024 * 1024:
+        findings.append(f"conservative free memory is {max(available, 0) // 1024} MiB; stop or shrink the largest GPU workload.")
+    print("\ndoctor:")
+    if findings:
+        for finding in findings:
+            print("  ! " + finding)
+    else:
+        print("  no obvious issues detected")
+    if not display_supported():
+        print("  note: display EFI variables are absent; the display-memory tweak is unsupported on this firmware.")
+    print("  for a load-based GPU throttle test, use: https://github.com/parallelArchitect/spark-gpu-throttle-check")
 
 
 def clean(args):
@@ -2818,6 +3291,18 @@ def undo(args):
                 run_change(["systemctl", "disable", "--now", FWUPD_REFRESH_TIMER], args.dry_run, check=False)
             else:
                 restore_service(FWUPD_REFRESH_TIMER, fwupd_prior, args.dry_run)
+        elif target == "protect":
+            for path in MANAGED_FILES["protect"]:
+                restore_file_original(originals, path, args.dry_run)
+            run_change(["systemctl", "daemon-reload"], args.dry_run)
+        elif target == "driver":
+            if restore_file_original(originals, COHERENT_CONF, args.dry_run):
+                run_change(["update-initramfs", "-u"], args.dry_run)
+                print("note: reboot required to restore the prior coherent-memory mode")
+        elif target == "cppc":
+            if restore_file_original(originals, CPPC_CONF, args.dry_run):
+                run_change(["update-initramfs", "-u"], args.dry_run)
+                print("note: reboot required to restore the prior cppc setting")
     if getattr(args, "interrupted_rollback", False):
         files = active_apply.get("files", {})
         restore_managed_files(files, args.dry_run)
@@ -2881,7 +3366,7 @@ def add_tune_options(parser):
     parser.add_argument("--keep-desktop", action="store_true", help="do not switch to headless boot")
     parser.add_argument("--keep-dashboard", action="store_true", help="do not disable DGX Dashboard")
     parser.add_argument("--allow-non-gb10", action="store_true")
-    parser.add_argument("--force", action="store_true", help="allow unusually low CPU caps")
+    parser.add_argument("--force", action="store_true", help="allow unusually low CPU caps or headless with a loaded fan module lacking its daemon")
     parser.add_argument("--gpu", "--gpu-max-mhz", default="2200", help="GPU ceiling in MHz, or uncapped (default: 2200)")
     parser.add_argument("--cpu", "--cpu-mhz", default="3000", help="P-core ceiling in MHz, or uncapped (default: 3000)")
     parser.add_argument("--governor", default="schedutil", help="CPU governor (default: schedutil)")
@@ -2892,6 +3377,8 @@ def add_tune_options(parser):
     parser.add_argument("--display", default=None, help="display reservation: auto, 0.5, 1, 2, or 4 GB (default: 0.5 headless, auto desktop)")
     parser.add_argument("--services", default="standard", help="basic, standard, or extended (default: standard)")
     parser.add_argument("--firmware-refresh-time", default="06:00", help="fwupd metadata refresh time: HH:MM or vendor (default: 06:00)")
+    parser.add_argument("--coherent-mode", choices=["numa", "driver"], default=None, help="coherent-memory mode for apply driver: numa, or driver to remove the managed file and return to stock CDMM")
+    parser.add_argument("--protect-oom-score", action="store_true", help="also set OOMScoreAdjust=-1000 in protect drop-ins")
     parser.add_argument("--host", help="SSH target, user@host or a bare IP; uses ssh config, keys, agent, or password auth")
     parser.add_argument("--ssh-user", help="SSH username when --host is a bare IP address")
     parser.add_argument("--ssh-password", dest="ssh_password_auth", action="store_true", help="prompt for an SSH password (requires sshpass)")
@@ -2912,10 +3399,13 @@ def build_parser():
     setup_p.set_defaults(func=setup)
 
     apply_p = sub.add_parser("apply", help="apply selected tweaks (default: same as setup)")
-    apply_p.add_argument("targets", nargs="*", help="tweak names: time cpu gpu memory oom storage display headless services")
+    apply_p.add_argument("targets", nargs="*", help="tweak names: time cpu gpu memory oom storage display headless services protect driver cppc")
     add_tune_options(apply_p)
     apply_p.add_argument("--remote-payload", action="store_true", help=argparse.SUPPRESS)
     apply_p.set_defaults(func=apply)
+
+    doctor_p = sub.add_parser("doctor", help="read-only GPU, firmware, memory, and fan diagnostics")
+    doctor_p.set_defaults(func=doctor)
 
     for name in ("clean", "maintain"):
         clean_p = sub.add_parser(name, help="drop caches and compact memory once")

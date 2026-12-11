@@ -18,3 +18,8 @@ jobs:
       - run: ./sparktweak --help >/dev/null
       - run: ./dgxgb10tweak --help >/dev/null
       - run: ./sparktuner setup --dry-run --yes --allow-non-gb10 >/dev/null
+      - run: ./sparktuner doctor >/dev/null
+      - run: ./sparktuner apply protect --dry-run --allow-non-gb10 >/dev/null
+      - run: ./sparktuner apply driver --coherent-mode numa --dry-run --allow-non-gb10 >/dev/null
+      - run: ./sparktuner apply driver --coherent-mode driver --dry-run --allow-non-gb10 >/dev/null
+      - run: ./sparktuner apply cppc --dry-run --allow-non-gb10 >/dev/null
