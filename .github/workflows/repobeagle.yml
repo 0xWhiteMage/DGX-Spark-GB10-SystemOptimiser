@@ -14,11 +14,11 @@ jobs:
       statuses: write        # set the repobeagle/scan commit status
       id-token: write        # keyless-sign the report
       security-events: write # requested by the reusable workflow even when SARIF upload is unused
-    uses: javierbits/repobeagle/.github/workflows/scan.yml@f6b2eccc27bb8ced9e67ffef4d128ab5f792b8f5 # v1.204.0
+    uses: javierbits/repobeagle/.github/workflows/scan.yml@04f272460f6c36b5debb90ce8a03b927800a9bae # v1.205.0
     with:
       profile: balanced
       fail-on-red: false
       privacy-only: false
       badge-branch: "repobeagle"
       set-status: true
-      tools-ref: f6b2eccc27bb8ced9e67ffef4d128ab5f792b8f5 # v1.204.0
+      tools-ref: 04f272460f6c36b5debb90ce8a03b927800a9bae # v1.205.0
