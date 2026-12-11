@@ -17,18 +17,18 @@
     "mode": "docker (--network none, read-only)",
     "profile": "balanced",
     "files": 17,
-    "seconds": 7.9,
-    "scanned_at": "2026-12-11T17:02:35Z",
+    "seconds": 7.6,
+    "scanned_at": "2026-12-11T17:03:31Z",
     "tools": {
       "gitleaks": {
         "findings": 0,
-        "seconds": 0.3,
+        "seconds": 0.4,
         "ok": true,
         "version": "8.30.1"
       },
       "semgrep": {
         "findings": 0,
-        "seconds": 1.5,
+        "seconds": 1.4,
         "ok": true,
         "version": "1.188.0"
       },
@@ -40,13 +40,13 @@
       },
       "bandit": {
         "findings": 0,
-        "seconds": 0.4,
+        "seconds": 0.3,
         "ok": true,
         "version": "1.9.4"
       },
       "agent-checks": {
         "findings": 13,
-        "seconds": 0.9,
+        "seconds": 0.7,
         "ok": true,
         "files": 17
       },
@@ -117,7 +117,7 @@
           "value": "github.com",
           "file": "README.md",
           "line": 8,
-          "count": 32,
+          "count": 23,
           "doc": true,
           "test": false,
           "verified": false,
@@ -126,7 +126,7 @@
         {
           "value": "forums.developer.nvidia.com",
           "file": "README.md",
-          "line": 383,
+          "line": 352,
           "count": 12,
           "doc": true,
           "test": false,
@@ -146,7 +146,7 @@
         {
           "value": "docs.nvidia.com",
           "file": "README.md",
-          "line": 395,
+          "line": 357,
           "count": 9,
           "doc": true,
           "test": false,
@@ -157,7 +157,7 @@
           "value": "x.com",
           "file": "README.md",
           "line": 16,
-          "count": 8,
+          "count": 7,
           "doc": true,
           "test": false,
           "verified": false,
@@ -166,17 +166,7 @@
         {
           "value": "al-engr.com",
           "file": "README.md",
-          "line": 386,
-          "count": 4,
-          "doc": true,
-          "test": false,
-          "verified": false,
-          "source": "static"
-        },
-        {
-          "value": "technotim.com",
-          "file": "README.md",
-          "line": 391,
+          "line": 355,
           "count": 4,
           "doc": true,
           "test": false,
@@ -186,17 +176,7 @@
         {
           "value": "adithya-rajendran.com",
           "file": "README.md",
-          "line": 386,
-          "count": 2,
-          "doc": true,
-          "test": false,
-          "verified": false,
-          "source": "static"
-        },
-        {
-          "value": "geetachauhan.substack.com",
-          "file": "README.md",
-          "line": 389,
+          "line": 355,
           "count": 2,
           "doc": true,
           "test": false,
@@ -206,7 +186,7 @@
         {
           "value": "kearugalabs.com",
           "file": "README.md",
-          "line": 417,
+          "line": 379,
           "count": 2,
           "doc": true,
           "test": false,
@@ -214,29 +194,9 @@
           "source": "static"
         },
         {
-          "value": "kernelsparks.com",
+          "value": "technotim.com",
           "file": "README.md",
-          "line": 394,
-          "count": 2,
-          "doc": true,
-          "test": false,
-          "verified": false,
-          "source": "static"
-        },
-        {
-          "value": "sparkrun.dev",
-          "file": "README.md",
-          "line": 394,
-          "count": 2,
-          "doc": true,
-          "test": false,
-          "verified": false,
-          "source": "static"
-        },
-        {
-          "value": "www.junczys.net",
-          "file": "README.md",
-          "line": 393,
+          "line": 359,
           "count": 2,
           "doc": true,
           "test": false,
@@ -256,7 +216,7 @@
         {
           "value": "clig.dev",
           "file": "docs/research.md",
-          "line": 479,
+          "line": 413,
           "count": 1,
           "doc": true,
           "test": false,
@@ -266,7 +226,7 @@
         {
           "value": "git.harivan.sh",
           "file": "docs/research.md",
-          "line": 307,
+          "line": 292,
           "count": 1,
           "doc": true,
           "test": false,
@@ -276,7 +236,7 @@
         {
           "value": "graphwiz.ai",
           "file": "docs/research.md",
-          "line": 252,
+          "line": 239,
           "count": 1,
           "doc": true,
           "test": false,
@@ -326,7 +286,7 @@
         {
           "value": "thermal.zctechnologies.org",
           "file": "docs/research.md",
-          "line": 140,
+          "line": 136,
           "count": 1,
           "doc": true,
           "test": false,
@@ -336,7 +296,7 @@
         {
           "value": "vercel.com",
           "file": "docs/research.md",
-          "line": 480,
+          "line": 414,
           "count": 1,
           "doc": true,
           "test": false,
@@ -352,9 +312,9 @@
     "coverage": {
       "files_total": 17,
       "files_scanned": 8,
-      "bytes_total": 935619,
-      "bytes_scanned": 146271,
-      "bytes_scanned_pct": 15.6,
+      "bytes_total": 850582,
+      "bytes_scanned": 108411,
+      "bytes_scanned_pct": 12.7,
       "skipped": {
         "archive": 0,
         "binary": 0,
@@ -513,9 +473,9 @@
     "image_ref": "ghcr.io/javierbits/repobeagle:v1.205.0",
     "image_digest": "ghcr.io/javierbits/repobeagle@sha256:3c8d2d88be8508a71d4c941e9fcf4b911150b5bd13423e9f95b361ec6f0528f2",
     "toolchain_ref": "04f272460f6c36b5debb90ce8a03b927800a9bae",
-    "run_url": "https://github.com/0xWhiteMage/DGX-Spark-GB10-SystemOptimiser/actions/runs/48831682831",
+    "run_url": "https://github.com/0xWhiteMage/DGX-Spark-GB10-SystemOptimiser/actions/runs/48831864642",
     "scanned_repo": "0xWhiteMage/DGX-Spark-GB10-SystemOptimiser",
-    "scanned_sha": "6e5f3fe719954ee075fc3200a60340457cb915aa"
+    "scanned_sha": "2099383edf3b38292496cb509a555ebebfb6fc0c"
   },
   "privacy_summary": {
     "network": [
@@ -549,7 +509,7 @@
       "severity": "info",
       "rule": "external-endpoint",
       "file": "tests/test_sparktuner.py",
-      "line": 1172,
+      "line": 844,
       "title": "external-endpoint: kearugalabs.com",
       "snippet": "self.assertEqual(mod.COMPANY_URL, \"https://kearugalabs.com\")",
       "meaning": "Unknown third-party host kearugalabs.com: test fixture URL.",
@@ -561,7 +521,7 @@
       "severity": "info",
       "rule": "external-endpoint",
       "file": "tests/test_sparktuner.py",
-      "line": 1171,
+      "line": 843,
       "title": "external-endpoint: x.com",
       "snippet": "self.assertEqual(mod.X_URL, \"https://x.com/0xWhiteMage\")",
       "meaning": "Network destination x.com (known platform/infrastructure).",
@@ -627,7 +587,7 @@
       "severity": "low",
       "rule": "pii-email",
       "file": "sparktuner",
-      "line": 35,
+      "line": 34,
       "title": "pii-email: m***@kearugalabs.com",
       "snippet": "CONTACT_EMAIL = \"m***@kearugalabs.com\"",
       "meaning": "Hardcoded email address (a person's PII or a DSN); check it is intended to be public.",

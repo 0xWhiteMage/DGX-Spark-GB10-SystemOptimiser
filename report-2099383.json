@@ -17,8 +17,8 @@
     "mode": "docker (--network none, read-only)",
     "profile": "balanced",
     "files": 17,
-    "seconds": 7.9,
-    "scanned_at": "2026-12-11T17:00:32Z",
+    "seconds": 7.6,
+    "scanned_at": "2026-12-11T17:03:31Z",
     "tools": {
       "gitleaks": {
         "findings": 0,
@@ -28,7 +28,7 @@
       },
       "semgrep": {
         "findings": 0,
-        "seconds": 1.9,
+        "seconds": 1.4,
         "ok": true,
         "version": "1.188.0"
       },
@@ -473,7 +473,7 @@
     "image_ref": "ghcr.io/javierbits/repobeagle:v1.205.0",
     "image_digest": "ghcr.io/javierbits/repobeagle@sha256:3c8d2d88be8508a71d4c941e9fcf4b911150b5bd13423e9f95b361ec6f0528f2",
     "toolchain_ref": "04f272460f6c36b5debb90ce8a03b927800a9bae",
-    "run_url": "https://github.com/0xWhiteMage/DGX-Spark-GB10-SystemOptimiser/actions/runs/48831267755",
+    "run_url": "https://github.com/0xWhiteMage/DGX-Spark-GB10-SystemOptimiser/actions/runs/48831864642",
     "scanned_repo": "0xWhiteMage/DGX-Spark-GB10-SystemOptimiser",
     "scanned_sha": "2099383edf3b38292496cb509a555ebebfb6fc0c"
   },
