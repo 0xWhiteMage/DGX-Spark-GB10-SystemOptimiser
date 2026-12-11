@@ -26,7 +26,7 @@ class UtilityTests(unittest.TestCase):
     def test_default_is_one_shot_setup(self):
         self.assertEqual(
             mod.expand_targets([]),
-            ["time", "cpu", "gpu", "memory", "oom", "storage", "display", "headless", "services"],
+            ["time", "cpu", "gpu", "memory", "storage", "display", "headless", "services"],
         )
 
     def test_legacy_names_map_to_simple_names(self):
@@ -143,10 +143,16 @@ class UtilityTests(unittest.TestCase):
         script = mod.memory_watchdog_text()
         self.assertIn("MIN_ORDER10 = 4", script)
         self.assertIn("MIN_AVAILABLE_KB = 12 * 1024 * 1024", script)
-        self.assertIn("COOLDOWN_SECONDS = 300", script)
+        self.assertIn("COMPACT_COOLDOWN_SECONDS = 300", script)
+        self.assertIn("SPARKTUNER_MEMGUARD_KILL", script)
+        self.assertIn("memory.reclaim", script)
+        self.assertIn("nvmlDeviceGetComputeRunningProcesses_v3", script)
+        self.assertIn("psi_percentages", script)
+        self.assertIn("mlockall", script)
         unit = mod.memory_watchdog_unit_text()
         self.assertIn("dgxgb10-memory-watchdog", unit)
         self.assertIn("OOMScoreAdjust=-1000", unit)
+        self.assertIn("Environment=SPARKTUNER_MEMGUARD_KILL=0", unit)
 
     def test_memory_watchdog_parses_and_compacts_on_first_boot(self):
         with tempfile.TemporaryDirectory() as temp:
@@ -185,6 +191,50 @@ class UtilityTests(unittest.TestCase):
                 fixture.main()
             self.assertEqual(compact.read_text(), "1")
 
+    def test_memory_watchdog_psi_percentage_and_victim_selection(self):
+        script = mod.memory_watchdog_text()
+        with tempfile.TemporaryDirectory() as temp:
+            watchdog_file = Path(temp) / "watchdog_fixture"
+            watchdog_file.write_text(script)
+            loader = importlib.machinery.SourceFileLoader("watchdog_fixture2", str(watchdog_file))
+            spec = importlib.util.spec_from_loader("watchdog_fixture2", loader)
+            fixture = importlib.util.module_from_spec(spec)
+            loader.exec_module(fixture)
+            history = []
+            self.assertEqual(fixture.psi_percentages(history, 1.0, 0, 0), (None, None))
+            some, full = fixture.psi_percentages(history, 2.0, 250_000, 500_000)
+            self.assertAlmostEqual(some, 25.0)
+            self.assertAlmostEqual(full, 50.0)
+
+            def info(pid):
+                names = {10: "systemd", 11: "python", 12: "vllm"}
+                return {"pid": pid, "comm": names[pid], "rss": 512 * 1024 * 1024, "vmsize": 64 * 1024**3, "oom_adj": 0}
+
+            with mock.patch.object(fixture, "process_info", side_effect=info):
+                victim = fixture.select_victim({10: 20 * 1024**3, 11: 8 * 1024**3, 12: 4 * 1024**3}, 0.5)
+            self.assertIsNotNone(victim)
+            self.assertEqual(victim[1], 12)
+            self.assertEqual(victim[4], "nvml")
+
+    def test_memory_watchdog_fallback_uses_nvidia_descriptors(self):
+        script = mod.memory_watchdog_text()
+        with tempfile.TemporaryDirectory() as temp:
+            watchdog_file = Path(temp) / "watchdog_fixture"
+            watchdog_file.write_text(script)
+            loader = importlib.machinery.SourceFileLoader("watchdog_fixture3", str(watchdog_file))
+            spec = importlib.util.spec_from_loader("watchdog_fixture3", loader)
+            fixture = importlib.util.module_from_spec(spec)
+            loader.exec_module(fixture)
+
+            def info(pid):
+                return {"pid": pid, "comm": "python", "rss": 0, "vmsize": 8 * 1024**3, "oom_adj": 0}
+
+            with mock.patch.object(fixture, "process_info", side_effect=info), mock.patch.object(fixture, "scan_nvidia_fallback", return_value=[(99, 8 * 1024**3, info(99))]):
+                victim = fixture.select_victim({}, float("inf"))
+            self.assertIsNotNone(victim)
+            self.assertEqual(victim[1], 99)
+            self.assertEqual(victim[4], "nvidia-fd/VmSize")
+
     def test_apply_memory_installs_fragmentation_watchdog(self):
         state = {}
         with mock.patch.object(mod, "probe", return_value=types.SimpleNamespace(stdout="1")), mock.patch.object(mod, "write_change") as write, mock.patch.object(mod, "run_change"), mock.patch.object(mod, "unit_exists", return_value=False):
@@ -198,7 +248,9 @@ class UtilityTests(unittest.TestCase):
         self.assertIn("systemd-resolved.service", mod.OOM_PROTECT_DROPINS)
         self.assertIn("earlyoom.service", mod.OOM_PROTECT_DROPINS)
         self.assertNotIn("ssh.service", mod.OOM_PROTECT_DROPINS)
-        self.assertIn("OOMScoreAdjust=-1000", mod.oom_protection_dropin_text())
+        dropin = mod.oom_protection_dropin_text("NetworkManager.service")
+        self.assertIn("OOMScoreAdjust=-1000", dropin)
+        self.assertIn("MemoryMin=64M", dropin)
 
     def test_apply_oom_writes_service_protection_dropins(self):
         state = {}
@@ -208,6 +260,50 @@ class UtilityTests(unittest.TestCase):
         for path in mod.OOM_PROTECT_DROPINS.values():
             self.assertIn(path, written)
             self.assertIn(mod.file_original_key(path), state["originals"])
+
+    def test_apply_oom_enables_memory_guard_kill_mode(self):
+        state = {}
+        args = self.wizard_args()
+        with mock.patch.object(mod, "unit_exists", return_value=True), mock.patch.object(mod, "unit_state", return_value={"enabled": "enabled", "active": "active"}), mock.patch.object(mod, "write_change") as write, mock.patch.object(mod, "run_change") as run, mock.patch.object(mod.shutil, "which", return_value="/usr/sbin/earlyoom"):
+            mod.apply_oom(True, state, args)
+        contents = {call.args[0]: call.args[1] for call in write.call_args_list}
+        self.assertIn("EARLYOOM_ARGS=", contents[mod.EARLYOOM_DEFAULT])
+        guard = contents[mod.MEMORY_WATCHDOG_GUARD_DROPIN]
+        self.assertIn("SPARKTUNER_MEMGUARD_KILL=1", guard)
+        self.assertIn("SPARKTUNER_MEMGUARD_SOFT_GIB=8", guard)
+        self.assertIn("SPARKTUNER_MEMGUARD_HARD_GIB=3", guard)
+        self.assertIn("SPARKTUNER_MEMGUARD_PREFER=vllm|VLLM|llama-server|ollama", guard)
+        commands = [call.args[0] for call in run.call_args_list]
+        self.assertIn(["systemctl", "restart", mod.MEMORY_WATCHDOG_UNIT.name], commands)
+
+    def test_earlyoom_policy_is_configurable_and_ram_only_is_explicit(self):
+        args = self.wizard_args(oom_policy="ram-only", oom_term_mib=6144, oom_kill_mib=3072, oom_kill_group=True)
+        arguments = mod.earlyoom_args(args)
+        self.assertIn("-M 6291456,3145728", arguments)
+        self.assertIn("-s 100,100", arguments)
+        self.assertIn(" -g ", " " + arguments + " ")
+        args = self.wizard_args()
+        arguments = mod.earlyoom_args(args)
+        self.assertIn("-M 3145728,1572864", arguments)
+        self.assertIn("-s 10,5", arguments)
+        self.assertNotIn(" -g ", " " + arguments + " ")
+        specs = {spec["key"]: spec for spec in mod.tui_choice_specs(args, set())}
+        self.assertFalse(specs["oom"]["enabled"])
+        self.assertIn("backstop", specs["oom"]["value"])
+
+    def test_oom_validation_rejects_bad_thresholds_and_regex(self):
+        args = self.wizard_args(oom_term_mib=128)
+        with self.assertRaises(SystemExit):
+            mod.validate_oom_options(args)
+        args = self.wizard_args(oom_term_mib=2048, oom_kill_mib=2048)
+        with self.assertRaises(SystemExit):
+            mod.validate_oom_options(args)
+        args = self.wizard_args(oom_prefer="bad regex")
+        with self.assertRaises(SystemExit):
+            mod.validate_oom_options(args)
+        args = self.wizard_args(memguard_soft_gib=3, memguard_hard_gib=3)
+        with self.assertRaises(SystemExit):
+            mod.validate_oom_options(args)
 
     def test_docker_config_merges_missing_defaults_and_preserves_existing(self):
         original = json.dumps({"log-driver": "journald", "runtimes": {"nvidia": {"args": ["--debug"]}}, "custom": True})
@@ -322,8 +418,9 @@ class UtilityTests(unittest.TestCase):
         self.assertEqual(rows, [("enp1s0f0np0", "1500", "up")])
 
     def test_undo_memory_removes_fragmentation_watchdog(self):
+        originals = {mod.file_original_key(mod.MEMORY_WATCHDOG): None, mod.file_original_key(mod.MEMORY_WATCHDOG_UNIT): None}
         args = types.SimpleNamespace(targets=["memory"], host=None, dry_run=True)
-        with mock.patch.object(mod, "load_state", return_value={"originals": {}}), mock.patch.object(mod, "remove_path") as remove, mock.patch.object(mod, "run_change"):
+        with mock.patch.object(mod, "load_state", return_value={"originals": originals}), mock.patch.object(mod, "remove_path") as remove, mock.patch.object(mod, "run_change"):
             mod.undo(args)
         removed = {call.args[0] for call in remove.call_args_list}
         self.assertIn(mod.MEMORY_WATCHDOG, removed)
@@ -336,6 +433,13 @@ class UtilityTests(unittest.TestCase):
             mod.undo(args)
         removed = {call.args[0] for call in remove.call_args_list}
         self.assertEqual(set(mod.OOM_PROTECT_DROPINS.values()), removed)
+
+    def test_undo_oom_without_record_leaves_earlyoom_alone(self):
+        args = types.SimpleNamespace(targets=["oom"], host=None, dry_run=True)
+        with mock.patch.object(mod, "load_state", return_value={"originals": {}}), mock.patch.object(mod, "run_change") as run, mock.patch.object(mod, "remove_path") as remove:
+            mod.undo(args)
+        self.assertNotIn(["systemctl", "disable", "--now", "earlyoom"], [call.args[0] for call in run.call_args_list])
+        self.assertNotIn(mod.EARLYOOM_DEFAULT, [call.args[0] for call in remove.call_args_list])
 
     def test_undo_docker_restores_file_and_restart_only_when_previously_active(self):
         originals = {mod.file_original_key(mod.DOCKER_DAEMON_JSON): '{"custom": true}\n', "service.docker.service": {"enabled": "enabled", "active": "active"}}
@@ -377,7 +481,9 @@ class UtilityTests(unittest.TestCase):
         text = mod.earlyoom_config_text("# local note\nOTHER=1\nEARLYOOM_ARGS=\"old\"\n")
         self.assertIn("# local note", text)
         self.assertIn("OTHER=1", text)
-        self.assertIn('EARLYOOM_ARGS="-m 5,3 -s 100,100"', text)
+        self.assertIn('EARLYOOM_ARGS="-r 60 -M 3145728,1572864 -s 10,5', text)
+        self.assertIn("--prefer 'vllm|VLLM|llama-server|ollama'", text)
+        self.assertIn("--avoid 'systemd|sshd|dockerd|containerd|dbus|NetworkManager|pipewire|wireplumber'", text)
         self.assertNotIn('EARLYOOM_ARGS="old"', text)
 
     def test_earlyoom_config_is_idempotent(self):
@@ -419,6 +525,17 @@ class UtilityTests(unittest.TestCase):
         self.assertIn("Low-impact baseline", output.getvalue())
         self.assertIn("Trade-off:", output.getvalue())
         self.assertIn("Selected Setup", output.getvalue())
+
+    def test_interactive_can_explicitly_enable_oom(self):
+        args = self.wizard_args()
+        answers = iter(["", "", "", "", "y", "", "", "", "", ""])
+        with mock.patch("builtins.input", side_effect=lambda _prompt="": next(answers)), contextlib.redirect_stdout(io.StringIO()):
+            targets = mod.interactive_setup(args)
+        self.assertIn("oom", targets)
+        self.assertEqual(targets, mod.INTERACTIVE_SETUP)
+
+    def test_undo_without_targets_includes_optional_oom(self):
+        self.assertEqual(mod.undo_expand_targets([]), mod.INTERACTIVE_SETUP)
 
     def test_interactive_skip_leaves_low_impact_baseline(self):
         args = self.wizard_args(skip=["cpu,gpu,memory,oom,display,headless,services"])

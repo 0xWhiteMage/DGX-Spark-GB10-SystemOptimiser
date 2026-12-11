@@ -22,6 +22,7 @@ import tempfile
 import textwrap
 import threading
 import time
+import types
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
@@ -46,9 +47,13 @@ CPU_UNIT = Path("/etc/systemd/system/dgxgb10-cpu.service")
 MEMORY_SYSCTL = Path("/etc/sysctl.d/99-dgxgb10-memory.conf")
 MEMORY_WATCHDOG = Path("/usr/local/libexec/dgxgb10-memory-watchdog")
 MEMORY_WATCHDOG_UNIT = Path("/etc/systemd/system/dgxgb10-memory-watchdog.service")
+MEMORY_WATCHDOG_GUARD_DROPIN = Path("/etc/systemd/system/dgxgb10-memory-watchdog.service.d/10-sparktuner-guard.conf")
 OOM_PROTECT_DROPINS = {
     "NetworkManager.service": Path("/etc/systemd/system/NetworkManager.service.d/10-sparktuner-oom.conf"),
     "systemd-resolved.service": Path("/etc/systemd/system/systemd-resolved.service.d/10-sparktuner-oom.conf"),
+    "systemd-journald.service": Path("/etc/systemd/system/systemd-journald.service.d/10-sparktuner-oom.conf"),
+    "systemd-logind.service": Path("/etc/systemd/system/systemd-logind.service.d/10-sparktuner-oom.conf"),
+    "dbus.service": Path("/etc/systemd/system/dbus.service.d/10-sparktuner-oom.conf"),
     "earlyoom.service": Path("/etc/systemd/system/earlyoom.service.d/10-sparktuner-oom.conf"),
 }
 DOCKER_DAEMON_JSON = Path("/etc/docker/daemon.json")
@@ -67,7 +72,7 @@ MANAGED_FILES = {
     "cpu": (CPU_HELPER, CPU_UNIT),
     "gpu": (GPU_UNIT, LEGACY_GPU_UNIT),
     "memory": (MEMORY_SYSCTL, MEMORY_WATCHDOG, MEMORY_WATCHDOG_UNIT),
-    "oom": (EARLYOOM_DEFAULT, *OOM_PROTECT_DROPINS.values()),
+    "oom": (EARLYOOM_DEFAULT, MEMORY_WATCHDOG, MEMORY_WATCHDOG_UNIT, MEMORY_WATCHDOG_GUARD_DROPIN, *OOM_PROTECT_DROPINS.values()),
     "storage": (READAHEAD_RULE,),
     "docker": (DOCKER_DAEMON_JSON,),
     "wifi": (WIFI_POWERSAVE_CONF,),
@@ -77,11 +82,13 @@ MANAGED_UNITS = {
     "cpu": (CPU_UNIT.name,),
     "gpu": (GPU_UNIT.name, LEGACY_GPU_UNIT.name),
     "memory": (MEMORY_WATCHDOG_UNIT.name,),
+    "oom": (MEMORY_WATCHDOG_UNIT.name, "earlyoom.service"),
     "persistence": (PERSISTENCE_UNIT,),
 }
 
-SETUP = ["time", "cpu", "gpu", "memory", "oom", "storage", "display", "headless", "services"]
-CORE = ["time", "cpu", "gpu", "memory", "oom", "storage", "display"]
+SETUP = ["time", "cpu", "gpu", "memory", "storage", "display", "headless", "services"]
+INTERACTIVE_SETUP = ["time", "cpu", "gpu", "memory", "oom", "storage", "display", "headless", "services"]
+CORE = ["time", "cpu", "gpu", "memory", "storage", "display"]
 SIMPLE_TWEAKS = {"time", "cpu", "gpu", "memory", "oom", "storage", "display", "headless", "services", "firmware", "docker", "wifi", "persistence", "kdump"}
 ALIASES = {
     "time-sync": "time",
@@ -718,6 +725,7 @@ def copy_remote_script(host, password=None):
 
 
 def remote_argv(remote_path, targets, args, streaming=False, sudo_password=False):
+    validate_oom_options(args)
     argv = [remote_path, "apply", *targets, "--yes", "--remote-payload"]
     if args.dry_run:
         argv.append("--dry-run")
@@ -732,6 +740,15 @@ def remote_argv(remote_path, targets, args, streaming=False, sudo_password=False
     argv.extend(["--gpu", str(args.gpu), "--cpu", str(args.cpu), "--governor", args.governor])
     argv.extend(["--readahead", str(args.readahead), "--min-free-mb", str(args.min_free_mb), "--watermark", str(args.watermark)])
     argv.extend(["--display", args.display, "--services", args.services])
+    argv.extend(["--oom-policy", args.oom_policy])
+    if args.oom_term_mib is not None:
+        argv.extend(["--oom-term-mib", str(args.oom_term_mib)])
+    if args.oom_kill_mib is not None:
+        argv.extend(["--oom-kill-mib", str(args.oom_kill_mib)])
+    argv.extend(["--oom-prefer", args.oom_prefer, "--oom-avoid", args.oom_avoid])
+    if args.oom_kill_group:
+        argv.append("--oom-kill-group")
+    argv.extend(["--memguard-soft-gib", str(args.memguard_soft_gib), "--memguard-hard-gib", str(args.memguard_hard_gib)])
     argv.extend(["--firmware-refresh-time", getattr(args, "firmware_refresh_time", "06:00")])
     if args.disk:
         argv.extend(["--disk", args.disk])
@@ -892,6 +909,7 @@ def validate_tune_options(args):
         raise SystemExit("error: --display must be auto, 0.5, 1, 2, or 4")
     if args.services not in {"basic", "standard", "extended"}:
         raise SystemExit("error: --services must be basic, standard, or extended")
+    validate_oom_options(args)
     args.firmware_refresh_time = parse_firmware_refresh_time(args.firmware_refresh_time)
 
 
@@ -1140,17 +1158,82 @@ vm.watermark_boost_factor=0
 
 def memory_watchdog_text():
     return """#!/usr/bin/env python3
-import sys
+import ctypes
+import os
+import re
+import signal
+import threading
 import time
 from pathlib import Path
 
 COMPACT = Path("/proc/sys/vm/compact_memory")
 BUDDYINFO = Path("/proc/buddyinfo")
 MEMINFO = Path("/proc/meminfo")
+PRESSURE = Path("/proc/pressure/memory")
+ROOT_RECLAIM = Path("/sys/fs/cgroup/memory.reclaim")
 MIN_ORDER10 = 4
 MIN_AVAILABLE_KB = 12 * 1024 * 1024
-INTERVAL_SECONDS = 5
-COOLDOWN_SECONDS = 300
+INTERVAL_SECONDS = 0.1
+COMPACT_INTERVAL_SECONDS = 5
+COMPACT_COOLDOWN_SECONDS = 300
+
+
+def env_int(name, default, minimum, maximum):
+    try:
+        value = int(os.environ.get(name, str(default)))
+    except ValueError:
+        value = default
+    return max(minimum, min(maximum, value))
+
+
+def env_float(name, default, minimum, maximum):
+    try:
+        value = float(os.environ.get(name, str(default)))
+    except ValueError:
+        value = default
+    return max(minimum, min(maximum, value))
+
+
+KILL_ENABLED = os.environ.get("SPARKTUNER_MEMGUARD_KILL", "0") == "1"
+SOFT_KIB = env_int("SPARKTUNER_MEMGUARD_SOFT_GIB", 8, 2, 64) * 1024 * 1024
+HARD_KIB = env_int("SPARKTUNER_MEMGUARD_HARD_GIB", 3, 1, 32) * 1024 * 1024
+MEMFREE_RECLAIM_KIB = env_int("SPARKTUNER_MEMGUARD_MEMFREE_GIB", 4, 1, 32) * 1024 * 1024
+HORIZON_SECONDS = env_float("SPARKTUNER_MEMGUARD_HORIZON_S", 0.5, 0.1, 2.0)
+RATE_MIN_KIB_S = env_float("SPARKTUNER_MEMGUARD_RATE_MIN_GIB_S", 1.0, 0.1, 20.0) * 1024 * 1024
+PSI_SOFT_FULL = env_float("SPARKTUNER_MEMGUARD_PSI_SOFT_FULL", 10.0, 1.0, 90.0)
+PSI_CRITICAL_FULL = env_float("SPARKTUNER_MEMGUARD_PSI_CRITICAL_FULL", 30.0, 5.0, 95.0)
+PSI_EMERGENCY_FULL = env_float("SPARKTUNER_MEMGUARD_PSI_EMERGENCY_FULL", 60.0, 10.0, 100.0)
+SOFT_DWELL_SECONDS = env_float("SPARKTUNER_MEMGUARD_SOFT_DWELL_S", 2.0, 0.2, 10.0)
+TERM_GRACE_SECONDS = env_float("SPARKTUNER_MEMGUARD_TERM_GRACE_S", 2.0, 0.2, 30.0)
+KILL_COOLDOWN_SECONDS = env_float("SPARKTUNER_MEMGUARD_KILL_COOLDOWN_S", 2.0, 0.2, 60.0)
+MIN_VICTIM_BYTES = env_int("SPARKTUNER_MEMGUARD_MIN_VICTIM_MIB", 512, 64, 8192) * 1024 * 1024
+RECLAIM_BYTES = env_int("SPARKTUNER_MEMGUARD_RECLAIM_GIB", 2, 1, 16) * 1024 * 1024 * 1024
+PREFER_TEXT = os.environ.get("SPARKTUNER_MEMGUARD_PREFER", "vllm|VLLM|llama-server|ollama")
+PROTECT_TEXT = os.environ.get(
+    "SPARKTUNER_MEMGUARD_PROTECT",
+    "systemd|sshd|dockerd|containerd|dbus|NetworkManager|pipewire|wireplumber|Xorg|Xwayland|gnome-shell|dgxgb10-memory|java",
+)
+try:
+    PREFER = re.compile(PREFER_TEXT)
+except re.error:
+    PREFER = re.compile("vllm|llama-server|ollama")
+try:
+    PROTECT = re.compile(PROTECT_TEXT)
+except re.error:
+    PROTECT = re.compile("systemd|sshd|dockerd|containerd")
+
+
+def log(message):
+    print("gb10 memory watchdog: " + message, flush=True)
+
+
+def lock_memory():
+    try:
+        libc = ctypes.CDLL(None, use_errno=True)
+        if libc.mlockall(3) != 0:
+            log("mlockall failed; continuing without locked memory")
+    except Exception as exc:
+        log(f"mlockall unavailable: {exc}")
 
 
 def order10_free_blocks():
@@ -1167,44 +1250,453 @@ def order10_free_blocks():
     return total if found else MIN_ORDER10
 
 
-def meminfo_kb(name):
+def meminfo_values():
+    values = {}
     try:
         for line in MEMINFO.read_text().splitlines():
-            if line.startswith(name + ":"):
-                return int(line.split()[1])
-    except (OSError, ValueError, IndexError):
+            parts = line.split()
+            if len(parts) >= 2 and parts[0].endswith(":"):
+                try:
+                    values[parts[0][:-1]] = int(parts[1])
+                except ValueError:
+                    pass
+    except OSError:
         pass
-    return 0
+    return values
+
+
+def meminfo_kb(name):
+    return meminfo_values().get(name, 0)
+
+
+def conservative_available(values):
+    return values.get("MemAvailable", 0) - values.get("KReclaimable", 0) + values.get("SReclaimable", 0)
 
 
 def conservative_available_kb():
-    return meminfo_kb("MemAvailable") - meminfo_kb("KReclaimable") + meminfo_kb("SReclaimable")
+    return conservative_available(meminfo_values())
+
+
+def psi_totals():
+    try:
+        lines = PRESSURE.read_text().splitlines()
+    except OSError:
+        return None, None
+    some_total = full_total = None
+    for line in lines:
+        parts = line.split()
+        if len(parts) < 2:
+            continue
+        total = None
+        for part in parts:
+            if part.startswith("total="):
+                try:
+                    total = int(part.split("=", 1)[1])
+                except ValueError:
+                    total = None
+        if parts[0] == "some":
+            some_total = total
+        elif parts[0] == "full":
+            full_total = total
+    return some_total, full_total
+
+
+def psi_percentages(history, now, some_total, full_total):
+    if some_total is None or full_total is None:
+        return None, None
+    history.append((now, some_total, full_total))
+    while len(history) > 2 and now - history[0][0] > 1.0:
+        history.pop(0)
+    elapsed = now - history[0][0]
+    if elapsed < 0.5:
+        return None, None
+    scale = elapsed * 1_000_000.0
+    some_pct = max(0.0, (some_total - history[0][1]) / scale * 100.0)
+    full_pct = max(0.0, (full_total - history[0][2]) / scale * 100.0)
+    return some_pct, full_pct
+
+
+class NvmlProcessInfo(ctypes.Structure):
+    _fields_ = [
+        ("pid", ctypes.c_uint),
+        ("used_gpu_memory", ctypes.c_uint64),
+        ("gpu_instance_id", ctypes.c_uint),
+        ("compute_instance_id", ctypes.c_uint),
+    ]
+
+
+class NvmlSampler:
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.processes = {}
+        self.updated = 0.0
+        self.error = "not started"
+        self.stop_event = threading.Event()
+        self.thread = threading.Thread(target=self.run, name="gb10-nvml-sampler", daemon=True)
+
+    def start(self):
+        self.thread.start()
+
+    def stop(self):
+        self.stop_event.set()
+
+    def snapshot(self):
+        with self.lock:
+            return dict(self.processes), self.updated, self.error
+
+    def publish(self, processes, error=""):
+        with self.lock:
+            self.processes = dict(processes)
+            self.updated = time.monotonic()
+            self.error = error
+
+    def run(self):
+        while not self.stop_event.is_set():
+            try:
+                self.publish(query_nvml_processes())
+            except Exception as exc:
+                with self.lock:
+                    self.error = str(exc)
+            self.stop_event.wait(1.0)
+
+
+NVML_LIB = None
+
+
+def nvml_library():
+    global NVML_LIB
+    if NVML_LIB is not None:
+        return NVML_LIB
+    lib = ctypes.CDLL("libnvidia-ml.so.1")
+    init = lib.nvmlInit_v2
+    init.restype = ctypes.c_int
+    if init() != 0:
+        raise RuntimeError("nvmlInit_v2 failed")
+    NVML_LIB = lib
+    return lib
+
+
+def query_nvml_processes():
+    lib = nvml_library()
+    count = ctypes.c_uint(0)
+    if lib.nvmlDeviceGetCount_v2(ctypes.byref(count)) != 0 or count.value == 0:
+        raise RuntimeError("NVML found no accessible GPU")
+    result = {}
+    for index in range(count.value):
+        handle = ctypes.c_void_p()
+        if lib.nvmlDeviceGetHandleByIndex_v2(index, ctypes.byref(handle)) != 0:
+            continue
+        for symbol in ("nvmlDeviceGetComputeRunningProcesses_v3", "nvmlDeviceGetGraphicsRunningProcesses_v3"):
+            query = getattr(lib, symbol, None)
+            if query is None:
+                continue
+            size = 256
+            while True:
+                array_type = NvmlProcessInfo * size
+                entries = array_type()
+                entry_count = ctypes.c_uint(size)
+                rc = query(handle, ctypes.byref(entry_count), entries)
+                if rc == 7 and entry_count.value > size:
+                    size = min(entry_count.value, 8192)
+                    continue
+                if rc != 0:
+                    break
+                for entry in entries[: entry_count.value]:
+                    if entry.pid and entry.used_gpu_memory != ctypes.c_uint64(-1).value:
+                        result[entry.pid] = max(result.get(entry.pid, 0), entry.used_gpu_memory)
+                break
+    return result
+
+
+class Reclaimer:
+    def __init__(self):
+        self.condition = threading.Condition()
+        self.pending = None
+        self.disabled = not ROOT_RECLAIM.exists()
+        self.thread = threading.Thread(target=self.run, name="gb10-memory-reclaim", daemon=True)
+
+    def start(self):
+        if not self.disabled:
+            self.thread.start()
+
+    def request(self, bytes_to_reclaim):
+        if self.disabled:
+            return False
+        with self.condition:
+            if self.pending is not None:
+                return False
+            self.pending = bytes_to_reclaim
+            self.condition.notify()
+            return True
+
+    def run(self):
+        while True:
+            with self.condition:
+                while self.pending is None:
+                    self.condition.wait()
+                amount = self.pending
+                self.pending = None
+            try:
+                ROOT_RECLAIM.write_text(f"{amount} swappiness=0")
+                log(f"requested {amount // (1024 * 1024)} MiB file-cache reclaim")
+            except OSError as exc:
+                if exc.errno == 11:
+                    pass
+                elif exc.errno == 22:
+                    self.disabled = True
+                    log("kernel rejected swappiness=0 reclaim; cache reclaim disabled")
+                else:
+                    log(f"cache reclaim failed: {exc}")
+
+
+def process_info(pid):
+    try:
+        comm = Path(f"/proc/{pid}/comm").read_text().strip()
+    except OSError:
+        return None
+    values = {"VmRSS": 0, "VmSize": 0}
+    try:
+        for line in Path(f"/proc/{pid}/status").read_text().splitlines():
+            parts = line.split()
+            if len(parts) >= 2 and parts[0][:-1] in values:
+                values[parts[0][:-1]] = int(parts[1])
+    except (OSError, ValueError, IndexError):
+        pass
+    try:
+        oom_adj = int(Path(f"/proc/{pid}/oom_score_adj").read_text().strip())
+    except (OSError, ValueError):
+        oom_adj = 0
+    return {"pid": pid, "comm": comm, "rss": values["VmRSS"] * 1024, "vmsize": values["VmSize"] * 1024, "oom_adj": oom_adj}
+
+
+def process_start_time(pid):
+    try:
+        return int(Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[19])
+    except (OSError, ValueError, IndexError):
+        return None
+
+
+def protected_process(info):
+    if info is None or info["pid"] in (0, 1, os.getpid()):
+        return True
+    if PROTECT.search(info["comm"]):
+        return True
+    return info.get("oom_adj", 0) < 0
+
+
+def nvidia_descriptor_present(pid):
+    fd_dir = Path(f"/proc/{pid}/fd")
+    try:
+        for index, fd in enumerate(fd_dir.iterdir()):
+            if index >= 256:
+                break
+            try:
+                if os.readlink(fd).startswith("/dev/nvidia"):
+                    return True
+            except OSError:
+                pass
+    except OSError:
+        pass
+    return False
+
+
+def scan_nvidia_fallback():
+    rows = []
+    try:
+        entries = list(Path("/proc").iterdir())
+    except OSError:
+        return rows
+    for entry in entries:
+        if not entry.name.isdigit():
+            continue
+        pid = int(entry.name)
+        info = process_info(pid)
+        if info is None or not nvidia_descriptor_present(pid):
+            continue
+        rows.append((pid, info["vmsize"], info))
+    return rows
+
+
+def select_victim(gpu_processes, gpu_age):
+    candidates = []
+    if gpu_processes and gpu_age <= 2.0:
+        for pid, gpu_bytes in gpu_processes.items():
+            info = process_info(pid)
+            if protected_process(info):
+                continue
+            score = gpu_bytes + info["rss"] // 4
+            if PREFER.search(info["comm"]):
+                score *= 2
+            candidates.append((score, pid, gpu_bytes, info, "nvml"))
+    if not candidates:
+        for pid, vmsize, info in scan_nvidia_fallback():
+            if protected_process(info):
+                continue
+            score = max(vmsize // 4, info["rss"])
+            if PREFER.search(info["comm"]):
+                score *= 2
+            candidates.append((score, pid, 0, info, "nvidia-fd/VmSize"))
+    candidates = [row for row in candidates if row[0] >= MIN_VICTIM_BYTES]
+    if not candidates:
+        return None
+    return max(candidates, key=lambda row: row[0])
+
+
+def same_process(pid, start_time):
+    return start_time is not None and process_start_time(pid) == start_time
+
+
+def signal_process(pid, sig):
+    try:
+        os.kill(pid, sig)
+        return True
+    except (ProcessLookupError, PermissionError, OSError) as exc:
+        log(f"could not signal pid {pid}: {exc}")
+        return False
 
 
 def main():
+    lock_memory()
+    sampler = NvmlSampler()
+    sampler.start()
+    reclaimer = Reclaimer()
+    reclaimer.start()
+    log(
+        "started: kill="
+        + ("on" if KILL_ENABLED else "dry-run")
+        + f" soft={SOFT_KIB // (1024 * 1024)} MiB hard={HARD_KIB // (1024 * 1024)} MiB"
+    )
     last_compact = float("-inf")
-    while True:
-        try:
-            order10 = order10_free_blocks()
-            available = conservative_available_kb()
+    next_compact_check = 0.0
+    last_reclaim = float("-inf")
+    last_kill = float("-inf")
+    last_note = 0.0
+    last_victim_scan = 0.0
+    kill_times = []
+    pressure_count = 0
+    soft_since = None
+    previous = None
+    psi_history = []
+    terminated = {}
+    try:
+        while True:
             now = time.monotonic()
-            if order10 < MIN_ORDER10 and available > MIN_AVAILABLE_KB and now - last_compact >= COOLDOWN_SECONDS:
-                print(f"compacting fragmented memory: order10={order10}, conservative available={available // 1024} MiB", flush=True)
-                COMPACT.write_text("1")
-                last_compact = now
-        except Exception as exc:
-            print(f"memory watchdog check failed: {exc}", file=sys.stderr, flush=True)
-        time.sleep(INTERVAL_SECONDS)
+            values = meminfo_values()
+            if "MemAvailable" not in values:
+                if now - last_note >= 5.0:
+                    log("could not read MemAvailable; skipping pressure decision")
+                    last_note = now
+                time.sleep(INTERVAL_SECONDS)
+                continue
+            available = values.get("MemAvailable", 0)
+            memfree = values.get("MemFree", 0)
+            conservative = conservative_available(values)
+            swap_free = values.get("SwapFree", 0)
+            cache = values.get("Cached", 0) + values.get("Buffers", 0)
+            some_total, full_total = psi_totals()
+            some_pct, full_pct = psi_percentages(psi_history, now, some_total, full_total)
+            rate = 0.0
+            swap_rate = 0.0
+            if previous is not None:
+                old_time, old_available, old_swap_free = previous
+                elapsed = max(now - old_time, 0.001)
+                rate = max(0.0, (old_available - available) / elapsed)
+                swap_rate = max(0.0, (old_swap_free - swap_free) / elapsed)
+            previous = (now, available, swap_free)
+
+            if now >= next_compact_check:
+                order10 = order10_free_blocks()
+                next_compact_check = now + COMPACT_INTERVAL_SECONDS
+                if order10 < MIN_ORDER10 and conservative > MIN_AVAILABLE_KB and now - last_compact >= COMPACT_COOLDOWN_SECONDS:
+                    log(f"compacting fragmented memory: order10={order10}, conservative available={conservative // 1024} MiB")
+                    try:
+                        COMPACT.write_text("1")
+                        last_compact = now
+                    except OSError as exc:
+                        log(f"memory compaction failed: {exc}")
+
+            psi_full = full_pct or 0.0
+            projected = rate >= RATE_MIN_KIB_S and available - rate * HORIZON_SECONDS <= HARD_KIB
+            hard = available <= HARD_KIB
+            thrash = psi_full >= PSI_CRITICAL_FULL and (available <= SOFT_KIB or conservative <= HARD_KIB or memfree <= MEMFREE_RECLAIM_KIB)
+            swap_storm = swap_rate >= 512 * 1024 and (available <= SOFT_KIB or psi_full >= PSI_SOFT_FULL)
+            soft_pressure = available <= SOFT_KIB and psi_full >= PSI_SOFT_FULL
+            conservative_pressure = conservative <= HARD_KIB and psi_full >= PSI_SOFT_FULL
+            pressure_hint = available <= SOFT_KIB or psi_full >= PSI_SOFT_FULL or projected
+            if pressure_hint and memfree < MEMFREE_RECLAIM_KIB and cache > RECLAIM_BYTES // 2 and now - last_reclaim >= 5.0:
+                if reclaimer.request(RECLAIM_BYTES):
+                    last_reclaim = now
+
+            if soft_pressure or conservative_pressure:
+                soft_since = soft_since if soft_since is not None else now
+            else:
+                soft_since = None
+            soft_critical = soft_since is not None and now - soft_since >= SOFT_DWELL_SECONDS
+            emergency = available <= HARD_KIB // 2 or psi_full >= PSI_EMERGENCY_FULL
+            pressure = hard or projected or thrash or swap_storm or soft_critical
+            pressure_count = pressure_count + 1 if pressure else 0
+            active = pressure and (pressure_count >= 2 or emergency)
+
+            for pid, (term_time, start_time) in list(terminated.items()):
+                if not same_process(pid, start_time):
+                    terminated.pop(pid, None)
+                elif now - term_time >= TERM_GRACE_SECONDS and active and KILL_ENABLED:
+                    if signal_process(pid, signal.SIGKILL):
+                        log(f"escalated pid {pid} to SIGKILL")
+                        kill_times.append(now)
+                    terminated.pop(pid, None)
+
+            kill_times = [when for when in kill_times if now - when <= 600.0]
+            recent_minute = sum(1 for when in kill_times if now - when <= 60.0)
+            kill_limited = recent_minute >= 3 or len(kill_times) >= 6
+            if active and kill_limited and now - last_note >= 5.0:
+                log("memory pressure continues but kill rate limit is active")
+                last_note = now
+            if active and now - last_kill >= KILL_COOLDOWN_SECONDS and not kill_limited and now - last_victim_scan >= 0.5:
+                last_victim_scan = now
+                gpu_processes, gpu_updated, gpu_error = sampler.snapshot()
+                gpu_age = now - gpu_updated if gpu_updated else float("inf")
+                victim = select_victim(gpu_processes, gpu_age)
+                if victim is None:
+                    if now - last_note >= 5.0:
+                        detail = f"nvml age={gpu_age:.1f}s error={gpu_error}" if gpu_error else "no GPU process candidate"
+                        log(f"memory pressure but no protected-process-safe victim found ({detail}); avail={available // 1024} MiB psi_full={psi_full:.1f}%")
+                        last_note = now
+                else:
+                    score, pid, gpu_bytes, info, source = victim
+                    start_time = process_start_time(pid)
+                    if start_time is None:
+                        continue
+                    text = (
+                        f"pid {pid} ({info['comm']}) source={source} gpu={gpu_bytes // (1024 * 1024)} MiB "
+                        f"rss={info['rss'] // (1024 * 1024)} MiB score={score // (1024 * 1024)} MiB; "
+                        f"avail={available // 1024} MiB free={memfree // 1024} MiB conservative={max(conservative, 0) // 1024} MiB "
+                        f"rate={rate // 1024} MiB/s psi_full={psi_full:.1f}%"
+                    )
+                    if not KILL_ENABLED:
+                        if now - last_note >= 2.0:
+                            log("dry-run: would SIGTERM " + text)
+                            last_note = now
+                    elif signal_process(pid, signal.SIGTERM):
+                        log("sent SIGTERM to " + text)
+                        terminated[pid] = (now, start_time)
+                        last_kill = now
+                        kill_times.append(now)
+            time.sleep(INTERVAL_SECONDS)
+    finally:
+        sampler.stop()
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except KeyboardInterrupt:
+        pass
 """
-
 
 def memory_watchdog_unit_text():
     return f"""[Unit]
-Description=DGX Spark/GB10 memory fragmentation watchdog
+Description=DGX Spark/GB10 memory fragmentation and pressure watchdog
 Documentation=https://github.com/{REPO_SLUG}
 
 [Service]
@@ -1214,6 +1706,9 @@ Restart=always
 RestartSec=5s
 OOMScoreAdjust=-1000
 Nice=-10
+LimitMEMLOCK=infinity
+Environment=MALLOC_ARENA_MAX=1
+Environment=SPARKTUNER_MEMGUARD_KILL=0
 
 [Install]
 WantedBy=multi-user.target
@@ -1223,11 +1718,13 @@ WantedBy=multi-user.target
 def apply_memory_watchdog(dry_run, state):
     if unit_exists(MEMORY_WATCHDOG_UNIT.name):
         remember(state, f"service.{MEMORY_WATCHDOG_UNIT.name}", unit_state(MEMORY_WATCHDOG_UNIT.name))
+    remember_file_original(state, MEMORY_WATCHDOG)
+    remember_file_original(state, MEMORY_WATCHDOG_UNIT)
     write_change(MEMORY_WATCHDOG, memory_watchdog_text(), dry_run, mode=0o755)
     write_change(MEMORY_WATCHDOG_UNIT, memory_watchdog_unit_text(), dry_run)
     run_change(["systemctl", "daemon-reload"], dry_run)
     run_change(["systemctl", "enable", "--now", MEMORY_WATCHDOG_UNIT.name], dry_run)
-    print("note: the watchdog compacts memory only when high-order blocks are scarce but conservative memory headroom remains")
+    print("note: the watchdog reclaims file cache, compacts fragmented memory, and logs pressure decisions in dry-run mode unless the oom target enables guarding")
 
 
 def apply_memory(min_free_mb, watermark, dry_run, state):
@@ -1254,15 +1751,94 @@ def apply_memory(min_free_mb, watermark, dry_run, state):
     apply_memory_watchdog(dry_run, state)
 
 
-EARLYOOM_ARGS = "-m 5,3 -s 100,100"
+DEFAULT_OOM_PREFER = "vllm|VLLM|llama-server|ollama"
+DEFAULT_OOM_AVOID = "systemd|sshd|dockerd|containerd|dbus|NetworkManager|pipewire|wireplumber"
+DEFAULT_GUARD_PROTECT = "systemd|sshd|dockerd|containerd|dbus|NetworkManager|pipewire|wireplumber|Xorg|Xwayland|gnome-shell|dgxgb10-memory"
 
 
-def earlyoom_config_text(original):
-    line = f'EARLYOOM_ARGS="{EARLYOOM_ARGS}"'
-    managed_comment = "# Managed by dgxgb10tweak: SIGTERM at 5% memory, SIGKILL at 3%; ignore swap."
+def validate_oom_regex(value, option):
+    if value is None:
+        return ""
+    text = value.strip()
+    if not text:
+        return ""
+    if len(text) > 240 or any(ch in text for ch in "\r\n'%\"") or any(ch.isspace() for ch in text):
+        raise SystemExit(f"error: {option} must be a single-line regex without whitespace, quotes, or percent signs")
+    try:
+        re.compile(text)
+    except re.error as exc:
+        raise SystemExit(f"error: invalid {option} regex: {exc}") from exc
+    return text
+
+
+def validate_oom_options(args):
+    policy = getattr(args, "oom_policy", "backstop")
+    if policy not in {"backstop", "ram-only"}:
+        raise SystemExit("error: --oom-policy must be backstop or ram-only")
+    default_term = 4096 if policy == "ram-only" else 3072
+    term = getattr(args, "oom_term_mib", None) or default_term
+    kill = getattr(args, "oom_kill_mib", None) or term // 2
+    if not (512 <= term <= 32768):
+        raise SystemExit("error: --oom-term-mib must be between 512 and 32768")
+    if not (256 <= kill < term):
+        raise SystemExit("error: --oom-kill-mib must be between 256 and below --oom-term-mib")
+    prefer = validate_oom_regex(getattr(args, "oom_prefer", DEFAULT_OOM_PREFER), "--oom-prefer")
+    avoid = validate_oom_regex(getattr(args, "oom_avoid", DEFAULT_OOM_AVOID), "--oom-avoid")
+    args.oom_policy = policy
+    args.oom_term_mib = term
+    args.oom_kill_mib = kill
+    args.oom_prefer = prefer
+    args.oom_avoid = avoid
+    args.oom_kill_group = bool(getattr(args, "oom_kill_group", False))
+    soft = getattr(args, "memguard_soft_gib", 8)
+    hard = getattr(args, "memguard_hard_gib", 3)
+    if not (2 <= soft <= 64):
+        raise SystemExit("error: --memguard-soft-gib must be between 2 and 64")
+    if not (1 <= hard < soft):
+        raise SystemExit("error: --memguard-hard-gib must be between 1 and below --memguard-soft-gib")
+    args.memguard_soft_gib = soft
+    args.memguard_hard_gib = hard
+    return policy, term, kill, prefer, avoid
+
+
+def earlyoom_args(args=None):
+    args = args or types.SimpleNamespace()
+    policy, term, kill, prefer, avoid = validate_oom_options(args)
+    parts = ["-r", "60", "-M", f"{term * 1024},{kill * 1024}"]
+    if policy == "ram-only":
+        parts += ["-s", "100,100"]
+    else:
+        parts += ["-s", "10,5"]
+    if getattr(args, "oom_kill_group", False):
+        parts.append("-g")
+    if prefer:
+        parts += ["--prefer", f"'{prefer}'"]
+    if avoid:
+        parts += ["--avoid", f"'{avoid}'"]
+    return " ".join(parts)
+
+
+def format_mib(value):
+    gib = value / 1024
+    return f"{gib:g} GiB" if value >= 1024 else f"{value} MiB"
+
+
+def oom_summary(args=None):
+    args = args or types.SimpleNamespace()
+    policy, term, kill, _prefer, _avoid = validate_oom_options(args)
+    swap = "RAM-only" if policy == "ram-only" else "swap-aware"
+    return f"{policy}: TERM {format_mib(term)} / KILL {format_mib(kill)}, {swap}"
+
+
+def earlyoom_config_text(original, args=None):
+    arguments = earlyoom_args(args)
+    line = f'EARLYOOM_ARGS="{arguments}"'
+    policy, term, kill, _prefer, _avoid = validate_oom_options(args or types.SimpleNamespace())
+    swap = "ignore swap" if policy == "ram-only" else "require low swap too"
+    managed_comment = f"# Managed by dgxgb10tweak: {policy}; SIGTERM at {term} MiB, SIGKILL at {kill} MiB; {swap}."
     lines = [
         ln for ln in original.splitlines()
-        if not re.match(r"^\s*EARLYOOM_ARGS=", ln) and ln.strip() != managed_comment
+        if not re.match(r"^\s*EARLYOOM_ARGS=", ln) and not ln.strip().startswith("# Managed by dgxgb10tweak:")
     ]
     while lines and not lines[-1].strip():
         lines.pop()
@@ -1270,36 +1846,77 @@ def earlyoom_config_text(original):
     return "\n".join(lines).strip() + "\n"
 
 
-def oom_protection_dropin_text():
-    return "# Managed by sparktuner. Remove with: sparktuner undo oom\n[Service]\nOOMScoreAdjust=-1000\n"
+def oom_protection_dropin_text(unit):
+    memory_min = {
+        "NetworkManager.service": "64M",
+        "systemd-resolved.service": "64M",
+        "systemd-journald.service": "256M",
+        "systemd-logind.service": "64M",
+        "dbus.service": "64M",
+        "earlyoom.service": "16M",
+    }.get(unit, "64M")
+    return (
+        "# Managed by sparktuner. Remove with: sparktuner undo oom\n"
+        "[Service]\n"
+        "OOMScoreAdjust=-1000\n"
+        f"MemoryMin={memory_min}\n"
+        "CPUWeight=1000\n"
+        "IOWeight=1000\n"
+    )
 
 
-def apply_oom(dry_run, state):
+def memory_watchdog_guard_dropin_text(args=None):
+    args = args or types.SimpleNamespace()
+    _policy, _term, _kill, prefer, avoid = validate_oom_options(args)
+    protect = DEFAULT_GUARD_PROTECT if avoid == DEFAULT_OOM_AVOID else "|".join(part for part in (DEFAULT_GUARD_PROTECT, avoid) if part)
+    return (
+        "# Managed by sparktuner. Remove with: sparktuner undo oom\n"
+        "[Service]\n"
+        "Environment=SPARKTUNER_MEMGUARD_KILL=1\n"
+        f"Environment=SPARKTUNER_MEMGUARD_SOFT_GIB={args.memguard_soft_gib}\n"
+        f"Environment=SPARKTUNER_MEMGUARD_HARD_GIB={args.memguard_hard_gib}\n"
+        f"Environment=SPARKTUNER_MEMGUARD_PREFER={prefer}\n"
+        f"Environment=SPARKTUNER_MEMGUARD_PROTECT={protect}\n"
+    )
+
+
+def apply_oom(dry_run, state, args=None, install_watchdog=True):
+    args = args or types.SimpleNamespace()
+    policy, term, kill, _prefer, _avoid = validate_oom_options(args)
     if unit_exists("earlyoom.service"):
         remember(state, "service.earlyoom.service", unit_state("earlyoom.service"))
-    if not (shutil.which("earlyoom") or Path("/usr/sbin/earlyoom").exists()):
-        apt_install(["earlyoom"], dry_run)
-    line = f'EARLYOOM_ARGS="{EARLYOOM_ARGS}"'
-    if dry_run:
-        print(f"+ set {line} in {EARLYOOM_DEFAULT}")
-    else:
+    need_install = not (shutil.which("earlyoom") or Path("/usr/sbin/earlyoom").exists())
+    if unit_exists(MEMORY_WATCHDOG_UNIT.name):
+        remember(state, f"service.{MEMORY_WATCHDOG_UNIT.name}", unit_state(MEMORY_WATCHDOG_UNIT.name))
+    if install_watchdog and (not unit_exists(MEMORY_WATCHDOG_UNIT.name) or not MEMORY_WATCHDOG.exists()):
+        apply_memory_watchdog(dry_run, state)
+    original = None
+    if not dry_run:
         original = EARLYOOM_DEFAULT.read_text() if EARLYOOM_DEFAULT.exists() else None
         remember(state, "earlyoom_default", original)
-        EARLYOOM_DEFAULT.write_text(earlyoom_config_text(original or ""))
-    wrote_dropin = False
+    write_change(EARLYOOM_DEFAULT, earlyoom_config_text(original or "", args), dry_run)
     for unit, path in OOM_PROTECT_DROPINS.items():
-        installed = unit_exists(unit) or (dry_run and unit == "earlyoom.service")
+        installed = unit_exists(unit) or unit == "earlyoom.service"
         if not installed:
             print(f"skip OOM protection for {unit}: not installed")
             continue
         remember_file_original(state, path)
-        write_change(path, oom_protection_dropin_text(), dry_run)
-        wrote_dropin = True
-    if wrote_dropin:
-        run_change(["systemctl", "daemon-reload"], dry_run)
+        write_change(path, oom_protection_dropin_text(unit), dry_run)
+    remember_file_original(state, MEMORY_WATCHDOG_GUARD_DROPIN)
+    write_change(MEMORY_WATCHDOG_GUARD_DROPIN, memory_watchdog_guard_dropin_text(args), dry_run)
+    if need_install:
+        apt_install(["earlyoom"], dry_run)
+    run_change(["systemctl", "daemon-reload"], dry_run)
+    if unit_exists(MEMORY_WATCHDOG_UNIT.name):
+        run_change(["systemctl", "restart", MEMORY_WATCHDOG_UNIT.name], dry_run)
     run_change(["systemctl", "enable", "--now", "earlyoom"], dry_run)
     run_change(["systemctl", "restart", "earlyoom"], dry_run)
-    print("note: NetworkManager/systemd-resolved OOM protection takes effect when those services restart or at the next boot; sshd is intentionally not overridden")
+    role = "conventional-memory backstop" if policy == "backstop" else "experimental RAM-only backstop"
+    article = "an" if role.startswith("experimental") else "a"
+    print(f"note: earlyoom is only {article} {role} ({term} MiB TERM/{kill} MiB KILL); the GB10 memory watchdog provides UMA-aware pressure detection")
+    if policy == "ram-only":
+        print("warning: RAM-only mode ignores free swap; prefer and avoid patterns are important")
+    print("note: service memory protection takes effect when those services restart or at the next boot")
 
 
 def valid_block_name(name):
@@ -1864,11 +2481,12 @@ def choice_specs(args):
         },
         {
             "key": "oom",
-            "title": "EarlyOOM Guard",
-            "benefit": "Stops runaways before hangs",
-            "tradeoff": "May kill the largest process",
-            "question": "Enable earlyoom at 5%/3%?",
-            "value": "TERM 5% / KILL 3%",
+            "title": "UMA Memory Guard",
+            "benefit": "Pressure-aware reclaim and workload termination",
+            "tradeoff": "May terminate the selected GPU workload; optional",
+            "question": f"Enable GB10 memory guard with earlyoom backstop ({oom_summary(args)})?",
+            "value": oom_summary(args),
+            "default": False,
         },
         {
             "key": "display",
@@ -1907,7 +2525,7 @@ def interactive_setup(args):
     chosen = {"time", "storage"} - skipped
 
     for spec in choice_specs(args):
-        if wizard_choice(spec["key"], spec["title"], spec["benefit"], spec["tradeoff"], spec["question"], skipped):
+        if wizard_choice(spec["key"], spec["title"], spec["benefit"], spec["tradeoff"], spec["question"], skipped, spec.get("default", True)):
             chosen.add(spec["key"])
             if spec["key"] == "services" and args.services in {"standard", "extended"} and not args.keep_dashboard:
                 disable_dashboard = wizard_choice(
@@ -1920,7 +2538,7 @@ def interactive_setup(args):
                 )
                 args.keep_dashboard = not disable_dashboard
 
-    targets = [target for target in SETUP if target in chosen]
+    targets = [target for target in INTERACTIVE_SETUP if target in chosen]
     print()
     wizard_rule()
     print(styled("Selected Setup", "1"))
@@ -1936,7 +2554,7 @@ def tui_choice_specs(args, skipped):
     specs = []
     for spec in choice_specs(args):
         spec = dict(spec)
-        spec["enabled"] = spec["key"] not in skipped
+        spec["enabled"] = spec["key"] not in skipped and spec.get("default", True)
         spec["disabled"] = spec["key"] in skipped or (spec["key"] == "headless" and args.keep_desktop)
         specs.append(spec)
     specs.append(
@@ -2073,7 +2691,7 @@ def short_value(spec, args):
         "cpu": "Uncapped" if str(args.cpu).lower() == "uncapped" else f"{args.cpu} MHz",
         "gpu": "Uncapped" if str(args.gpu).lower() == "uncapped" else f"{args.gpu} MHz",
         "memory": f"{args.min_free_mb} MiB",
-        "oom": "5% / 3%",
+        "oom": oom_summary(args),
         "display": "Auto" if display_value(args.display) == "auto" else f"{display_value(args.display)} GB",
         "headless": "Multi-user",
         "services": args.services.capitalize() if getattr(args, "firmware_refresh_time", "06:00") == "vendor" else f"{args.services.capitalize()} · {args.firmware_refresh_time}",
@@ -2087,6 +2705,7 @@ TUI_ADJUST_STEPS = {
     "cpu": ("cpu", [2808, 3000, 3200, 3400, 3900, "uncapped"]),
     "gpu": ("gpu", [1800, 2000, 2200, 2400, 2600, 3003, "uncapped"]),
     "memory": ("min_free_mb", [256, 512, 1024, 2048]),
+    "oom": ("oom_policy", ["backstop", "ram-only"]),
     "display": ("display", ["auto", "0.5", "1", "2", "4"]),
     "services": ("services", ["basic", "standard", "extended"]),
 }
@@ -2759,7 +3378,7 @@ def tui_session(stdscr, args, specs):
     args.keep_dashboard = not result.get("dashboard", False)
     skipped = set(split_names(args.skip))
     chosen = ({"time", "storage"} - skipped) | {key for key, value in result.items() if value and key != "dashboard"}
-    targets = [target for target in SETUP if target in chosen]
+    targets = [target for target in INTERACTIVE_SETUP if target in chosen]
     if not targets:
         raise SystemExit("aborted: nothing selected")
     applied = tui_apply_screen(stdscr, args, targets)
@@ -2806,6 +3425,7 @@ def apply_targets(targets, args):
         save_state(state)
     completed = False
     cancel = getattr(args, "cancel_apply", None)
+    watchdog_planned = False
     try:
         for target in targets:
             if cancel is not None and cancel.is_set():
@@ -2823,8 +3443,9 @@ def apply_targets(targets, args):
                     apply_gpu(args.gpu, args.dry_run, state)
                 elif target == "memory":
                     apply_memory(args.min_free_mb, args.watermark, args.dry_run, state)
+                    watchdog_planned = True
                 elif target == "oom":
-                    apply_oom(args.dry_run, state)
+                    apply_oom(args.dry_run, state, args, install_watchdog=not watchdog_planned)
                 elif target == "storage":
                     apply_storage(args.readahead, args.disk, args.dry_run, state)
                 elif target == "display":
@@ -2945,6 +3566,49 @@ def mlx5_network_rows(root=Path("/sys/class/net")):
     return rows
 
 
+def configured_earlyoom_args():
+    try:
+        for line in EARLYOOM_DEFAULT.read_text().splitlines():
+            match = re.match(r'^\s*EARLYOOM_ARGS=["\']?(.*?)["\']?\s*$', line)
+            if match:
+                return match.group(1)
+    except OSError:
+        pass
+    return "not configured"
+
+
+def running_earlyoom_args():
+    pid_text = probe(["systemctl", "show", "earlyoom", "-p", "MainPID", "--value"]).stdout.strip()
+    try:
+        pid = int(pid_text)
+    except ValueError:
+        pid = 0
+    if pid > 0:
+        try:
+            cmdline = Path(f"/proc/{pid}/cmdline").read_bytes().replace(b"\0", b" ").decode("utf-8", "replace").strip()
+            if cmdline:
+                return cmdline
+        except OSError:
+            pass
+    return configured_earlyoom_args()
+
+
+def memory_watchdog_mode_text():
+    if not MEMORY_WATCHDOG_GUARD_DROPIN.exists():
+        return "dry-run telemetry/reclaim"
+    values = {}
+    try:
+        for line in MEMORY_WATCHDOG_GUARD_DROPIN.read_text().splitlines():
+            if line.startswith("Environment=SPARKTUNER_MEMGUARD_"):
+                key, value = line.split("=", 1)[1].split("=", 1)
+                values[key] = value
+    except OSError:
+        return "kill"
+    soft = values.get("SOFT_GIB", "8")
+    hard = values.get("HARD_GIB", "3")
+    return f"kill soft={soft} GiB hard={hard} GiB"
+
+
 def print_status():
     description, gpu, detected = detect_hardware()
     print(f"platform: {description} ({'GB10-like' if detected else 'not recognized as GB10'})")
@@ -2968,8 +3632,8 @@ def print_status():
         print("cpu: cpufreq not available")
     for key in ("vm.min_free_kbytes", "vm.watermark_scale_factor", "vm.watermark_boost_factor"):
         print(f"{key}: {probe(['sysctl', '-n', key]).stdout.strip() or 'unknown'}")
-    print("oom: earlyoom=" + (probe(["systemctl", "is-active", "earlyoom"]).stdout.strip() or "unknown"))
-    print("memory watchdog: " + (probe(["systemctl", "is-active", MEMORY_WATCHDOG_UNIT.name]).stdout.strip() or "unknown"))
+    print("oom: earlyoom=" + (probe(["systemctl", "is-active", "earlyoom"]).stdout.strip() or "unknown") + "; args=" + running_earlyoom_args())
+    print("memory watchdog: " + (probe(["systemctl", "is-active", MEMORY_WATCHDOG_UNIT.name]).stdout.strip() or "unknown") + f"; mode={memory_watchdog_mode_text()}")
     print("nvidia persistence: " + (probe(["systemctl", "is-active", PERSISTENCE_UNIT]).stdout.strip() or "unknown"))
     try:
         cmdline = Path("/proc/cmdline").read_text()
@@ -3044,10 +3708,14 @@ def restore_service(unit, prior, dry_run):
         run_change(["systemctl", "stop", unit], dry_run, check=False)
 
 
+def undo_expand_targets(targets):
+    return expand_targets(targets) if targets else list(INTERACTIVE_SETUP)
+
+
 def undo(args):
     if args.host:
         validate_remote_target(args)
-        targets = expand_targets(args.targets)
+        targets = undo_expand_targets(args.targets)
         remote_undo(args.host, targets, args)
         return
     require_root(args.dry_run)
@@ -3063,7 +3731,7 @@ def undo(args):
             return
         originals = active_apply.get("originals", {})
     else:
-        targets = expand_targets(args.targets)
+        targets = undo_expand_targets(args.targets)
     for target in targets:
         print(f"\n== undo {target} ==")
         if target == "firmware":
@@ -3108,9 +3776,15 @@ def undo(args):
                     run_change([smi, "-rgc"], args.dry_run, check=False)
         elif target == "memory":
             run_change(["systemctl", "disable", "--now", MEMORY_WATCHDOG_UNIT.name], args.dry_run, check=False)
-            remove_path(MEMORY_WATCHDOG_UNIT, args.dry_run)
-            remove_path(MEMORY_WATCHDOG, args.dry_run)
             sysctl_key = file_original_key(MEMORY_SYSCTL)
+            memory_recorded = sysctl_key in originals or "memory_sysctls" in originals
+            for watchdog_path in (MEMORY_WATCHDOG_UNIT, MEMORY_WATCHDOG):
+                if file_original_key(watchdog_path) in originals:
+                    restore_file_original(originals, watchdog_path, args.dry_run)
+                elif memory_recorded:
+                    remove_path(watchdog_path, args.dry_run)
+                else:
+                    print(f"no recorded memory apply for {watchdog_path}; leaving current file unchanged")
             if sysctl_key in originals:
                 restore_file_original(originals, MEMORY_SYSCTL, args.dry_run)
             elif "memory_sysctls" in originals:
@@ -3121,22 +3795,41 @@ def undo(args):
                 run_change(["sysctl", "-w", f"{key}={value}"], args.dry_run, check=False)
             run_change(["systemctl", "daemon-reload"], args.dry_run, check=False)
         elif target == "oom":
-            if "earlyoom_default" in originals:
-                original = originals["earlyoom_default"]
-                if original is None:
-                    remove_path(EARLYOOM_DEFAULT, args.dry_run)
-                else:
-                    write_change(EARLYOOM_DEFAULT, original, args.dry_run)
-            for path in OOM_PROTECT_DROPINS.values():
-                restore_file_original(originals, path, args.dry_run)
-            run_change(["systemctl", "daemon-reload"], args.dry_run, check=False)
-            prior = originals.get("service.earlyoom.service", {})
-            if prior:
-                restore_service("earlyoom.service", prior, args.dry_run)
-                if prior.get("active") == "active":
-                    run_change(["systemctl", "restart", "earlyoom"], args.dry_run, check=False)
+            oom_recorded = (
+                "earlyoom_default" in originals
+                or "service.earlyoom.service" in originals
+                or file_original_key(MEMORY_WATCHDOG_GUARD_DROPIN) in originals
+                or any(file_original_key(path) in originals for path in OOM_PROTECT_DROPINS.values())
+            )
+            if not oom_recorded:
+                print("no recorded oom apply; leaving earlyoom and service configuration unchanged")
             else:
-                run_change(["systemctl", "disable", "--now", "earlyoom"], args.dry_run, check=False)
+                if "earlyoom_default" in originals:
+                    original = originals["earlyoom_default"]
+                    if original is None:
+                        remove_path(EARLYOOM_DEFAULT, args.dry_run)
+                    else:
+                        write_change(EARLYOOM_DEFAULT, original, args.dry_run)
+                for path in OOM_PROTECT_DROPINS.values():
+                    restore_file_original(originals, path, args.dry_run)
+                restore_file_original(originals, MEMORY_WATCHDOG_GUARD_DROPIN, args.dry_run)
+                run_change(["systemctl", "daemon-reload"], args.dry_run, check=False)
+                memory_applied = file_original_key(MEMORY_SYSCTL) in originals or "memory_sysctls" in originals
+                if memory_applied:
+                    if unit_exists(MEMORY_WATCHDOG_UNIT.name):
+                        run_change(["systemctl", "restart", MEMORY_WATCHDOG_UNIT.name], args.dry_run, check=False)
+                else:
+                    run_change(["systemctl", "disable", "--now", MEMORY_WATCHDOG_UNIT.name], args.dry_run, check=False)
+                    restore_file_original(originals, MEMORY_WATCHDOG_UNIT, args.dry_run)
+                    restore_file_original(originals, MEMORY_WATCHDOG, args.dry_run)
+                    run_change(["systemctl", "daemon-reload"], args.dry_run, check=False)
+                prior = originals.get("service.earlyoom.service", {})
+                if prior:
+                    restore_service("earlyoom.service", prior, args.dry_run)
+                    if prior.get("active") == "active":
+                        run_change(["systemctl", "restart", "earlyoom"], args.dry_run, check=False)
+                else:
+                    run_change(["systemctl", "disable", "--now", "earlyoom"], args.dry_run, check=False)
         elif target == "storage":
             rule_key = file_original_key(READAHEAD_RULE)
             has_recorded_apply = rule_key in originals or any(key.startswith("readahead_kb.") for key in originals)
@@ -3283,6 +3976,14 @@ def add_tune_options(parser):
     parser.add_argument("--readahead", "--readahead-kb", type=int, default=8192, help="disk readahead in KiB, 128-32768 (default: 8192)")
     parser.add_argument("--min-free-mb", type=int, default=512, help="kernel free-memory floor in MiB (default: 512)")
     parser.add_argument("--watermark", type=int, default=100, help="vm.watermark_scale_factor (default: 100)")
+    parser.add_argument("--oom-policy", choices=["backstop", "ram-only"], default="backstop", help="OOM policy when applying oom (default: backstop)")
+    parser.add_argument("--oom-term-mib", type=int, default=None, help="memory available SIGTERM threshold in MiB (default: policy-dependent)")
+    parser.add_argument("--oom-kill-mib", type=int, default=None, help="memory available SIGKILL threshold in MiB (default: half of TERM)")
+    parser.add_argument("--oom-prefer", default=DEFAULT_OOM_PREFER, help="POSIX-ERE-style workload regex preferred by earlyoom/memguard")
+    parser.add_argument("--oom-avoid", default=DEFAULT_OOM_AVOID, help="POSIX-ERE-style critical process regex avoided by earlyoom/memguard")
+    parser.add_argument("--oom-kill-group", action="store_true", help="let earlyoom kill the victim process group")
+    parser.add_argument("--memguard-soft-gib", type=int, default=8, help="watchdog soft memory floor in GiB (default: 8)")
+    parser.add_argument("--memguard-hard-gib", type=int, default=3, help="watchdog hard memory floor in GiB (default: 3)")
     parser.add_argument("--display", default=None, help="display reservation: auto, 0.5, 1, 2, or 4 GB (default: 0.5 headless, auto desktop)")
     parser.add_argument("--services", default="standard", help="basic, standard, or extended (default: standard)")
     parser.add_argument("--firmware-refresh-time", default="06:00", help="fwupd metadata refresh time: HH:MM or vendor (default: 06:00)")

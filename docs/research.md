@@ -17,7 +17,7 @@ None of this is a substitute for NVIDIA support or OEM guidance.
 | RTC write / clock latch | Detailed community root-cause analysis | Replace timesyncd with chrony and disable `rtcsync` | Not vendor-confirmed; does not clear an already-latched embedded controller |
 | CPU clock ceiling | Community measurements and GB10 P/E-core topology | Default P-core cap 3000 MHz with `schedutil`; E-cores untouched; `uncapped`/`reset` restore paths | CPU-heavy work can slow; below 2808 MHz hot threads can migrate to E-cores |
 | GPU clock ceiling | Multiple independent community measurements | Default cap 2200 MHz, persistent across boot; `uncapped`/`reset` restore paths | Costs some compute-bound prefill; use 1800-2000 MHz for maximum efficiency or `uncapped` for maximum throughput |
-| Unified-memory pressure | NVIDIA confirms UMA architecture; community shows accounting gaps | Conservative memory watermarks, watermark boost disabled, earlyoom, OOM-score protection, and a gated fragmentation watchdog | Watermarks reserve memory; earlyoom can be blind to some NVIDIA driver allocations; compaction can briefly stall |
+| Unified-memory pressure | NVIDIA confirms UMA architecture; community shows accounting gaps | Conservative memory watermarks, watermark boost disabled, a non-lethal pressure/fragmentation watchdog, and an optional guarded OOM target with configurable earlyoom backstop | Watermarks reserve memory; kernel/RSS victim selection can still be wrong for NVIDIA driver allocations; watchdog kill mode is optional and hardware-validation-dependent; compaction can briefly stall |
 | Model-load storage behavior | Multiple community benchmarks | Raise read-ahead on the root disk | Read-ahead does not fix slow mmap fault behavior; model disk may not be the root disk |
 | Display memory reservation | NVIDIA UEFI documentation plus production-cluster measurements | Request 0.5 GB for headless setup or Auto when keeping the desktop | Applies only at next boot; older firmware may ignore it |
 | Headless boot | Community measurements, low technical risk when desired | Explicit interactive/TUI choice using `multi-user.target` | Do not purge desktop packages; display access will not return until the target is changed back |
@@ -195,7 +195,7 @@ That is a 512 MiB free-memory floor plus a larger scaled watermark, with waterma
 
 The trade-off is real: reserved memory is not immediately available to applications, and a workload intentionally using nearly all memory may prefer the kernel default. That is why the interactive/TUI setup explains the choice instead of treating it as invisible baseline tuning.
 
-### earlyoom's role and limitation
+### OOM protection design
 
 The original recipe:
 
@@ -203,20 +203,20 @@ The original recipe:
 EARLYOOM_ARGS="-m 5,3 -s 100,100"
 ```
 
-uses upstream earlyoom's two-stage syntax:
+uses upstream earlyoom's two-stage syntax: SIGTERM at 5% available memory, SIGKILL at 3%, and `-s 100,100` so low swap does not block action. That RAM-only behaviour is understandable on GB10 because GPU-resident unified memory cannot swap, but it is not safe as a universal default. A large resident inference server can legitimately sit near that boundary, earlyoom has no hysteresis, and kernel `oom_score` does not reliably attribute NVIDIA driver memory to the process that caused it. Small login or control-plane helpers can therefore outrank the real workload.
 
-- `-m 5,3`: SIGTERM when available memory falls to 5%; SIGKILL at 3%.
-- `-s 100,100`: make swap effectively non-blocking, so memory pressure alone triggers action regardless of free swap.
+The utility now separates two roles:
 
-earlyoom kills the process with the largest kernel `oom_score`. It is simple, small, and useful for ordinary userspace memory pressure. It is **not** a complete GB10 guard because:
+1. **Memory watchdog:** installed by `memory`, non-lethal by default. It watches `MemAvailable`, `MemFree`, the conservative GB10 estimate, PSI memory pressure, allocation rate, swap-drain rate, and order-10 fragmentation. Under pressure it first uses root cgroup `memory.reclaim` with `swappiness=0` to evict file cache without swapping, compacts only when fragmentation gates are safe, and logs the victim it would select.
+2. **Optional guarded OOM target:** `sparktuner apply oom` enables watchdog kill mode and installs earlyoom as a secondary conventional-memory backstop. The default backstop is swap-aware and uses absolute thresholds (3 GiB TERM / 1.5 GiB KILL) rather than fixed percentages. Expert `--oom-policy ram-only` restores the swap-ignoring trigger shape, but remains explicitly experimental.
 
-- its input is still based on memory-accounting values that community testing shows can be misleading for NVIDIA driver allocations;
-- it does not understand Docker/container ownership or workload criticality unless additionally configured;
-- killing the largest process is sometimes exactly desired (the runaway model server) and sometimes harmful (a database, build job, or control-plane process).
+earlyoom is configured with workload `--prefer` and critical-service `--avoid` regexes. Those patterns matter, but they are not a complete fix on Ubuntu 24.04: earlyoom 1.7 lacks upstream's newer `--ignore` and cannot understand NVIDIA UMA ownership. The utility therefore treats earlyoom as a fallback for ordinary processes, not the primary UMA guard. `--oom-prefer`, `--oom-avoid`, `--oom-term-mib`, `--oom-kill-mib`, optional `--oom-kill-group`, and the watchdog `--memguard-soft-gib`/`--memguard-hard-gib` floors are exposed because workload names, headroom, and blast radius are machine-specific.
 
-The utility implements the requested earlyoom baseline because it is better than nothing and easy to inspect. It also adds systemd drop-ins with `OOMScoreAdjust=-1000` for NetworkManager, systemd-resolved, and earlyoom itself. This follows Geeta Chauhan's hardening guide: those services should remain available long enough for the machine to recover, while `sshd` is deliberately not protected because SSH-launched inference processes would inherit the same protection and hide the true memory hog from the OOM killer. The NetworkManager/systemd-resolved protection takes effect when those services restart or at the next boot; rollback removes only the drop-ins managed by this utility.
+When watchdog kill mode is enabled, victim selection uses NVML per-process GPU memory when fresh data is available. If NVML is absent or stalled, it falls back to processes holding `/dev/nvidia*` descriptors plus a reduced `VmSize` heuristic. Protected process names, negative `oom_score_adj`, PID 1, and the watchdog itself are excluded. The watchdog sends SIGTERM first, escalates to SIGKILL only if pressure persists after a grace period, and applies cooldown/rate limits. It intentionally does not use RSS alone and does not kill Docker or containerd merely because they are large.
 
-This still does not solve the UMA livelock problem. Operators running critical multi-tenant workloads should evaluate a dedicated guard such as `gb10-hardening`, test it under their exact kernel/driver/container runtime, and understand what it will kill.
+The service adds `OOMScoreAdjust=-1000`, small `MemoryMin`, CPU weight, and IO weight drop-ins for NetworkManager, systemd-resolved, systemd-journald, systemd-logind, dbus, and earlyoom. SSH is deliberately not OOM-protected because SSH-launched inference processes can inherit that protection and hide the true memory hog. The service protection takes effect when those services restart or at the next boot; rollback removes only the drop-ins managed by this utility.
+
+This design is still a userspace mitigation, not a correctness proof. It cannot guarantee victory over a multi-GiB/s allocation ramp, NVML can stall while another process is inside an allocation ioctl, and the fallback cannot perfectly reconstruct process trees or containers. The right long-term fixes are NVIDIA cgroup/dmem accounting plus application-level memory budgets. Until those are available in the shipping GB10 stack, physical workload validation is mandatory before trusting kill mode on a production machine.
 
 ### Cache drop and memory compaction
 
@@ -237,7 +237,7 @@ The utility therefore exposes the full cache-drop plus compaction sequence as th
 
 Fragmentation is a related but distinct failure mode. A multi-node DeepSeek incident found model loading can exhaust high-order free-memory blocks even while several GiB appear free: order-10 blocks fell to zero, NVIDIA allocation then failed, and loaded nodes livelocked. Writing `1` to `/proc/sys/vm/compact_memory` restored high-order blocks in the report, and one fleet used a conservative trigger of fewer than four order-10 blocks, more than 12 GiB shown in `MemAvailable`, and at most one compaction every 300 seconds.
 
-The memory target installs a small systemd watchdog using those gates with one extra safety correction: because `MemAvailable` itself can overstate usable memory on GB10, the watchdog uses the repository's conservative estimate (`MemAvailable - KReclaimable + SReclaimable`) for the 12 GiB headroom check. It sums order-10 blocks across zones in `/proc/buddyinfo`, does not drop caches, and compacts only when memory still appears plentiful. That distinction matters because compaction during genuine memory pressure can fight reclaim and stall the host. This is a pragmatic mitigation rather than a proof of safety. The service has `OOMScoreAdjust=-1000` so it should survive long enough to observe and report pressure, and `reset memory` removes it with the sysctl file.
+The memory watchdog uses those fragmentation gates with one extra safety correction: because `MemAvailable` itself can overstate usable memory on GB10, it uses the conservative estimate (`MemAvailable - KReclaimable + SReclaimable`) for the 12 GiB headroom check. It sums order-10 blocks across zones in `/proc/buddyinfo` and compacts only when memory still appears plentiful. That distinction matters because compaction during genuine memory pressure can fight reclaim and stall the host. Unlike the one-shot `clean` command, the watchdog does not drop caches; when pressure is present it first asks the root cgroup to reclaim file cache with `swappiness=0`. This remains a pragmatic mitigation rather than a proof of safety. The service has `OOMScoreAdjust=-1000` so it should survive long enough to observe and report pressure, and `reset memory` removes it with the sysctl file.
 
 Evidence is not uniform about watermark policy. Some hardening guides recommend a larger `min_free_kbytes` or `watermark_scale_factor`; the fragmentation incident reports that both livelocked loaded nodes under its workload. The current defaults therefore remain the existing conservative utility policy rather than an aggressive new escalation. Physical GB10 workload validation is still required before making them more aggressive.
 
@@ -248,6 +248,7 @@ Sources:
 - [Adithya-Rajendran/gb10-hardening](https://github.com/Adithya-Rajendran/gb10-hardening)
 - [NVIDIA forum: mitigating OOM freezes on UMA systems](https://forums.developer.nvidia.com/t/mitigating-oom-system-freezes-on-uma-based-single-board-computers/362769)
 - [earlyoom manpage](https://github.com/rfjakob/earlyoom/blob/master/MANPAGE.md)
+- [X1X1010/memguard: GB10 pressure, NVML attribution, and reclaim design](https://github.com/X1X1010/memguard)
 - [graphwiz.ai: debugging unified-memory pressure in a two-node vLLM cluster](https://graphwiz.ai/content/ai/dgx-spark-vllm-oom-debugging/)
 - [Geeta Chauhan: Hardening Your DGX Spark for AI Workloads](https://geetachauhan.substack.com/p/hardening-your-dgx-spark-for-ai-workloads)
 - [MiaAI Lab: multi-node fragmentation incident and compaction measurements](https://github.com/MiaAI-Lab/DeepSeek-v4.1-Flash-DGX-Sparks/issues/23)
@@ -445,7 +446,7 @@ Benchmarking every clock cap can find a machine-specific optimum, but a meaningf
 
 ### Dedicated OOM killers and SSH/journald reservations
 
-The `gb10-hardening` work suggests protecting SSH/journald and using a dedicated guard can help keep a box reachable. Its own documentation notes that successful tests used particular thresholds and that newer defaults need validation. This utility implements conservative kernel watermarks, earlyoom, and OOM-score protection for NetworkManager, systemd-resolved, and earlyoom itself, but does not implement cgroup memory reservations or a custom killing policy. SSH is deliberately not protected because SSH-launched inference processes inherit the adjustment and can hide the real memory hog.
+The `gb10-hardening` work suggests protecting critical login/service infrastructure and using a dedicated guard can help keep a box reachable. Its own documentation notes that successful tests used particular thresholds and that newer defaults need validation. This utility implements conservative kernel watermarks, critical-service memory/OOM protection, a pressure-aware watchdog, and optional configurable earlyoom backstop. It does not implement cgroup memory reservations or workload admission control. SSH is deliberately not OOM-protected because SSH-launched inference processes inherit the adjustment and can hide the real memory hog.
 
 ### Masking update-related services
 
@@ -490,7 +491,7 @@ systemctl status dgxgb10-gpu.service --no-pager
 systemctl status dgxgb10-cpu.service --no-pager
 systemctl status earlyoom --no-pager
 systemctl status dgxgb10-memory-watchdog.service --no-pager
-systemctl cat NetworkManager.service systemd-resolved.service 2>/dev/null | grep -A2 OOMScoreAdjust || true
+systemctl cat NetworkManager.service systemd-resolved.service systemd-journald.service systemd-logind.service dbus.service 2>/dev/null | grep -A4 OOMScoreAdjust || true
 udevadm test /sys/block/nvme0n1 2>&1 | grep read_ahead || true
 cat /sys/block/nvme0n1/queue/read_ahead_kb
 ```

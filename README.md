@@ -56,7 +56,7 @@
 | 🧠 More memory headroom | Headless boot and a 0.5 GB display reservation; a production eight-Spark baseline measured about +2.0 GiB versus the stock desktop setup, with steadier memory watermarks on top. |
 | 🌡️ Lower heat and wasted power | Balanced 2200 MHz GPU / 3000 MHz P-core caps, with 1800 MHz available for maximum efficiency and `uncapped` always available. |
 | 🧹 Fewer background services | Safe reduction of idle desktop, dashboard update-check, and snap refresh services without purging packages. |
-| 📦 Easier large-model loading | Persistent NVMe read-ahead, memory reserves, fragmentation compaction, and earlyoom protection for memory-pressure spikes. |
+| 📦 Easier large-model loading | Persistent NVMe read-ahead, memory reserves, fragmentation compaction, and an optional UMA-aware memory-pressure guard. |
 | 🌐 Control across your network | Run locally or target a Spark by name/IP over SSH with keys, agent, or optional password authentication. |
 | 🛟 Confidence to experiment | Dry-run mode, visible trade-offs, live in-TUI progress, safe value bounds, `uncapped`, and best-effort `reset`. |
 
@@ -100,7 +100,7 @@ This utility is designed to tune, not damage. The guardrails are:
 | Guardrail | What it means |
 | --- | --- |
 | ✅ Dry run first | `--dry-run` prints the plan without writing changes. |
-| ✅ Explicit high-impact choices | Headless boot, services, display memory, CPU/GPU, memory, and earlyoom are selectable; only `time` and `storage` are baseline. |
+| ✅ Explicit high-impact choices | Headless boot, services, display memory, CPU/GPU, memory, and the optional OOM guard are selectable; only `time` and `storage` are baseline. |
 | ✅ Bounded values | CPU, GPU, memory, watermark, read-ahead, display, and service modes are validated before any mutation. |
 | ✅ No package purges | Services are disabled, not masked; desktop packages are never removed. |
 | ✅ Firmware separated | Firmware is never part of `setup`; it requires a deliberate command. |
@@ -113,7 +113,7 @@ This utility is designed to tune, not damage. The guardrails are:
 | ✅ Consent-based updates | Update checks are interactive-only, use the official GitHub repo, syntax-check the downloaded executable, and never install without approval. |
 | ✅ No telemetry | The utility does not collect analytics or upload local system data; see [PRIVACY.md](PRIVACY.md). |
 
-Still read the trade-offs. `headless`, service reduction, earlyoom, firmware, and display memory can change how you access or update the machine.
+Still read the trade-offs. `headless`, service reduction, the OOM guard, firmware, and display memory can change how you access or update the machine.
 
 <a id="guided-tui"></a>
 
@@ -124,7 +124,7 @@ On a normal terminal, `setup` opens the TUI:
 | Key | Action |
 | --- | --- |
 | ↑ / ↓ | Move through recommendations |
-| ← / → | Tune CPU, GPU, memory, display, or service values |
+| ← / → | Tune CPU, GPU, memory, OOM policy, display, or service values |
 | Space | Toggle a recommendation |
 | `t` | Cycle detected SSH GB10 targets |
 | `i` | Type a host, `user@host`, bare IP, or `local` |
@@ -190,8 +190,8 @@ The agent should stop after verification unless you explicitly approve an apply 
 | `storage` | automatic baseline | root disk, 8192 KiB | Raises sequential read-ahead and persists it through udev. | `--disk nvme0n1 --readahead 8192`; `reset storage` |
 | `cpu` | asked | `3000` MHz, `schedutil` | Caps only Cortex-X925 P-core policies; E-cores are not capped. | `--cpu 3000`, `--cpu uncapped`; `reset cpu` |
 | `gpu` | asked | `2200` MHz | Applies `nvidia-smi -lgc 0,2200` now and at boot. | `--gpu 1800`, `--gpu uncapped`; `reset gpu` |
-| `memory` | asked | 512 MiB floor, watermark 100, boost off | Gives kswapd a larger, steadier free-memory reserve for sudden unified-memory GPU allocations and runs a gated fragmentation-compaction watchdog. | `--min-free-mb 512 --watermark 100`; `reset memory` |
-| `oom` | asked | 5% TERM / 3% KILL | Installs earlyoom as a last-line defence and protects NetworkManager, systemd-resolved, and earlyoom itself from becoming OOM victims. SSH is deliberately not protected because child inference processes would inherit that protection. | edit `/etc/default/earlyoom`; `reset oom` |
+| `memory` | asked | 512 MiB floor, watermark 100, boost off | Gives kswapd a larger, steadier free-memory reserve for sudden unified-memory GPU allocations and runs a non-lethal pressure/fragmentation watchdog that reclaims file cache, compacts memory, and logs what it would kill. | `--min-free-mb 512 --watermark 100`; `reset memory` |
+| `oom` | optional, off by default | swap-aware 3 GiB TERM / 1.5 GiB KILL backstop | Enables the watchdog's UMA-aware kill mode and installs earlyoom only as a conventional-memory backstop with workload `--prefer` and critical-service `--avoid` patterns. NetworkManager, systemd-resolved, journald, logind, dbus, and earlyoom receive OOM protection. SSH is deliberately not OOM-protected because child inference processes would inherit that protection. | `sudo sparktuner apply oom`; `--oom-policy ram-only`; `reset oom` |
 | `display` | asked | `0.5` GB headless / `auto` desktop | Requests the UEFI display reservation. Headless servers use 0.5 GB by default; desktop/keep-desktop setups use Auto. Applies at next boot. | `--display auto` or `--display 0.5`; `reset display` + reboot |
 | `headless` | asked | `multi-user.target` | Boots without starting the desktop; packages remain installed. | `--keep-desktop`; `reset headless` + reboot |
 | `services` | asked | `standard` | Disables unused desktop/background services and schedules firmware metadata refresh. | `--services basic\|standard\|extended`; `reset services` |
@@ -211,6 +211,7 @@ TUI ←/→ presets:
 | CPU P-core cap | 2808 / 3000 / 3200 / 3400 / 3900 MHz / Uncapped | 3000 MHz | Uncapped |
 | GPU clock cap | 1800 / 2000 / 2200 / 2400 / 2600 / 3003 MHz / Uncapped | 2200 MHz | Uncapped |
 | Memory reserve | 256 / 512 / 1024 / 2048 MiB | 512 MiB | 2048 MiB preset |
+| OOM policy | backstop / ram-only | backstop | off unless `oom` is selected |
 | Display memory | Auto / 0.5 / 1 / 2 / 4 GB | 0.5 GB headless / Auto desktop | Auto |
 | Service reduction | basic / standard / extended | standard | basic |
 
@@ -223,6 +224,8 @@ CLI safety bounds:
 | Memory floor | 128–4096 MiB |
 | Watermark | 10–500 |
 | Read-ahead | 128–32768 KiB |
+| OOM TERM/KILL floors | 512–32768 MiB / 256 MiB to below TERM |
+| Watchdog soft/hard floors | 2–64 GiB / 1 GiB to below soft |
 | Firmware refresh time | HH:MM, or `vendor` |
 | Display | `auto`, `0.5`, `1`, `2`, or `4` GB |
 
@@ -255,8 +258,8 @@ sparktuner reset cpu gpu --host user@spark
 | `storage` | `sudo sparktuner reset storage` | Removes the udev rule and restores recorded read-ahead. |
 | `cpu` | `sudo sparktuner reset cpu` | Restores recorded scaling min/max/governor values. |
 | `gpu` | `sudo sparktuner reset gpu` | Resets locked GPU clocks and removes the persistent unit. |
-| `memory` | `sudo sparktuner reset memory` | Removes the sysctl file and watchdog, then restores recorded values. |
-| `oom` | `sudo sparktuner reset oom` | Restores the prior earlyoom config/service state and OOM-score drop-ins; package remains installed. |
+| `memory` | `sudo sparktuner reset memory` | Restores or removes the recorded sysctl and watchdog files, then restores recorded values. |
+| `oom` | `sudo sparktuner reset oom` | Restores the prior earlyoom config/service state, watchdog kill-mode drop-in, and OOM-score drop-ins; package remains installed. |
 | `display` | `sudo sparktuner reset display` | Requests the recorded display mode; reboot required. |
 | `headless` | `sudo sparktuner reset headless` | Restores the prior default boot target; reboot required. |
 | `services` | `sudo sparktuner reset services` | Re-enables/starts previously enabled/active services and restores the prior fwupd refresh schedule. |
@@ -287,6 +290,16 @@ sudo sparktuner apply gpu --gpu 2200
 # Optional advanced hardening targets; each is reversible but none is in the default setup.
 sudo sparktuner apply docker persistence wifi
 sudo sparktuner apply kdump     # explicit memory-over-crash-diagnostics choice; reboot required
+
+# Optional memory-pressure guard. The default policy is the safer swap-aware backstop.
+sudo sparktuner apply oom
+sudo sparktuner apply oom --oom-term-mib 4096 --oom-kill-mib 2048 \
+  --memguard-soft-gib 10 --memguard-hard-gib 4
+
+# Expert RAM-only mode for GPU allocations that cannot swap. Read the caveats first.
+sudo sparktuner apply oom --oom-policy ram-only \
+  --oom-prefer 'vllm|VLLM|llama-server|ollama|tensorfold' \
+  --oom-avoid 'systemd|sshd|dockerd|containerd|dbus|NetworkManager|pipewire|wireplumber'
 ```
 
 Service modes:
@@ -306,7 +319,7 @@ Service modes:
 - `display`: UEFI consumes the request and applies it at the next boot.
 - `headless`: takes effect at the next boot.
 - `kdump`: crashkernel memory already reserved by the current boot is reclaimed only after reboot.
-- NetworkManager OOM-score protection: takes effect when those services restart or at the next boot.
+- NetworkManager, systemd-resolved, journald, logind, dbus, and earlyoom OOM protection: takes effect when those services restart or at the next boot.
 - firmware updates: follow the update instructions; usually reboot.
 
 ```bash
@@ -351,8 +364,8 @@ Important caveats:
 - `setup` is server-oriented and includes `headless` plus service disabling. Use `--keep-desktop` or `--skip` if that is not what you want.
 - The 2200 MHz GPU default is the recommended balance of throughput, power, and heat. Choose 1800–2000 MHz for maximum efficiency when some prefill slowdown is acceptable, or higher/`uncapped` when compute throughput matters most.
 - The 3000 MHz CPU default is the community P-core efficiency point. E-cores are deliberately not capped.
-- earlyoom is not a complete unified-memory watchdog; NVIDIA driver allocations can distort the memory accounting it uses.
-- The fragmentation watchdog compacts only when order-10 free blocks are scarce, more than 12 GiB is conservatively available, and at least five minutes have passed since the previous compaction. Compaction can still briefly stall the machine.
+- The memory watchdog is intentionally non-lethal unless `oom` is explicitly applied. In dry-run mode it logs the victim it would choose. In kill mode it uses MemAvailable, the GB10-conservative KReclaimable adjustment, MemFree, PSI, allocation-rate projection, and swap-drain rate before acting; it first asks the kernel to reclaim file cache, then uses NVML per-process GPU memory where available with protected-process exclusions, SIGTERM before SIGKILL, cooldowns, and kill-rate limits.
+- The watchdog compacts only when order-10 free blocks are scarce, more than 12 GiB is conservatively available, and at least five minutes have passed since the previous compaction. Compaction can still briefly stall the machine. earlyoom remains useful only as a backstop: its kernel `oom_score` victim selection can still be wrong for NVIDIA UMA allocations, especially in expert RAM-only mode.
 - Docker hardening can restart Docker and interrupt running containers. Existing `/etc/docker/daemon.json` values win over the packaged defaults.
 - `kdump` trades kernel crash diagnostics for memory headroom. It is explicit-only and never part of `setup`.
 - Network status only diagnoses ConnectX-7 MTU and link state; it never changes MTU, netplan, subnets, or routes.
@@ -371,8 +384,9 @@ This utility packages community research; it does not claim those discoveries as
 | GPU clock cap | Aleksandar Grbic | [gb10-clock-cap](https://github.com/agjs/gb10-clock-cap) |
 | CPU P-core cap | trevtravtrev† · jetspark | [trevtravtrev/sparktuner](https://github.com/trevtravtrev/sparktuner) · [Let's optimize DGX Spark](https://forums.developer.nvidia.com/t/lets-optimize-dgx-spark/387929) |
 | Unified-memory watermarks | Adithya Rajendran · al-engr production operators | [gb10-hardening](https://github.com/Adithya-Rajendran/gb10-hardening) · [memory-pressure analysis](https://adithya-rajendran.com/blog/dgx-spark-unified-memory-oom-hardening) · [DGX Spark — How We Run Them](https://al-engr.com/dgx-spark-how-we-run-them.html) |
-| earlyoom memory-pressure guard | Adithya Rajendran · Shahizat | [gb10-hardening](https://github.com/Adithya-Rajendran/gb10-hardening) · [Mitigating OOM freezes](https://forums.developer.nvidia.com/t/mitigating-oom-system-freezes-on-uma-based-single-board-computers/362769) |
-| NetworkManager/systemd-resolved OOM protection | Geeta Chauhan | [Hardening Your DGX Spark for AI Workloads](https://geetachauhan.substack.com/p/hardening-your-dgx-spark-for-ai-workloads) |
+| earlyoom backstop tuning | Adithya Rajendran · Shahizat | [gb10-hardening](https://github.com/Adithya-Rajendran/gb10-hardening) · [Mitigating OOM freezes](https://forums.developer.nvidia.com/t/mitigating-oom-system-freezes-on-uma-based-single-board-computers/362769) |
+| GB10 pressure detection and NVML victim attribution design | X1X1010 memguard | [memguard](https://github.com/X1X1010/memguard) |
+| Critical-service OOM protection | Geeta Chauhan | [Hardening Your DGX Spark for AI Workloads](https://geetachauhan.substack.com/p/hardening-your-dgx-spark-for-ai-workloads) |
 | Fragmentation compaction watchdog | MiaAI Lab community incident analysis | [DeepSeek multi-node fragmentation issue](https://github.com/MiaAI-Lab/DeepSeek-v4.1-Flash-DGX-Sparks/issues/23) |
 | Docker runtime, log, and ulimit hardening | eous · Techno Tim ([@TechnoTimLive](https://x.com/TechnoTimLive)) | [dgx-spark-tune](https://github.com/eous/dgx-spark-tune) · [Ubuntu Server on DGX Spark](https://technotim.com/posts/ubuntu-gb10/) |
 | Wi-Fi power-save disable and NVIDIA persistence mode | eous | [dgx-spark-tune](https://github.com/eous/dgx-spark-tune) |
