@@ -18,7 +18,7 @@ OpenSSH keys and agents remain under OpenSSH's control. If a password is entered
 
 ## Local state
 
-Rollback and update metadata are stored locally under `/var/lib/dgxgb10tweak` with restrictive permissions where the platform permits it. This state records system values needed for undo operations and the installed Git revision; it does not store SSH passwords. It is retained until the user runs `undo`, applies another optimisation that refreshes it, or deletes it manually.
+Rollback and update metadata are stored locally under `/var/lib/dgxgb10tweak` with restrictive permissions where the platform permits it. This state records system values needed for undo operations, the installed Git revision, and the original contents of managed systemd/modprobe files for `protect`, `driver`, and `cppc`; it does not store SSH passwords. It is retained until the user runs `undo`, applies another optimisation that refreshes it, or deletes it manually.
 
 ## Uploads and retention
 

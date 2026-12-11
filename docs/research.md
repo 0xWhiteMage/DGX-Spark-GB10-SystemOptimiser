@@ -1,6 +1,6 @@
 # Research notes: DGX Spark / GB10 system tuning
 
-Research date: 2026-12-09
+Research date: 2026-12-11
 
 These notes explain why the utility makes each choice. Evidence is separated into:
 
@@ -19,9 +19,13 @@ None of this is a substitute for NVIDIA support or OEM guidance.
 | GPU clock ceiling | Multiple independent community measurements | Default cap 2200 MHz, persistent across boot; `uncapped`/`reset` restore paths | Costs some compute-bound prefill; use 1800-2000 MHz for maximum efficiency or `uncapped` for maximum throughput |
 | Unified-memory pressure | NVIDIA confirms UMA architecture; community shows accounting gaps | Conservative memory watermarks, watermark boost disabled, plus earlyoom | Watermarks reserve memory; earlyoom can be blind to some NVIDIA driver allocations |
 | Model-load storage behavior | Multiple community benchmarks | Raise read-ahead on the root disk | Read-ahead does not fix slow mmap fault behavior; model disk may not be the root disk |
-| Display memory reservation | NVIDIA UEFI documentation plus production-cluster measurements | Request 0.5 GB for headless setup or Auto when keeping the desktop | Applies only at next boot; older firmware may ignore it |
+| Display memory reservation | NVIDIA UEFI documentation plus production-cluster measurements | Request 0.5 GB for headless setup or Auto when keeping the desktop; skip firmware without the EFI variables | Applies only at next boot; older/OEM firmware may not expose the variables |
 | Headless boot | Community measurements, low technical risk when desired | Explicit interactive/TUI choice using `multi-user.target` | Do not purge desktop packages; display access will not return until the target is changed back |
 | Idle services | Community operational experience | Conservative service modes, with dashboard as an explicit choice | DGX Dashboard is NVIDIA's preferred update interface |
+| Service protection | `gb10-hardening` and production operators | Opt-in `protect` drop-ins for SSH, journald, and user.slice | Costs protection floors only while those cgroups use memory; not part of `setup` |
+| Driver coherent-memory mode | Reproducible NVIDIA-forum root cause | Opt-in `driver --coherent-mode numa`; default stays `driver` | Requires reboot/initramfs regeneration; NVIDIA guidance depends on workload type |
+| CPPC frequency delivery | DGX OS 7.5 bug reports and 7.6 fix | Report `auto_sel_mode`; opt-in `cppc` repair only when the kernel exposes it and reports `N` | Kernel 6.17 does not expose the knob; update DGX OS instead |
+| Fan/EC safety | EC 3.13.7 reports and fan-control project | Warn before headless; block only if a loaded fan module has no daemon | No fan-curve patching is installed by this utility |
 | Firmware | NVIDIA documentation | Explicit `firmware` command only | Founders Edition guidance does not necessarily apply to partner GB10 systems |
 | CLI/TUI behavior | Established CLI guidelines | Interactive TUI by default, plain-prompt fallback, complete noninteractive flags | Prompts are never the only way to automate a decision |
 
@@ -153,8 +157,13 @@ The utility refuses caps below 2808 MHz unless `--force` is used. At or below th
 
 The cap is installed as a systemd oneshot service so it survives reboot. Rollback removes the service and restores the first observed `scaling_min_freq`, `scaling_max_freq`, and governor values when available.
 
+### CPPC autonomous selection
+
+DGX OS 7.5 could expose `scaling_cur_freq` values around 3.9 GHz while the Cortex-X925 cores actually delivered roughly 1.38 GHz. The fix in DGX OS 7.6 is `options cppc_cpufreq auto_sel_mode=1` (verified on this kernel via `/sys/module/cppc_cpufreq/parameters/auto_sel_mode=Y`). Kernel 6.17 does not expose the parameter, so writing the modprobe option there would be ineffective. The utility reports the mode in `status`; `apply cppc` writes the option only when the running kernel exposes it and reports `N`, and requires a reboot.
+
 Sources:
 
+- [CPPC frequency-floor report](https://github.com/knapcio/GLM-5.3-Flash-4x-DGX-Spark-TP4/issues/7)
 - [trevtravtrev/sparktuner](https://github.com/trevtravtrev/sparktuner)
 - [NVIDIA DGX Spark porting and optimization guide](https://docs.nvidia.com/dgx/dgx-spark-porting-guide/latest/optimization.html)
 - [NVIDIA forum: Let's optimize DGX Spark](https://forums.developer.nvidia.com/t/lets-optimize-dgx-spark/387929)
@@ -212,6 +221,8 @@ earlyoom kills the process with the largest kernel `oom_score`. It is simple, sm
 
 The utility implements the requested earlyoom baseline because it is better than nothing and easy to inspect. It deliberately does not claim to solve the UMA livelock problem. Operators running critical multi-tenant workloads should evaluate a dedicated guard such as `gb10-hardening`, test it under their exact kernel/driver/container runtime, and understand what it will kill.
 
+The managed configuration preserves an existing `--prefer` or `--avoid` regex and other non-threshold flags, replaces only `-m`/`-s`, and adds conservative defaults when the user has not supplied them. The default avoid regex protects `systemd`, `sshd`, `systemd-logind`, `dbus-daemon`, and `NetworkManager`; the default prefer regex favors common inference servers and Python. Existing arguments containing shell-unsafe quoting (for example `$(...)`, backticks, embedded quotes, or risky backslash escapes) are refused rather than re-emitted; the user is asked to edit `/etc/default/earlyoom` manually. `status` reports `systemd-oomd` state because running two OOM killers is not recommended.
+
 ### Cache drop and memory compaction
 
 ```bash
@@ -252,12 +263,15 @@ NVIDIA documents a UEFI variable named `NvidiaDispFrmSizeRequest` for selecting 
 
 Auto adapts to whether a display is connected, but production-cluster measurements show that Auto can reserve about 1 GB when a large monitor is attached. The same operator reported that an explicit 0.5 GB reservation still supported the text console while raising headless usable memory from about 117.4 GiB to 119.0 GiB (+1.6 GiB; +2.0 GiB versus the stock desktop baseline). The utility therefore defaults to 0.5 GB for the headless server setup and Auto when `--keep-desktop` is chosen.
 
-The utility writes the documented EFI request payload and reports that the request is consumed once at the next boot. It does not claim the change is immediate. Older firmware may ignore the variable; OEM GB10 firmware can differ from the DGX Spark Founders Edition implementation. Rollback writes the first observed mode when available, defaulting to 2 GB if no prior mode was readable.
+The utility writes the documented EFI request payload and reports that the request is consumed once at the next boot. It does not claim the change is immediate. Older firmware may ignore the variable; OEM GB10 firmware can differ from the DGX Spark Founders Edition implementation. Rollback writes the first observed mode when available and otherwise leaves the request unchanged; it does not default to 2 GB. The utility skips the write entirely when neither `NvidiaDispFrmSizeRequest` nor `NvidiaDispFrmStatus` exists, as is the case on an ASUS GX10 with the May 2026 BIOS.
+
+NVIDIA's October 2026 firmware adds Dynamic Display Reserved Memory: Auto reserves about 512 MB in headless mode and adapts when a display is connected. The headless 0.5 GB default remains equivalent; Auto is the better choice on OTA2610+ when the desktop may be used.
 
 Sources:
 
 - [NVIDIA DGX Spark UEFI settings](https://docs.nvidia.com/dgx/dgx-spark/uefi-settings.html)
 - [al-engr: DGX Spark — How We Run Them](https://al-engr.com/dgx-spark-how-we-run-them.html)
+- [NVIDIA DGX Spark October 2026 release](https://forums.developer.nvidia.com/t/dgx-spark-software-updates-october-2026-release/386341)
 
 ## 6. Model loading, mmap, and NVMe read-ahead
 
@@ -285,11 +299,23 @@ Those numbers are community measurements from particular versions, not guarantee
 
 Read-ahead cannot fix one-page-at-a-time mmap fault overhead. It mainly helps sequential file reading. Runtime-specific choices such as llama.cpp `--no-mmap`, `--mlock`, or vLLM eager safetensors loading belong in the workload configuration after checking the exact engine version's documentation.
 
+### CDMM/NUMA driver mode
+
+GB10's NVIDIA driver defaults to CDMM (`CoherentGPUMemoryMode` empty/driver). A reproducible forum report showed 21.9 GB weight loads stalling near 22 MB/s in CDMM mode and recovering to roughly 198 MB/s with:
+
+```text
+options nvidia NVreg_CoherentGPUMemoryMode=numa
+```
+
+The report measured vLLM load phases improving from 400-900 s to 141 s and SGLang from over 48 minutes to 6 minutes. NVIDIA's HPC guidance recommends NUMA for unified-memory HPC applications, while other guidance prefers CDMM for containerized/Kubernetes deployments. The utility therefore keeps driver mode as the default and exposes `apply driver --coherent-mode numa` as an explicit, reboot-required opt-in. `apply driver --coherent-mode driver` removes the managed file instead of writing an explicit `=driver` option, so the driver returns to its stock CDMM default. Rollback restores the prior modprobe file and regenerates initramfs.
+
 Sources:
 
 - [NVIDIA forum: very slow mmap affecting model loading](https://forums.developer.nvidia.com/t/very-slow-mmap-on-dgx-spark-that-affects-model-loading-questions-to-nvidia/349886)
 - [lmstudio-ai/lms issue documenting mmap and no-mmap measurements](https://github.com/lmstudio-ai/lms/issues/366)
 - [Example owner configuration combining no-mmap, mlock, and read-ahead](https://git.harivan.sh/harivansh-afk/nix/commit/f819c96dabe35f0c453da031d5c3e53d0ff6e2eb)
+- [CDMM weight-loading thread](https://forums.developer.nvidia.com/t/dgx-spark-gb10-cdmm-driver-mode-stalls-weight-loading-at-22-mb-s-nvreg-coherentgpumemorymode-numa-fixes-it/389131)
+- [NVIDIA: memory management on hardware-coherent platforms](https://developer.nvidia.com/blog/understanding-memory-management-on-hardware-coherent-platforms)
 
 ## 7. Headless operation and idle services
 
@@ -311,11 +337,19 @@ The utility has three explicit service modes:
 
 | Mode | Meaning |
 | --- | --- |
-| `basic` | Bluetooth, CUPS, cups-browsed, snapd core/socket/seeded units, and the snap repair timer |
+| `basic` | Bluetooth, CUPS, cups-browsed, cups.path, snapd core/socket/seeded units, and the snap repair timer |
 | `standard` | `basic` plus, when the user accepts that choice, DGX Dashboard/dashboard-admin |
-| `extended` | `standard` plus avahi, ModemManager, and apport |
+| `extended` | `standard` plus avahi, ModemManager, apport, and GNOME remote desktop |
 
 It does not uninstall snaps or purge snapd. If a workflow uses snap-installed software, keep snapd enabled.
+
+### Service memory protection
+
+`gb10-hardening` reports that `ssh.service` and `systemd-journald.service` are the two services whose loss most often makes a loaded Spark unreachable, and recommends `MemoryMin`, `CPUWeight`, and `IOWeight` drop-ins plus `MemoryLow` on `user.slice`. The utility exposes this as the opt-in `protect` target. It does not set `OOMScoreAdjust=-1000` by default because sources disagree about sshd score inheritance; `--protect-oom-score` enables it explicitly. On a socket-activated SSH setup, the drop-in still applies to each spawned `ssh.service` invocation, but the utility does not switch activation modes automatically.
+
+### Fan and EC safety
+
+October 2026 EC 3.13.7 changed fan behavior: the default curve idles around 2,050 RPM until roughly 80 °C, and third-party fan-control overrides changed. Loading a fan-control module without its daemon can leave fans at zero RPM and clamp the GPU. The utility does not install fan control. Before switching to headless it blocks only when `/sys/module/dgx_ec_fan_control` is loaded and no `dgx-fan-control`/`dgx-fan-daemon` unit is active; `--force` overrides. `status` and `doctor` report EC version, fan RPM when exposed, and hottest thermal zone.
 
 DGX Dashboard is a separate interactive/TUI choice because NVIDIA explicitly recommends it as the primary update path. Community measurements also report that dashboard update checks can consume meaningful memory. That is a real reason to disable it on a manually administered headless node, but doing so shifts responsibility for driver, OS, and firmware updates to the administrator.
 
@@ -329,6 +363,8 @@ Sources:
 
 - [NVIDIA forum: Let's optimize DGX Spark](https://forums.developer.nvidia.com/t/lets-optimize-dgx-spark/387929)
 - [Techno Tim: Ubuntu Server on DGX Spark](https://technotim.com/posts/ubuntu-gb10/)
+- [gb10-hardening](https://github.com/Adithya-Rajendran/gb10-hardening)
+- [DGX Spark fan tuning](https://github.com/tenhkspark/dgx-spark-fan-tuning)
 - [NVIDIA forum: memory creep on DGX Spark](https://forums.developer.nvidia.com/t/memory-creep-on-dgx-spark-where-your-128-gb-actually-goes-and-how-to-stop-it/364886)
 - [spark-ds41f recovery notes](https://github.com/christopherowen/spark-ds41f/blob/main/host/recovery/README.md)
 
@@ -351,11 +387,11 @@ As of the release notes checked during this research, NVIDIA listed these curren
 | Component | Version |
 | --- | --- |
 | DGX OS | 7.6.0 |
-| GPU driver | 580.178.04 |
+| GPU driver | 580.178.04 (580.196.07 observed on an ASUS GX10) |
 | CUDA toolkit | 13.0.3 |
-| Canonical kernel | 7.0.0-1019 |
-| UEFI | 1.111.17 |
-| Embedded Controller | 3.13.7 |
+| Canonical kernel | 7.0.0-1019 (7.0.0-1027 observed) |
+| UEFI | 1.111.17 on Founders Edition; ASUS GX10 reported 0x03000007/0x00000516 |
+| Embedded Controller | 3.13.7 on Founders Edition; ASUS GX10 reported 0x02000006 |
 | USB PD | 0.5.25 |
 | TPM | 7.516.1 |
 | SoC | 2.158.15 |
@@ -384,7 +420,7 @@ Benchmarking every clock cap can find a machine-specific optimum, but a meaningf
 
 ### Service memory reservations and dedicated OOM guards
 
-The `gb10-hardening` work suggests protecting SSH/journald and using a dedicated guard can help keep a box reachable. Its own documentation notes that successful tests used particular thresholds and that newer defaults need validation. This utility implements conservative kernel watermarks and earlyoom, but does not implement service-specific memory protection or a custom killing policy.
+The `gb10-hardening` work suggests protecting SSH/journald and using a dedicated guard can help keep a box reachable. Its own documentation notes that successful tests used particular thresholds and that newer defaults need validation. This utility now implements the service-protection drop-ins as the opt-in `protect` target, but deliberately does not implement a custom killing policy or a memguard-style daemon. Use `protect` for reachability and evaluate a dedicated guard separately for multi-tenant workloads.
 
 ### Masking update-related services
 
@@ -406,7 +442,7 @@ The interface follows these practical rules from established CLI guidance:
 - Prompt only for real choices: low-impact `time` and `storage` are baseline; clock caps, memory policy, OOM killing, EFI display memory, headless boot, services, and dashboard behavior are explicit.
 - Never require prompting: `--yes`, `--skip`, `--keep-desktop`, `--keep-dashboard`, and the tuning value flags provide a complete noninteractive path.
 - Detect interactivity: the TUI is used only when stdin/stdout are terminals; small terminals fall back to plain yes/no prompts; non-TTY use fails safely unless `--yes` is supplied. Application progress stays inside the TUI with indeterminate braille spinners, semantic step states, and bounded live output rather than dropping the user into raw command output.
-- Plain output remains useful: color is optional and honors `NO_COLOR`; the underlying commands are simple, stable verbs (`setup`, `apply`, `status`, `undo`, `clean`, `firmware`).
+- Plain output remains useful: color is optional and honors `NO_COLOR`; the underlying commands are simple, stable verbs (`setup`, `apply`, `status`, `doctor`, `undo`, `clean`, `firmware`).
 
 Sources:
 
@@ -419,13 +455,17 @@ After applying the selected setup on a real GB10 machine:
 
 ```bash
 sparktuner status
+sparktuner doctor
 chronyc tracking
 nvidia-smi
+nvidia-smi --query-gpu=pstate,clocks.current.graphics,clocks_throttle_reasons.active --format=csv
 systemctl status dgxgb10-gpu.service --no-pager
 systemctl status dgxgb10-cpu.service --no-pager
 systemctl status earlyoom --no-pager
+fwupdmgr get-devices --json
 udevadm test /sys/block/nvme0n1 2>&1 | grep read_ahead || true
 cat /sys/block/nvme0n1/queue/read_ahead_kb
+grep CoherentGPUMemoryMode /proc/driver/nvidia/params
 ```
 
 Then validate with the actual workload:
@@ -435,3 +475,4 @@ Then validate with the actual workload:
 3. Repeat the same workload with the same model, engine flags, context, concurrency, and ambient conditions.
 4. Keep the cap only if its thermal/power benefit is worth the measured compute cost.
 5. After a firmware or DGX OS update, recheck services and time synchronization because update machinery can re-enable units.
+6. After `driver` or `cppc`, reboot and verify `/proc/driver/nvidia/params` and `cppc auto_sel_mode` before trusting the change.
