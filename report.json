@@ -1,11 +1,11 @@
 {
   "version": "1.205.0",
-  "verdict": "YELLOW",
-  "why": "No critical issues; 0 high, 2 medium, 0 low findings worth a look",
+  "verdict": "GREEN",
+  "why": "No significant findings from any scanner",
   "counts": {
     "critical": 0,
     "high": 0,
-    "medium": 2,
+    "medium": 0,
     "low": 0,
     "info": 4
   },
@@ -17,8 +17,8 @@
     "mode": "docker (--network none, read-only)",
     "profile": "balanced",
     "files": 17,
-    "seconds": 9.3,
-    "scanned_at": "2026-12-11T17:00:47Z",
+    "seconds": 7.9,
+    "scanned_at": "2026-12-11T17:02:35Z",
     "tools": {
       "gitleaks": {
         "findings": 0,
@@ -28,7 +28,7 @@
       },
       "semgrep": {
         "findings": 0,
-        "seconds": 2.0,
+        "seconds": 1.5,
         "ok": true,
         "version": "1.188.0"
       },
@@ -39,14 +39,14 @@
         "version": "3.2.0"
       },
       "bandit": {
-        "findings": 3,
+        "findings": 0,
         "seconds": 0.4,
         "ok": true,
         "version": "1.9.4"
       },
       "agent-checks": {
         "findings": 13,
-        "seconds": 1.0,
+        "seconds": 0.9,
         "ok": true,
         "files": 17
       },
@@ -105,7 +105,7 @@
       "unowned": {
         "critical": 0,
         "high": 0,
-        "medium": 2,
+        "medium": 0,
         "low": 0,
         "info": 4
       }
@@ -352,8 +352,8 @@
     "coverage": {
       "files_total": 17,
       "files_scanned": 8,
-      "bytes_total": 935622,
-      "bytes_scanned": 146274,
+      "bytes_total": 935619,
+      "bytes_scanned": 146271,
       "bytes_scanned_pct": 15.6,
       "skipped": {
         "archive": 0,
@@ -386,7 +386,7 @@
     },
     "evidence": {
       "counts": {
-        "static": 6,
+        "static": 4,
         "manifest": 0,
         "dependency": 0,
         "api": 0,
@@ -513,9 +513,9 @@
     "image_ref": "ghcr.io/javierbits/repobeagle:v1.205.0",
     "image_digest": "ghcr.io/javierbits/repobeagle@sha256:3c8d2d88be8508a71d4c941e9fcf4b911150b5bd13423e9f95b361ec6f0528f2",
     "toolchain_ref": "04f272460f6c36b5debb90ce8a03b927800a9bae",
-    "run_url": "https://github.com/0xWhiteMage/DGX-Spark-GB10-SystemOptimiser/actions/runs/48831309781",
+    "run_url": "https://github.com/0xWhiteMage/DGX-Spark-GB10-SystemOptimiser/actions/runs/48831682831",
     "scanned_repo": "0xWhiteMage/DGX-Spark-GB10-SystemOptimiser",
-    "scanned_sha": "ae5333f0748ba17ee00bc33222e4a4eefaa933cf"
+    "scanned_sha": "6e5f3fe719954ee075fc3200a60340457cb915aa"
   },
   "privacy_summary": {
     "network": [
@@ -531,32 +531,6 @@
   },
   "ai_review": null,
   "findings": [
-    {
-      "tool": "bandit",
-      "severity": "medium",
-      "rule": "Bandit B108",
-      "file": "tests/test_sparktuner.py",
-      "line": 950,
-      "title": "Bandit B108: hardcoded_tmp_directory",
-      "snippet": "949 def test_check_update_does_not_downgrade_ahead_or_non_main_builds(self): 950 local = {\"source\": \"installed\", \"revision\": \"a\" * 40, \"path\": Path(\"/tmp/sparkt",
-      "meaning": "Probable insecure usage of temp file/directory.",
-      "evidence": "static",
-      "remediation": "read the bandit rule documentation for the flagged call and fix the call site",
-      "owner": "unowned"
-    },
-    {
-      "tool": "bandit",
-      "severity": "medium",
-      "rule": "Bandit B108",
-      "file": "tests/test_sparktuner.py",
-      "line": 1109,
-      "title": "Bandit B108: hardcoded_tmp_directory",
-      "snippet": "1108 args = self.wizard_args(dry_run=False) 1109 argv = mod.remote_undo_argv(\"/tmp/sparktuner.remote\", [], args, interrupted=True, sudo_password=True) 1110 self",
-      "meaning": "Probable insecure usage of temp file/directory.",
-      "evidence": "static",
-      "remediation": "read the bandit rule documentation for the flagged call and fix the call site",
-      "owner": "unowned"
-    },
     {
       "tool": "privacy",
       "severity": "info",
@@ -796,7 +770,7 @@
       }
     }
   ],
-  "raw_findings_count": 16,
+  "raw_findings_count": 13,
   "notes": [
     "guarddog: no python/npm package manifest at repo root (skipped)",
     "suppressed 9 finding(s) via .repobeagleignore: data-retention, gha-write-permissions, pii-email, referrer-policy, upload-limit",
@@ -804,8 +778,7 @@
     "owners: no CODEOWNERS found; every finding is unowned"
   ],
   "recommended_actions": [
-    "Read the listed findings before trusting it; most may be benign, but confirm each.",
-    "Install only in an isolated environment (container/VM/throwaway user) with no secrets present.",
-    "Don't let an AI agent auto-run its install steps or MCP servers without reviewing them."
+    "No red flags found by static analysis. Still pin versions and install in a venv/container.",
+    "Static scanning can't prove safety; it does not observe runtime behavior."
   ]
 }
