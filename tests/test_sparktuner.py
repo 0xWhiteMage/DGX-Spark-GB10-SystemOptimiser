@@ -947,7 +947,7 @@ class UtilityTests(unittest.TestCase):
         self.assertEqual(result["status"], "current")
 
     def test_check_update_does_not_downgrade_ahead_or_non_main_builds(self):
-        local = {"source": "installed", "revision": "a" * 40, "path": Path("/tmp/sparktuner"), "root": Path("/tmp"), "branch": None, "dirty": False}
+        local = {"source": "installed", "revision": "a" * 40, "path": REMOTE_TEST_INSTALL_PATH, "root": REMOTE_TEST_ROOT, "branch": None, "dirty": False}
         with mock.patch.object(mod, "local_source_info", return_value=local), mock.patch.object(mod, "remote_main_revision", return_value="b" * 40), mock.patch.object(mod, "compare_with_main", return_value="ahead"):
             self.assertEqual(mod.check_for_update()["status"], "development")
         non_main = dict(local, branch="v0.3")
@@ -1106,7 +1106,7 @@ class UtilityTests(unittest.TestCase):
 
     def test_remote_interrupted_undo_uses_sudo_stdin_with_password(self):
         args = self.wizard_args(dry_run=False)
-        argv = mod.remote_undo_argv("/tmp/sparktuner.remote", [], args, interrupted=True, sudo_password=True)
+        argv = mod.remote_undo_argv(REMOTE_TEST_PATH, [], args, interrupted=True, sudo_password=True)
         self.assertEqual(argv[:4], ["sudo", "-S", "-p", ""])
         self.assertIn("--interrupted-rollback", argv)
 
