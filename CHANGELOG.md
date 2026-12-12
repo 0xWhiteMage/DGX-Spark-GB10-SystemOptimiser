@@ -25,7 +25,16 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   - supports `--ssh-via`/`--via` OpenSSH ProxyJump relay mode when peers are reachable through one bastion Spark;
   - requires interactive confirmation or `--yes`;
   - stops after the first host failure and reports completed hosts.
-- **Low-friction cluster TUI controls**: `c` toggles trusted cluster mode, `i` accepts comma-separated host/IP lists, and `v` configures an optional SSH relay.
+- **Low-friction cluster TUI controls**: `c` toggles trusted cluster mode, `i` accepts comma-separated host/IP lists, `L` controls local-machine inclusion, and `v` configures an optional SSH relay.
+- **Friction-reduced guided setup UX**:
+  - bare `sparktuner` opens the same guided setup as `sparktuner setup`;
+  - trusted SSH peer discovery runs in the background instead of blocking menu startup;
+  - invalid/empty target and discovery states produce visible notices;
+  - Enter opens a final review of exact target(s), selected steps, and safety warnings instead of applying immediately;
+  - the apply screen identifies the current cluster host and explains Ctrl+C stop/rollback behaviour;
+  - `?` opens in-TUI key help;
+  - fallback prompts and the final plain-text review show exact manual cluster hosts;
+  - local root requirements are detected before users spend time answering the full fallback questionnaire.
 - **sudo-aware SSH trust**: when launched through sudo, cluster discovery and SSH use the invoking user's SSH config/known_hosts where available; `sudo -E` is still recommended so the user's SSH agent socket is preserved.
 - **GB10-aware memory-pressure watchdog**:
   - composite pressure signals using `MemAvailable`, `MemFree`, conservative GB10 accounting, PSI, allocation-drain rate, swap-drain rate, and order-10 fragmentation;

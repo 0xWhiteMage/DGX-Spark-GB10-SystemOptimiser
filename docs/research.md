@@ -489,8 +489,10 @@ The interface follows these practical rules from established CLI guidance:
 - Human-first defaults: common recommendations are preselected, but consequential choices state the trade-off before application.
 - Prompt only for real choices: low-impact `time` and `storage` are baseline; clock caps, memory policy, OOM killing, EFI display memory, headless boot, services, and dashboard behavior are explicit.
 - Never require prompting: `--yes`, `--skip`, `--keep-desktop`, `--keep-dashboard`, and the tuning value flags provide a complete noninteractive path.
-- Detect interactivity: the TUI is used only when stdin/stdout are terminals; small terminals fall back to plain yes/no prompts; non-TTY use fails safely unless `--yes` is supplied. Application progress stays inside the TUI with indeterminate braille spinners, semantic step states, and bounded live output rather than dropping the user into raw command output.
-- Plain output remains useful: color is optional and honors `NO_COLOR`; the underlying commands are simple, stable verbs (`setup`, `apply`, `status`, `undo`, `clean`, `firmware`).
+- Detect interactivity: the TUI is used only when stdin/stdout are terminals; small terminals fall back to plain yes/no prompts; non-TTY use fails safely unless `--yes` is supplied. Application progress stays inside the TUI with indeterminate braille spinners, semantic step states, current cluster-host context, and bounded live output rather than dropping the user into raw command output.
+- Make the irreversible point explicit: Enter opens a review of exact target hosts, selected steps, and principal warnings before mutation. During apply, the footer explains that Ctrl+C stops after the current step and invokes rollback handling.
+- Avoid startup friction: trusted SSH peer discovery runs in the background, target-entry mistakes produce visible notices rather than silent failure, `?` opens key help, and bare `sparktuner` opens the same guided setup as `sparktuner setup`.
+- Plain output remains useful: colour is optional and honours `NO_COLOR`; the underlying commands are simple, stable verbs (`setup`, `apply`, `status`, `undo`, `clean`, `firmware`).
 
 Sources:
 

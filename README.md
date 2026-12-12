@@ -1,13 +1,13 @@
 <div align="center">
   <h1>⚡ DGX Spark / GB10 System Optimiser</h1>
   <p>
-    <strong>by thewhitemage.</strong> · <strong>v0.2</strong><br>
+    <strong>by thewhitemage.</strong> · <strong>v0.3-dev</strong><br>
     Tune NVIDIA DGX Spark and GB10 systems for more usable memory, lower thermals, and fewer background interruptions — in one guided, reversible setup.
   </p>
   <p>
     <a href="https://github.com/0xWhiteMage/DGX-Spark-GB10-SystemOptimiser/actions/workflows/test.yml"><img src="https://github.com/0xWhiteMage/DGX-Spark-GB10-SystemOptimiser/actions/workflows/test.yml/badge.svg" alt="CI"></a>
     <a href="https://github.com/0xWhiteMage/DGX-Spark-GB10-SystemOptimiser/tree/repobeagle"><img src="https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/0xWhiteMage/DGX-Spark-GB10-SystemOptimiser/repobeagle/badge.json" alt="RepoBeagle security scan"></a>
-    <a href="README.md"><img src="https://img.shields.io/badge/version-v0.2-111111?style=for-the-badge" alt="Version"></a>
+    <a href="README.md"><img src="https://img.shields.io/badge/version-v0.3--dev-111111?style=for-the-badge" alt="Version"></a>
     <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-green?style=for-the-badge" alt="License: MIT"></a>
     <a href="sparktuner"><img src="https://img.shields.io/badge/python-stdlib%20only-blue?style=for-the-badge&logo=python&logoColor=white" alt="Python stdlib"></a>
   </p>
@@ -79,6 +79,7 @@ Evidence, measurements, exclusions, and source links live in [docs/research.md](
 | 🌐 One-shot multi-Spark apply | `sparktuner cluster` detects trusted GB10 SSH peers; `apply --cluster` or `--hosts` green-lights every target first, then applies the same reviewed plan without installing the utility permanently on peers. | Multi-Spark users can reproduce a setup in one shot while keeping trust and failure handling explicit. |
 | 🧰 Optional hardware workarounds | New explicit `protect`, `driver --coherent-mode`, and `cppc` targets are available outside the default setup. | Advanced users can evaluate firmware/driver-specific fixes without making them universal defaults. |
 | 🛡️ Hardware guards | Display memory writes are skipped when firmware lacks the EFI variables; headless mode warns/refuses unmanaged fan-control states; competing tuners are surfaced. | Risky optimisations fail closed or make the trade-off visible. |
+| 🖥️ Lower-friction TUI | Bare `sparktuner` opens guided setup, trusted-peer discovery is nonblocking, Enter opens a final exact-target review, `?` shows key help, and apply progress identifies the current cluster host. | Users can understand and correct the plan before anything is written. |
 | 🐳 Runtime hardening | Optional Docker, Wi-Fi power-save, NVIDIA persistence, kdump, and ConnectX diagnostics round out the v0.3 target set. | Common production hardening steps are reversible and deliberately opt-in. |
 
 <a id="quick-start"></a>
@@ -97,6 +98,7 @@ cd DGX-Spark-GB10-SystemOptimiser
 # 2. Install and open the guided optimiser.
 sudo ./install.sh
 sudo sparktuner setup
+# Bare `sudo sparktuner` opens the same guided setup.
 ```
 
 Prefer automation?
@@ -108,7 +110,7 @@ sudo sparktuner setup --yes --skip headless,services     # customise noninteract
 
 `sparktweak` and `dgxgb10tweak` remain compatibility aliases; `sparktuner` is the primary command.
 
-Interactive setup opens with a brief branded update check against the GitHub `main` commit. If the installed build differs, it asks before downloading, syntax-checking, and installing the update. Noninteractive `--yes` and dry runs skip it; use `--no-update-check` or `SPARKTUNER_NO_UPDATE_CHECK=1` to opt out.
+Stable interactive builds open with a brief branded update check against the GitHub `main` commit. If the installed build differs, they ask before downloading, syntax-checking, and installing the update. Development builds such as `0.3-dev` skip that check because they intentionally differ from stable `main`. Noninteractive `--yes` and dry runs skip it; use `--no-update-check` or `SPARKTUNER_NO_UPDATE_CHECK=1` to opt out.
 
 <a id="safety-first"></a>
 
@@ -129,7 +131,7 @@ This utility is designed to tune, not damage. The guardrails are:
 | ✅ EFI care | Display-request immutable flags are restored after writing. |
 | ✅ Remote cleanup | Remote copies are temporary and deleted after use. |
 | ✅ Static safety scan | RepoBeagle scans pushes to `main` and publishes a signed report/badge. |
-| ✅ Consent-based updates | Update checks are interactive-only, use the official GitHub repo, syntax-check the downloaded executable, and never install without approval. |
+| ✅ Consent-based updates | Stable interactive builds check the official GitHub repo, syntax-check the downloaded executable, and never install without approval. Development builds skip that check. |
 | ✅ No telemetry | The utility does not collect analytics or upload local system data; see [PRIVACY.md](PRIVACY.md). |
 
 Still read the trade-offs. `headless`, service reduction, the OOM guard, firmware, and display memory can change how you access or update the machine.
@@ -149,10 +151,12 @@ On a normal terminal, `setup` opens the TUI:
 | `c` | Toggle cluster mode using trusted discovered peers and/or typed hosts |
 | `i` | Type one host, a comma-separated host/IP list, or `local` |
 | `v` | Set or clear an optional SSH relay/bastion host |
-| Enter | Apply the visible selection |
+| `L` | Include or exclude this machine in cluster mode |
+| `?` | Open the in-TUI key help |
+| Enter | Review the exact target(s), warnings, and selected steps before applying |
 | `q` | Quit before mutation |
 
-Bare IPs are checked for SSH before prompting for a username/password. Applying stays inside the TUI: an indeterminate spinner, per-step status, and bounded live output replace the raw shell drop. Colour is used sparingly for hierarchy and state. Small terminals fall back to plain yes/no prompts with the same choices.
+Trusted SSH peer discovery runs in the background, so the menu opens immediately and updates when discovery finishes. Bare IPs are checked for SSH before prompting for a username/password. Enter never mutates immediately: it opens a final review of the exact target list, warnings, and steps. During apply, an indeterminate spinner, per-step status, current cluster host, and bounded live output replace the raw shell drop; Ctrl+C is explained as stop-after-current-step plus rollback. Colour is used sparingly for hierarchy and state. Small terminals fall back to plain yes/no prompts with the same choices and final review.
 
 <a id="linux-and-ssh-targets"></a>
 
@@ -225,7 +229,7 @@ The agent should stop after verification unless you explicitly approve an apply 
 | `sparktuner status` | Read-only status report, including firmware/fan/CPPC and ConnectX-7 topology diagnostics; add `--host user@spark` for SSH. |
 | `sparktuner doctor` | Read-only GPU, firmware, memory, fan, OOM, display-support, and network issue checks. |
 | `sparktuner cluster` | Detect local fabric topology and trusted GB10 SSH peers. |
-| `sudo sparktuner setup` | Open the guided TUI and apply the chosen setup. |
+| `sudo sparktuner` / `sudo sparktuner setup` | Open the guided TUI and apply the chosen setup after review. |
 | `sudo sparktuner apply cpu gpu` | Apply only selected tweaks. |
 | `sudo sparktuner reset cpu` | Restore the recorded original CPU values. |
 | `sudo sparktuner clean` | Drop caches and compact memory once. |
@@ -482,7 +486,7 @@ This utility packages community research; it does not claim those discoveries as
 
 | Release | Status | Notes |
 | --- | --- | --- |
-| v0.3 | Development branch | Adaptive preflight detection, UMA-aware memory guarding, cross-Spark sync, `doctor`, hardware guards, and opt-in driver/CPPC/protect targets. See [CHANGELOG.md](CHANGELOG.md#unreleased). |
+| v0.3 | Development branch | Adaptive preflight detection, UMA-aware memory guarding, cross-Spark sync, friction-reduced TUI review/apply flow, `doctor`, hardware guards, and opt-in driver/CPPC/protect targets. See [CHANGELOG.md](CHANGELOG.md#unreleased). |
 | v0.2 | Current `main` | Guided TUI, reversible tuning, SSH targets, update checks, rollback hardening, firmware scheduling, and polished documentation. See [CHANGELOG.md](CHANGELOG.md#020---2026-12-10). |
 | v0.1 | Initial release | Dependency-free CLI baseline for clock, memory, display, storage, service, and firmware tuning. See [CHANGELOG.md](CHANGELOG.md#010---2026-12-09). |
 
