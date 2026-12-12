@@ -1558,13 +1558,14 @@ WantedBy=multi-user.target
 
 
 def gpu_locked_clock_mhz(smi):
-    output = probe([smi, "--query-gpu=clocks.locked.graphics", "--format=csv,noheader,nounits"]).stdout.splitlines()
-    if not output:
-        return None
+    result = probe([smi, "--query-gpu=clocks.locked.graphics", "--format=csv,noheader,nounits"])
+    output = result.stdout.splitlines()
+    if getattr(result, "returncode", 0) or not output:
+        raise RuntimeError("could not query the current locked GPU clock; rollback would be incomplete")
     try:
         return int(output[0].strip())
-    except ValueError:
-        return None
+    except ValueError as exc:
+        raise RuntimeError("could not parse the current locked GPU clock; rollback would be incomplete") from exc
 
 
 def remember_gpu_clock(state, smi, dry_run):
@@ -5554,10 +5555,20 @@ def _undo_unlocked(args):
                     else:
                         run_change([smi, "-rgc"], args.dry_run, check=False)
             elif target == "memory":
-                run_change(["systemctl", "disable", "--now", MEMORY_WATCHDOG_UNIT.name], args.dry_run, check=False)
                 sysctl_key = file_original_key(MEMORY_SYSCTL)
                 memory_recorded = sysctl_key in originals or "memory_sysctls" in originals
+                oom_still_applied = (
+                    "earlyoom_default" in originals
+                    or file_original_key(MEMORY_WATCHDOG_GUARD_DROPIN) in originals
+                    or any(file_original_key(path) in originals for path in OOM_PROTECT_DROPINS.values())
+                )
+                if oom_still_applied:
+                    print("note: keeping the memory watchdog because the oom target still depends on it")
+                else:
+                    run_change(["systemctl", "disable", "--now", MEMORY_WATCHDOG_UNIT.name], args.dry_run, check=False)
                 for watchdog_path in (MEMORY_WATCHDOG_UNIT, MEMORY_WATCHDOG):
+                    if oom_still_applied:
+                        continue
                     if file_original_key(watchdog_path) in originals:
                         restore_file_original(originals, watchdog_path, args.dry_run)
                     elif memory_recorded:
@@ -5571,7 +5582,7 @@ def _undo_unlocked(args):
                 else:
                     print(f"no recorded memory apply for {MEMORY_SYSCTL}; leaving current file unchanged")
                 for key, value in originals.get("memory_sysctls", {}).items():
-                    run_change(["sysctl", "-w", f"{key}={value}"], args.dry_run, check=False)
+                    run_change(["sysctl", "-w", f"{key}={value}"], args.dry_run)
                 run_change(["systemctl", "daemon-reload"], args.dry_run, check=False)
             elif target == "oom":
                 oom_recorded = (

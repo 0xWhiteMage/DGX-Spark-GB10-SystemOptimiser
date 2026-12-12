@@ -1556,6 +1556,23 @@ class UtilityTests(unittest.TestCase):
     def test_undo_expansion_reverses_apply_order(self):
         self.assertEqual(mod.undo_expand_targets(["time", "cpu", "memory"]), ["memory", "cpu", "time"])
 
+
+    def test_undo_memory_keeps_watchdog_when_oom_is_still_applied(self):
+        key = mod.file_original_key(mod.MEMORY_SYSCTL)
+        originals = {key: "vm.min_free_kbytes=1\n", "memory_sysctls": {}, mod.file_original_key(mod.MEMORY_WATCHDOG_GUARD_DROPIN): "guard"}
+        args = types.SimpleNamespace(targets=["memory"], host=None, dry_run=True)
+        with mock.patch.object(mod, "load_state", return_value={"originals": originals}), mock.patch.object(mod, "run_change") as run, mock.patch.object(mod, "remove_path") as remove:
+            mod.undo(args)
+        commands = [call.args[0] for call in run.call_args_list]
+        self.assertNotIn(["systemctl", "disable", "--now", mod.MEMORY_WATCHDOG_UNIT.name], commands)
+        remove.assert_not_called()
+
+
+    def test_gpu_locked_clock_parse_failure_is_not_treated_as_unlocked(self):
+        result = types.SimpleNamespace(stdout="N/A\n", returncode=0)
+        with mock.patch.object(mod, "probe", return_value=result), self.assertRaisesRegex(RuntimeError, "could not parse"):
+            mod.gpu_locked_clock_mhz("/usr/bin/nvidia-smi")
+
     def test_branding_links_are_present(self):
         self.assertEqual(mod.BRAND_NAME, "DGX Spark / GB10 System Optimiser")
         self.assertEqual(mod.X_URL, "https://x.com/0xWhiteMage")
