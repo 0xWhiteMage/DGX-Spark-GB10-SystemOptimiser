@@ -267,7 +267,7 @@ Three experimental hardware workarounds are explicit targets, not part of the de
 
 The display target refuses to write EFI variables when neither NvidiaDispFrm request nor status variables are exposed. The headless target warns or refuses when a loaded fan-control module has no active fan daemon, because headless boot must not create an unmanaged thermal path.
 
-`sparktuner cluster` implements the cross-Spark idea conservatively: it detects trusted GB10 SSH peers from SSH config/known_hosts, requires existing key/agent trust, never accepts new host keys during discovery, and applies only an explicit target plan sequentially through temporary remote payloads. It is not a cluster orchestrator, does not scan arbitrary networks, does not install the utility permanently on peers, and stops after the first peer failure.
+`sparktuner cluster` implements the cross-Spark idea conservatively: it detects trusted GB10 SSH peers from SSH config/known_hosts, requires existing key/agent trust, never accepts new host keys during discovery, and applies only an explicit target plan sequentially through temporary remote payloads. `--hosts` adds explicit comma-separated targets, `--include-local` can make the controller Spark the first target, and `--ssh-via` uses standard OpenSSH ProxyJump when peers are reachable only through one bastion Spark. Every target is probed and green-lit before any mutation, including passwordless sudo when the selected UI/noninteractive path cannot answer sudo prompts. It is not a cluster orchestrator, does not scan arbitrary networks, does not install the utility permanently on peers or the relay, and stops after the first host failure.
 
 ## 5. Display Reserved Memory Auto mode
 

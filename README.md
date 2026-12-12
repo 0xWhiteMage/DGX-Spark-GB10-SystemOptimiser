@@ -76,7 +76,7 @@ Evidence, measurements, exclusions, and source links live in [docs/research.md](
 | 🧯 earlyoom rebalanced | earlyoom is a configurable conventional-memory backstop, with swap-aware 3 GiB TERM / 1.5 GiB KILL defaults and preservation of safe user configuration. | Existing administrator customisations are respected without restoring the unsafe fixed v0.2 policy. |
 | 🔍 Preflight detection | Every apply reports OS/kernel/DGX/driver/firmware capability, ConnectX topology, display EFI support, fan state, and CPPC capability before mutation. | The optimiser adapts to the machine instead of assuming every GB10 system is identical. |
 | 🩺 `doctor` | New read-only health diagnostics cover GPU throttle symptoms, firmware/fans, memory pressure, OOM conflicts, display support, and network fabric warnings. | One command explains common Spark problems before users tune or reboot. |
-| 🌐 Cross-Spark sync | `sparktuner cluster` detects trusted GB10 SSH peers; `apply --cluster` can sync an explicit plan sequentially without installing the utility permanently on peers. | Multi-Spark users can reproduce a reviewed setup while keeping trust and failure handling explicit. |
+| 🌐 One-shot multi-Spark apply | `sparktuner cluster` detects trusted GB10 SSH peers; `apply --cluster` or `--hosts` green-lights every target first, then applies the same reviewed plan without installing the utility permanently on peers. | Multi-Spark users can reproduce a setup in one shot while keeping trust and failure handling explicit. |
 | 🧰 Optional hardware workarounds | New explicit `protect`, `driver --coherent-mode`, and `cppc` targets are available outside the default setup. | Advanced users can evaluate firmware/driver-specific fixes without making them universal defaults. |
 | 🛡️ Hardware guards | Display memory writes are skipped when firmware lacks the EFI variables; headless mode warns/refuses unmanaged fan-control states; competing tuners are surfaced. | Risky optimisations fail closed or make the trade-off visible. |
 | 🐳 Runtime hardening | Optional Docker, Wi-Fi power-save, NVIDIA persistence, kdump, and ConnectX diagnostics round out the v0.3 target set. | Common production hardening steps are reversible and deliberately opt-in. |
@@ -146,7 +146,9 @@ On a normal terminal, `setup` opens the TUI:
 | ← / → | Tune CPU, GPU, memory, OOM policy, display, or service values |
 | Space | Toggle a recommendation |
 | `t` | Cycle detected SSH GB10 targets |
-| `i` | Type a host, `user@host`, bare IP, or `local` |
+| `c` | Toggle cluster mode using trusted discovered peers and/or typed hosts |
+| `i` | Type one host, a comma-separated host/IP list, or `local` |
+| `v` | Set or clear an optional SSH relay/bastion host |
 | Enter | Apply the visible selection |
 | `q` | Quit before mutation |
 
@@ -175,16 +177,34 @@ Remote mode copies `sparktuner` to a temporary file, runs the selected command t
 
 ### Cross-Spark detection and sync
 
-`sparktuner cluster` inspects the local ConnectX fabric heuristically (standalone/unlinked, likely direct/switchless, likely switched, or unknown) and lists trusted GB10 peers already present in SSH config/known_hosts. It does not scan arbitrary networks and does not accept new host keys automatically.
+`sparktuner cluster` inspects the local ConnectX fabric heuristically (standalone/unlinked, likely direct/switchless, likely switched, or unknown) and lists trusted GB10 peers already present in SSH config/known_hosts. It does not scan arbitrary networks and does not accept new host keys automatically during discovery.
 
-To apply the same explicit plan to discovered peers without installing `sparktuner` permanently on them:
+The low-friction path is the TUI: press `c` to use discovered trusted peers, or press `i` and enter a comma-separated list such as `spark2,spark3,user@192.168.100.12`. Bare IPs use `--ssh-user` or your current username. On a GB10 controller, TUI cluster mode includes that machine as the first target so one reviewed selection is applied everywhere in one shot. Every host is probed and green-lit before any mutation.
+
+The equivalent CLI forms are:
 
 ```bash
-sudo sparktuner apply cpu gpu memory storage --cluster --dry-run --yes
-sudo sparktuner apply cpu gpu memory storage --cluster --yes
+# Discovered trusted peers only; run as the user who owns the SSH keys/agent.
+sparktuner apply cpu gpu memory storage --cluster --dry-run --yes
+sparktuner apply cpu gpu memory storage --cluster --yes
+
+# Explicit hosts; the local machine first, then both peers.
+# This needs root for the local apply while preserving the user's SSH key/agent trust.
+sudo -E sparktuner apply cpu gpu memory storage --include-local --hosts spark2,spark3 --yes
+
+# Bare IPs use --ssh-user or the current username.
+sparktuner apply cpu gpu memory storage --hosts 192.168.100.11,192.168.100.12 --ssh-user nvidia --yes
 ```
 
-Peers are processed one at a time. The first peer failure stops the sync and reports which peers completed. Cluster mode uses existing key/agent trust only; use `--host` for password or one-off custom targets.
+Hosts are processed one at a time. The first failure stops the sync and reports which hosts completed. Cluster/multi-host mode uses existing key/agent trust only; use `--host` for password or one-off custom targets. Peer-only runs do not need controller root because the remote payload invokes sudo on each Spark. Noninteractive/TUI runs require passwordless sudo on each target; interactive CLI runs warn when sudo may prompt. `--include-local` does need controller root; if `sudo -E` does not preserve your agent or host trust in your environment, use peer-only mode and apply locally separately.
+
+If peers are reachable only through one bastion Spark, use OpenSSH ProxyJump relay mode:
+
+```bash
+sparktuner apply cpu gpu memory storage --hosts spark2,spark3 --ssh-via user@relay-spark --yes
+```
+
+The relay is green-lit first, then every target is probed through it. `sparktuner` is still copied only to temporary files on the final targets; the relay does not need the utility installed and does not become an unattended cluster agent. This keeps the trust boundary explicit while giving the one-command operational experience.
 
 <a id="verify-with-an-agent-first"></a>
 

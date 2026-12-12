@@ -16,12 +16,17 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   - display EFI-variable capability, fan-controller/daemon state, and CPPC `auto_sel_mode` capability.
 - **`sparktuner doctor`**: read-only diagnostics for GPU throttle symptoms, the USB-PD low-clock latch pattern, firmware/fan state, CPPC state, conservative memory headroom, competing OOM daemons, display support, and direct-fabric MTU warnings.
 - **`sparktuner cluster`**: local fabric topology summary plus discovery of trusted GB10 peers already present in SSH config/known_hosts.
-- **Sequential cross-Spark sync** through `apply --cluster`:
-  - applies the same explicit target plan to discovered trusted peers one at a time;
+- **One-shot multi-Spark apply** through `apply --cluster` or `--hosts`:
+  - applies the same explicit target plan to discovered trusted peers and/or comma-separated manual hosts one at a time;
+  - can include the local Spark first through `--include-local`; the TUI does this automatically on a GB10 controller;
+  - probes and green-lights every host before any mutation, including passwordless sudo where noninteractive application requires it;
   - copies only a temporary remote payload and removes it afterwards;
-  - uses existing key/agent trust and strict host-key checking for discovery;
+  - uses existing key/agent trust and strict host-key checking for discovered peers;
+  - supports `--ssh-via`/`--via` OpenSSH ProxyJump relay mode when peers are reachable through one bastion Spark;
   - requires interactive confirmation or `--yes`;
-  - stops after the first peer failure and reports completed peers.
+  - stops after the first host failure and reports completed hosts.
+- **Low-friction cluster TUI controls**: `c` toggles trusted cluster mode, `i` accepts comma-separated host/IP lists, and `v` configures an optional SSH relay.
+- **sudo-aware SSH trust**: when launched through sudo, cluster discovery and SSH use the invoking user's SSH config/known_hosts where available; `sudo -E` is still recommended so the user's SSH agent socket is preserved.
 - **GB10-aware memory-pressure watchdog**:
   - composite pressure signals using `MemAvailable`, `MemFree`, conservative GB10 accounting, PSI, allocation-drain rate, swap-drain rate, and order-10 fragmentation;
   - non-lethal file-cache reclaim and conditional memory compaction by default;
@@ -62,7 +67,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - SSH is deliberately not given strong negative OOM-score protection. SSH-launched inference processes can inherit that protection and hide the real memory consumer.
 - OOM service protection now focuses on NetworkManager, systemd-resolved, journald, logind, dbus, earlyoom, and watchdog guard configuration.
 - SSH discovery used by cluster mode does not accept new host keys automatically. Unknown hosts must first be trusted through normal SSH use or explicit `--host` setup.
-- Remote application forwarding now includes the v0.3 OOM/watchdog and coherent-memory options needed to reproduce the selected plan.
+- Remote application forwarding now includes the v0.3 OOM/watchdog and coherent-memory options needed to reproduce the selected plan. Multi-host forwarding can use OpenSSH ProxyJump without turning the relay into an unattended agent.
 - Display rollback and status reporting distinguish unsupported firmware from unavailable reservation status.
 - The memory TUI includes expert 4096 MiB selection rather than implying it is a normal recommendation.
 
@@ -78,7 +83,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 ### Security
 
 - Cluster discovery is limited to SSH config/known_hosts candidates and does not scan arbitrary networks.
-- Strict host-key checking is used for cluster discovery and subsequent cluster payload transfer after trust has been established.
+- Strict host-key checking is used for cluster discovery and subsequent discovered-peer payload transfer after trust has been established. Manual multi-host targets are probed before mutation, and relay mode requires key/agent authentication.
 - Existing earlyoom configuration containing unsafe shell expansion or quoting is rejected instead of being copied into a managed unit environment.
 - `protect` uses resource weighting rather than making SSH or its child process tree effectively unkillable.
 - Password mode remains controller-side only: passwords are not written to rollback state, logs, shell history, or the remote payload.
