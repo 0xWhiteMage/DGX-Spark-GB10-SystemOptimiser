@@ -497,8 +497,33 @@ def uses_password_auth(password):
     return password is not None and password != ""
 
 
-def ssh_options(connect_timeout=4, password_auth=False, strict_known=False):
-    options = [
+def controller_ssh_home():
+    if hasattr(os, "geteuid") and os.geteuid() == 0 and os.environ.get("SUDO_USER"):
+        try:
+            import pwd
+
+            return Path(pwd.getpwnam(os.environ["SUDO_USER"]).pw_dir)
+        except (ImportError, KeyError):
+            pass
+    return Path.home()
+
+
+def ssh_user_file_options():
+    home = controller_ssh_home()
+    if home == Path.home():
+        return []
+    options = []
+    config = home / ".ssh" / "config"
+    known_hosts = home / ".ssh" / "known_hosts"
+    if config.exists():
+        options.extend(["-F", str(config)])
+    if known_hosts.exists():
+        options.extend(["-o", f"UserKnownHostsFile={known_hosts}"])
+    return options
+
+
+def ssh_options(connect_timeout=4, password_auth=False, strict_known=False, jump=None):
+    options = ssh_user_file_options() + [
         "-o",
         f"BatchMode={'no' if password_auth else 'yes'}",
         "-o",
@@ -512,6 +537,8 @@ def ssh_options(connect_timeout=4, password_auth=False, strict_known=False):
         "-o",
         "ServerAliveCountMax=3",
     ]
+    if jump:
+        options.extend(["-J", jump])
     if password_auth:
         options.extend([
             "-o",
@@ -526,13 +553,13 @@ def ssh_options(connect_timeout=4, password_auth=False, strict_known=False):
     return options
 
 
-def ssh_command(host, remote_command, connect_timeout=4, tty=False, password=None, strict_known=False):
+def ssh_command(host, remote_command, connect_timeout=4, tty=False, password=None, strict_known=False, jump=None):
     password_auth = uses_password_auth(password)
     cmd = ["sshpass", "-e"] if password_auth else []
     cmd.append("ssh")
     if tty:
         cmd.append("-t")
-    cmd.extend(ssh_options(connect_timeout, password_auth, strict_known))
+    cmd.extend(ssh_options(connect_timeout, password_auth, strict_known, jump=jump))
     cmd.extend(["--", host, remote_command])
     return cmd
 
@@ -594,31 +621,56 @@ def validate_password_auth(password):
         raise SystemExit("error: password SSH requires sshpass on this controller; install sshpass or use key/agent authentication")
 
 
+def ssh_hostname_key(value):
+    return split_ssh_target(value or "")[1].strip("[]").lower()
+
+
+def effective_ssh_jump(args, host):
+    jump = getattr(args, "ssh_via", None)
+    if not jump or ssh_hostname_key(jump) == ssh_hostname_key(host):
+        return None
+    return jump
+
+
+def validate_ssh_via(args):
+    jump = getattr(args, "ssh_via", None)
+    if jump and getattr(args, "ssh_password_auth", False):
+        raise SystemExit("error: --ssh-via requires key/agent SSH authentication; password mode is direct-host only")
+
+
 SSH_PROBE_SCRIPT = (
     "sh -lc 'uname -s; printf \"\\n--HARDWARE--\\n\"; "
     "for f in /proc/device-tree/model /sys/class/dmi/id/product_name /sys/class/dmi/id/sys_vendor; do cat \"$f\" 2>/dev/null; echo; done; "
-    "if command -v nvidia-smi >/dev/null 2>&1; then nvidia-smi --query-gpu=name --format=csv,noheader 2>/dev/null; fi'"
+    "if command -v nvidia-smi >/dev/null 2>&1; then nvidia-smi --query-gpu=name --format=csv,noheader 2>/dev/null; fi; "
+    "printf \"\\n--SUDO--\\n\"; if sudo -n true 2>/dev/null; then echo yes; else echo no; fi'"
 )
 
 
-def ssh_probe_host(host, connect_timeout=4, password=None, strict_known=False):
-    cmd = ssh_command(host, SSH_PROBE_SCRIPT, connect_timeout, password=password, strict_known=strict_known)
+def ssh_probe_host(host, connect_timeout=4, password=None, strict_known=False, jump=None):
+    cmd = ssh_command(host, SSH_PROBE_SCRIPT, connect_timeout, password=password, strict_known=strict_known, jump=jump)
     try:
         result = subprocess.run(cmd, text=True, capture_output=True, timeout=connect_timeout + 4, check=False, **ssh_kwargs(password))
     except (OSError, subprocess.TimeoutExpired) as exc:
-        return {"host": host, "linux": False, "detected": False, "description": "", "error": str(exc)}
+        return {"host": host, "linux": False, "detected": False, "description": "", "sudo_nopasswd": False, "error": str(exc)}
     if result.returncode:
         error = (result.stderr or result.stdout).strip().splitlines()
-        return {"host": host, "linux": False, "detected": False, "description": "", "error": error[-1] if error else "ssh failed"}
+        return {"host": host, "linux": False, "detected": False, "description": "", "sudo_nopasswd": False, "error": error[-1] if error else "ssh failed"}
     lines = result.stdout.splitlines()
     system = lines[0].strip() if lines else ""
-    hardware = " ".join(line.strip() for line in lines[1:] if line.strip() and line.strip() != "--HARDWARE--")
+    sudo_nopasswd = False
+    hardware_lines = lines[1:]
+    if "--SUDO--" in lines:
+        marker = lines.index("--SUDO--")
+        sudo_nopasswd = any(line.strip() == "yes" for line in lines[marker + 1:])
+        hardware_lines = lines[1:marker]
+    hardware = " ".join(line.strip() for line in hardware_lines if line.strip() and line.strip() != "--HARDWARE--")
     lower = hardware.lower()
     return {
         "host": host,
         "linux": system == "Linux",
         "detected": any(token in lower for token in GB10_TOKENS),
         "description": hardware or "unknown",
+        "sudo_nopasswd": sudo_nopasswd,
         "error": "",
     }
 
@@ -628,10 +680,11 @@ def prepare_ssh_connection(args):
         raise SystemExit("error: ssh is required for --host remote tuning")
     normalize_bare_ip_host(args)
     ensure_ssh_password(args)
+    validate_ssh_via(args)
     password = password_value(args)
     validate_password_auth(password)
     _, hostname = split_ssh_target(args.host)
-    if literal_ip(hostname):
+    if literal_ip(hostname) and not getattr(args, "ssh_via", None):
         if ssh_service_open(hostname):
             print(f"ssh service: {hostname}:22 reachable", flush=True)
         else:
@@ -644,7 +697,7 @@ def validate_remote_target(args):
     host = args.host
     auth_note = "password" if uses_password_auth(password) else "key/agent"
     print(f"remote target: {host} ({auth_note} auth)", flush=True)
-    info = ssh_probe_host(host, password=password)
+    info = ssh_probe_host(host, password=password, jump=effective_ssh_jump(args, host))
     if info["error"]:
         raise SystemExit(f"error: cannot reach {host} with SSH {auth_note} authentication: {info['error']}")
     if not info["linux"]:
@@ -664,7 +717,7 @@ def ssh_candidates(limit=16):
         if value and not any(char in value for char in "*?") and not value.startswith(("!", "[", "|")) and value not in candidates:
             candidates.append(value)
 
-    config = Path.home() / ".ssh" / "config"
+    config = controller_ssh_home() / ".ssh" / "config"
     try:
         for line in config.read_text(errors="ignore").splitlines():
             parts = line.strip().split()
@@ -674,7 +727,7 @@ def ssh_candidates(limit=16):
     except OSError:
         pass
 
-    known_hosts = Path.home() / ".ssh" / "known_hosts"
+    known_hosts = controller_ssh_home() / ".ssh" / "known_hosts"
     try:
         for line in known_hosts.read_text(errors="ignore").splitlines():
             parts = line.strip().split()
@@ -724,11 +777,11 @@ def controller_script_payload():
             payload = sibling.read_bytes()
     return payload
 
-def copy_remote_script(host, password=None):
+def copy_remote_script(host, password=None, strict_known=False, jump=None):
     payload = controller_script_payload()
     remote_copy = 'umask 077; tmp=$(mktemp /tmp/sparktuner.XXXXXX) && cat > "$tmp" && chmod 700 "$tmp" && printf "__SPARKTUNER_TMP__%s\\n" "$tmp"'
     try:
-        result = subprocess.run(ssh_command(host, remote_copy, password=password), input=payload, capture_output=True, timeout=15, check=False, **ssh_kwargs(password))
+        result = subprocess.run(ssh_command(host, remote_copy, password=password, strict_known=strict_known, jump=jump), input=payload, capture_output=True, timeout=15, check=False, **ssh_kwargs(password))
     except (OSError, subprocess.TimeoutExpired) as exc:
         raise RuntimeError(f"could not copy sparktuner to {host}: {exc}") from exc
     stdout = result.stdout.decode(errors="ignore")
@@ -783,8 +836,8 @@ def remote_argv(remote_path, targets, args, streaming=False, sudo_password=False
     return argv
 
 
-def stream_ssh_lines(host, remote_command, password, line_callback, input_text=None, strict_known=False):
-    command = ssh_command(host, remote_command, tty=False, password=password, strict_known=strict_known)
+def stream_ssh_lines(host, remote_command, password, line_callback, input_text=None, strict_known=False, jump=None):
+    command = ssh_command(host, remote_command, tty=False, password=password, strict_known=strict_known, jump=jump)
     kwargs = ssh_kwargs(password)
     process = subprocess.Popen(
         command,
@@ -810,7 +863,8 @@ def stream_ssh_lines(host, remote_command, password, line_callback, input_text=N
 def remote_apply(host, targets, args, line_callback=None):
     password = password_value(args)
     strict_known = bool(getattr(args, "cluster", False))
-    remote_path = copy_remote_script(host, password, strict_known=strict_known)
+    jump = effective_ssh_jump(args, host)
+    remote_path = copy_remote_script(host, password, strict_known=strict_known, jump=jump)
     try:
         streaming = line_callback is not None
         sudo_password = uses_password_auth(password) and not args.dry_run
@@ -819,17 +873,17 @@ def remote_apply(host, targets, args, line_callback=None):
         if streaming:
             line_callback(f"+ ssh {host} {remote_command}")
             input_text = password + "\n" if sudo_password else None
-            returncode = stream_ssh_lines(host, remote_command, password, line_callback, input_text, strict_known=strict_known)
+            returncode = stream_ssh_lines(host, remote_command, password, line_callback, input_text, strict_known=strict_known, jump=jump)
         else:
             tty = not args.dry_run and sys.stdin.isatty()
             print(f"+ ssh {host} {remote_command}", flush=True)
-            result = subprocess.run(ssh_command(host, remote_command, tty=tty, password=password, strict_known=strict_known), check=False, **ssh_kwargs(password))
+            result = subprocess.run(ssh_command(host, remote_command, tty=tty, password=password, strict_known=strict_known, jump=jump), check=False, **ssh_kwargs(password))
             returncode = result.returncode
         if returncode:
             raise RuntimeError(f"remote apply failed on {host} ({returncode})")
     finally:
         cleanup = "rm -f -- " + shlex.quote(remote_path)
-        subprocess.run(ssh_command(host, cleanup, password=password, strict_known=strict_known), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False, **ssh_kwargs(password))
+        subprocess.run(ssh_command(host, cleanup, password=password, strict_known=strict_known, jump=jump), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False, **ssh_kwargs(password))
 
 
 
@@ -848,52 +902,163 @@ def remote_undo_argv(remote_path, targets, args, interrupted=False, sudo_passwor
 
 def remote_undo(host, targets, args, interrupted=False):
     password = password_value(args)
-    remote_path = copy_remote_script(host, password)
+    strict_known = bool(getattr(args, "cluster", False))
+    jump = effective_ssh_jump(args, host)
+    remote_path = copy_remote_script(host, password, strict_known=strict_known, jump=jump)
     try:
         sudo_password = interrupted and uses_password_auth(password) and not args.dry_run
         argv = remote_undo_argv(remote_path, targets, args, interrupted=interrupted, sudo_password=sudo_password)
         remote_command = " ".join(shlex.quote(str(part)) for part in argv)
         print(f"+ ssh {host} {remote_command}", flush=True)
         if sudo_password:
-            returncode = stream_ssh_lines(host, remote_command, password, lambda line: print(line, flush=True), password + "\n")
+            returncode = stream_ssh_lines(host, remote_command, password, lambda line: print(line, flush=True), password + "\n", strict_known=strict_known, jump=jump)
         else:
             tty = not args.dry_run and sys.stdin.isatty()
-            result = subprocess.run(ssh_command(host, remote_command, tty=tty, password=password), check=False, **ssh_kwargs(password))
+            result = subprocess.run(ssh_command(host, remote_command, tty=tty, password=password, strict_known=strict_known, jump=jump), check=False, **ssh_kwargs(password))
             returncode = result.returncode
         if returncode:
             raise RuntimeError(f"remote undo failed on {host} ({returncode})")
     finally:
         cleanup = "rm -f -- " + shlex.quote(remote_path)
-        subprocess.run(ssh_command(host, cleanup, password=password), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False, **ssh_kwargs(password))
+        subprocess.run(ssh_command(host, cleanup, password=password, strict_known=strict_known, jump=jump), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False, **ssh_kwargs(password))
 
-def remote_status(host, password=None):
-    remote_path = copy_remote_script(host, password)
+def remote_status(host, password=None, jump=None):
+    remote_path = copy_remote_script(host, password, jump=jump)
     try:
-        result = subprocess.run(ssh_command(host, shlex.quote(remote_path) + " status", password=password), check=False, **ssh_kwargs(password))
+        result = subprocess.run(ssh_command(host, shlex.quote(remote_path) + " status", password=password, jump=jump), check=False, **ssh_kwargs(password))
         if result.returncode:
             raise RuntimeError(f"remote status failed on {host} ({result.returncode})")
     finally:
         cleanup = "rm -f -- " + shlex.quote(remote_path)
-        subprocess.run(ssh_command(host, cleanup, password=password), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False, **ssh_kwargs(password))
+        subprocess.run(ssh_command(host, cleanup, password=password, jump=jump), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False, **ssh_kwargs(password))
 
 
+
+
+def split_cluster_hosts(value):
+    if not value:
+        return []
+    if isinstance(value, (list, tuple)):
+        raw = [str(item).strip() for item in value]
+    else:
+        raw = [part.strip() for part in re.split(r"[,]+", str(value))]
+    hosts = []
+    for item in raw:
+        if item and item not in hosts:
+            hosts.append(item)
+    return hosts
+
+
+def normalize_cluster_host(value, args):
+    value = value.strip()
+    if not value or any(char.isspace() for char in value):
+        raise SystemExit(f"error: invalid SSH target in --hosts: {value!r}")
+    user, hostname = split_ssh_target(value)
+    if user is None and literal_ip(hostname):
+        user = getattr(args, "ssh_user", None) or getpass.getuser()
+        return f"{user}@{hostname}"
+    return value
+
+
+def manual_cluster_hosts(args):
+    raw = getattr(args, "cluster_hosts", None)
+    if raw is None:
+        raw = getattr(args, "hosts", None)
+    return [normalize_cluster_host(value, args) for value in split_cluster_hosts(raw)]
+
+
+def cluster_batch_requested(args):
+    return bool(getattr(args, "cluster", False) or manual_cluster_hosts(args))
 
 
 def validate_cluster_request(args):
-    if not getattr(args, "cluster", False):
+    if not cluster_batch_requested(args):
         return
     if getattr(args, "host", None):
-        raise SystemExit("error: --cluster cannot be combined with --host")
+        raise SystemExit("error: cluster/multi-host apply cannot be combined with single --host; use --hosts for a list")
     if getattr(args, "ssh_password_auth", False):
-        raise SystemExit("error: --cluster currently requires existing key/agent SSH trust; password mode is per-host only")
-    if getattr(args, "ssh_user", None):
-        raise SystemExit("error: --cluster uses user names from SSH config/known hosts; do not combine it with --ssh-user")
+        raise SystemExit("error: cluster/multi-host apply currently requires existing key/agent SSH trust; password mode is per-host only")
+    if getattr(args, "ssh_user", None) and not manual_cluster_hosts(args):
+        raise SystemExit("error: --ssh-user is only useful with manual --hosts targets in cluster mode")
 
 
-def confirm_cluster_apply(hosts, args):
+def cluster_candidates(args):
+    entries = []
+    for host in manual_cluster_hosts(args):
+        entries.append({"host": host, "source": "manual", "strict_known": False})
+    if getattr(args, "cluster", False):
+        for info in discover_ssh_target_details():
+            entries.append({"host": info["host"], "source": "discovered", "strict_known": True, "description": info.get("description")})
+    unique = []
+    seen = set()
+    for entry in entries:
+        if entry["host"] not in seen:
+            seen.add(entry["host"])
+            unique.append(entry)
+    return unique
+
+
+def probe_cluster_candidates(entries, args=None):
+    if not entries:
+        return []
+
+    def probe_entry(entry):
+        jump = effective_ssh_jump(args, entry["host"]) if args is not None else None
+        info = ssh_probe_host(entry["host"], 3, strict_known=entry.get("strict_known", False), jump=jump)
+        info["source"] = entry["source"]
+        return info
+
+    with ThreadPoolExecutor(max_workers=min(8, len(entries))) as pool:
+        return list(pool.map(probe_entry, entries))
+
+
+def cluster_greenlight(infos, args, require_sudo_nopasswd=False):
+    print("cluster preflight:")
+    failures = []
+    for info in infos:
+        host = info["host"]
+        source = info.get("source", "manual")
+        if info.get("error"):
+            failures.append(f"{host}: SSH failed: {info['error']}")
+            print(f"  ✗ {host} ({source}): SSH failed: {info['error']}")
+        elif not info.get("linux"):
+            failures.append(f"{host}: not Linux")
+            print(f"  ✗ {host} ({source}): not Linux")
+        elif not info.get("detected") and not getattr(args, "allow_non_gb10", False):
+            failures.append(f"{host}: GB10/DGX Spark not detected")
+            print(f"  ✗ {host} ({source}): GB10/DGX Spark not detected")
+        elif not args.dry_run and require_sudo_nopasswd and not info.get("sudo_nopasswd", False):
+            failures.append(f"{host}: passwordless sudo unavailable")
+            print(f"  ✗ {host} ({source}): passwordless sudo unavailable for noninteractive apply")
+        else:
+            note = info.get("description") or "unknown hardware"
+            if not info.get("detected"):
+                note += " (allowed by --allow-non-gb10)"
+            if not args.dry_run and not info.get("sudo_nopasswd", False):
+                note += "; sudo may prompt"
+            print(f"  ✓ {host} ({source}): {note}")
+    if failures:
+        raise SystemExit("error: cluster preflight failed; no hosts were changed: " + "; ".join(failures))
+    print("cluster preflight: all hosts green-lit")
+
+
+def local_cluster_info(args):
+    description, _, detected = detect_hardware()
+    return {
+        "host": "local",
+        "linux": platform.system() == "Linux",
+        "detected": detected,
+        "description": description,
+        "sudo_nopasswd": hasattr(os, "geteuid") and os.geteuid() == 0,
+        "error": "",
+        "source": "local",
+    }
+
+
+def confirm_cluster_apply(hosts, args, tui=False):
     print("cluster peers: " + ", ".join(hosts))
     print("note: each peer receives a temporary sparktuner payload over SSH; nothing is installed permanently on the peer")
-    if args.dry_run or args.yes:
+    if args.dry_run or args.yes or tui:
         return
     if not sys.stdin.isatty():
         raise SystemExit("error: cluster apply requires --yes in noninteractive use")
@@ -904,11 +1069,24 @@ def confirm_cluster_apply(hosts, args):
 
 def perform_cluster_apply(targets, args, line_callback=None):
     validate_cluster_request(args)
-    infos = discover_ssh_target_details()
+    validate_ssh_via(args)
+    entries = cluster_candidates(args)
+    if not entries:
+        raise SystemExit("error: no trusted GB10 SSH peers were discovered; add them to SSH config/known_hosts, use --hosts, or use --host")
+    if getattr(args, "include_local", False) and not args.dry_run and hasattr(os, "geteuid") and os.geteuid() != 0:
+        raise SystemExit("error: --include-local requires root for the local apply; use peer-only mode as a normal user, or rerun with root while preserving SSH key/agent trust")
+    if getattr(args, "ssh_via", None):
+        relay = ssh_probe_host(args.ssh_via, 3)
+        if relay["error"] or not relay["linux"]:
+            raise SystemExit(f"error: SSH relay {args.ssh_via} is not reachable/trusted: {relay['error'] or 'not Linux'}; no hosts were changed")
+        print(f"cluster relay: ✓ {args.ssh_via} ({relay.get('description') or 'unknown'})")
+    infos = []
+    if getattr(args, "include_local", False):
+        infos.append(local_cluster_info(args))
+    infos.extend(probe_cluster_candidates(entries, args))
+    cluster_greenlight(infos, args, require_sudo_nopasswd=line_callback is not None or not sys.stdin.isatty())
     hosts = [info["host"] for info in infos]
-    if not hosts:
-        raise SystemExit("error: no trusted GB10 SSH peers were discovered; add them to SSH config/known_hosts first or use --host")
-    confirm_cluster_apply(hosts, args)
+    confirm_cluster_apply(hosts, args, tui=line_callback is not None)
     args.apply_started = True
     completed = []
     current = None
@@ -916,11 +1094,19 @@ def perform_cluster_apply(targets, args, line_callback=None):
         for info in infos:
             current = info["host"]
             print(f"\n== cluster peer {current}: {info.get('description', 'unknown')} ==", flush=True)
-            args.host = current
-            args.ssh_password_text = None
-            args.ssh_password_auth = False
-            remote_apply(current, targets, args, line_callback=line_callback)
+            if current == "local":
+                args.host = None
+                apply_targets(targets, args)
+            else:
+                args.host = current
+                args.ssh_password_text = None
+                args.ssh_password_auth = False
+                remote_apply(current, targets, args, line_callback=line_callback)
             completed.append(current)
+    except KeyboardInterrupt:
+        if current and current != "local":
+            args.cluster_interrupted_host = current
+        raise
     except (RuntimeError, OSError, subprocess.CalledProcessError) as exc:
         raise RuntimeError(f"cluster apply stopped at {current}: {exc}; completed peers: {', '.join(completed) or 'none'}") from exc
     finally:
@@ -944,9 +1130,10 @@ def cluster(args):
         for info in infos:
             print(f"  {info['host']}: {info.get('description') or 'unknown'}")
     print("\nTo sync an explicit plan without installing sparktuner on peers:")
-    print("  sudo sparktuner apply cpu gpu memory storage --cluster --yes")
-    print("Use --dry-run first. Peers are processed one at a time; the first failure stops the sync so remaining peers are not partially processed after a failure.")
-
+    print("  sparktuner apply cpu gpu memory storage --cluster --yes")
+    print("  sudo sparktuner apply cpu gpu memory storage --include-local --hosts 192.168.100.11,192.168.100.12 --yes")
+    print("  sparktuner apply cpu gpu memory storage --hosts spark2,spark3 --ssh-via user@relay-spark --yes")
+    print("Use --dry-run first. Every host is probed before any mutation; peers are then processed one at a time and the first failure stops the sync.")
 
 def parse_cpu_value(value, force=False):
     if str(value).lower() == "uncapped":
@@ -2719,17 +2906,44 @@ def wizard_intro(args):
 
 
 def configure_interactive_target(args):
-    current = args.host or "local"
+    current = args.host or ("cluster" if cluster_batch_requested(args) else "local")
     try:
-        entered = input(f"SSH target/IP, or local [{current}]: ").strip()
+        entered = input(f"SSH target/IP, comma list, cluster, or local [{current}]: ").strip()
     except EOFError:
         raise SystemExit("aborted") from None
     if not entered:
         return
     if entered.lower() in {"local", "none"}:
         args.host = None
+        args.cluster = False
+        args.cluster_hosts = []
         args.ssh_password_text = None
         args.ssh_password_auth = False
+        return
+    if entered.lower() == "cluster":
+        args.host = None
+        args.cluster = True
+        args.ssh_password_text = None
+        args.ssh_password_auth = False
+        args.include_local = ask_yes_no("Include this machine as the first cluster target?", detect_hardware()[2])
+        print("cluster mode: trusted SSH-config/known-host GB10 peers will be discovered; key/agent auth is required")
+        return
+    if "," in entered:
+        default_user = args.ssh_user or getpass.getuser()
+        try:
+            bare_user = input(f"SSH user for bare IPs in the list [{default_user}]: ").strip() or default_user
+        except EOFError:
+            raise SystemExit("aborted") from None
+        previous_user = getattr(args, "ssh_user", None)
+        args.ssh_user = bare_user
+        args.cluster_hosts = manual_cluster_hosts(types.SimpleNamespace(hosts=entered, cluster_hosts=None, ssh_user=bare_user))
+        args.ssh_user = previous_user
+        args.cluster = False
+        args.host = None
+        args.ssh_password_text = None
+        args.ssh_password_auth = False
+        args.include_local = ask_yes_no("Include this machine as the first target?", detect_hardware()[2])
+        print("multi-host mode: key/agent SSH auth is required; every host is green-lit before any mutation")
         return
     user, hostname = split_ssh_target(entered)
     if user is None and literal_ip(hostname):
@@ -2741,6 +2955,8 @@ def configure_interactive_target(args):
         except EOFError:
             raise SystemExit("aborted") from None
         entered = f"{user}@{hostname}"
+    args.cluster = False
+    args.cluster_hosts = []
     args.host = entered
     args.ssh_password_text = None
     args.ssh_password_auth = False
@@ -2751,7 +2967,10 @@ def configure_interactive_target(args):
 
 
 def wizard_target_line(args):
-    if args.host:
+    if cluster_batch_requested(args):
+        count = len(manual_cluster_hosts(args)) if manual_cluster_hosts(args) else "discovered"
+        print(f"Target: cluster/multi-host ({count} hosts); key/agent SSH")
+    elif args.host:
         print(f"Target: {args.host} (SSH)")
     else:
         description, _, _ = detect_hardware()
@@ -3378,6 +3597,18 @@ def tui_discover_targets(stdscr, args, attrs):
     return result
 
 
+def tui_cluster_hosts(args, ssh_targets):
+    hosts = []
+    for host in manual_cluster_hosts(args):
+        if host not in hosts:
+            hosts.append(host)
+    if getattr(args, "cluster", False):
+        for host in ssh_targets:
+            if host not in hosts:
+                hosts.append(host)
+    return hosts
+
+
 def tui_loop(stdscr, args, specs, ssh_targets):
     import curses
 
@@ -3391,6 +3622,7 @@ def tui_loop(stdscr, args, specs, ssh_targets):
         target_options.append(args.host)
     target_index = target_options.index(args.host) if args.host in target_options else 0
     args.host = target_options[target_index]
+    tui_manual_hosts = manual_cluster_hosts(args) or ([args.host] if args.host else [])
     art_colors = ansi_color_attrs(curses, (WHITEMAGE_ART_MINI, WHITEMAGE_ART_MEDIUM))
 
     while True:
@@ -3435,14 +3667,25 @@ def tui_loop(stdscr, args, specs, ssh_targets):
         selected_count = sum(1 for spec in specs if enabled[spec["key"]] and not tui_spec_disabled(spec, enabled, args))
         count_text = f"{selected_count}/{selectable_count}"
         count_x = right_x + right_width - len(count_text)
-        target_label = args.host or "Local"
+        cluster_hosts = tui_cluster_hosts(args, ssh_targets)
+        cluster_mode = cluster_batch_requested(args)
+        cluster_count = len(cluster_hosts) + (1 if getattr(args, "include_local", False) else 0)
+        target_label = f"Cluster ({cluster_count})" if cluster_mode else (args.host or "Local")
         note_parts = []
-        if args.host and args.host not in ssh_targets:
+        if cluster_mode:
+            if manual_cluster_hosts(args):
+                note_parts.append(f"{len(manual_cluster_hosts(args))} manual")
+            if getattr(args, "cluster", False):
+                note_parts.append(f"{len(ssh_targets)} found")
+            note_parts.append("Keys/agent")
+        elif args.host and args.host not in ssh_targets:
             note_parts.append("Manual")
         elif ssh_targets:
             note_parts.append(f"{len(ssh_targets)} found")
-        if uses_password_auth(password_value(args)):
+        if not cluster_mode and uses_password_auth(password_value(args)):
             note_parts.append("Password")
+        if getattr(args, "ssh_via", None):
+            note_parts.append("Via " + ellipsize(args.ssh_via, 14))
         target_note = " · ".join(note_parts)
         note_width = len(target_note) + 2 if target_note else 0
         host_width = max(4, count_x - right_x - len("Target: ") - note_width - 1)
@@ -3486,7 +3729,7 @@ def tui_loop(stdscr, args, specs, ssh_targets):
         benefit_lines = write_labeled(stdscr, benefit_y, right_x, "Benefit", spec["benefit"], right_width, curses.A_BOLD | good)
         write_labeled(stdscr, benefit_y + benefit_lines, right_x, "Trade-off", spec["tradeoff"], right_width, curses.A_BOLD | warn)
 
-        footer = "↑↓ Move · ←→ Tune · Space Toggle · I IP/Host · T Cycle · Enter Apply · Q Quit"
+        footer = "↑↓ Move · ←→ Tune · Space Toggle · I IP/Host · T Cycle · C Cluster · V Relay · Enter Apply · Q Quit"
         if width < 92:
             footer = "↑↓ Move · ←→ Tune · Space Toggle · I IP · Enter Apply · Q Quit"
         tui_center(stdscr, height - 1, footer, muted)
@@ -3516,16 +3759,56 @@ def tui_loop(stdscr, args, specs, ssh_targets):
             if len(target_options) > 1:
                 target_index = (target_index + 1) % len(target_options)
                 args.host = target_options[target_index]
+                args.cluster = False
+                args.cluster_hosts = []
                 args.ssh_password_text = None
                 args.ssh_password_auth = False
+        elif key in (ord("v"), ord("V")):
+            entered = tui_text_input(stdscr, "SSH relay/bastion host (blank clears)")
+            args.ssh_via = entered or None
+            if entered:
+                args.ssh_password_text = None
+                args.ssh_password_auth = False
+        elif key in (ord("c"), ord("C")):
+            if cluster_batch_requested(args):
+                tui_manual_hosts = manual_cluster_hosts(args) or tui_manual_hosts
+                args.cluster = False
+                args.cluster_hosts = []
+                args.host = None
+            else:
+                candidates = list(dict.fromkeys(tui_manual_hosts + list(ssh_targets)))
+                if candidates:
+                    args.cluster_hosts = list(tui_manual_hosts)
+                    args.cluster = bool(ssh_targets)
+                    args.include_local = detect_hardware()[2] or getattr(args, "allow_non_gb10", False)
+                    args.host = None
+                    args.ssh_password_text = None
+                    args.ssh_password_auth = False
         elif key in (ord("i"), ord("I")):
-            entered = tui_text_input(stdscr, "IP, user@host, or local (empty keeps current)")
+            entered = tui_text_input(stdscr, "IP/host, comma list, or local (empty keeps current)")
             if entered.lower() in {"local", "none"}:
                 target_index = 0
+                args.host = None
+                args.cluster = False
+                args.cluster_hosts = []
+                tui_manual_hosts = []
+                args.ssh_password_text = None
+                args.ssh_password_auth = False
+            elif entered and len(split_cluster_hosts(entered)) > 1:
+                default_user = getattr(args, "ssh_user", None) or getpass.getuser()
+                bare_user = tui_text_input(stdscr, f"SSH user for bare IPs [{default_user}]") or default_user
+                host_args = types.SimpleNamespace(hosts=entered, cluster_hosts=None, ssh_user=bare_user)
+                tui_manual_hosts = manual_cluster_hosts(host_args)
+                args.cluster_hosts = list(tui_manual_hosts)
+                args.cluster = False
+                args.include_local = detect_hardware()[2] or getattr(args, "allow_non_gb10", False)
                 args.host = None
                 args.ssh_password_text = None
                 args.ssh_password_auth = False
             elif entered:
+                args.cluster = False
+                args.cluster_hosts = []
+                tui_manual_hosts = []
                 user, hostname = split_ssh_target(entered)
                 if user is None and literal_ip(hostname):
                     service_open = tui_probe_ssh_service(stdscr, hostname, attrs)
@@ -3813,7 +4096,7 @@ def apply_targets(targets, args):
 
 
 def perform_apply(targets, args, line_callback=None, validated_host=None):
-    if getattr(args, "cluster", False):
+    if cluster_batch_requested(args):
         perform_cluster_apply(targets, args, line_callback=line_callback)
         return
     args.apply_started = True
@@ -3859,7 +4142,8 @@ def setup(args):
 
 def apply(args):
     validate_tune_options(args)
-    prepare_target(args)
+    if not cluster_batch_requested(args):
+        prepare_target(args)
     targets = apply_skips(expand_targets(args.targets), args.skip, args.keep_desktop)
     confirm_plan(targets, args)
     perform_apply(targets, args, validated_host=args.host if args.host else None)
@@ -4627,7 +4911,8 @@ def undo(args):
 def rollback_interrupted_apply(args):
     if getattr(args, "dry_run", False) or not getattr(args, "apply_started", False):
         return "none"
-    if not getattr(args, "host", None):
+    rollback_host = getattr(args, "host", None) or getattr(args, "cluster_interrupted_host", None)
+    if not rollback_host:
         active = load_state().get("active_apply", {}).get("targets", [])
         if not active:
             return "none"
@@ -4637,8 +4922,8 @@ def rollback_interrupted_apply(args):
     rollback_args.interrupted_rollback = True
     rollback_args.dry_run = False
     try:
-        if getattr(args, "host", None):
-            remote_undo(args.host, [], rollback_args, interrupted=True)
+        if rollback_host:
+            remote_undo(rollback_host, [], rollback_args, interrupted=True)
         else:
             undo(rollback_args)
     except (KeyboardInterrupt, RuntimeError, OSError, subprocess.CalledProcessError, SystemExit) as exc:
@@ -4691,8 +4976,11 @@ def add_tune_options(parser):
     parser.add_argument("--firmware-refresh-time", default="06:00", help="fwupd metadata refresh time: HH:MM or vendor (default: 06:00)")
     parser.add_argument("--coherent-mode", choices=["numa", "driver"], default=None, help="coherent-memory mode for apply driver: numa, or driver to return to the stock driver default")
     parser.add_argument("--cluster", action="store_true", help="apply the same explicit plan sequentially to discovered trusted GB10 SSH peers")
+    parser.add_argument("--hosts", help="comma-separated SSH targets or IPs to include in a multi-host apply; bare IPs use --ssh-user or the current user")
+    parser.add_argument("--include-local", action="store_true", help="include this machine as the first target in a cluster/multi-host apply")
     parser.add_argument("--host", help="SSH target, user@host or a bare IP; uses ssh config, keys, agent, or password auth")
     parser.add_argument("--ssh-user", help="SSH username when --host is a bare IP address")
+    parser.add_argument("--ssh-via", "--via", dest="ssh_via", help="SSH relay/bastion host used with OpenSSH ProxyJump for remote or multi-host apply")
     parser.add_argument("--ssh-password", dest="ssh_password_auth", action="store_true", help="prompt for an SSH password (requires sshpass)")
 
 
@@ -4704,6 +4992,7 @@ def build_parser():
     status_p = sub.add_parser("status", help="show current tuning status")
     status_p.add_argument("--host", help="SSH target, user@host or a bare IP")
     status_p.add_argument("--ssh-user", help="SSH username when --host is a bare IP address")
+    status_p.add_argument("--ssh-via", "--via", dest="ssh_via", help="SSH relay/bastion host used with OpenSSH ProxyJump")
     status_p.add_argument("--ssh-password", dest="ssh_password_auth", action="store_true", help="prompt for an SSH password (requires sshpass)")
 
     setup_p = sub.add_parser("setup", help="apply the recommended one-shot setup")
@@ -4737,6 +5026,7 @@ def build_parser():
         undo_p.add_argument("--dry-run", action="store_true")
         undo_p.add_argument("--host", help="SSH target, user@host or a bare IP")
         undo_p.add_argument("--ssh-user", help="SSH username when --host is a bare IP address")
+        undo_p.add_argument("--ssh-via", "--via", dest="ssh_via", help="SSH relay/bastion host used with OpenSSH ProxyJump")
         undo_p.add_argument("--ssh-password", dest="ssh_password_auth", action="store_true", help="prompt for an SSH password (requires sshpass)")
         undo_p.add_argument("--allow-non-gb10", action="store_true")
         undo_p.add_argument("--interrupted-rollback", action="store_true", help=argparse.SUPPRESS)
@@ -4748,12 +5038,12 @@ def main():
     args = build_parser().parse_args()
     if getattr(args, "remote_payload", False):
         install_remote_termination_handlers()
-    if platform.system() != "Linux" and not getattr(args, "host", None):
-        raise SystemExit("error: local tuning is Linux-only; use --host user@machine to control a Linux DGX Spark/GB10 over SSH")
+    if platform.system() != "Linux" and not getattr(args, "host", None) and not cluster_batch_requested(args):
+        raise SystemExit("error: local tuning is Linux-only; use --host user@machine or --hosts for Linux DGX Spark/GB10 targets over SSH")
     try:
         if args.command == "status":
             if args.host:
-                remote_status(args.host, prepare_ssh_connection(args))
+                remote_status(args.host, prepare_ssh_connection(args), jump=effective_ssh_jump(args, args.host))
             else:
                 print_status()
         else:

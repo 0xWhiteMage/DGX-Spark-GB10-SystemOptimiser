@@ -545,7 +545,7 @@ class UtilityTests(unittest.TestCase):
         calls = []
         def fake_remote(host, targets, call_args, **kwargs):
             calls.append((host, list(targets)))
-        with mock.patch.object(mod, "discover_ssh_target_details", return_value=infos), mock.patch.object(mod, "remote_apply", side_effect=fake_remote):
+        with mock.patch.object(mod, "discover_ssh_target_details", return_value=infos), mock.patch.object(mod, "probe_cluster_candidates", return_value=infos), mock.patch.object(mod, "remote_apply", side_effect=fake_remote):
             mod.perform_cluster_apply(["cpu", "gpu"], args)
         self.assertEqual(calls, [("spark-a", ["cpu", "gpu"]), ("spark-b", ["cpu", "gpu"])])
         self.assertIsNone(args.host)
@@ -584,6 +584,63 @@ class UtilityTests(unittest.TestCase):
         with mock.patch.object(mod, "fan_control_state", return_value=(True, ["fan.service"], False)), mock.patch.object(mod, "run_change") as run:
             mod.apply_headless(False, {}, force=True)
         self.assertIn(["systemctl", "set-default", "multi-user.target"], [call.args[0] for call in run.call_args_list])
+
+    def test_plain_single_host_selection_leaves_cluster_mode(self):
+        args = self.wizard_args(cluster=True, cluster_hosts=["user@spark-b"], host=None)
+        answers = iter(["user@spark-a", "n"])
+        with mock.patch("builtins.input", side_effect=lambda prompt="": next(answers)):
+            mod.configure_interactive_target(args)
+        self.assertFalse(args.cluster)
+        self.assertEqual(args.cluster_hosts, [])
+        self.assertEqual(args.host, "user@spark-a")
+
+    def test_manual_cluster_hosts_normalise_bare_ips_and_preserve_user_hosts(self):
+        args = self.wizard_args(hosts="192.168.100.11,user@192.168.100.12,spark-a", ssh_user="nvidia")
+        self.assertEqual(mod.manual_cluster_hosts(args), ["nvidia@192.168.100.11", "user@192.168.100.12", "spark-a"])
+
+    def test_manual_hosts_request_cluster_batch_without_cluster_flag(self):
+        args = self.wizard_args(hosts="192.168.100.11", cluster=False)
+        self.assertTrue(mod.cluster_batch_requested(args))
+        args = self.wizard_args(hosts=None, cluster=False)
+        self.assertFalse(mod.cluster_batch_requested(args))
+
+    def test_ssh_relay_uses_proxyjump_and_skips_self_jump(self):
+        args = self.wizard_args(ssh_via="user@relay")
+        self.assertEqual(mod.effective_ssh_jump(args, "user@inside"), "user@relay")
+        self.assertIsNone(mod.effective_ssh_jump(args, "relay"))
+        command = mod.ssh_command("user@inside", "true", jump="user@relay")
+        self.assertIn("-J", command)
+        self.assertIn("user@relay", command)
+
+    def test_include_local_applies_local_first_then_remote_peer(self):
+        args = self.wizard_args(hosts="user@spark-b", include_local=True, host=None, yes=True, ssh_password_auth=False)
+        remote_info = {"host": "user@spark-b", "linux": True, "detected": True, "description": "DGX Spark", "error": "", "source": "manual"}
+        order = []
+        with mock.patch.object(mod, "detect_hardware", return_value=("DGX Spark", "GB10", True)), mock.patch.object(mod, "probe_cluster_candidates", return_value=[remote_info]), mock.patch.object(mod, "apply_targets", side_effect=lambda targets, args: order.append("local")), mock.patch.object(mod, "remote_apply", side_effect=lambda host, targets, args, line_callback=None: order.append(host)):
+            mod.perform_cluster_apply(["cpu"], args)
+        self.assertEqual(order, ["local", "user@spark-b"])
+
+    def test_interrupted_cluster_rollback_uses_current_remote_peer(self):
+        args = self.wizard_args(host=None, dry_run=False, apply_started=True, cluster_interrupted_host="user@spark-b")
+        with mock.patch.object(mod, "remote_undo") as remote, mock.patch.object(mod, "undo") as local_undo:
+            self.assertEqual(mod.rollback_interrupted_apply(args), "done")
+        remote.assert_called_once()
+        self.assertEqual(remote.call_args.args[0], "user@spark-b")
+        local_undo.assert_not_called()
+
+    def test_noninteractive_cluster_apply_requires_passwordless_sudo_before_mutation(self):
+        args = self.wizard_args(hosts="user@spark-b", host=None, yes=True, ssh_password_auth=False, dry_run=False)
+        infos = [{"host": "user@spark-b", "linux": True, "detected": True, "description": "DGX Spark", "sudo_nopasswd": False, "error": "", "source": "manual"}]
+        with mock.patch.object(mod, "probe_cluster_candidates", return_value=infos), mock.patch.object(mod.sys.stdin, "isatty", return_value=False), mock.patch.object(mod, "remote_apply") as remote, self.assertRaises(SystemExit):
+            mod.perform_cluster_apply(["cpu"], args)
+        remote.assert_not_called()
+
+    def test_cluster_preflight_failure_happens_before_any_remote_apply(self):
+        args = self.wizard_args(hosts="bad-host", host=None, yes=True, ssh_password_auth=False, allow_non_gb10=False)
+        infos = [{"host": "bad-host", "linux": True, "detected": False, "description": "wrong", "error": "", "source": "manual"}]
+        with mock.patch.object(mod, "probe_cluster_candidates", return_value=infos), mock.patch.object(mod, "remote_apply") as remote, self.assertRaises(SystemExit):
+            mod.perform_cluster_apply(["cpu"], args)
+        remote.assert_not_called()
 
     def test_competing_tuners_reports_installed_units_and_legacy_file(self):
         with mock.patch.object(mod, "unit_exists", side_effect=lambda unit: unit == "tuned.service"), mock.patch.object(mod.Path, "exists", return_value=False):
@@ -891,12 +948,28 @@ class UtilityTests(unittest.TestCase):
         self.assertEqual(args.host, "user@spark")
         self.assertTrue(args.ssh_password_auth)
 
+    def test_sudo_controller_uses_invoking_users_ssh_config_and_known_hosts(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            (home / ".ssh").mkdir()
+            (home / ".ssh" / "config").write_text("Host spark\n")
+            (home / ".ssh" / "known_hosts").write_text("spark ssh-ed25519 key\n")
+            account = types.SimpleNamespace(pw_dir=str(home))
+            with mock.patch.object(mod.os, "geteuid", return_value=0), mock.patch.dict(mod.os.environ, {"SUDO_USER": "nvidia"}), mock.patch("pwd.getpwnam", return_value=account):
+                self.assertEqual(mod.controller_ssh_home(), home)
+                options = mod.ssh_options()
+        self.assertIn("-F", options)
+        self.assertIn(str(home / ".ssh" / "config"), options)
+        self.assertIn(f"UserKnownHostsFile={home / '.ssh' / 'known_hosts'}", options)
+
     def test_ssh_probe_parses_linux_gb10(self):
-        result = types.SimpleNamespace(returncode=0, stdout="Linux\n--HARDWARE--\nNVIDIA GB10\n", stderr="")
+        result = types.SimpleNamespace(returncode=0, stdout="Linux\n--HARDWARE--\nNVIDIA GB10\n--SUDO--\nyes\n", stderr="")
         with mock.patch.object(mod.subprocess, "run", return_value=result):
             info = mod.ssh_probe_host("user@dgx")
         self.assertTrue(info["linux"])
         self.assertTrue(info["detected"])
+        self.assertTrue(info["sudo_nopasswd"])
+        self.assertNotIn("yes", info["description"])
 
     def test_copy_remote_script_parses_temp_path(self):
         remote_path = str(Path(tempfile.gettempdir()) / "sparktuner.abc123")
