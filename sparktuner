@@ -2041,6 +2041,10 @@ def process_info(pid):
         comm = Path(f"/proc/{pid}/comm").read_text().strip()
     except OSError:
         return None
+    try:
+        cmdline = Path(f"/proc/{pid}/cmdline").read_bytes()[:4096].replace(b"\\0", b" ").decode("utf-8", "replace").strip()
+    except OSError:
+        cmdline = ""
     values = {"VmRSS": 0, "VmSize": 0}
     try:
         for line in Path(f"/proc/{pid}/status").read_text().splitlines():
@@ -2053,7 +2057,7 @@ def process_info(pid):
         oom_adj = int(Path(f"/proc/{pid}/oom_score_adj").read_text().strip())
     except (OSError, ValueError):
         oom_adj = 0
-    return {"pid": pid, "comm": comm, "rss": values["VmRSS"] * 1024, "vmsize": values["VmSize"] * 1024, "oom_adj": oom_adj}
+    return {"pid": pid, "comm": comm, "cmdline": cmdline, "rss": values["VmRSS"] * 1024, "vmsize": values["VmSize"] * 1024, "oom_adj": oom_adj}
 
 
 def process_start_time(pid):
@@ -2063,10 +2067,14 @@ def process_start_time(pid):
         return None
 
 
+def process_match_text(info):
+    return info.get("comm", "") + " " + info.get("cmdline", "")
+
+
 def protected_process(info):
     if info is None or info["pid"] in (0, 1, os.getpid()):
         return True
-    if PROTECT.search(info["comm"]):
+    if PROTECT.search(process_match_text(info)):
         return True
     return info.get("oom_adj", 0) < 0
 
@@ -2112,7 +2120,7 @@ def select_victim(gpu_processes, gpu_age):
             if protected_process(info):
                 continue
             score = gpu_bytes + info["rss"] // 4
-            if PREFER.search(info["comm"]):
+            if PREFER.search(process_match_text(info)):
                 score *= 2
             candidates.append((score, pid, gpu_bytes, info, "nvml"))
     if not candidates:
@@ -2120,7 +2128,7 @@ def select_victim(gpu_processes, gpu_age):
             if protected_process(info):
                 continue
             score = max(vmsize // 4, info["rss"])
-            if PREFER.search(info["comm"]):
+            if PREFER.search(process_match_text(info)):
                 score *= 2
             candidates.append((score, pid, 0, info, "nvidia-fd/VmSize"))
     candidates = [row for row in candidates if row[0] >= MIN_VICTIM_BYTES]
@@ -2563,19 +2571,25 @@ def oom_protection_dropin_text(unit):
     )
 
 
+def systemd_environment_line(name, value):
+    escaped = str(value).replace("\\", "\\\\").replace('"', '\\"')
+    return f'Environment="{name}={escaped}"'
+
+
 def memory_watchdog_guard_dropin_text(args=None):
     args = args or types.SimpleNamespace()
     _policy, _term, _kill, prefer, avoid = validate_oom_options(args)
     protect = DEFAULT_GUARD_PROTECT if avoid == DEFAULT_OOM_AVOID else "|".join(part for part in (DEFAULT_GUARD_PROTECT, avoid) if part)
-    return (
-        "# Managed by sparktuner. Remove with: sparktuner undo oom\n"
-        "[Service]\n"
-        "Environment=SPARKTUNER_MEMGUARD_KILL=1\n"
-        f"Environment=SPARKTUNER_MEMGUARD_SOFT_GIB={args.memguard_soft_gib}\n"
-        f"Environment=SPARKTUNER_MEMGUARD_HARD_GIB={args.memguard_hard_gib}\n"
-        f"Environment=SPARKTUNER_MEMGUARD_PREFER={prefer}\n"
-        f"Environment=SPARKTUNER_MEMGUARD_PROTECT={protect}\n"
-    )
+    lines = [
+        "# Managed by sparktuner. Remove with: sparktuner undo oom",
+        "[Service]",
+        systemd_environment_line("SPARKTUNER_MEMGUARD_KILL", "1"),
+        systemd_environment_line("SPARKTUNER_MEMGUARD_SOFT_GIB", args.memguard_soft_gib),
+        systemd_environment_line("SPARKTUNER_MEMGUARD_HARD_GIB", args.memguard_hard_gib),
+        systemd_environment_line("SPARKTUNER_MEMGUARD_PREFER", prefer),
+        systemd_environment_line("SPARKTUNER_MEMGUARD_PROTECT", protect),
+    ]
+    return "\n".join(lines) + "\n"
 
 
 def apply_oom(dry_run, state, args=None, install_watchdog=True):
@@ -2586,7 +2600,7 @@ def apply_oom(dry_run, state, args=None, install_watchdog=True):
     need_install = not (shutil.which("earlyoom") or Path("/usr/sbin/earlyoom").exists())
     if unit_exists(MEMORY_WATCHDOG_UNIT.name):
         remember(state, f"service.{MEMORY_WATCHDOG_UNIT.name}", unit_state(MEMORY_WATCHDOG_UNIT.name))
-    if install_watchdog and (not unit_exists(MEMORY_WATCHDOG_UNIT.name) or not MEMORY_WATCHDOG.exists()):
+    if install_watchdog:
         apply_memory_watchdog(dry_run, state)
     original = None
     if not dry_run:
@@ -2725,9 +2739,13 @@ def write_display_request(payload, dry_run):
         result = run_change(["chattr", "-i", str(DISPLAY_REQUEST)], dry_run, check=False)
         if not dry_run and result.returncode:
             raise RuntimeError(f"could not clear immutable flag on {DISPLAY_REQUEST}")
+    write_error = None
     relock_error = None
     try:
-        write_bytes_change(DISPLAY_REQUEST, payload, dry_run)
+        try:
+            write_bytes_change(DISPLAY_REQUEST, payload, dry_run)
+        except OSError as exc:
+            write_error = exc
     finally:
         if dry_run or unlock:
             result = run_change(["chattr", "+i", str(DISPLAY_REQUEST)], dry_run, check=False)
@@ -2737,6 +2755,10 @@ def write_display_request(payload, dry_run):
         result = run_change(["chattr", "+i", str(DISPLAY_REQUEST)], dry_run, check=False)
         if result.returncode:
             relock_error = RuntimeError(f"EFI display request was written but could not be relocked; run: sudo chattr +i {DISPLAY_REQUEST}")
+    if write_error is not None:
+        if relock_error is not None:
+            raise RuntimeError(f"EFI display write failed ({exception_text(write_error)}); additionally, {relock_error}") from write_error
+        raise write_error
     if relock_error:
         raise relock_error
 
@@ -3970,9 +3992,9 @@ def plain_update_gate(args):
         perform_update(result)
     except Exception as exc:  # noqa: BLE001 - best-effort user-facing update
         print(f"update failed: {exc}; continuing with the installed version")
-        return
-    print("update installed; rerun sparktuner to use the new build")
-    raise SystemExit(0)
+        return None
+    print("update installed; restart sparktuner to use the new build")
+    return "updated"
 
 
 def start_tui_target_scan(args):
@@ -4609,7 +4631,8 @@ def tui_session(stdscr, args, specs):
 
 
 def fallback_interactive_setup(args):
-    plain_update_gate(args)
+    if plain_update_gate(args) == "updated":
+        raise SystemExit(0)
     return interactive_setup(args), False
 
 
@@ -4647,7 +4670,7 @@ def _apply_targets_unlocked(targets, args):
     if not args.dry_run:
         existing_active = state.get("active_apply") or {}
         if existing_active.get("targets"):
-            raise SystemExit("error: an interrupted apply journal already exists; run `sudo sparktuner reset` to inspect/rollback before applying again")
+            raise SystemExit("error: an interrupted apply journal already exists; run `sudo sparktuner reset --interrupted-rollback` to inspect/rollback before applying again")
         state["active_apply"] = {"targets": journal}
         save_state(state)
         args.apply_started = True
@@ -4799,7 +4822,8 @@ def setup(args):
         if applied_in_tui:
             return
     elif sys.stdin.isatty() and not args.yes:
-        plain_update_gate(args)
+        if plain_update_gate(args) == "updated":
+            raise SystemExit(0)
         targets = interactive_setup(args)
     else:
         targets = apply_skips(SETUP, args.skip, args.keep_desktop)
@@ -5139,9 +5163,9 @@ def memory_watchdog_mode_text():
     values = {}
     try:
         for line in MEMORY_WATCHDOG_GUARD_DROPIN.read_text().splitlines():
-            if line.startswith("Environment=SPARKTUNER_MEMGUARD_"):
-                key, value = line.split("=", 1)[1].split("=", 1)
-                values[key] = value
+            match = re.match(r'^Environment="?(SPARKTUNER_MEMGUARD_[A-Z_]+)=(.*?)"?$', line)
+            if match:
+                values[match.group(1).removeprefix("SPARKTUNER_MEMGUARD_")] = match.group(2)
     except OSError:
         return "kill"
     soft = values.get("SOFT_GIB", "8")
@@ -5378,7 +5402,8 @@ def restore_service(unit, prior, dry_run):
 
 
 def undo_expand_targets(targets):
-    return expand_targets(targets) if targets else list(INTERACTIVE_SETUP)
+    expanded = expand_targets(targets) if targets else list(INTERACTIVE_SETUP)
+    return list(reversed(expanded))
 
 
 def clear_completed_undo_originals(state, target):

@@ -735,7 +735,7 @@ class UtilityTests(unittest.TestCase):
         self.assertEqual(targets, mod.INTERACTIVE_SETUP)
 
     def test_undo_without_targets_includes_optional_oom(self):
-        self.assertEqual(mod.undo_expand_targets([]), mod.INTERACTIVE_SETUP)
+        self.assertEqual(mod.undo_expand_targets([]), list(reversed(mod.INTERACTIVE_SETUP)))
 
     def test_interactive_skip_leaves_low_impact_baseline(self):
         args = self.wizard_args(skip=["cpu,gpu,memory,oom,display,headless,services"])
@@ -1532,6 +1532,29 @@ class UtilityTests(unittest.TestCase):
             mod.undo(args)
         self.assertNotIn("cpu_policies", state["originals"])
         self.assertNotIn(mod.file_original_key(mod.CPU_UNIT), state["originals"])
+
+
+    def test_memory_guard_environment_escapes_systemd_regex_backslashes(self):
+        args = types.SimpleNamespace(oom_policy="backstop", oom_term_mib=None, oom_kill_mib=None, oom_prefer=r"vllm|\bworker\b", oom_avoid=None, oom_prefer_explicit=True, oom_avoid_explicit=False, oom_kill_group=False, memguard_soft_gib=8, memguard_hard_gib=3)
+        content = mod.memory_watchdog_guard_dropin_text(args)
+        self.assertIn(r'Environment="SPARKTUNER_MEMGUARD_PREFER=vllm|\\bworker\\b"', content)
+
+    def test_memory_watchdog_mode_parses_quoted_guard_environment(self):
+        with tempfile.TemporaryDirectory() as temp:
+            dropin = Path(temp) / "guard.conf"
+            dropin.write_text('[Service]\nEnvironment="SPARKTUNER_MEMGUARD_KILL=1"\nEnvironment="SPARKTUNER_MEMGUARD_SOFT_GIB=7"\nEnvironment="SPARKTUNER_MEMGUARD_HARD_GIB=2"\n')
+            with mock.patch.object(mod, "MEMORY_WATCHDOG_GUARD_DROPIN", dropin):
+                self.assertEqual(mod.memory_watchdog_mode_text(), "kill soft=7 GiB hard=2 GiB")
+
+    def test_watchdog_victim_matching_uses_cmdline_for_python_launchers(self):
+        namespace = {}
+        exec(mod.memory_watchdog_text(), namespace)  # noqa: S102
+        info = {"pid": 1234, "comm": "python", "cmdline": "python -m vllm.entrypoints.openai.api_server", "rss": 2 * 1024**3, "vmsize": 4 * 1024**3, "oom_adj": 0}
+        self.assertTrue(namespace["PREFER"].search(namespace["process_match_text"](info)))
+
+
+    def test_undo_expansion_reverses_apply_order(self):
+        self.assertEqual(mod.undo_expand_targets(["time", "cpu", "memory"]), ["memory", "cpu", "time"])
 
     def test_branding_links_are_present(self):
         self.assertEqual(mod.BRAND_NAME, "DGX Spark / GB10 System Optimiser")
