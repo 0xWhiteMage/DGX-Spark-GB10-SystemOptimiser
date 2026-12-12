@@ -59,7 +59,7 @@
 | 🌡️ Lower heat and wasted power | Balanced 2200 MHz GPU / 3000 MHz P-core caps, with 1800 MHz available for maximum efficiency and `uncapped` always available. |
 | 🧹 Fewer background services | Safe reduction of idle desktop, dashboard update-check, and snap refresh services without purging packages. |
 | 📦 Easier large-model loading | Persistent NVMe read-ahead, memory reserves, fragmentation compaction, and an optional UMA-aware memory-pressure guard. |
-| 🌐 Control across your network | Run locally or target a Spark by name/IP over SSH with keys, agent, or optional password authentication. |
+| 🌐 Control across your network | Run locally or target a Spark by name/IP over SSH with keys, agent, or optional password authentication; existing SSH host-key trust is required for safety. |
 | 🛟 Confidence to experiment | Dry-run mode, visible trade-offs, live in-TUI progress, safe value bounds, `uncapped`, and best-effort `reset`. |
 
 Evidence, measurements, exclusions, and source links live in [docs/research.md](docs/research.md).
@@ -125,12 +125,12 @@ This utility is designed to tune, not damage. The guardrails are:
 | ✅ Bounded values | CPU, GPU, memory, watermark, read-ahead, display, and service modes are validated before any mutation. |
 | ✅ No package purges | Services are disabled, not masked; desktop packages are never removed. |
 | ✅ Firmware separated | Firmware is never part of `setup`; it requires a deliberate command. |
-| ✅ Rollback state | First-observed values are stored owner-only in `/var/lib/dgxgb10tweak/state.json`. |
+| ✅ Rollback state | First-observed values and managed configuration snapshots are stored owner-only in `/var/lib/dgxgb10tweak/state.json` so rollback can restore them. |
 | ✅ Interrupt rollback | Ctrl+C during apply attempts to undo the interrupted invocation before exiting. |
 | ✅ Uncapped presets | CPU and GPU can be returned to an uncapped state from the same TUI/CLI. |
 | ✅ EFI care | Display-request immutable flags are restored after writing. |
 | ✅ Remote cleanup | Remote copies are temporary and deleted after use. |
-| ✅ Static safety scan | RepoBeagle scans pushes to `main` and publishes a signed report/badge. |
+| ✅ Static safety scan | RepoBeagle scans `main`, `v0.3`, tags, and pull requests, then publishes a signed report/badge. |
 | ✅ Consent-based updates | Stable interactive builds check the official GitHub repo, syntax-check the downloaded executable, and never install without approval. Development builds skip that check. |
 | ✅ No telemetry | The utility does not collect analytics or upload local system data; see [PRIVACY.md](PRIVACY.md). |
 
