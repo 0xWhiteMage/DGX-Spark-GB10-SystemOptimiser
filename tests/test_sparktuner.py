@@ -585,6 +585,12 @@ class UtilityTests(unittest.TestCase):
             mod.apply_headless(False, {}, force=True)
         self.assertIn(["systemctl", "set-default", "multi-user.target"], [call.args[0] for call in run.call_args_list])
 
+    def test_competing_tuners_reports_installed_units_and_legacy_file(self):
+        with mock.patch.object(mod, "unit_exists", side_effect=lambda unit: unit == "tuned.service"), mock.patch.object(mod.Path, "exists", return_value=False):
+            self.assertEqual(mod.competing_tuners(), ["tuned.service"])
+        with mock.patch.object(mod, "unit_exists", return_value=False), mock.patch.object(mod.Path, "exists", return_value=True):
+            self.assertEqual(mod.competing_tuners(), ["jetspark-cpu-clock-cap.service"])
+
     def wizard_args(self, **overrides):
         args = types.SimpleNamespace(
             skip=None,

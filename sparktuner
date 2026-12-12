@@ -4188,6 +4188,22 @@ def memory_watchdog_mode_text():
     return f"kill soft={soft} GiB hard={hard} GiB"
 
 
+def competing_tuners():
+    units = (
+        "power-profiles-daemon.service",
+        "tuned.service",
+        "cpufrequtils.service",
+        "jetspark-cpu-clock-cap.service",
+        "dgx-fan-control.service",
+        "dgx-fan-daemon.service",
+    )
+    found = [unit for unit in units if unit_exists(unit)]
+    legacy = Path("/etc/systemd/system/jetspark-cpu-clock-cap.service")
+    if legacy.exists() and legacy.name not in found:
+        found.append(legacy.name)
+    return found
+
+
 def gpu_status(smi):
     fields = (
         "clocks.current.graphics,pstate,clocks_throttle_reasons.active,"
@@ -4249,6 +4265,8 @@ def print_status():
     mode, size = display_status()
     if mode in DISPLAY_NAMES:
         print(f"display: {DISPLAY_NAMES[mode]}, reserved {size} MiB")
+    elif not display_supported():
+        print("display: unsupported by this firmware (no NvidiaDispFrm* EFI variables)")
     else:
         print("display: reservation status unavailable")
     print("headless: default target=" + (probe(["systemctl", "get-default"]).stdout.strip() or "unknown"))
@@ -4282,6 +4300,9 @@ def print_status():
             print("network note: only one mlx5 interface was detected; verify both ConnectX-7 rails are present when this is a cluster node")
     else:
         print("network: no mlx5/ConnectX interfaces detected")
+    tuners = competing_tuners()
+    if tuners:
+        print("tuners: " + ", ".join(tuners))
     mem_available = meminfo_value("MemAvailable")
     if mem_available:
         conservative = mem_available - meminfo_value("KReclaimable") + meminfo_value("SReclaimable")
