@@ -31,10 +31,15 @@ FSYNC_EOF
 mv -f "$temporary" "$target"
 trap - EXIT HUP INT TERM
 for alias_name in sparktweak dgxgb10tweak; do
-  alias_tmp="$(mktemp /usr/local/sbin/.sparktuner-alias.XXXXXX)"
-  rm -f "$alias_tmp"
-  ln -s sparktuner "$alias_tmp"
-  mv -T "$alias_tmp" "/usr/local/sbin/$alias_name"
+  if alias_tmp="$(mktemp /usr/local/sbin/.sparktuner-alias.XXXXXX)"; then
+    rm -f "$alias_tmp"
+    if ! ln -s sparktuner "$alias_tmp" || ! mv -T "$alias_tmp" "/usr/local/sbin/$alias_name"; then
+      rm -f "$alias_tmp"
+      echo "warning: could not install optional compatibility alias $alias_name" >&2
+    fi
+  else
+    echo "warning: could not install optional compatibility alias $alias_name" >&2
+  fi
 done
 if command -v git >/dev/null 2>&1; then
   revision="$(git -c safe.directory="$root" -C "$root" rev-parse HEAD 2>/dev/null || true)"
@@ -53,6 +58,7 @@ esac
 if [ -n "$revision" ]; then
   mkdir -p /var/lib/dgxgb10tweak
   metadata_tmp="$(mktemp /var/lib/dgxgb10tweak/.install.json.XXXXXX)"
+  trap 'rm -f "$metadata_tmp"' EXIT HUP INT TERM
   python3 - "$revision" "$branch" "$metadata_tmp" <<'PY'
 import json
 import os
@@ -65,6 +71,7 @@ with open(sys.argv[3], "w", encoding="utf-8") as handle:
 PY
   chmod 0600 "$metadata_tmp"
   mv "$metadata_tmp" /var/lib/dgxgb10tweak/install.json
+  trap - EXIT HUP INT TERM
 else
   rm -f /var/lib/dgxgb10tweak/install.json
   echo "warning: clean git provenance was unavailable; future update checks may fall back to file comparison" >&2

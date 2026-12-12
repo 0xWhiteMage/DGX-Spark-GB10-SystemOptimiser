@@ -2020,6 +2020,7 @@ class Reclaimer:
         self.condition = threading.Condition()
         self.pending = None
         self.disabled = not ROOT_RECLAIM.exists()
+        self.last_error_log = 0.0
         self.thread = threading.Thread(target=self.run, name="gb10-memory-reclaim", daemon=True)
 
     def start(self):
@@ -2053,7 +2054,10 @@ class Reclaimer:
                     self.disabled = True
                     log("kernel rejected swappiness=0 reclaim; cache reclaim disabled")
                 else:
-                    log(f"cache reclaim failed: {exc}")
+                    now = time.monotonic()
+                    if now - self.last_error_log >= 60:
+                        log(f"cache reclaim failed: {exc}")
+                        self.last_error_log = now
 
 
 def process_info(pid):
