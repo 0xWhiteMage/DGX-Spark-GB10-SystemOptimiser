@@ -533,6 +533,14 @@ def remember_file_original(state, path):
     return original
 
 
+def require_text_capture(content, path):
+    if isinstance(content, dict) and content.get("kind") == "symlink":
+        raise RuntimeError(f"{path} is a symlink; refusing to replace it during rollback-safe editing")
+    if isinstance(content, dict):
+        raise RuntimeError(f"{path} is not valid UTF-8 text; refusing to rewrite it")  # noqa: TRY004
+    return content or ""
+
+
 def write_captured_content(path, content, dry_run, meta=None):
     meta = meta or {}
     mode = meta.get("mode", 0o644)
@@ -902,7 +910,10 @@ def ssh_config_hosts(config, seen, depth=0):
         elif directive == "include":
             includes.extend(parts[1:])
     for pattern in includes:
-        expanded = os.path.expanduser(pattern)
+        if pattern.startswith("~/"):
+            expanded = str(config.parent.parent / pattern[2:]) if config.parent.name == ".ssh" else str(controller_ssh_home() / pattern[2:])
+        else:
+            expanded = os.path.expanduser(pattern)
         include_pattern = Path(expanded) if os.path.isabs(expanded) else config.parent / expanded
         for included in sorted(glob.glob(str(include_pattern))):
             hosts.extend(ssh_config_hosts(Path(included), seen, depth + 1))
@@ -1433,8 +1444,7 @@ def apply_time(dry_run, state):
         if not CHRONY_CONF.exists():
             raise RuntimeError(f"{CHRONY_CONF} does not exist after installing chrony")
         original, chrony_meta = capture_file_original(CHRONY_CONF)
-        if isinstance(original, dict):
-            raise RuntimeError(f"{CHRONY_CONF} is not valid UTF-8 text; refusing to rewrite chrony configuration")
+        original = require_text_capture(original, CHRONY_CONF) if original is not None else None
         remember(state, "chrony_conf", original)
         if chrony_meta:
             remember(state, "chrony_conf_meta", chrony_meta)
@@ -2494,8 +2504,7 @@ def apply_oom(dry_run, state, args=None, install_watchdog=True):
     original = None
     if not dry_run:
         original, _earlyoom_meta = capture_file_original(EARLYOOM_DEFAULT)
-        if isinstance(original, dict):
-            raise RuntimeError(f"{EARLYOOM_DEFAULT} is not valid UTF-8 text; refusing to rewrite earlyoom configuration")
+        original = require_text_capture(original, EARLYOOM_DEFAULT) if original is not None else None
         remember(state, "earlyoom_default", original)
         if _earlyoom_meta:
             remember(state, "earlyoom_default_meta", _earlyoom_meta)
@@ -2576,6 +2585,8 @@ def apply_storage(kb, device, dry_run, state):
     if not dry_run:
         if not sysfs.exists():
             raise RuntimeError(f"{sysfs} does not exist")
+        if current is None:
+            raise RuntimeError(f"could not read {sysfs}; rollback would be incomplete")
         sysfs.write_text(str(kb))
     print(f"+ set {sysfs} to {kb} KiB")
     content = (
@@ -2813,6 +2824,8 @@ def apply_firmware_refresh(refresh_time, dry_run, state):
         return
     remember(state, f"service.{FWUPD_REFRESH_TIMER}", unit_state(FWUPD_REFRESH_TIMER))
     original_dropin, _dropin_meta = capture_file_original(FWUPD_REFRESH_DROPIN)
+    if original_dropin is not None:
+        require_text_capture(original_dropin, FWUPD_REFRESH_DROPIN)
     remember(state, "fwupd_refresh_dropin", original_dropin)
     if _dropin_meta:
         remember(state, "fwupd_refresh_dropin_meta", _dropin_meta)
@@ -2934,7 +2947,7 @@ def apply_docker(dry_run, state):
     docker_unit = unit_exists("docker.service")
     if docker_unit:
         remember(state, "service.docker.service", unit_state("docker.service"))
-    original = remember_file_original(state, DOCKER_DAEMON_JSON) or ""
+    original = require_text_capture(remember_file_original(state, DOCKER_DAEMON_JSON), DOCKER_DAEMON_JSON)
     content, changed, preserved = docker_config_text(original)
     if changed:
         if not dry_run:
@@ -3015,13 +3028,9 @@ def apply_kdump(dry_run, state):
     for path in (GRUB_MAIN, KDUMP_GRUB_DROPIN):
         if not path.exists() and not dry_run:
             continue
-        try:
-            original = path.read_text()
-        except OSError:
-            original = ""
+        original = require_text_capture(remember_file_original(state, path), path)
         updated, changed = strip_crashkernel_from_grub(original)
         if changed:
-            remember_file_original(state, path)
             write_change(path, updated, dry_run)
             grub_changed = True
     grub_update_failed = False
@@ -4259,7 +4268,7 @@ def tui_loop(stdscr, args, specs, ssh_targets, scan_status=None):
                 args.ssh_password_text = None
                 args.ssh_password_auth = False
                 set_notice("target reset to local")
-            elif entered and len(split_cluster_hosts(entered)) > 1:
+            elif entered and "," in entered:
                 default_user = getattr(args, "ssh_user", None) or getpass.getuser()
                 bare_user = tui_text_input(stdscr, f"SSH user for bare IPs [{default_user}]") or default_user
                 host_args = types.SimpleNamespace(hosts=entered, cluster_hosts=None, ssh_user=bare_user)

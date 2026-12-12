@@ -1205,6 +1205,25 @@ class UtilityTests(unittest.TestCase):
                 candidates = mod.ssh_candidates()
         self.assertIn("spark-a", candidates)
 
+
+    def test_text_capture_refuses_symlink_and_binary(self):
+        with self.assertRaises(RuntimeError):
+            mod.require_text_capture({"kind": "symlink", "target": "elsewhere"}, Path("/tmp/config"))
+        with self.assertRaises(RuntimeError):
+            mod.require_text_capture({"kind": "base64", "data": "AAE="}, Path("/tmp/config"))
+        self.assertEqual(mod.require_text_capture("text", Path("/tmp/config")), "text")
+
+    def test_ssh_include_tilde_uses_controller_home(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            ssh_dir = home / ".ssh"
+            ssh_dir.mkdir()
+            (ssh_dir / "config").write_text("Include ~/ssh-extra.conf\n")
+            (home / "ssh-extra.conf").write_text("Host tilde-spark\n  HostName 192.0.2.11\n")
+            with mock.patch.object(mod, "controller_ssh_home", return_value=home):
+                hosts = mod.ssh_config_hosts(ssh_dir / "config", set())
+        self.assertIn("tilde-spark", hosts)
+
     def test_update_revision_validation(self):
         self.assertTrue(mod.valid_revision("a" * 40))
         self.assertFalse(mod.valid_revision("abc123"))
