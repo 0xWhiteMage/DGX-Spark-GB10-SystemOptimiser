@@ -4,6 +4,7 @@ import importlib.util
 import io
 import json
 import os
+import subprocess
 import tempfile
 import threading
 import types
@@ -312,17 +313,24 @@ class UtilityTests(unittest.TestCase):
         with self.assertRaises(SystemExit):
             mod.validate_oom_options(args)
 
+    def test_docker_config_rejects_nested_runtime_misshape(self):
+        with self.assertRaisesRegex(RuntimeError, "invalid runtime"):
+            mod.docker_config_text('{"runtimes":{"nvidia":null}}')
+        with self.assertRaisesRegex(RuntimeError, "invalid runtime"):
+            mod.docker_config_text('{"runtimes":{"nvidia":{"path":""}}}')
+
     def test_docker_config_merges_missing_defaults_and_preserves_existing(self):
         original = json.dumps({"log-driver": "journald", "runtimes": {"nvidia": {"args": ["--debug"]}}, "custom": True})
         content, changed, preserved = mod.docker_config_text(original)
         config = json.loads(content)
         self.assertTrue(changed)
         self.assertEqual(config["log-driver"], "journald")
-        self.assertEqual(config["runtimes"]["nvidia"]["args"], ["--debug"])
+        self.assertNotIn("args", config["runtimes"]["nvidia"])
+        self.assertEqual(config["runtimes"]["nvidia"]["runtimeArgs"], ["--debug"])
         self.assertEqual(config["runtimes"]["nvidia"]["path"], "nvidia-container-runtime")
         self.assertEqual(config["log-opts"]["max-size"], "50m")
         self.assertIn("log-driver", preserved)
-        self.assertIn("runtimes.nvidia.args", preserved)
+        self.assertIn("runtimes.nvidia.runtimeArgs", preserved)
 
     def test_invalid_docker_config_is_not_overwritten(self):
         with self.assertRaises(RuntimeError):
@@ -1389,6 +1397,14 @@ class UtilityTests(unittest.TestCase):
             self.assertEqual(list(Path(tmp).glob("*.tmp")), [])
             self.assertFalse(list(Path(tmp).glob(".state.json.*")))
 
+
+    def test_restore_service_reports_command_failures(self):
+        failed = subprocess.CompletedProcess(["systemctl"], 1, "", "failed")
+        with mock.patch.object(mod, "unit_exists", return_value=True), mock.patch.object(mod, "run_change", return_value=failed):
+            failures = mod.restore_service("example.service", {"enabled": "enabled", "active": "active"}, False)
+        self.assertEqual(len(failures), 2)
+        self.assertIn("example.service", failures[0])
+
     def test_undo_time_restores_chrony_service_without_starting_it(self):
         originals = {
             "chrony_conf": "rtcsync\n",
@@ -1572,6 +1588,32 @@ class UtilityTests(unittest.TestCase):
         result = types.SimpleNamespace(stdout="N/A\n", returncode=0)
         with mock.patch.object(mod, "probe", return_value=result), self.assertRaisesRegex(RuntimeError, "could not parse"):
             mod.gpu_locked_clock_mhz("/usr/bin/nvidia-smi")
+
+
+    def test_gpu_unit_does_not_start_separate_persistence_target(self):
+        self.assertNotIn("Wants=nvidia-persistenced.service", mod.gpu_unit_text(2200))
+
+    def test_conflicting_ssh_user_is_rejected(self):
+        args = self.wizard_args(host="alice@192.168.1.20", ssh_user="nvidia")
+        with self.assertRaisesRegex(SystemExit, "conflicts"):
+            mod.normalize_bare_ip_host(args)
+
+    def test_restore_managed_files_attempts_later_files_after_failure(self):
+        with tempfile.TemporaryDirectory() as temp:
+            first = Path(temp) / "first.conf"
+            second = Path(temp) / "second.conf"
+            files = {str(first): {"text": "one", "mode": 0o644}, str(second): {"text": "two", "mode": 0o644}}
+            original_write = mod.atomic_write_bytes
+            calls = []
+            def flaky(path, content, mode=0o644):
+                calls.append(path)
+                if path == first:
+                    raise OSError("simulated write failure")
+                return original_write(path, content, mode)
+            with mock.patch.object(mod, "atomic_write_bytes", side_effect=flaky), self.assertRaisesRegex(RuntimeError, "restoration incomplete"):
+                mod.restore_managed_files(files, False)
+            self.assertEqual(calls, [first, second])
+            self.assertEqual(second.read_text(), "two")
 
     def test_branding_links_are_present(self):
         self.assertEqual(mod.BRAND_NAME, "DGX Spark / GB10 System Optimiser")

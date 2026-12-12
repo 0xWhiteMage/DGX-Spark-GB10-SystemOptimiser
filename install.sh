@@ -11,6 +11,12 @@ if [ ! -w /usr/local/sbin ]; then
   echo "error: /usr/local/sbin is not writable; rerun the installer with sudo" >&2
   exit 1
 fi
+python3 - "$root/sparktuner" <<'COMPILE_EOF'
+import pathlib
+import sys
+
+compile(pathlib.Path(sys.argv[1]).read_bytes(), sys.argv[1], "exec")
+COMPILE_EOF
 temporary="$(mktemp /usr/local/sbin/.sparktuner.install.XXXXXX)"
 trap 'rm -f "$temporary"' EXIT HUP INT TERM
 cp "$root/sparktuner" "$temporary"
@@ -24,8 +30,12 @@ with open(sys.argv[1], "rb") as handle:
 FSYNC_EOF
 mv -f "$temporary" "$target"
 trap - EXIT HUP INT TERM
-ln -sf sparktuner /usr/local/sbin/sparktweak
-ln -sf sparktuner /usr/local/sbin/dgxgb10tweak
+for alias_name in sparktweak dgxgb10tweak; do
+  alias_tmp="$(mktemp /usr/local/sbin/.sparktuner-alias.XXXXXX)"
+  rm -f "$alias_tmp"
+  ln -s sparktuner "$alias_tmp"
+  mv -T "$alias_tmp" "/usr/local/sbin/$alias_name"
+done
 if command -v git >/dev/null 2>&1; then
   revision="$(git -c safe.directory="$root" -C "$root" rev-parse HEAD 2>/dev/null || true)"
   branch="$(git -c safe.directory="$root" -C "$root" branch --show-current 2>/dev/null || true)"

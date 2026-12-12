@@ -316,9 +316,9 @@ sparktuner reset cpu gpu --host user@spark
 | Tweak | Restore command | Notes |
 | --- | --- | --- |
 | `time` | `sudo sparktuner reset time` | Restores chrony config and prior time-service state. |
-| `storage` | `sudo sparktuner reset storage` | Removes the udev rule and restores recorded read-ahead. |
+| `storage` | `sudo sparktuner reset storage` | Restores the prior udev rule when one existed, otherwise removes the managed rule, and restores recorded read-ahead. |
 | `cpu` | `sudo sparktuner reset cpu` | Restores recorded scaling min/max/governor values. |
-| `gpu` | `sudo sparktuner reset gpu` | Resets locked GPU clocks and removes the persistent unit. |
+| `gpu` | `sudo sparktuner reset gpu` | Restores the recorded locked GPU clock when one existed, otherwise unlocks it, and restores or removes persistent unit files according to the recorded originals. |
 | `memory` | `sudo sparktuner reset memory` | Restores or removes the recorded sysctl and watchdog files, then restores recorded values. |
 | `oom` | `sudo sparktuner reset oom` | Restores the prior earlyoom config/service state, watchdog kill-mode drop-in, and OOM-score drop-ins; package remains installed. |
 | `display` | `sudo sparktuner reset display` | Requests the recorded display mode; reboot required. |
