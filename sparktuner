@@ -809,9 +809,20 @@ def literal_ip(hostname):
         return False
 
 
+def ssh_configured_port(hostname):
+    if shutil.which("ssh"):
+        result = probe(["ssh", *ssh_user_file_options(), "-G", hostname], timeout=2)
+        if result.returncode == 0:
+            for line in result.stdout.splitlines():
+                parts = line.split()
+                if len(parts) == 2 and parts[0] == "port" and parts[1].isdigit():
+                    return int(parts[1])
+    return 22
+
+
 def ssh_service_open(hostname, timeout=1.5):
     try:
-        with socket.create_connection((hostname.strip("[]"), 22), timeout=timeout):
+        with socket.create_connection((hostname.strip("[]"), ssh_configured_port(hostname)), timeout=timeout):
             return True
     except OSError:
         return False
@@ -926,9 +937,9 @@ def prepare_ssh_connection(args):
     _, hostname = split_ssh_target(args.host)
     if literal_ip(hostname) and not getattr(args, "ssh_via", None):
         if ssh_service_open(hostname):
-            print(f"ssh service: {hostname}:22 reachable", flush=True)
+            print(f"ssh service: {hostname}:{ssh_configured_port(hostname)} reachable", flush=True)
         else:
-            print(f"warning: no SSH service detected on {hostname}:22; trying SSH anyway", flush=True)
+            print(f"warning: no SSH service detected on {hostname}:{ssh_configured_port(hostname)}; trying SSH anyway", flush=True)
     return password
 
 
@@ -1011,21 +1022,28 @@ def ssh_candidates(limit=16):
     return candidates[:limit]
 
 
-def discover_ssh_target_details():
+def discover_ssh_target_details_with_errors():
     if not shutil.which("ssh"):
-        return []
+        return [], ["ssh is not installed on the controller"]
     candidates = ssh_candidates()
     if not candidates:
-        return []
+        return [], []
     found = []
+    errors = []
     with ThreadPoolExecutor(max_workers=min(6, len(candidates))) as pool:
         futures = {pool.submit(ssh_probe_host, host, 2, strict_known=True): host for host in candidates}
         for future in as_completed(futures):
             info = future.result()
             if info["linux"] and info["detected"]:
                 found.append(info)
+            elif info.get("error"):
+                errors.append(f"{info['host']}: {info['error']}")
     order = {host: index for index, host in enumerate(candidates)}
-    return sorted(found, key=lambda info: order.get(info["host"], len(order)))
+    return sorted(found, key=lambda info: order.get(info["host"], len(order))), errors
+
+
+def discover_ssh_target_details():
+    return discover_ssh_target_details_with_errors()[0]
 
 
 def discover_ssh_targets():
@@ -3368,7 +3386,8 @@ def configure_interactive_target(args):
         return
     user, hostname = split_ssh_target(entered)
     if user is None and literal_ip(hostname):
-        service_note = "SSH service detected on port 22" if ssh_service_open(hostname) else "warning: no SSH service detected on port 22"
+        port = ssh_configured_port(hostname)
+        service_note = f"SSH service detected on port {port}" if ssh_service_open(hostname) else f"warning: no SSH service detected on port {port}"
         print(service_note)
         default_user = getpass.getuser()
         try:
@@ -3900,7 +3919,7 @@ def tui_probe_ssh_service(stdscr, hostname, attrs):
     worker.start()
     frame = 0
     while worker.is_alive():
-        draw_status_panel(stdscr, f"checking SSH on {hostname}:22", SPINNER_FRAMES[frame % len(SPINNER_FRAMES)], attrs)
+        draw_status_panel(stdscr, f"checking SSH on {hostname}:{ssh_configured_port(hostname)}", SPINNER_FRAMES[frame % len(SPINNER_FRAMES)], attrs)
         frame += 1
         time.sleep(0.08)
     worker.join()
@@ -4069,7 +4088,10 @@ def start_tui_target_scan(args):
 
     def scan():
         try:
-            targets.extend(discover_ssh_targets())
+            details, errors = discover_ssh_target_details_with_errors()
+            targets.extend(info["host"] for info in details)
+            if errors:
+                status["error"] = "; ".join(errors[:3])
         except Exception as exc:  # noqa: BLE001 - discovery is best-effort
             status["error"] = str(exc)
         finally:
@@ -4300,7 +4322,7 @@ def tui_loop(stdscr, args, specs, ssh_targets, scan_status=None):
                     target_options.append(target)
             scan_status["merged"] = True
             if scan_status.get("error"):
-                set_notice("trusted-peer scan failed; press I to enter hosts", error=True)
+                set_notice("peer scan issue: " + ellipsize(scan_status["error"], 34), error=True)
             elif cluster_batch_requested(args) and getattr(args, "cluster", False) and not ssh_targets:
                 set_notice("no trusted peers discovered; press I to enter hosts", error=True)
         cluster_hosts = tui_cluster_hosts(args, ssh_targets)

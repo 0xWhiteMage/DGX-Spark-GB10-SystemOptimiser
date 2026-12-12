@@ -630,12 +630,14 @@ class UtilityTests(unittest.TestCase):
 
     def test_tui_target_scan_is_asynchronous_and_updates_shared_result(self):
         args = self.wizard_args(host=None)
-        with mock.patch.object(mod, "discover_ssh_targets", return_value=["spark-a"]):
+        details = ([{"host": "spark-a"}], ["spark-b: ssh unavailable"])
+        with mock.patch.object(mod, "discover_ssh_target_details_with_errors", return_value=details):
             targets, status, worker = mod.start_tui_target_scan(args)
             self.assertIsNotNone(worker)
             worker.join(timeout=2)
         self.assertEqual(targets, ["spark-a"])
         self.assertTrue(status["done"])
+        self.assertIn("spark-b: ssh unavailable", status["error"])
 
     def test_plain_single_host_selection_leaves_cluster_mode(self):
         args = self.wizard_args(cluster=True, cluster_hosts=["user@spark-b"], host=None)
@@ -1634,6 +1636,12 @@ class UtilityTests(unittest.TestCase):
 
     def test_gpu_unit_does_not_start_separate_persistence_target(self):
         self.assertNotIn("Wants=nvidia-persistenced.service", mod.gpu_unit_text(2200))
+
+
+    def test_ssh_configured_port_uses_openssh_effective_configuration(self):
+        result = subprocess.CompletedProcess(["ssh"], 0, "user nvidia\nport 2222\n", "")
+        with mock.patch.object(mod.shutil, "which", return_value="/usr/bin/ssh"), mock.patch.object(mod, "probe", return_value=result):
+            self.assertEqual(mod.ssh_configured_port("spark-a"), 2222)
 
     def test_conflicting_ssh_user_is_rejected(self):
         args = self.wizard_args(host="alice@192.168.1.20", ssh_user="nvidia")
