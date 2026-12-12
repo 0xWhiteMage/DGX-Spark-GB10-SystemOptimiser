@@ -3,7 +3,15 @@ set -eu
 
 root="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
 target=/usr/local/sbin/sparktuner
-temporary=/usr/local/sbin/.sparktuner.install.$$
+if ! command -v python3 >/dev/null 2>&1; then
+  echo "error: python3 is required before installing sparktuner" >&2
+  exit 1
+fi
+if [ ! -w /usr/local/sbin ]; then
+  echo "error: /usr/local/sbin is not writable; rerun the installer with sudo" >&2
+  exit 1
+fi
+temporary="$(mktemp /usr/local/sbin/.sparktuner.install.XXXXXX)"
 trap 'rm -f "$temporary"' EXIT HUP INT TERM
 cp "$root/sparktuner" "$temporary"
 chmod 0755 "$temporary"
@@ -11,26 +19,38 @@ mv -f "$temporary" "$target"
 trap - EXIT HUP INT TERM
 ln -sf sparktuner /usr/local/sbin/sparktweak
 ln -sf sparktuner /usr/local/sbin/dgxgb10tweak
-revision="$(git -C "$root" rev-parse HEAD 2>/dev/null || true)"
-branch="$(git -C "$root" branch --show-current 2>/dev/null || true)"
-if [ -n "$(git -C "$root" status --porcelain 2>/dev/null || true)" ]; then
+if command -v git >/dev/null 2>&1; then
+  revision="$(git -c safe.directory="$root" -C "$root" rev-parse HEAD 2>/dev/null || true)"
+  branch="$(git -c safe.directory="$root" -C "$root" branch --show-current 2>/dev/null || true)"
+  if [ -n "$(git -c safe.directory="$root" -C "$root" status --porcelain 2>/dev/null || true)" ]; then
+    revision=""
+  fi
+else
   revision=""
+  branch=""
+  echo "warning: git is unavailable; update provenance metadata will not be recorded" >&2
 fi
 case "$revision" in
   *[!0-9a-f]*|"") revision="" ;;
 esac
 if [ -n "$revision" ]; then
   mkdir -p /var/lib/dgxgb10tweak
-  python3 - "$revision" "$branch" <<'PY' > /var/lib/dgxgb10tweak/install.json.tmp
+  metadata_tmp="$(mktemp /var/lib/dgxgb10tweak/.install.json.XXXXXX)"
+  python3 - "$revision" "$branch" "$metadata_tmp" <<'PY'
 import json
+import os
 import sys
 
-print(json.dumps({"revision": sys.argv[1], "branch": sys.argv[2]}))
+with open(sys.argv[3], "w", encoding="utf-8") as handle:
+    handle.write(json.dumps({"revision": sys.argv[1], "branch": sys.argv[2]}) + "\n")
+    handle.flush()
+    os.fsync(handle.fileno())
 PY
-  chmod 0600 /var/lib/dgxgb10tweak/install.json.tmp
-  mv /var/lib/dgxgb10tweak/install.json.tmp /var/lib/dgxgb10tweak/install.json
+  chmod 0600 "$metadata_tmp"
+  mv "$metadata_tmp" /var/lib/dgxgb10tweak/install.json
 else
   rm -f /var/lib/dgxgb10tweak/install.json
+  echo "warning: clean git provenance was unavailable; future update checks may fall back to file comparison" >&2
 fi
 echo "installed DGX Spark / GB10 System Optimiser as /usr/local/sbin/sparktuner"
 echo "compatibility aliases: /usr/local/sbin/sparktweak and /usr/local/sbin/dgxgb10tweak"

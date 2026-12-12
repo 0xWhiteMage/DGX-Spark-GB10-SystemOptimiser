@@ -3,6 +3,7 @@ import importlib.machinery
 import importlib.util
 import io
 import json
+import os
 import tempfile
 import threading
 import types
@@ -37,7 +38,10 @@ class UtilityTests(unittest.TestCase):
 
     def test_setup_never_includes_firmware(self):
         self.assertNotIn("firmware", mod.expand_targets(["setup"]))
-        self.assertNotIn("firmware", mod.expand_targets(["all"]))
+
+    def test_apply_all_is_rejected_as_ambiguous(self):
+        with self.assertRaises(SystemExit):
+            mod.expand_targets(["all"])
 
     def test_firmware_refresh_time_validation(self):
         args = mod.build_parser().parse_args(["setup"])
@@ -240,7 +244,7 @@ class UtilityTests(unittest.TestCase):
 
     def test_apply_memory_installs_fragmentation_watchdog(self):
         state = {}
-        with mock.patch.object(mod, "probe", return_value=types.SimpleNamespace(stdout="1")), mock.patch.object(mod, "write_change") as write, mock.patch.object(mod, "run_change"), mock.patch.object(mod, "unit_exists", return_value=False):
+        with mock.patch.object(mod, "probe", return_value=types.SimpleNamespace(stdout="1", returncode=0)), mock.patch.object(mod, "write_change") as write, mock.patch.object(mod, "run_change"), mock.patch.object(mod, "unit_exists", return_value=False):
             mod.apply_memory(512, 100, True, state)
         written = {call.args[0] for call in write.call_args_list}
         self.assertIn(mod.MEMORY_WATCHDOG, written)
@@ -713,7 +717,7 @@ class UtilityTests(unittest.TestCase):
     def test_interactive_defaults_select_full_setup(self):
         args = self.wizard_args()
         output = io.StringIO()
-        with mock.patch("builtins.input", return_value=""), contextlib.redirect_stdout(output):
+        with mock.patch("builtins.input", side_effect=lambda prompt="": "y" if "Apply this setup now?" in prompt else ""), contextlib.redirect_stdout(output):
             targets = mod.interactive_setup(args)
         self.assertEqual(targets, mod.SETUP)
         self.assertIn("Low-impact baseline", output.getvalue())
@@ -722,7 +726,7 @@ class UtilityTests(unittest.TestCase):
 
     def test_interactive_can_explicitly_enable_oom(self):
         args = self.wizard_args()
-        answers = iter(["", "", "", "", "y", "", "", "", "", ""])
+        answers = iter(["", "", "", "", "y", "", "", "", "", "y"])
         with mock.patch("builtins.input", side_effect=lambda _prompt="": next(answers)), contextlib.redirect_stdout(io.StringIO()):
             targets = mod.interactive_setup(args)
         self.assertIn("oom", targets)
@@ -733,7 +737,7 @@ class UtilityTests(unittest.TestCase):
 
     def test_interactive_skip_leaves_low_impact_baseline(self):
         args = self.wizard_args(skip=["cpu,gpu,memory,oom,display,headless,services"])
-        with mock.patch("builtins.input", return_value=""), contextlib.redirect_stdout(io.StringIO()):
+        with mock.patch("builtins.input", side_effect=lambda prompt="": "y" if "Apply this setup now?" in prompt else ""), contextlib.redirect_stdout(io.StringIO()):
             targets = mod.interactive_setup(args)
         self.assertEqual(targets, ["time", "storage"])
 
@@ -749,7 +753,7 @@ class UtilityTests(unittest.TestCase):
 
     def test_interactive_dashboard_no_sets_keep_flag(self):
         args = self.wizard_args()
-        answers = iter(["", "", "", "", "", "", "", "", "n", ""])
+        answers = iter(["", "", "", "", "", "", "", "", "n", "y"])
         with mock.patch("builtins.input", side_effect=lambda _prompt: next(answers)), contextlib.redirect_stdout(io.StringIO()):
             mod.interactive_setup(args)
         self.assertTrue(args.keep_dashboard)
@@ -858,7 +862,7 @@ class UtilityTests(unittest.TestCase):
         self.assertIsInstance(mod.ssh_candidates(), list)
         command = mod.ssh_command("user@dgx", "uname -s")
         self.assertIn("BatchMode=yes", command)
-        self.assertIn("StrictHostKeyChecking=accept-new", command)
+        self.assertIn("StrictHostKeyChecking=yes", command)
         self.assertEqual(command[-3:], ["--", "user@dgx", "uname -s"])
 
     def test_password_ssh_uses_sshpass_without_batchmode(self):
@@ -1005,7 +1009,7 @@ class UtilityTests(unittest.TestCase):
         self.assertIn(f"UserKnownHostsFile={home / '.ssh' / 'known_hosts'}", options)
 
     def test_ssh_probe_parses_linux_gb10(self):
-        result = types.SimpleNamespace(returncode=0, stdout="Linux\n--HARDWARE--\nNVIDIA GB10\n--SUDO--\nyes\n", stderr="")
+        result = types.SimpleNamespace(returncode=0, stdout="login noise\n__SPARKTUNER_UNAME__Linux\n--HARDWARE--\nNVIDIA GB10\n--SUDO--\nyes\n", stderr="")
         with mock.patch.object(mod.subprocess, "run", return_value=result):
             info = mod.ssh_probe_host("user@dgx")
         self.assertTrue(info["linux"])
@@ -1127,6 +1131,79 @@ class UtilityTests(unittest.TestCase):
                 mod.restore_managed_files(state["active_apply"]["files"], False)
             self.assertEqual(memory_path.read_text(), "sysctl-before")
             self.assertEqual(memory_path.stat().st_mode & 0o777, 0o600)
+
+
+    def test_corrupt_state_is_a_controlled_error(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            state_path = Path(tmp) / "state.json"
+            state_path.write_text("[not-a-dict]")
+            with mock.patch.object(mod, "STATE_PATH", state_path), self.assertRaises(RuntimeError):
+                mod.load_state()
+
+    def test_stale_interrupted_journal_blocks_new_apply(self):
+        args = self.wizard_args(dry_run=False)
+        with tempfile.TemporaryDirectory() as tmp:
+            state_path = Path(tmp) / "state.json"
+            state_path.write_text(json.dumps({"active_apply": {"targets": ["cpu"]}, "originals": {}}))
+            with mock.patch.object(mod, "STATE_PATH", state_path), mock.patch.object(mod, "print_preflight"), self.assertRaises(SystemExit):
+                mod.apply_targets(["time"], args)
+
+    def test_failed_apply_invokes_automatic_rollback(self):
+        args = self.wizard_args(dry_run=False)
+
+        def failing_time(dry_run, state):
+            mod.remember(state, "chrony_conf", "before")
+            raise RuntimeError("simulated failure")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            state_path = Path(tmp) / "state.json"
+            with mock.patch.object(mod, "STATE_PATH", state_path), mock.patch.object(mod, "print_preflight"), mock.patch.object(mod, "apply_time", side_effect=failing_time), mock.patch.object(mod, "undo") as undo_mock, self.assertRaises(RuntimeError):
+                mod.apply_targets(["time"], args)
+        self.assertTrue(undo_mock.call_args.args[0].interrupted_rollback)
+
+    def test_file_snapshot_restores_binary_mode_owner_and_xattr(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "managed"
+            path.write_bytes(b"\xff\x00binary")
+            path.chmod(0o640)
+            try:
+                os.setxattr(path, "user.sparktuner-test", b"yes")
+            except OSError:
+                pass
+            content, meta = mod.capture_file_original(path)
+            path.write_text("changed")
+            path.chmod(0o644)
+            mod.write_captured_content(path, content, False, meta)
+            self.assertEqual(path.read_bytes(), b"\xff\x00binary")
+            self.assertEqual(path.stat().st_mode & 0o777, 0o640)
+            try:
+                self.assertEqual(os.getxattr(path, "user.sparktuner-test"), b"yes")
+            except OSError:
+                pass
+
+    def test_cancel_event_terminates_running_mutation_command(self):
+        event = threading.Event()
+        timer = threading.Timer(0.1, event.set)
+        timer.start()
+        previous = mod.ACTIVE_CANCEL_EVENT
+        mod.ACTIVE_CANCEL_EVENT = event
+        try:
+            with self.assertRaises(KeyboardInterrupt):
+                mod.run_change(["sh", "-c", "sleep 5"], timeout=10)
+        finally:
+            mod.ACTIVE_CANCEL_EVENT = previous
+            timer.cancel()
+
+    def test_ssh_config_include_hosts_are_discovered(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            ssh_dir = Path(tmp) / ".ssh"
+            ssh_dir.mkdir()
+            (ssh_dir / "config").write_text("Include conf.d/*.conf\n")
+            (ssh_dir / "conf.d").mkdir()
+            (ssh_dir / "conf.d" / "spark.conf").write_text("Host spark-a\n  HostName 192.0.2.10\n")
+            with mock.patch.object(mod.Path, "home", return_value=Path(tmp)):
+                candidates = mod.ssh_candidates()
+        self.assertIn("spark-a", candidates)
 
     def test_update_revision_validation(self):
         self.assertTrue(mod.valid_revision("a" * 40))
@@ -1259,13 +1336,13 @@ class UtilityTests(unittest.TestCase):
         self.assertTrue(mod.adjust_setting(args, "cpu", -1))
         self.assertEqual(args.cpu, 2808)
 
-    def test_apply_memory_surfaces_sysctl_failures(self):
+    def test_apply_memory_refuses_unrecoverable_sysctl_snapshot(self):
         state = {}
         probe_result = types.SimpleNamespace(stdout="1\n", returncode=1)
-        with mock.patch.object(mod, "probe", return_value=probe_result), mock.patch.object(mod, "write_change"), mock.patch.object(mod, "run_change") as run:
+        with mock.patch.object(mod, "probe", return_value=probe_result), mock.patch.object(mod, "write_change") as write, mock.patch.object(mod, "run_change") as run, self.assertRaises(RuntimeError):
             mod.apply_memory(512, 100, False, state)
-        self.assertTrue(run.call_args_list)
-        self.assertTrue(all(call.kwargs.get("check", True) for call in run.call_args_list))
+        write.assert_not_called()
+        run.assert_not_called()
 
     def test_cpu_helper_counts_only_successful_clock_writes(self):
         text = mod.cpu_helper_text()
@@ -1273,10 +1350,9 @@ class UtilityTests(unittest.TestCase):
         self.assertIn("failed to write $p/scaling_max_freq", text)
 
     def test_run_change_warns_when_optional_command_fails(self):
-        result = types.SimpleNamespace(returncode=4, stderr="optional failure\n", stdout="")
         output = io.StringIO()
-        with mock.patch.object(mod.subprocess, "run", return_value=result), contextlib.redirect_stderr(output):
-            returned = mod.run_change(["example-command"], check=False)
+        with contextlib.redirect_stderr(output):
+            returned = mod.run_change(["sh", "-c", "echo optional failure >&2; exit 4"], check=False)
         self.assertEqual(returned.returncode, 4)
         self.assertIn("warning: command exited 4", output.getvalue())
         self.assertIn("optional failure", output.getvalue())
