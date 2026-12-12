@@ -3147,7 +3147,7 @@ def apply_kdump(dry_run, state):
     service_seen = unit_exists(service)
     if service_seen:
         remember(state, f"service.{service}", unit_state(service))
-        run_change(["systemctl", "disable", "--now", service], dry_run, check=False)
+        run_change(["systemctl", "disable", "--now", service], dry_run)
     grub_changed = False
     grub_paths = [GRUB_MAIN]
     grub_dir = GRUB_MAIN.parent / "grub.d"
@@ -3163,17 +3163,14 @@ def apply_kdump(dry_run, state):
         if changed:
             write_change(path, updated, dry_run)
             grub_changed = True
-    grub_update_failed = False
     if grub_changed:
-        grub_update_failed = run_change(["update-grub"], dry_run, check=False, timeout=600).returncode != 0
+        run_change(["update-grub"], dry_run, timeout=600)
     cmdline = ""
     try:
         cmdline = Path("/proc/cmdline").read_text()
     except OSError:
         pass
-    if grub_update_failed:
-        print("warning: update-grub failed, so the boot loader may still contain crashkernel; inspect it before rebooting")
-    elif grub_changed or service_seen:
+    if grub_changed or service_seen:
         print("note: kdump crash-dump support is disabled for future boots; any already reserved crashkernel memory is reclaimed only after reboot")
     elif crashkernel_active(cmdline):
         print("warning: crashkernel is active but no managed GRUB entry was found; inspect the boot configuration manually")
@@ -5430,8 +5427,16 @@ def clear_completed_undo_originals(state, target):
         exact.add("gpu_locked_clock")
         exact.update(file_keys(GPU_UNIT, LEGACY_GPU_UNIT))
     elif target == "memory":
-        exact.update({"memory_sysctls", "earlyoom_default", "earlyoom_default_meta", "service.earlyoom.service", f"service.{MEMORY_WATCHDOG_UNIT.name}"})
-        exact.update(file_keys(MEMORY_SYSCTL, MEMORY_WATCHDOG, MEMORY_WATCHDOG_UNIT, MEMORY_WATCHDOG_GUARD_DROPIN, EARLYOOM_DEFAULT))
+        exact.add("memory_sysctls")
+        exact.update(file_keys(MEMORY_SYSCTL))
+        oom_still_applied = (
+            "earlyoom_default" in originals
+            or file_original_key(MEMORY_WATCHDOG_GUARD_DROPIN) in originals
+            or any(file_original_key(path) in originals for path in OOM_PROTECT_DROPINS.values())
+        )
+        if not oom_still_applied:
+            exact.add(f"service.{MEMORY_WATCHDOG_UNIT.name}")
+            exact.update(file_keys(MEMORY_WATCHDOG, MEMORY_WATCHDOG_UNIT))
     elif target == "oom":
         exact.update({"earlyoom_default", "earlyoom_default_meta", "service.earlyoom.service", f"service.{MEMORY_WATCHDOG_UNIT.name}"})
         exact.update(file_keys(EARLYOOM_DEFAULT, MEMORY_WATCHDOG, MEMORY_WATCHDOG_UNIT, MEMORY_WATCHDOG_GUARD_DROPIN))
@@ -5609,10 +5614,14 @@ def _undo_unlocked(args):
                         if unit_exists(MEMORY_WATCHDOG_UNIT.name):
                             run_change(["systemctl", "restart", MEMORY_WATCHDOG_UNIT.name], args.dry_run, check=False)
                     else:
-                        run_change(["systemctl", "disable", "--now", MEMORY_WATCHDOG_UNIT.name], args.dry_run, check=False)
                         restore_file_original(originals, MEMORY_WATCHDOG_UNIT, args.dry_run)
                         restore_file_original(originals, MEMORY_WATCHDOG, args.dry_run)
                         run_change(["systemctl", "daemon-reload"], args.dry_run, check=False)
+                        watchdog_prior = originals.get(f"service.{MEMORY_WATCHDOG_UNIT.name}", {})
+                        if watchdog_prior:
+                            restore_service(MEMORY_WATCHDOG_UNIT.name, watchdog_prior, args.dry_run)
+                        else:
+                            run_change(["systemctl", "disable", "--now", MEMORY_WATCHDOG_UNIT.name], args.dry_run, check=False)
                     prior = originals.get("service.earlyoom.service", {})
                     if prior:
                         restore_service("earlyoom.service", prior, args.dry_run)
@@ -5704,14 +5713,11 @@ def _undo_unlocked(args):
                     pass
                 for path in dict.fromkeys(grub_paths):
                     grub_restored = restore_file_original(originals, path, args.dry_run) or grub_restored
-                grub_update_failed = False
                 if grub_restored:
-                    grub_update_failed = run_change(["update-grub"], args.dry_run, check=False, timeout=600).returncode != 0
+                    run_change(["update-grub"], args.dry_run, timeout=600)
                 service_prior = originals.get("service.kdump-tools.service", {})
                 restore_service("kdump-tools.service", service_prior, args.dry_run)
-                if grub_update_failed:
-                    print("warning: update-grub failed while restoring kdump; inspect the boot loader before rebooting")
-                elif grub_restored or service_prior:
+                if grub_restored or service_prior:
                     print("note: GRUB configuration is restored; crashkernel memory remains as currently reserved until reboot")
             completed_undo_targets.append(target)
             if not getattr(args, "interrupted_rollback", False):

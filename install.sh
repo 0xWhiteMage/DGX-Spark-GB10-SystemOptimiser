@@ -15,6 +15,13 @@ temporary="$(mktemp /usr/local/sbin/.sparktuner.install.XXXXXX)"
 trap 'rm -f "$temporary"' EXIT HUP INT TERM
 cp "$root/sparktuner" "$temporary"
 chmod 0755 "$temporary"
+python3 - "$temporary" <<'FSYNC_EOF'
+import os
+import sys
+
+with open(sys.argv[1], "rb") as handle:
+    os.fsync(handle.fileno())
+FSYNC_EOF
 mv -f "$temporary" "$target"
 trap - EXIT HUP INT TERM
 ln -sf sparktuner /usr/local/sbin/sparktweak
