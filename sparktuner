@@ -27,7 +27,7 @@ import urllib.request
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 
-VERSION = "0.2"
+VERSION = "0.3-dev"
 BRAND_NAME = "DGX Spark / GB10 System Optimiser"
 BRAND_BYLINE = "by thewhitemage"
 X_URL = "https://x.com/0xWhiteMage"
@@ -277,6 +277,8 @@ def check_for_update():
 
 
 def should_check_updates(args):
+    if "dev" in VERSION:
+        return False
     return (
         not getattr(args, "dry_run", False)
         and not getattr(args, "yes", False)
@@ -2966,12 +2968,22 @@ def configure_interactive_target(args):
         args.ssh_password_auth = bool(password)
 
 
-def wizard_target_line(args):
+def target_review_text(args):
     if cluster_batch_requested(args):
-        count = len(manual_cluster_hosts(args)) if manual_cluster_hosts(args) else "discovered"
-        print(f"Target: cluster/multi-host ({count} hosts); key/agent SSH")
-    elif args.host:
-        print(f"Target: {args.host} (SSH)")
+        hosts = list(manual_cluster_hosts(args))
+        if getattr(args, "include_local", False):
+            hosts.insert(0, "local")
+        if hosts:
+            return "cluster/multi-host: " + ", ".join(hosts)
+        return "cluster/multi-host: trusted SSH peers discovered at apply time"
+    if args.host:
+        return args.host + " (SSH)"
+    return "local"
+
+
+def wizard_target_line(args):
+    if cluster_batch_requested(args) or args.host:
+        print(f"Target: {target_review_text(args)}")
     else:
         description, _, _ = detect_hardware()
         print(f"Platform: {description}")
@@ -3066,6 +3078,22 @@ def choice_specs(args):
     ]
 
 
+def local_apply_needs_root(args):
+    if getattr(args, "dry_run", False):
+        return False
+    if cluster_batch_requested(args):
+        return bool(getattr(args, "include_local", False))
+    return not bool(getattr(args, "host", None))
+
+
+def local_root_error(args):
+    if not local_apply_needs_root(args) or not hasattr(os, "geteuid") or os.geteuid() == 0:
+        return None
+    if cluster_batch_requested(args):
+        return "error: including this machine in cluster mode requires root; rerun with sudo or press L to exclude it"
+    return "error: local apply requires root; rerun with sudo, choose an SSH target, or use --dry-run"
+
+
 def interactive_setup(args):
     skipped = set(split_names(args.skip))
     if args.keep_desktop:
@@ -3073,6 +3101,9 @@ def interactive_setup(args):
     wizard_intro(args)
     configure_interactive_target(args)
     wizard_target_line(args)
+    root_error = local_root_error(args)
+    if root_error:
+        raise SystemExit(root_error)
     chosen = {"time", "storage"} - skipped
 
     for spec in choice_specs(args):
@@ -3093,7 +3124,8 @@ def interactive_setup(args):
     print()
     wizard_rule()
     print(styled("Selected Setup", "1"))
-    print("  " + ", ".join(targets))
+    print("  Target: " + target_review_text(args))
+    print("  Steps:  " + ", ".join(targets))
     if not targets:
         raise SystemExit("aborted: nothing selected")
     if not ask_yes_no("Apply this setup now?", True):
@@ -3237,7 +3269,7 @@ def draw_ansi_art(stdscr, y, x, rows, color_attrs):
                 tui_write(stdscr, y + dy, x + dx, char, color_attrs.get(color, 0))
 
 
-def short_value(spec, args):
+def short_value(spec, args, width=None):
     values = {
         "cpu": "Uncapped" if str(args.cpu).lower() == "uncapped" else f"{args.cpu} MHz",
         "gpu": "Uncapped" if str(args.gpu).lower() == "uncapped" else f"{args.gpu} MHz",
@@ -3248,7 +3280,11 @@ def short_value(spec, args):
         "services": args.services.capitalize() if getattr(args, "firmware_refresh_time", "06:00") == "vendor" else f"{args.services.capitalize()} · {args.firmware_refresh_time}",
         "dashboard": "Off",
     }
-    return values.get(spec["key"], spec["value"])
+    value = values.get(spec["key"], spec["value"])
+    compact = {"oom": str(args.oom_policy).capitalize(), "services": args.services.capitalize()}
+    if width is not None and len(value) > width and spec["key"] in compact:
+        return compact[spec["key"]]
+    return value
 
 
 
@@ -3378,10 +3414,12 @@ def tui_text_input(stdscr, prompt, echo=True):
     else:
         curses.noecho()
     set_tui_cursor(curses, True)
+    stdscr.timeout(-1)
     stdscr.refresh()
     try:
         return stdscr.getstr(row, column, max(1, max_length)).decode(errors="ignore").strip()
     finally:
+        stdscr.timeout(100)
         curses.noecho()
         set_tui_cursor(curses, False)
 
@@ -3568,33 +3606,25 @@ def plain_update_gate(args):
     raise SystemExit(0)
 
 
-def tui_discover_targets(stdscr, args, attrs):
+def start_tui_target_scan(args):
+    targets = []
+    status = {"done": False, "error": "", "merged": False}
     if args.host:
-        return [args.host]
-    result = []
-    errors = []
+        targets.append(args.host)
+        status["done"] = True
+        return targets, status, None
 
     def scan():
         try:
-            result.extend(discover_ssh_targets())
+            targets.extend(discover_ssh_targets())
         except Exception as exc:  # noqa: BLE001 - discovery is best-effort
-            errors.append(str(exc))
+            status["error"] = str(exc)
+        finally:
+            status["done"] = True
 
     worker = threading.Thread(target=scan, daemon=True)
     worker.start()
-    frame = 0
-    while worker.is_alive():
-        stdscr.erase()
-        height, _ = stdscr.getmaxyx()
-        top = max(1, height // 2 - 4)
-        tui_center(stdscr, top, f"{BRAND_NAME}  v{VERSION}", attrs["accent"] | attrs["bold"])
-        tui_center(stdscr, top + 2, f"{SPINNER_FRAMES[frame % len(SPINNER_FRAMES)]} Scanning SSH targets", attrs["secondary"])
-        tui_center(stdscr, top + 3, "OpenSSH config and known hosts", attrs["muted"])
-        stdscr.refresh()
-        frame += 1
-        time.sleep(0.08)
-    worker.join()
-    return result
+    return targets, status, worker
 
 
 def tui_cluster_hosts(args, ssh_targets):
@@ -3609,11 +3639,147 @@ def tui_cluster_hosts(args, ssh_targets):
     return hosts
 
 
-def tui_loop(stdscr, args, specs, ssh_targets):
+def targets_from_tui_enabled(args, enabled):
+    skipped = set(split_names(args.skip))
+    chosen = ({"time", "storage"} - skipped) | {key for key, value in enabled.items() if value and key != "dashboard"}
+    return [target for target in INTERACTIVE_SETUP if target in chosen]
+
+
+def cluster_review_hosts(args, ssh_targets):
+    hosts = []
+    if getattr(args, "include_local", False):
+        hosts.append("local")
+    for host in tui_cluster_hosts(args, ssh_targets):
+        if host not in hosts:
+            hosts.append(host)
+    return hosts
+
+
+def tui_confirm_apply(stdscr, args, targets, ssh_targets, scan_status=None):
+    import curses
+
+    attrs = init_tui_colors(curses)
+    while True:
+        stdscr.erase()
+        height, width = stdscr.getmaxyx()
+        content_width = min(width - 8, 76)
+        x = max(2, (width - content_width) // 2)
+        y = max(1, height // 2 - 10)
+        title = "Review dry run" if args.dry_run else "Review before apply"
+        tui_center(stdscr, y, f"{BRAND_NAME}  v{VERSION}", attrs["accent"] | attrs["bold"])
+        tui_center(stdscr, y + 1, title, attrs["primary"] | attrs["bold"])
+        tui_center(stdscr, y + 2, "─" * min(width - 8, 66), attrs["muted"])
+        row = y + 4
+
+        cluster_mode = cluster_batch_requested(args)
+        if cluster_mode:
+            hosts = cluster_review_hosts(args, ssh_targets)
+            tui_write(stdscr, row, x, "Targets", attrs["accent"] | attrs["bold"])
+            row += 1
+            if hosts:
+                for host in hosts[:3]:
+                    tui_write(stdscr, row, x + 2, "• " + ellipsize(host, content_width - 4), attrs["primary"])
+                    row += 1
+                if len(hosts) > 3:
+                    tui_write(stdscr, row, x + 2, f"… plus {len(hosts) - 3} more", attrs["muted"])
+                    row += 1
+            else:
+                tui_write(stdscr, row, x + 2, "No hosts selected yet", attrs["error"] | attrs["bold"])
+                row += 1
+            if scan_status and not scan_status.get("done", True) and getattr(args, "cluster", False):
+                tui_write(stdscr, row, x + 2, "trusted-peer scan is still running", attrs["warn"])
+                row += 1
+        else:
+            target = args.host or "local"
+            tui_write(stdscr, row, x, "Target", attrs["accent"] | attrs["bold"])
+            tui_write(stdscr, row, x + 10, ellipsize(target, content_width - 11), attrs["primary"])
+            row += 1
+
+        row += 1
+        tui_write(stdscr, row, x, "Steps", attrs["accent"] | attrs["bold"])
+        row += 1
+        for line in clipped_wrap(", ".join(targets), content_width - 4, 2):
+            tui_write(stdscr, row, x + 2, line, attrs["primary"])
+            row += 1
+
+        warnings = []
+        if args.dry_run:
+            warnings.append("Dry run only: no system changes will be written")
+        if getattr(args, "include_local", False) and not args.dry_run and hasattr(os, "geteuid") and os.geteuid() != 0:
+            warnings.append("Including this machine requires root before apply")
+        if "oom" in targets:
+            warnings.append("Memory guard may terminate the selected GPU workload")
+        if "display" in targets:
+            warnings.append("Display memory changes apply at next boot")
+        if "headless" in targets:
+            warnings.append("Headless mode disables the local desktop at next boot")
+        if cluster_mode and not args.dry_run:
+            warnings.append("Every host is probed first; noninteractive sudo must already work")
+        if "services" in targets:
+            warnings.append("Idle services will be disabled, not removed")
+        if warnings:
+            row += 1
+            tui_write(stdscr, row, x, "Before you continue", attrs["warn"] | attrs["bold"])
+            row += 1
+            for warning in warnings[:4]:
+                for line in clipped_wrap("• " + warning, content_width - 4, 1):
+                    tui_write(stdscr, row, x + 2, line, attrs["warn"])
+                    row += 1
+
+        footer = "Enter Apply · Esc/B Back" if not args.dry_run else "Enter Run dry run · Esc/B Back"
+        tui_center(stdscr, height - 1, footer, attrs["accent"] | attrs["bold"])
+        stdscr.refresh()
+        key = stdscr.getch()
+        if key in (10, 13, curses.KEY_ENTER, ord("y"), ord("Y")):
+            return True
+        if key in (27, ord("b"), ord("B"), ord("q"), ord("Q"), curses.KEY_BACKSPACE):
+            return False
+
+
+def tui_help_screen(stdscr):
+    import curses
+
+    attrs = init_tui_colors(curses)
+    stdscr.erase()
+    height, width = stdscr.getmaxyx()
+    content_width = min(width - 8, 70)
+    x = max(2, (width - content_width) // 2)
+    y = max(1, height // 2 - 10)
+    rows = [
+        ("↑ / ↓", "move through recommendations"),
+        ("← / →", "adjust CPU, GPU, memory, OOM, display, or services"),
+        ("Space", "toggle the highlighted recommendation"),
+        ("I", "enter one host, a comma-separated host list, or local"),
+        ("T", "cycle local and trusted discovered SSH targets"),
+        ("C", "toggle multi-Spark cluster mode"),
+        ("L", "include or exclude this machine in cluster mode"),
+        ("V", "set an optional SSH relay/bastion host"),
+        ("Enter", "review exact targets, warnings, and steps"),
+        ("Ctrl+C", "during apply: stop after the current step and roll back"),
+        ("Q / Esc", "quit before mutation or go back from review"),
+    ]
+    tui_center(stdscr, y, f"{BRAND_NAME} help", attrs["accent"] | attrs["bold"])
+    tui_center(stdscr, y + 1, "safe by default; review before mutation", attrs["muted"])
+    row = y + 3
+    for key, description in rows:
+        if row >= height - 2:
+            break
+        tui_write(stdscr, row, x, key, attrs["accent"] | attrs["bold"])
+        tui_write(stdscr, row, x + 10, ellipsize(description, content_width - 11), attrs["primary"])
+        row += 1
+    tui_center(stdscr, height - 1, "press any key to return", attrs["muted"])
+    stdscr.refresh()
+    stdscr.timeout(-1)
+    stdscr.getch()
+    stdscr.timeout(100)
+
+
+def tui_loop(stdscr, args, specs, ssh_targets, scan_status=None):
     import curses
 
     set_tui_cursor(curses, False)
     stdscr.keypad(True)
+    stdscr.timeout(100)
     attrs = init_tui_colors(curses)
     selected = 0
     enabled = {spec["key"]: spec["enabled"] for spec in specs}
@@ -3623,6 +3789,13 @@ def tui_loop(stdscr, args, specs, ssh_targets):
     target_index = target_options.index(args.host) if args.host in target_options else 0
     args.host = target_options[target_index]
     tui_manual_hosts = manual_cluster_hosts(args) or ([args.host] if args.host else [])
+    notice = {"text": "", "error": False, "until": 0.0}
+
+    def set_notice(text, error=False, seconds=3.0):
+        notice["text"] = text
+        notice["error"] = error
+        notice["until"] = time.monotonic() + seconds
+
     art_colors = ansi_color_attrs(curses, (WHITEMAGE_ART_MINI, WHITEMAGE_ART_MEDIUM))
 
     while True:
@@ -3665,8 +3838,18 @@ def tui_loop(stdscr, args, specs, ssh_targets):
 
         selectable_count = sum(1 for spec in specs if not tui_spec_disabled(spec, enabled, args))
         selected_count = sum(1 for spec in specs if enabled[spec["key"]] and not tui_spec_disabled(spec, enabled, args))
-        count_text = f"{selected_count}/{selectable_count}"
+        count_text = f"{selected_count}/{selectable_count} on"
         count_x = right_x + right_width - len(count_text)
+        scanning_targets = bool(scan_status and not scan_status.get("done", True))
+        if scan_status and scan_status.get("done") and not scan_status.get("merged"):
+            for target in ssh_targets:
+                if target not in target_options:
+                    target_options.append(target)
+            scan_status["merged"] = True
+            if scan_status.get("error"):
+                set_notice("trusted-peer scan failed; press I to enter hosts", error=True)
+            elif cluster_batch_requested(args) and getattr(args, "cluster", False) and not ssh_targets:
+                set_notice("no trusted peers discovered; press I to enter hosts", error=True)
         cluster_hosts = tui_cluster_hosts(args, ssh_targets)
         cluster_mode = cluster_batch_requested(args)
         cluster_count = len(cluster_hosts) + (1 if getattr(args, "include_local", False) else 0)
@@ -3680,6 +3863,8 @@ def tui_loop(stdscr, args, specs, ssh_targets):
             note_parts.append("Keys/agent")
         elif args.host and args.host not in ssh_targets:
             note_parts.append("Manual")
+        elif scanning_targets:
+            note_parts.append("Scanning…")
         elif ssh_targets:
             note_parts.append(f"{len(ssh_targets)} found")
         if not cluster_mode and uses_password_auth(password_value(args)):
@@ -3696,8 +3881,9 @@ def tui_loop(stdscr, args, specs, ssh_targets):
         tui_write_segments(stdscr, body_y, right_x, segments)
         tui_write(stdscr, body_y, count_x, count_text, curses.A_BOLD | accent)
 
-        title_width = max(16, right_width - 18)
-        value_width = right_width - title_width - 8
+        natural_title_width = max(len(spec["title"]) for spec in specs)
+        title_width = min(natural_title_width, max(16, int(right_width * 0.52)))
+        value_width = right_width - title_width - 9
         tui_write(stdscr, body_y + 1, right_x, "Use  Setting", muted)
         tui_write(stdscr, body_y + 1, right_x + right_width - 5, "Value", muted)
         for index, spec in enumerate(specs):
@@ -3715,8 +3901,8 @@ def tui_loop(stdscr, args, specs, ssh_targets):
             if disabled:
                 attr |= curses.A_DIM
             title = spec["title"][:title_width]
-            value = short_value(spec, args)[:value_width]
-            line = f"{marker} [{state}] {title:<{title_width}}{value:>{value_width}}"
+            value = ellipsize(short_value(spec, args, value_width), value_width)
+            line = f"{marker} [{state}] {title:<{title_width}} {value:>{value_width}}"
             tui_write(stdscr, row, right_x, line, attr)
 
         baseline = [name for name in ("time", "storage") if name not in set(split_names(args.skip))]
@@ -3729,9 +3915,12 @@ def tui_loop(stdscr, args, specs, ssh_targets):
         benefit_lines = write_labeled(stdscr, benefit_y, right_x, "Benefit", spec["benefit"], right_width, curses.A_BOLD | good)
         write_labeled(stdscr, benefit_y + benefit_lines, right_x, "Trade-off", spec["tradeoff"], right_width, curses.A_BOLD | warn)
 
-        footer = "↑↓ Move · ←→ Tune · Space Toggle · I IP/Host · T Cycle · C Cluster · V Relay · Enter Apply · Q Quit"
+        footer = "↑↓ Move · ←→ Tune · Space Toggle · I Host · C Cluster · Enter Review · ? Help · Q Quit"
         if width < 92:
-            footer = "↑↓ Move · ←→ Tune · Space Toggle · I IP · Enter Apply · Q Quit"
+            footer = "↑↓ Move · ←→ Tune · Space Toggle · I Host · Enter Review · ? Help"
+        if notice["text"] and time.monotonic() < notice["until"]:
+            notice_attr = attrs["error"] if notice["error"] else attrs["good"]
+            tui_center(stdscr, height - 2, ellipsize(notice["text"], width - 8), notice_attr | curses.A_BOLD)
         tui_center(stdscr, height - 1, footer, muted)
         stdscr.refresh()
 
@@ -3763,27 +3952,49 @@ def tui_loop(stdscr, args, specs, ssh_targets):
                 args.cluster_hosts = []
                 args.ssh_password_text = None
                 args.ssh_password_auth = False
+                set_notice("Target: " + (args.host or "local"))
+            elif scanning_targets:
+                set_notice("still scanning trusted SSH peers", seconds=2.0)
+            else:
+                set_notice("no trusted SSH targets found; press I to add one", error=True)
         elif key in (ord("v"), ord("V")):
             entered = tui_text_input(stdscr, "SSH relay/bastion host (blank clears)")
             args.ssh_via = entered or None
             if entered:
                 args.ssh_password_text = None
                 args.ssh_password_auth = False
+                set_notice("relay set; key/agent authentication will be used")
+            else:
+                set_notice("relay cleared")
+        elif key == ord("L"):
+            args.include_local = not getattr(args, "include_local", False)
+            if args.include_local:
+                set_notice("this machine will be included first in cluster mode")
+            else:
+                set_notice("this machine is excluded from cluster mode")
         elif key in (ord("c"), ord("C")):
             if cluster_batch_requested(args):
                 tui_manual_hosts = manual_cluster_hosts(args) or tui_manual_hosts
                 args.cluster = False
                 args.cluster_hosts = []
                 args.host = None
+                set_notice("cluster mode off; target is local unless you choose another host")
             else:
                 candidates = list(dict.fromkeys(tui_manual_hosts + list(ssh_targets)))
-                if candidates:
+                if candidates or scanning_targets:
                     args.cluster_hosts = list(tui_manual_hosts)
-                    args.cluster = bool(ssh_targets)
+                    args.cluster = bool(ssh_targets) or scanning_targets
                     args.include_local = detect_hardware()[2] or getattr(args, "allow_non_gb10", False)
                     args.host = None
                     args.ssh_password_text = None
                     args.ssh_password_auth = False
+                    if scanning_targets and not ssh_targets:
+                        set_notice("cluster mode on; trusted peers are still scanning")
+                    else:
+                        count = len(candidates) + (1 if args.include_local else 0)
+                        set_notice(f"cluster mode on; review {count} target(s) before applying")
+                else:
+                    set_notice("no trusted peers found; press I and enter comma-separated hosts", error=True)
         elif key in (ord("i"), ord("I")):
             entered = tui_text_input(stdscr, "IP/host, comma list, or local (empty keeps current)")
             if entered.lower() in {"local", "none"}:
@@ -3794,17 +4005,23 @@ def tui_loop(stdscr, args, specs, ssh_targets):
                 tui_manual_hosts = []
                 args.ssh_password_text = None
                 args.ssh_password_auth = False
+                set_notice("target reset to local")
             elif entered and len(split_cluster_hosts(entered)) > 1:
                 default_user = getattr(args, "ssh_user", None) or getpass.getuser()
                 bare_user = tui_text_input(stdscr, f"SSH user for bare IPs [{default_user}]") or default_user
                 host_args = types.SimpleNamespace(hosts=entered, cluster_hosts=None, ssh_user=bare_user)
-                tui_manual_hosts = manual_cluster_hosts(host_args)
+                try:
+                    tui_manual_hosts = manual_cluster_hosts(host_args)
+                except SystemExit as exc:
+                    set_notice(str(exc).removeprefix("error: "), error=True)
+                    continue
                 args.cluster_hosts = list(tui_manual_hosts)
                 args.cluster = False
                 args.include_local = detect_hardware()[2] or getattr(args, "allow_non_gb10", False)
                 args.host = None
                 args.ssh_password_text = None
                 args.ssh_password_auth = False
+                set_notice(f"{len(tui_manual_hosts)} manual host(s) added; Enter reviews them")
             elif entered:
                 args.cluster = False
                 args.cluster_hosts = []
@@ -3823,8 +4040,21 @@ def tui_loop(stdscr, args, specs, ssh_targets):
                     target_options.append(entered)
                 target_index = target_options.index(entered)
                 args.host = entered
+                set_notice("target set to " + entered)
+        elif key in (ord("?"), curses.KEY_F1):
+            tui_help_screen(stdscr)
         elif key in (ord("\n"), ord("\r"), curses.KEY_ENTER, ord("a"), ord("A")):
-            return enabled
+            review_targets = targets_from_tui_enabled(args, enabled)
+            if not review_targets:
+                set_notice("nothing selected", error=True)
+            elif cluster_batch_requested(args) and not cluster_review_hosts(args, ssh_targets):
+                set_notice("no cluster hosts selected yet", error=True)
+            elif local_root_error(args):
+                set_notice(local_root_error(args).removeprefix("error: "), error=True, seconds=5.0)
+            elif cluster_batch_requested(args) and getattr(args, "cluster", False) and scanning_targets:
+                set_notice("wait for trusted-peer scanning or press C to cancel cluster mode", error=True)
+            elif tui_confirm_apply(stdscr, args, review_targets, ssh_targets, scan_status):
+                return enabled
         elif key in (ord("q"), ord("Q"), 27):
             return None
 
@@ -3847,7 +4077,7 @@ class LineWriter:
             self.pending = ""
 
 
-def draw_apply_frame(stdscr, args, targets, statuses, log_lines, spinner, finished, error, attrs):
+def draw_apply_frame(stdscr, args, targets, statuses, log_lines, spinner, finished, error, attrs, host_label=None):
     import curses
 
     stdscr.erase()
@@ -3869,7 +4099,12 @@ def draw_apply_frame(stdscr, args, targets, statuses, log_lines, spinner, finish
     state_attr = error_attr if error else (good if finished else accent)
 
     tui_center(stdscr, 1, f"{BRAND_NAME}  v{VERSION}", curses.A_BOLD | accent)
-    target_text = args.host or "Local"
+    if host_label:
+        target_text = host_label
+    elif cluster_batch_requested(args):
+        target_text = "Cluster"
+    else:
+        target_text = args.host or "Local"
     summary = f"{state_text} · Target {target_text} · {step_text}"
     tui_center(stdscr, 2, summary, curses.A_BOLD | state_attr)
     tui_center(stdscr, 3, "─" * min(width - 8, 78), muted)
@@ -3904,7 +4139,7 @@ def draw_apply_frame(stdscr, args, targets, statuses, log_lines, spinner, finish
         footer = "Enter/Q close"
         footer_attr = good if not error else error_attr
     else:
-        footer = ("Dry run" if args.dry_run else "Applying") + " — keep this terminal open"
+        footer = ("Dry run" if args.dry_run else "Applying") + " — Ctrl+C stops after this step and rolls back"
         footer_attr = warn
     tui_center(stdscr, height - 1, footer, footer_attr)
     stdscr.refresh()
@@ -3937,6 +4172,7 @@ def tui_apply_screen(stdscr, args, targets):
     args.apply_worker = worker
     worker.start()
     current = None
+    current_cluster_host = None
     finished = False
     error = ""
     frame = 0
@@ -3951,6 +4187,9 @@ def tui_apply_screen(stdscr, args, targets):
             if kind == "line":
                 line = payload.rstrip()
                 log_lines.append(line)
+                peer_match = re.fullmatch(r"== cluster peer (.+?): .*", line.strip())
+                if peer_match:
+                    current_cluster_host = peer_match.group(1)
                 match = re.fullmatch(r"== ([a-z-]+) ==", line.strip())
                 if match and match.group(1) in statuses:
                     if current and statuses.get(current) == "running":
@@ -3969,7 +4208,7 @@ def tui_apply_screen(stdscr, args, targets):
                 finished = True
 
         spinner = SPINNER_FRAMES[frame % len(SPINNER_FRAMES)]
-        draw_apply_frame(stdscr, args, targets, statuses, log_lines, spinner, finished, error, attrs)
+        draw_apply_frame(stdscr, args, targets, statuses, log_lines, spinner, finished, error, attrs, current_cluster_host)
         frame += 1
         if finished:
             stdscr.timeout(-1)
@@ -3986,14 +4225,12 @@ def tui_session(stdscr, args, specs):
     attrs = init_tui_colors(curses)
     if tui_update_gate(stdscr, args, attrs) == "updated":
         return "updated"
-    ssh_targets = tui_discover_targets(stdscr, args, attrs)
-    result = tui_loop(stdscr, args, specs, ssh_targets)
+    ssh_targets, scan_status, _scan_worker = start_tui_target_scan(args)
+    result = tui_loop(stdscr, args, specs, ssh_targets, scan_status)
     if result is None or result == "fallback":
         return result
     args.keep_dashboard = not result.get("dashboard", False)
-    skipped = set(split_names(args.skip))
-    chosen = ({"time", "storage"} - skipped) | {key for key, value in result.items() if value and key != "dashboard"}
-    targets = [target for target in INTERACTIVE_SETUP if target in chosen]
+    targets = targets_from_tui_enabled(args, result)
     if not targets:
         raise SystemExit("aborted: nothing selected")
     applied = tui_apply_screen(stdscr, args, targets)
@@ -5034,8 +5271,13 @@ def build_parser():
     return parser
 
 
+def parse_cli_args(argv=None):
+    argv = sys.argv[1:] if argv is None else list(argv)
+    return build_parser().parse_args(argv or ["setup"])
+
+
 def main():
-    args = build_parser().parse_args()
+    args = parse_cli_args()
     if getattr(args, "remote_payload", False):
         install_remote_termination_handlers()
     if platform.system() != "Linux" and not getattr(args, "host", None) and not cluster_batch_requested(args):

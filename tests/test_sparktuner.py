@@ -23,6 +23,9 @@ TEST_ONLY_CREDENTIAL = "test-only-credential"
 
 
 class UtilityTests(unittest.TestCase):
+    def test_bare_invocation_defaults_to_interactive_setup(self):
+        self.assertEqual(mod.parse_cli_args([]).command, "setup")
+
     def test_default_is_one_shot_setup(self):
         self.assertEqual(
             mod.expand_targets([]),
@@ -585,6 +588,41 @@ class UtilityTests(unittest.TestCase):
             mod.apply_headless(False, {}, force=True)
         self.assertIn(["systemctl", "set-default", "multi-user.target"], [call.args[0] for call in run.call_args_list])
 
+    def test_tui_target_selection_preserves_low_impact_baseline(self):
+        args = self.wizard_args(skip=None)
+        enabled = {"cpu": True, "gpu": False, "memory": True, "oom": False, "display": False, "headless": False, "services": False, "dashboard": False}
+        self.assertEqual(mod.targets_from_tui_enabled(args, enabled), ["time", "cpu", "memory", "storage"])
+
+    def test_local_real_apply_needs_root_but_remote_and_dry_run_do_not(self):
+        self.assertTrue(mod.local_apply_needs_root(self.wizard_args(host=None, dry_run=False)))
+        self.assertFalse(mod.local_apply_needs_root(self.wizard_args(host=None, dry_run=True)))
+        self.assertFalse(mod.local_apply_needs_root(self.wizard_args(host="user@spark", dry_run=False)))
+        self.assertFalse(mod.local_apply_needs_root(self.wizard_args(host=None, cluster_hosts=["spark-a"], include_local=False, dry_run=False)))
+        self.assertTrue(mod.local_apply_needs_root(self.wizard_args(host=None, cluster_hosts=["spark-a"], include_local=True, dry_run=False)))
+
+    def test_short_values_use_compact_modes_when_columns_are_narrow(self):
+        args = self.wizard_args(oom_policy="backstop", services="standard")
+        self.assertEqual(mod.short_value({"key": "oom", "value": ""}, args, 12), "Backstop")
+        self.assertEqual(mod.short_value({"key": "services", "value": ""}, args, 12), "Standard")
+        self.assertIn("06:00", mod.short_value({"key": "services", "value": ""}, args, 30))
+
+    def test_target_review_text_shows_exact_manual_cluster_hosts(self):
+        args = self.wizard_args(include_local=True, cluster=False, cluster_hosts=["spark-a", "spark-b"], host=None)
+        self.assertEqual(mod.target_review_text(args), "cluster/multi-host: local, spark-a, spark-b")
+
+    def test_cluster_review_hosts_puts_local_first_and_dedupes(self):
+        args = self.wizard_args(include_local=True, cluster=True, cluster_hosts=["spark-b"])
+        self.assertEqual(mod.cluster_review_hosts(args, ["spark-b", "spark-c"]), ["local", "spark-b", "spark-c"])
+
+    def test_tui_target_scan_is_asynchronous_and_updates_shared_result(self):
+        args = self.wizard_args(host=None)
+        with mock.patch.object(mod, "discover_ssh_targets", return_value=["spark-a"]):
+            targets, status, worker = mod.start_tui_target_scan(args)
+            self.assertIsNotNone(worker)
+            worker.join(timeout=2)
+        self.assertEqual(targets, ["spark-a"])
+        self.assertTrue(status["done"])
+
     def test_plain_single_host_selection_leaves_cluster_mode(self):
         args = self.wizard_args(cluster=True, cluster_hosts=["user@spark-b"], host=None)
         answers = iter(["user@spark-a", "n"])
@@ -948,6 +986,10 @@ class UtilityTests(unittest.TestCase):
         self.assertEqual(args.host, "user@spark")
         self.assertTrue(args.ssh_password_auth)
 
+    def test_development_build_skips_main_update_prompt(self):
+        args = self.wizard_args(dry_run=False, yes=False, no_update_check=False, remote_payload=False)
+        self.assertFalse(mod.should_check_updates(args))
+
     def test_sudo_controller_uses_invoking_users_ssh_config_and_known_hosts(self):
         with tempfile.TemporaryDirectory() as tmp:
             home = Path(tmp)
@@ -1149,9 +1191,11 @@ class UtilityTests(unittest.TestCase):
         args.remote_payload = False
         self.assertFalse(mod.should_check_updates(args))
         args.yes = False
-        self.assertTrue(mod.should_check_updates(args))
-        args.no_update_check = True
         self.assertFalse(mod.should_check_updates(args))
+        with mock.patch.object(mod, "VERSION", "0.3"):
+            self.assertTrue(mod.should_check_updates(args))
+            args.no_update_check = True
+            self.assertFalse(mod.should_check_updates(args))
 
     def test_perform_update_installs_validated_script_and_metadata(self):
         revision = "c" * 40
@@ -1343,7 +1387,7 @@ class UtilityTests(unittest.TestCase):
         self.assertEqual(mod.X_URL, "https://x.com/0xWhiteMage")
         self.assertEqual(mod.COMPANY_URL, "https://kearugalabs.com")
         self.assertEqual(mod.CONTACT_EMAIL, "mage@kearugalabs.com")
-        self.assertEqual(mod.VERSION, "0.2")
+        self.assertEqual(mod.VERSION, "0.3-dev")
         for art in (mod.WHITEMAGE_ART_MINI, mod.WHITEMAGE_ART_MEDIUM):
             self.assertGreaterEqual(len(art), 10)
             self.assertTrue(any(color is not None for row in art for _, color in row))
