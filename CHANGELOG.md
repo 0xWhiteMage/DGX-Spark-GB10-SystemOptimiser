@@ -1,0 +1,148 @@
+# Changelog
+
+All notable changes to DGX Spark / GB10 System Optimiser are documented here.
+
+The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project intends to follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html). Dates use UTC.
+
+## [Unreleased]
+
+> **Status:** development branch. v0.3 is feature-complete enough for focused hardware validation, but it is not yet promoted to `main` or tagged as a stable release.
+
+### Added
+
+- **Adaptive preflight detection** before local and remote apply:
+  - OS, kernel, DGX release where present, NVIDIA driver, and firmware versions where exposed through fwupd;
+  - passive ConnectX-7 fabric classification as `standalone-or-unlinked`, `switchless-likely`, `switchless-possible`, `switched-likely`, `unknown`, or `no-connectx`;
+  - display EFI-variable capability, fan-controller/daemon state, and CPPC `auto_sel_mode` capability.
+- **`sparktuner doctor`**: read-only diagnostics for GPU throttle symptoms, the USB-PD low-clock latch pattern, firmware/fan state, CPPC state, conservative memory headroom, competing OOM daemons, display support, and direct-fabric MTU warnings.
+- **`sparktuner cluster`**: local fabric topology summary plus discovery of trusted GB10 peers already present in SSH config/known_hosts.
+- **Sequential cross-Spark sync** through `apply --cluster`:
+  - applies the same explicit target plan to discovered trusted peers one at a time;
+  - copies only a temporary remote payload and removes it afterwards;
+  - uses existing key/agent trust and strict host-key checking for discovery;
+  - requires interactive confirmation or `--yes`;
+  - stops after the first peer failure and reports completed peers.
+- **GB10-aware memory-pressure watchdog**:
+  - composite pressure signals using `MemAvailable`, `MemFree`, conservative GB10 accounting, PSI, allocation-drain rate, swap-drain rate, and order-10 fragmentation;
+  - non-lethal file-cache reclaim and conditional memory compaction by default;
+  - dry-run victim logging before any kill mode is enabled.
+- **Optional guarded OOM mode** through explicit `apply oom`:
+  - NVML per-process GPU-memory attribution where available;
+  - `/dev/nvidia*` plus reduced-`VmSize` fallback when NVML evidence is unavailable or stale;
+  - protected-process exclusions, SIGTERM before SIGKILL, cooldowns, and rolling kill-rate limits;
+  - configurable watchdog soft/hard floors.
+- **Configurable earlyoom backstop**:
+  - swap-aware 3 GiB SIGTERM / 1.5 GiB SIGKILL default;
+  - explicit expert `--oom-policy ram-only` mode;
+  - configurable TERM/KILL floors, workload prefer regex, critical-service avoid regex, and optional process-group killing.
+- **earlyoom configuration preservation**: safe existing user flags, report interval, and custom prefer/avoid regexes are retained while managed thresholds/policy are replaced. Malformed or shell-expansion-shaped configuration is refused rather than rewritten silently.
+- **New explicit targets** outside the default setup:
+  - `protect`: SSH listener, journald, and user-slice memory/CPU/IO weighting without strong SSH OOM-score immunity;
+  - `driver --coherent-mode numa|driver`: opt-in NVIDIA coherent-memory module configuration with initramfs regeneration and rollback;
+  - `cppc`: opt-in CPPC `auto_sel_mode` enablement only when the running kernel exposes the parameter in the disabled state;
+  - `docker`: NVIDIA runtime, bounded logs, high file-descriptor limit, and unlimited memlock hardening;
+  - `wifi`: NetworkManager Wi-Fi power-save disablement where applicable;
+  - `persistence`: NVIDIA persistence service enablement;
+  - `kdump`: explicit crashkernel/kdump memory-reclaim option.
+- **Hardware safety guards**:
+  - display-memory writes are skipped when NvidiaDispFrm EFI variables are not exposed;
+  - headless boot warns or refuses when a loaded fan-control module has no active fan daemon;
+  - high watermarks explain how they change the `MemAvailable` baseline used by memory protection.
+- **Expanded read-only status reporting**:
+  - GPU throttle reasons, power, and temperature;
+  - firmware versions, fan RPM/temperature state, CPPC state, coherent-memory mode, systemd-oomd state, effective earlyoom arguments, watchdog mode, kdump state, NVIDIA persistence, managed protection state, ConnectX topology, and competing tuner services.
+- **ConnectX-7 network diagnostics** in `status`/`doctor`, including MTU, operational state, rail-count notes, and passive topology evidence. No network mutation is performed.
+- Additional conservative service coverage for `cups.path` and GNOME remote desktop.
+- A 4096 MiB expert memory-reserve preset, accompanied by headroom/watchdog interaction warnings.
+
+### Changed
+
+- `oom` is no longer part of the implicit one-shot setup. It is a separate explicit decision because victim selection is inherently workload- and risk-specific.
+- earlyoom is no longer presented as the primary GB10/UMA defender. It is a conventional-memory backstop behind the GB10-aware watchdog.
+- SSH is deliberately not given strong negative OOM-score protection. SSH-launched inference processes can inherit that protection and hide the real memory consumer.
+- OOM service protection now focuses on NetworkManager, systemd-resolved, journald, logind, dbus, earlyoom, and watchdog guard configuration.
+- SSH discovery used by cluster mode does not accept new host keys automatically. Unknown hosts must first be trusted through normal SSH use or explicit `--host` setup.
+- Remote application forwarding now includes the v0.3 OOM/watchdog and coherent-memory options needed to reproduce the selected plan.
+- Display rollback and status reporting distinguish unsupported firmware from unavailable reservation status.
+- The memory TUI includes expert 4096 MiB selection rather than implying it is a normal recommendation.
+
+### Fixed
+
+- earlyoom package defaults can no longer run briefly with unmanaged settings: configuration and protection drop-ins are written before package installation.
+- Watchdog compaction startup behaviour, repeat-apply state handling, remote option forwarding, interrupted-apply journaling, managed-file restoration, and target-boundary Ctrl+C handling were hardened across the v0.3 audit.
+- Docker hardening validates merged daemon configuration before writing or restarting Docker.
+- Self-update installation validates downloaded payloads, handles checkout/update failure modes more safely, and records install metadata.
+- EFI immutable flags, GRUB crashkernel stripping, firmware-refresh schedules, service restoration, clock rollback, and managed-file rollback fidelity were corrected through focused audit fixes.
+- RepoBeagle test-path findings were resolved; the scanner workflow is pinned to v1.205.0.
+
+### Security
+
+- Cluster discovery is limited to SSH config/known_hosts candidates and does not scan arbitrary networks.
+- Strict host-key checking is used for cluster discovery and subsequent cluster payload transfer after trust has been established.
+- Existing earlyoom configuration containing unsafe shell expansion or quoting is rejected instead of being copied into a managed unit environment.
+- `protect` uses resource weighting rather than making SSH or its child process tree effectively unkillable.
+- Password mode remains controller-side only: passwords are not written to rollback state, logs, shell history, or the remote payload.
+- No telemetry, analytics, hidden endpoints, or author-operated upload surface were added.
+
+### Documentation
+
+- Added a README “What is new in v0.3” section, release-notes table, cross-Spark usage, target reference rows, reboot notes, and opt-in examples.
+- Expanded `docs/research.md` with the memory/OOM architecture, preflight detection, topology heuristic limitations, hardware guards, and cross-Spark design constraints.
+- Updated `PRIVACY.md` for passive local detection and trusted cluster discovery.
+- Updated `AGENTS.md` so verification agents treat driver, CPPC, and protect as explicit high-impact targets.
+
+### Credits
+
+- **malvavisc0** — diagnostics, firmware/fan guards, CPPC/coherent-memory research, earlyoom-preservation prototype, and competing-tuner detection in [PR #25](https://github.com/0xWhiteMage/DGX-Spark-GB10-SystemOptimiser/pull/25). The v0.3 implementation adapts that work to the post-issue-#17 memory architecture.
+- **javierbits** — cross-Spark detection/sync idea in [issue #26](https://github.com/0xWhiteMage/DGX-Spark-GB10-SystemOptimiser/issues/26).
+- Existing community optimisation credits remain in the README and `docs/research.md`.
+
+### Hardware-validation status
+
+The following still require physical GB10 validation before v0.3 is promoted: NVML victim attribution under real UMA pressure, watchdog timing on allocation ramps, ConnectX topology heuristics on direct and switched fabrics, CPPC behaviour on affected kernels, coherent-memory mode workload impact, fan/headless interactions across OEM firmware, initramfs rollback, and sequential SSH sync against real Spark peers.
+
+## [0.2.0] - 2026-12-10
+
+### Added
+
+- Rebranded `sparktuner` CLI with compatibility aliases.
+- Guided White Mage TUI with target selection, tuning controls, progress display, plain-terminal fallback, and compact-layout support.
+- Low-impact baseline for time sync and storage read-ahead, with CPU, GPU, memory, display, headless, services, and OOM presented as explicit choices.
+- SSH target support using `user@host`, bare IPs, SSH config discovery, key/agent authentication, and optional controller-side password mode.
+- Consent-based update check against the official GitHub `main` branch, branded loading/update flow, and safer update installation metadata.
+- Configurable firmware metadata refresh scheduling.
+- Ctrl+C handling with interrupted-apply journaling and best-effort rollback.
+- Per-target `reset`/`undo` coverage for clock, memory, storage, display, service, and boot-target changes.
+- RepoBeagle static safety scan and privacy documentation.
+- Benefit-first README, animated TUI capture, optimisation credits, tuning reference table, British-English copy, research notes, and agent-audit instructions.
+
+### Changed
+
+- The recommended GPU clock default is 2200 MHz, with lower-efficiency presets and uncapped restoration available.
+- CPU capping is topology-aware and applies only to Cortex-X925 P-core policies.
+- Firmware updates remain manual and outside `setup`.
+- Services are disabled rather than masked or package-purged.
+
+### Fixed
+
+- Numerous apply, rollback, remote, update, repeat-apply, firmware-schedule, EFI, and interrupted-TUI correctness issues found during the v0.2 audit series.
+
+## [0.1.0] - 2026-12-09
+
+### Added
+
+- Initial dependency-free Python CLI for DGX Spark/GB10 day-one tuning.
+- Dry-run and platform detection.
+- chrony/RTC clock-latch mitigation.
+- GPU clock capping and persistent systemd unit.
+- Memory watermarks and earlyoom setup.
+- Display-memory reservation request.
+- NVMe read-ahead persistence.
+- Headless boot and idle-service reduction.
+- Manual firmware-update command.
+- One-shot cache drop and memory compaction.
+- Initial best-effort rollback state.
+
+[Unreleased]: https://github.com/0xWhiteMage/DGX-Spark-GB10-SystemOptimiser/compare/main...v0.3
+[0.2.0]: https://github.com/0xWhiteMage/DGX-Spark-GB10-SystemOptimiser/tree/main
+[0.1.0]: https://github.com/0xWhiteMage/DGX-Spark-GB10-SystemOptimiser/tree/76155f5

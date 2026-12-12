@@ -21,13 +21,15 @@
   </p>
   <p>
     <a href="#what-you-get">Benefits</a> ·
+    <a href="#whats-new-v03">New in v0.3</a> ·
     <a href="#quick-start">Quick start</a> ·
     <a href="#safety-first">Safety</a> ·
     <a href="#guided-tui">TUI</a> ·
     <a href="#linux-and-ssh-targets">SSH</a> ·
     <a href="#verify-with-an-agent-first">Agent audit</a> ·
     <a href="#tuning-reference">Reference</a> ·
-    <a href="#restore-or-uncap">Restore</a>
+    <a href="#restore-or-uncap">Restore</a> ·
+    <a href="#release-notes">Release notes</a>
   </p>
 </div>
 
@@ -61,6 +63,23 @@
 | 🛟 Confidence to experiment | Dry-run mode, visible trade-offs, live in-TUI progress, safe value bounds, `uncapped`, and best-effort `reset`. |
 
 Evidence, measurements, exclusions, and source links live in [docs/research.md](docs/research.md).
+
+<a id="whats-new-v03"></a>
+
+## 🆕 What is new in v0.3
+
+> **Status:** v0.3 is the development branch and is not yet the stable release. Current `main` remains v0.2. The full, versioned notes are in [CHANGELOG.md](CHANGELOG.md).
+
+| Area | What changes in v0.3 | Why it helps |
+| --- | --- | --- |
+| 🧠 Unified-memory protection | A non-lethal pressure/fragmentation watchdog is the default memory guard; `oom` becomes explicit opt-in and can enable guarded victim selection with NVML attribution. | Large-model memory pressure is handled more carefully than by a RAM-only earlyoom rule. |
+| 🧯 earlyoom rebalanced | earlyoom is a configurable conventional-memory backstop, with swap-aware 3 GiB TERM / 1.5 GiB KILL defaults and preservation of safe user configuration. | Existing administrator customisations are respected without restoring the unsafe fixed v0.2 policy. |
+| 🔍 Preflight detection | Every apply reports OS/kernel/DGX/driver/firmware capability, ConnectX topology, display EFI support, fan state, and CPPC capability before mutation. | The optimiser adapts to the machine instead of assuming every GB10 system is identical. |
+| 🩺 `doctor` | New read-only health diagnostics cover GPU throttle symptoms, firmware/fans, memory pressure, OOM conflicts, display support, and network fabric warnings. | One command explains common Spark problems before users tune or reboot. |
+| 🌐 Cross-Spark sync | `sparktuner cluster` detects trusted GB10 SSH peers; `apply --cluster` can sync an explicit plan sequentially without installing the utility permanently on peers. | Multi-Spark users can reproduce a reviewed setup while keeping trust and failure handling explicit. |
+| 🧰 Optional hardware workarounds | New explicit `protect`, `driver --coherent-mode`, and `cppc` targets are available outside the default setup. | Advanced users can evaluate firmware/driver-specific fixes without making them universal defaults. |
+| 🛡️ Hardware guards | Display memory writes are skipped when firmware lacks the EFI variables; headless mode warns/refuses unmanaged fan-control states; competing tuners are surfaced. | Risky optimisations fail closed or make the trade-off visible. |
+| 🐳 Runtime hardening | Optional Docker, Wi-Fi power-save, NVIDIA persistence, kdump, and ConnectX diagnostics round out the v0.3 target set. | Common production hardening steps are reversible and deliberately opt-in. |
 
 <a id="quick-start"></a>
 
@@ -436,6 +455,18 @@ This utility packages community research; it does not claim those discoveries as
 | Firmware update path | NVIDIA | [OS and Component Update Guide](https://docs.nvidia.com/dgx/dgx-spark/os-and-component-update.html) · [DGX Spark release notes](https://docs.nvidia.com/dgx/dgx-spark/release-notes.html) |
 
 † The `trevtravtrev` X account appears likely to belong to the sparktuner author, but that attribution is not confirmed, so only the GitHub source is linked.
+
+<a id="release-notes"></a>
+
+## 📝 Release notes
+
+| Release | Status | Notes |
+| --- | --- | --- |
+| v0.3 | Development branch | Adaptive preflight detection, UMA-aware memory guarding, cross-Spark sync, `doctor`, hardware guards, and opt-in driver/CPPC/protect targets. See [CHANGELOG.md](CHANGELOG.md#unreleased). |
+| v0.2 | Current `main` | Guided TUI, reversible tuning, SSH targets, update checks, rollback hardening, firmware scheduling, and polished documentation. See [CHANGELOG.md](CHANGELOG.md#020---2026-12-10). |
+| v0.1 | Initial release | Dependency-free CLI baseline for clock, memory, display, storage, service, and firmware tuning. See [CHANGELOG.md](CHANGELOG.md#010---2026-12-09). |
+
+The changelog follows the [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) structure. v0.3 entries remain under **Unreleased** until the branch is validated on physical GB10 systems and promoted.
 
 ## 🧪 Development
 
