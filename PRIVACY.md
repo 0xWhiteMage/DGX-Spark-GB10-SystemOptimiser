@@ -4,10 +4,10 @@ DGX Spark / GB10 System Optimiser is a local command-line utility. It does not c
 
 ## Network access
 
-Network access happens only for the task the user starts:
+Network access happens only for the task the user starts. Local preflight/doctor checks read OS, firmware, fan, memory, ConnectX, and passive neighbour information already exposed by the machine; they do not transmit that information anywhere:
 
 - GitHub is contacted for the interactive update check and for an approved update download. This check is skipped for noninteractive `--yes` runs and dry runs, and can be disabled with `--no-update-check` or `SPARKTUNER_NO_UPDATE_CHECK=1`.
-- SSH is used only for hosts explicitly selected or entered by the user.
+- SSH is used for hosts explicitly selected or entered by the user. Cluster discovery additionally probes GB10 candidates already present in the user's SSH config/known_hosts with strict host-key checking; it does not scan arbitrary networks or accept new host keys during discovery.
 - Ubuntu, NVIDIA, and firmware infrastructure may be contacted by the operating system's package or firmware tools when the corresponding optimisation is explicitly applied.
 
 Those services see the normal network metadata required to make the connection, such as the connecting IP address. The utility does not add tracking parameters or a separate analytics endpoint.

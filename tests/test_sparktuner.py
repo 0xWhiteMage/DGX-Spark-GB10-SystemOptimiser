@@ -492,6 +492,99 @@ class UtilityTests(unittest.TestCase):
         self.assertEqual(twice, once)
         self.assertEqual(twice.count("# Managed by dgxgb10tweak"), 1)
 
+    def test_earlyoom_preserves_custom_user_flags_and_regexes(self):
+        original = 'EARLYOOM_ARGS="-r 30 -m 5,3 -s 100,100 --prefer \'my-vllm$\' --avoid \'critical$\' --sort-by-rss -g"\nOTHER=1\n'
+        text = mod.earlyoom_config_text(original)
+        self.assertIn("-r 30", text)
+        self.assertIn("--sort-by-rss", text)
+        self.assertIn(" -g ", " " + text + " ")
+        self.assertIn("--prefer 'my-vllm$'", text)
+        self.assertIn("--avoid 'critical$'", text)
+        self.assertIn("-M 3145728,1572864", text)
+        self.assertIn("-s 10,5", text)
+        self.assertNotIn("-m 5,3", text)
+
+    def test_earlyoom_explicit_regex_overrides_existing_user_regex(self):
+        args = self.wizard_args(oom_prefer="explicit-worker", oom_prefer_explicit=True, oom_avoid="explicit-critical", oom_avoid_explicit=True)
+        text = mod.earlyoom_config_text('EARLYOOM_ARGS="--prefer \'old-worker\' --avoid \'old-critical\'"\n', args)
+        self.assertIn("--prefer explicit-worker", text)
+        self.assertIn("--avoid explicit-critical", text)
+        self.assertNotIn("old-worker", text)
+        self.assertNotIn("old-critical", text)
+
+    def test_earlyoom_unsafe_existing_config_is_user_owned_error(self):
+        with self.assertRaises(SystemExit):
+            mod.earlyoom_config_text('EARLYOOM_ARGS="--prefer $BAD"\n')
+        with self.assertRaises(SystemExit):
+            mod.earlyoom_config_text('EARLYOOM_ARGS="--prefer"\n')
+
+    def test_network_topology_classifies_switchless_and_switched(self):
+        direct = [{"name": "enp1", "mtu": "9000", "state": "up", "neighbors": 1, "ipv4": ["192.168.100.1/30"]}]
+        switched = [{"name": "enp1", "mtu": "9000", "state": "up", "neighbors": 3, "ipv4": ["10.0.0.1/24"]}]
+        with mock.patch.object(mod, "mlx5_network_details", return_value=direct):
+            self.assertEqual(mod.network_topology()["classification"], "switchless-likely")
+        with mock.patch.object(mod, "mlx5_network_details", return_value=switched):
+            self.assertEqual(mod.network_topology()["classification"], "switched-likely")
+
+    def test_display_apply_skips_unsupported_firmware(self):
+        with mock.patch.object(mod, "display_supported", return_value=False), mock.patch.object(mod, "write_change") as write, mock.patch.object(mod, "run_change") as run:
+            mod.apply_display("auto", False, {})
+        write.assert_not_called()
+        run.assert_not_called()
+
+    def test_protect_content_uses_weighting_not_ssh_oom_immunity(self):
+        content = mod.protect_service_content("128M")
+        self.assertIn("MemoryMin=128M", content)
+        self.assertIn("CPUWeight=1000", content)
+        self.assertNotIn("OOMScoreAdjust", content)
+        self.assertNotIn("-1000", content)
+
+    def test_cluster_apply_processes_peers_sequentially_and_restores_host(self):
+        args = self.wizard_args(host=None, cluster=True, yes=True, ssh_password_auth=False, ssh_user=None)
+        infos = [{"host": "spark-a", "linux": True, "detected": True, "description": "a"}, {"host": "spark-b", "linux": True, "detected": True, "description": "b"}]
+        calls = []
+        def fake_remote(host, targets, call_args, **kwargs):
+            calls.append((host, list(targets)))
+        with mock.patch.object(mod, "discover_ssh_target_details", return_value=infos), mock.patch.object(mod, "remote_apply", side_effect=fake_remote):
+            mod.perform_cluster_apply(["cpu", "gpu"], args)
+        self.assertEqual(calls, [("spark-a", ["cpu", "gpu"]), ("spark-b", ["cpu", "gpu"])])
+        self.assertIsNone(args.host)
+
+    def test_oom_regex_explicit_flag_is_inferred_from_parser_value(self):
+        args = types.SimpleNamespace(oom_prefer="custom-worker", oom_avoid=None, oom_prefer_explicit=False, oom_avoid_explicit=False)
+        mod.validate_oom_options(args)
+        self.assertTrue(args.oom_prefer_explicit)
+        self.assertFalse(args.oom_avoid_explicit)
+
+    def test_driver_numa_writes_module_config_and_regenerates_initramfs(self):
+        state = {}
+        with mock.patch.object(mod.shutil, "which", return_value="/usr/sbin/update-initramfs"), mock.patch.object(mod, "write_change") as write, mock.patch.object(mod, "run_change") as run:
+            mod.apply_driver("numa", True, state)
+        write.assert_called_once_with(mod.COHERENT_CONF, mod.coherent_conf_content(), True)
+        self.assertIn(["update-initramfs", "-u"], [call.args[0] for call in run.call_args_list])
+
+    def test_driver_requires_explicit_coherent_mode(self):
+        with self.assertRaises(SystemExit):
+            mod.apply_driver(None, True, {})
+
+    def test_cppc_skips_unavailable_and_writes_when_disabled(self):
+        state = {}
+        with mock.patch.object(mod, "cppc_mode", return_value=None), mock.patch.object(mod, "write_change") as write:
+            mod.apply_cppc(True, state)
+        write.assert_not_called()
+        with mock.patch.object(mod, "cppc_mode", return_value="N"), mock.patch.object(mod.shutil, "which", return_value="/usr/sbin/update-initramfs"), mock.patch.object(mod, "write_change") as write, mock.patch.object(mod, "run_change") as run:
+            mod.apply_cppc(True, state)
+        write.assert_called_once()
+        self.assertIn("auto_sel_mode=1", write.call_args.args[1])
+        self.assertIn(["update-initramfs", "-u"], [call.args[0] for call in run.call_args_list])
+
+    def test_headless_refuses_unmanaged_fan_control_without_force(self):
+        with mock.patch.object(mod, "fan_control_state", return_value=(True, ["fan.service"], False)), self.assertRaises(SystemExit):
+            mod.apply_headless(False, {}, force=False)
+        with mock.patch.object(mod, "fan_control_state", return_value=(True, ["fan.service"], False)), mock.patch.object(mod, "run_change") as run:
+            mod.apply_headless(False, {}, force=True)
+        self.assertIn(["systemctl", "set-default", "multi-user.target"], [call.args[0] for call in run.call_args_list])
+
     def wizard_args(self, **overrides):
         args = types.SimpleNamespace(
             skip=None,

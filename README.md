@@ -154,6 +154,19 @@ Password mode requires `sshpass` on the controller only (`sudo apt install sshpa
 
 Remote mode copies `sparktuner` to a temporary file, runs the selected command there with `sudo`, then deletes the copy. In the TUI it uses non-interactive sudo for key auth, or the entered SSH password as the sudo password. If those differ, run a normal non-TUI apply so sudo can prompt.
 
+### Cross-Spark detection and sync
+
+`sparktuner cluster` inspects the local ConnectX fabric heuristically (standalone/unlinked, likely direct/switchless, likely switched, or unknown) and lists trusted GB10 peers already present in SSH config/known_hosts. It does not scan arbitrary networks and does not accept new host keys automatically.
+
+To apply the same explicit plan to discovered peers without installing `sparktuner` permanently on them:
+
+```bash
+sudo sparktuner apply cpu gpu memory storage --cluster --dry-run --yes
+sudo sparktuner apply cpu gpu memory storage --cluster --yes
+```
+
+Peers are processed one at a time. The first peer failure stops the sync and reports which peers completed. Cluster mode uses existing key/agent trust only; use `--host` for password or one-off custom targets.
+
 <a id="verify-with-an-agent-first"></a>
 
 ## 🤖 Verify with an agent first
@@ -170,7 +183,9 @@ The agent should stop after verification unless you explicitly approve an apply 
 
 | Command | Meaning |
 | --- | --- |
-| `sparktuner status` | Read-only status report, including ConnectX-7 MTU/operstate diagnostics; add `--host user@spark` for SSH. |
+| `sparktuner status` | Read-only status report, including firmware/fan/CPPC and ConnectX-7 topology diagnostics; add `--host user@spark` for SSH. |
+| `sparktuner doctor` | Read-only GPU, firmware, memory, fan, OOM, display-support, and network issue checks. |
+| `sparktuner cluster` | Detect local fabric topology and trusted GB10 SSH peers. |
 | `sudo sparktuner setup` | Open the guided TUI and apply the chosen setup. |
 | `sudo sparktuner apply cpu gpu` | Apply only selected tweaks. |
 | `sudo sparktuner reset cpu` | Restore the recorded original CPU values. |
@@ -199,6 +214,9 @@ The agent should stop after verification unless you explicitly approve an apply 
 | `wifi` | explicit target | NetworkManager power-save off | Disables Wi-Fi power saving when a NetworkManager Wi-Fi interface is present. | `sudo sparktuner apply wifi`; `reset wifi` |
 | `persistence` | explicit target | `nvidia-persistenced` enabled | Reduces repeated GPU initialisation latency at a small idle cost. | `sudo sparktuner apply persistence`; `reset persistence` |
 | `kdump` | explicit target | crashkernel/kdump disabled | Reclaims crashkernel memory after reboot, at the cost of kernel crash dumps. | `sudo sparktuner apply kdump`; `reset kdump` + reboot |
+| `protect` | explicit target | memory/CPU/IO weighting | Protects the SSH listener, journald, and user slice with weighting only. It deliberately avoids strong SSH OOM-score protection because SSH-launched workloads can inherit it. | `sudo sparktuner apply protect`; `reset protect` |
+| `driver` | explicit target | coherent memory mode | Optionally sets NVIDIA `NVreg_CoherentGPUMemoryMode=numa`, or returns to the driver default. Reboot/initramfs-dependent and workload-specific. | `sudo sparktuner apply driver --coherent-mode numa`; `reset driver` |
+| `cppc` | explicit target | `auto_sel_mode=1` | Enables CPPC auto-selection only when the kernel exposes the parameter and it is currently disabled. Reboot/initramfs-dependent. | `sudo sparktuner apply cppc`; `reset cppc` |
 | `firmware` | manual only | manual | Runs `fwupdmgr refresh` and `fwupdmgr upgrade`. | no rollback |
 | `clean` | manual only | manual | Drops caches and compacts memory once before a large load. | no persistent change |
 
@@ -210,7 +228,7 @@ TUI ←/→ presets:
 | --- | --- | --- | --- |
 | CPU P-core cap | 2808 / 3000 / 3200 / 3400 / 3900 MHz / Uncapped | 3000 MHz | Uncapped |
 | GPU clock cap | 1800 / 2000 / 2200 / 2400 / 2600 / 3003 MHz / Uncapped | 2200 MHz | Uncapped |
-| Memory reserve | 256 / 512 / 1024 / 2048 MiB | 512 MiB | 2048 MiB preset |
+| Memory reserve | 256 / 512 / 1024 / 2048 / 4096 MiB | 512 MiB | 4096 MiB expert preset |
 | OOM policy | backstop / ram-only | backstop | off unless `oom` is selected |
 | Display memory | Auto / 0.5 / 1 / 2 / 4 GB | 0.5 GB headless / Auto desktop | Auto |
 | Service reduction | basic / standard / extended | standard | basic |
@@ -267,6 +285,9 @@ sparktuner reset cpu gpu --host user@spark
 | `wifi` | `sudo sparktuner reset wifi` | Restores or removes the NetworkManager power-save drop-in. |
 | `persistence` | `sudo sparktuner reset persistence` | Restores the recorded `nvidia-persistenced` service state. |
 | `kdump` | `sudo sparktuner reset kdump` | Restores GRUB/kdump service state; reboot required. |
+| `protect` | `sudo sparktuner reset protect` | Removes managed SSH/journald/user-slice weighting drop-ins; units are not restarted. |
+| `driver` | `sudo sparktuner reset driver` | Restores the prior coherent-memory module configuration and regenerates initramfs; reboot required. |
+| `cppc` | `sudo sparktuner reset cppc` | Restores the prior CPPC module configuration and regenerates initramfs; reboot required. |
 
 ## 🧰 Common customisations
 
@@ -300,15 +321,26 @@ sudo sparktuner apply oom --oom-term-mib 4096 --oom-kill-mib 2048 \
 sudo sparktuner apply oom --oom-policy ram-only \
   --oom-prefer 'vllm|VLLM|llama-server|ollama|tensorfold' \
   --oom-avoid 'systemd|sshd|dockerd|containerd|dbus|NetworkManager|pipewire|wireplumber'
+
+# Inspect readiness without changing anything.
+sparktuner doctor
+
+# Optional experimental hardware workarounds; validate on your workload first.
+sudo sparktuner apply driver --coherent-mode numa
+sudo sparktuner apply cppc
+sudo sparktuner apply protect
+
+# Apply the same explicit plan to trusted SSH-discovered Sparks, one at a time.
+sudo sparktuner apply cpu gpu memory storage --cluster --dry-run --yes
 ```
 
 Service modes:
 
 | Mode | Services disabled when installed |
 | --- | --- |
-| `basic` | Bluetooth, CUPS, cups-browsed, snapd core, and snap repair timer |
+| `basic` | Bluetooth, CUPS service/socket/path, cups-browsed, snapd core, and snap repair timer |
 | `standard` | `basic` plus DGX Dashboard and dashboard-admin |
-| `extended` | `standard` plus avahi, ModemManager, and apport |
+| `extended` | `standard` plus avahi, ModemManager, apport, and GNOME remote desktop |
 
 `extended` intentionally avoids boot/storage/logging-critical services such as multipathd and rsyslog.
 
@@ -319,6 +351,8 @@ Service modes:
 - `display`: UEFI consumes the request and applies it at the next boot.
 - `headless`: takes effect at the next boot.
 - `kdump`: crashkernel memory already reserved by the current boot is reclaimed only after reboot.
+- `driver` and `cppc`: module-option changes regenerate initramfs and require reboot.
+- `protect`: weighting applies when the affected units/slices next start; the utility deliberately does not restart them.
 - NetworkManager, systemd-resolved, journald, logind, dbus, and earlyoom OOM protection: takes effect when those services restart or at the next boot.
 - firmware updates: follow the update instructions; usually reboot.
 
@@ -387,6 +421,8 @@ This utility packages community research; it does not claim those discoveries as
 | earlyoom backstop tuning | Adithya Rajendran · Shahizat | [gb10-hardening](https://github.com/Adithya-Rajendran/gb10-hardening) · [Mitigating OOM freezes](https://forums.developer.nvidia.com/t/mitigating-oom-system-freezes-on-uma-based-single-board-computers/362769) |
 | GB10 pressure detection and NVML victim attribution design | X1X1010 memguard | [memguard](https://github.com/X1X1010/memguard) |
 | Critical-service OOM protection | Geeta Chauhan | [Hardening Your DGX Spark for AI Workloads](https://geetachauhan.substack.com/p/hardening-your-dgx-spark-for-ai-workloads) |
+| Diagnostics, firmware/fan guards, CPPC/coherent-memory research | malvavisc0 | [PR #25 research and implementation](https://github.com/0xWhiteMage/DGX-Spark-GB10-SystemOptimiser/pull/25) |
+| Cross-Spark detection/sync idea | javierbits | [issue #26](https://github.com/0xWhiteMage/DGX-Spark-GB10-SystemOptimiser/issues/26) |
 | Fragmentation compaction watchdog | MiaAI Lab community incident analysis | [DeepSeek multi-node fragmentation issue](https://github.com/MiaAI-Lab/DeepSeek-v4.1-Flash-DGX-Sparks/issues/23) |
 | Docker runtime, log, and ulimit hardening | eous · Techno Tim ([@TechnoTimLive](https://x.com/TechnoTimLive)) | [dgx-spark-tune](https://github.com/eous/dgx-spark-tune) · [Ubuntu Server on DGX Spark](https://technotim.com/posts/ubuntu-gb10/) |
 | Wi-Fi power-save disable and NVIDIA persistence mode | eous | [dgx-spark-tune](https://github.com/eous/dgx-spark-tune) |

@@ -212,6 +212,8 @@ The utility now separates two roles:
 
 earlyoom is configured with workload `--prefer` and critical-service `--avoid` regexes. Those patterns matter, but they are not a complete fix on Ubuntu 24.04: earlyoom 1.7 lacks upstream's newer `--ignore` and cannot understand NVIDIA UMA ownership. The utility therefore treats earlyoom as a fallback for ordinary processes, not the primary UMA guard. `--oom-prefer`, `--oom-avoid`, `--oom-term-mib`, `--oom-kill-mib`, optional `--oom-kill-group`, and the watchdog `--memguard-soft-gib`/`--memguard-hard-gib` floors are exposed because workload names, headroom, and blast radius are machine-specific.
 
+The utility also preserves safe user-owned earlyoom configuration when reapplying `oom`: unknown flags, a custom report interval, and custom prefer/avoid regexes survive, while the utility replaces only the managed thresholds/policy. Malformed configuration or shell-expansion-shaped tokens stop the apply instead of being rewritten silently. Explicit `--oom-prefer`/`--oom-avoid` values override preserved regexes and are forwarded to SSH targets.
+
 When watchdog kill mode is enabled, victim selection uses NVML per-process GPU memory when fresh data is available. If NVML is absent or stalled, it falls back to processes holding `/dev/nvidia*` descriptors plus a reduced `VmSize` heuristic. Protected process names, negative `oom_score_adj`, PID 1, and the watchdog itself are excluded. The watchdog sends SIGTERM first, escalates to SIGKILL only if pressure persists after a grace period, and applies cooldown/rate limits. It intentionally does not use RSS alone and does not kill Docker or containerd merely because they are large.
 
 The service adds `OOMScoreAdjust=-1000`, small `MemoryMin`, CPU weight, and IO weight drop-ins for NetworkManager, systemd-resolved, systemd-journald, systemd-logind, dbus, and earlyoom. SSH is deliberately not OOM-protected because SSH-launched inference processes can inherit that protection and hide the true memory hog. The service protection takes effect when those services restart or at the next boot; rollback removes only the drop-ins managed by this utility.
@@ -252,6 +254,20 @@ Sources:
 - [graphwiz.ai: debugging unified-memory pressure in a two-node vLLM cluster](https://graphwiz.ai/content/ai/dgx-spark-vllm-oom-debugging/)
 - [Geeta Chauhan: Hardening Your DGX Spark for AI Workloads](https://geetachauhan.substack.com/p/hardening-your-dgx-spark-for-ai-workloads)
 - [MiaAI Lab: multi-node fragmentation incident and compaction measurements](https://github.com/MiaAI-Lab/DeepSeek-v4.1-Flash-DGX-Sparks/issues/23)
+
+## Preflight detection, hardware guards, and cross-Spark sync
+
+Before local or remote apply, the optimiser prints a preflight summary covering OS/kernel/DGX release/driver, detected ConnectX topology, display EFI-variable support, fan-controller state, and CPPC capability. Unsupported or unknown hardware capabilities are skipped or warned rather than treated as universal truths. This matters because GB10 systems are not one homogeneous OEM/firmware/networking population.
+
+Three experimental hardware workarounds are explicit targets, not part of the default setup:
+
+- `driver --coherent-mode numa` writes an NVIDIA coherent-memory module option and regenerates initramfs for users evaluating specific CDMM weight-loading stalls;
+- `cppc` enables `cppc_cpufreq.auto_sel_mode` only when the kernel exposes that parameter and it is currently disabled;
+- `protect` uses MemoryMin/CPU/IO weighting for the SSH listener, journald, and user slice, deliberately avoiding strong SSH OOM-score protection because child inference processes inherit negative `oom_score_adj` values.
+
+The display target refuses to write EFI variables when neither NvidiaDispFrm request nor status variables are exposed. The headless target warns or refuses when a loaded fan-control module has no active fan daemon, because headless boot must not create an unmanaged thermal path.
+
+`sparktuner cluster` implements the cross-Spark idea conservatively: it detects trusted GB10 SSH peers from SSH config/known_hosts, requires existing key/agent trust, never accepts new host keys during discovery, and applies only an explicit target plan sequentially through temporary remote payloads. It is not a cluster orchestrator, does not scan arbitrary networks, does not install the utility permanently on peers, and stops after the first peer failure.
 
 ## 5. Display Reserved Memory Auto mode
 
@@ -383,7 +399,9 @@ Cluster measurements show generic TCP/BBR tuning is not the primary GB10 network
 - distinct subnets per rail;
 - cable validation under heat/load, because a marginal cable can pass idle tests and fail when the GPU warms the NIC.
 
-Changing MTU, netplan, routes, or rail subnets automatically can lock out SSH users and break clusters in topology-specific ways. The utility therefore implements read-only diagnostics in `status`: it lists mlx5 interfaces with MTU and operational state, warns when MTU differs from 9000, and notes when only one mlx5 interface is visible. It intentionally performs no network mutation.
+Changing MTU, netplan, routes, or rail subnets automatically can lock out SSH users and break clusters in topology-specific ways. The utility therefore implements read-only diagnostics in `status`/`doctor`: it lists mlx5 interfaces with MTU and operational state, warns when MTU differs from 9000, and notes when only one mlx5 interface is visible. It intentionally performs no network mutation.
+
+`sparktuner` also classifies passive evidence as `standalone-or-unlinked`, `switchless-likely`, `switchless-possible`, `switched-likely`, or `unknown`. The heuristic uses link state, neighbour count, and point-to-point-sized subnets; it is deliberately conservative because a quiet switch can look like a direct cable. The result is surfaced in preflight and diagnostics, but it does not automatically rewrite MTU, routes, or netplan.
 
 Sources:
 
