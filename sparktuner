@@ -304,7 +304,11 @@ def local_source_info():
         return info
     try:
         metadata = json.loads(UPDATE_METADATA.read_text())
-    except (OSError, json.JSONDecodeError):
+        if not isinstance(metadata, dict):
+            raise TypeError("install metadata is not an object")
+    except (OSError, json.JSONDecodeError, TypeError) as exc:
+        if UPDATE_METADATA.exists():
+            print(f"warning: ignoring unreadable install metadata {UPDATE_METADATA}: {exc}", file=sys.stderr)
         metadata = {}
     revision = metadata.get("revision", "")
     if valid_revision(revision):
@@ -345,7 +349,10 @@ def check_for_update():
                 else:
                     return {"status": "unknown", "error": "could not determine whether the installed revision is behind main", "local": local, "remote": remote}
         else:
-            status = "current" if local["path"].read_bytes() == fetch_remote_script(remote) else "update"
+            if local["path"].read_bytes() == fetch_remote_script(remote):
+                status = "current"
+            else:
+                return {"status": "unknown", "error": "installed build differs from main but has no trustworthy provenance; refusing to treat a custom/newer build as an update", "local": local, "remote": remote}
         return {"status": status, "local": local, "remote": remote}
     except Exception as exc:  # noqa: BLE001 - update checks are best-effort
         return {"status": "unknown", "error": str(exc)}
@@ -5831,6 +5838,20 @@ def undo(args):
         _undo_unlocked(args)
 
 
+def wait_for_interrupted_worker(worker):
+    if not worker or not worker.is_alive():
+        return True
+    print("\nInterrupted; waiting for the current step to stop before rollback (press Ctrl+C again to abandon rollback)...", file=sys.stderr, flush=True)
+    try:
+        while worker.is_alive():
+            worker.join(timeout=1)
+    except KeyboardInterrupt:
+        print("interrupted again; automatic rollback skipped to avoid concurrent changes", file=sys.stderr)
+        print("after the current step exits, run `sudo sparktuner reset` if you want to roll back", file=sys.stderr)
+        return False
+    return True
+
+
 def rollback_interrupted_apply(args):
     if getattr(args, "dry_run", False) or not getattr(args, "apply_started", False):
         return "none"
@@ -5983,12 +6004,7 @@ def main():
         if cancel is not None:
             cancel.set()
         worker = getattr(args, "apply_worker", None)
-        if worker and worker.is_alive():
-            print("\nInterrupted; waiting for the current step to stop...", file=sys.stderr, flush=True)
-            worker.join(timeout=10)
-        if worker and worker.is_alive():
-            print("interrupted, but the current step did not stop; automatic rollback skipped to avoid concurrent changes", file=sys.stderr)
-            print("after it exits, run `sudo sparktuner reset` if you want to roll back", file=sys.stderr)
+        if not wait_for_interrupted_worker(worker):
             raise SystemExit(130) from None
         result = rollback_interrupted_apply(args)
         if result == "none":

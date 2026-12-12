@@ -1086,6 +1086,33 @@ class UtilityTests(unittest.TestCase):
         cpu_mock.assert_not_called()
         self.assertEqual(state["active_apply"]["targets"], ["time"])
 
+
+    def test_interrupted_worker_waits_until_stopped_and_second_interrupt_abandons(self):
+        class Worker:
+            def __init__(self):
+                self.checks = 0
+            def is_alive(self):
+                self.checks += 1
+                return self.checks < 3
+            def join(self, timeout=None):
+                self.timeout = timeout
+
+        worker = Worker()
+        with mock.patch("sys.stderr", io.StringIO()):
+            self.assertTrue(mod.wait_for_interrupted_worker(worker))
+        self.assertEqual(worker.timeout, 1)
+
+        class StuckWorker:
+            def is_alive(self):
+                return True
+            def join(self, timeout=None):
+                raise KeyboardInterrupt
+
+        stderr = io.StringIO()
+        with mock.patch("sys.stderr", stderr):
+            self.assertFalse(mod.wait_for_interrupted_worker(StuckWorker()))
+        self.assertIn("rollback skipped", stderr.getvalue())
+
     def test_interrupted_undo_uses_reverse_journal_and_invocation_originals(self):
         invocation_cpu = {"policy4": {"scaling_min": 1, "scaling_max": 2, "governor": "schedutil"}}
         older_cpu = {"policy4": {"scaling_min": 7, "scaling_max": 8, "governor": "performance"}}
@@ -1281,6 +1308,21 @@ class UtilityTests(unittest.TestCase):
             result = mod.check_for_update()
         self.assertEqual(result["status"], "development")
 
+
+    def test_unreadable_install_metadata_warns_and_is_ignored(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            script = root / "sparktuner"
+            script.write_text("#!/usr/bin/env python3\n")
+            metadata = root / "install.json"
+            metadata.write_text("[]")
+            stderr = io.StringIO()
+            with mock.patch.object(mod, "__file__", str(script)), mock.patch.object(mod, "UPDATE_METADATA", metadata), mock.patch("sys.stderr", stderr):
+                local = mod.local_source_info()
+            self.assertEqual(local["source"], "installed")
+            self.assertIsNone(local["revision"])
+            self.assertIn("ignoring unreadable install metadata", stderr.getvalue())
+
     def test_check_update_content_fallback(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "sparktuner"
@@ -1289,7 +1331,7 @@ class UtilityTests(unittest.TestCase):
             with mock.patch.object(mod, "local_source_info", return_value=local), mock.patch.object(mod, "remote_main_revision", return_value="b" * 40), mock.patch.object(mod, "fetch_remote_script", return_value=b"local"):
                 self.assertEqual(mod.check_for_update()["status"], "current")
             with mock.patch.object(mod, "local_source_info", return_value=local), mock.patch.object(mod, "remote_main_revision", return_value="b" * 40), mock.patch.object(mod, "fetch_remote_script", return_value=b"remote"):
-                self.assertEqual(mod.check_for_update()["status"], "update")
+                self.assertEqual(mod.check_for_update()["status"], "unknown")
 
     def test_update_check_skips_automation(self):
         args = self.wizard_args(dry_run=False)
