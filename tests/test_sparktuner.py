@@ -1211,10 +1211,10 @@ class UtilityTests(unittest.TestCase):
 
     def test_text_capture_refuses_symlink_and_binary(self):
         with self.assertRaises(RuntimeError):
-            mod.require_text_capture({"kind": "symlink", "target": "elsewhere"}, Path("/tmp/config"))
+            mod.require_text_capture({"kind": "symlink", "target": "elsewhere"}, Path("config"))
         with self.assertRaises(RuntimeError):
-            mod.require_text_capture({"kind": "base64", "data": "AAE="}, Path("/tmp/config"))
-        self.assertEqual(mod.require_text_capture("text", Path("/tmp/config")), "text")
+            mod.require_text_capture({"kind": "base64", "data": "AAE="}, Path("config"))
+        self.assertEqual(mod.require_text_capture("text", Path("config")), "text")
 
     def test_ssh_include_tilde_uses_controller_home(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -1548,7 +1548,7 @@ class UtilityTests(unittest.TestCase):
 
     def test_watchdog_victim_matching_uses_cmdline_for_python_launchers(self):
         namespace = {}
-        exec(mod.memory_watchdog_text(), namespace)  # noqa: S102
+        exec(mod.memory_watchdog_text(), namespace)  # nosec B102 - intentionally executes the generated watchdog for regression coverage  # noqa: S102
         info = {"pid": 1234, "comm": "python", "cmdline": "python -m vllm.entrypoints.openai.api_server", "rss": 2 * 1024**3, "vmsize": 4 * 1024**3, "oom_adj": 0}
         self.assertTrue(namespace["PREFER"].search(namespace["process_match_text"](info)))
 
