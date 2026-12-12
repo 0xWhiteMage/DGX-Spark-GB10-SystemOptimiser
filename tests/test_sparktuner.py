@@ -399,14 +399,16 @@ class UtilityTests(unittest.TestCase):
     def test_apply_kdump_strips_crashkernel_and_updates_grub(self):
         with tempfile.TemporaryDirectory() as temp:
             grub = Path(temp) / "grub"
-            dropin = Path(temp) / "kdump.cfg"
+            dropin_dir = Path(temp) / "grub.d"
+            dropin_dir.mkdir()
+            dropin = dropin_dir / "kdump-tools.cfg"
             grub.write_text('GRUB_CMDLINE_LINUX_DEFAULT="quiet crashkernel=2G"\n')
             dropin.write_text('GRUB_CMDLINE_LINUX_DEFAULT="$GRUB_CMDLINE_LINUX_DEFAULT crashkernel=512M"\n')
             state = {}
             with mock.patch.object(mod, "GRUB_MAIN", grub), mock.patch.object(mod, "KDUMP_GRUB_DROPIN", dropin), mock.patch.object(mod, "unit_exists", return_value=True), mock.patch.object(mod, "unit_state", return_value={"enabled": "enabled", "active": "active"}), mock.patch.object(mod, "write_change") as write, mock.patch.object(mod, "run_change") as run:
                 mod.apply_kdump(True, state)
         self.assertEqual(write.call_count, 2)
-        self.assertNotIn("crashkernel", write.call_args_list[0].args[1])
+        self.assertTrue(all("crashkernel" not in call.args[1] for call in write.call_args_list))
         self.assertIn(["update-grub"], [call.args[0] for call in run.call_args_list])
 
     def test_mlx5_network_rows_report_mtu_and_state(self):
@@ -548,7 +550,7 @@ class UtilityTests(unittest.TestCase):
 
     def test_cluster_apply_processes_peers_sequentially_and_restores_host(self):
         args = self.wizard_args(host=None, cluster=True, yes=True, ssh_password_auth=False, ssh_user=None)
-        infos = [{"host": "spark-a", "linux": True, "detected": True, "description": "a"}, {"host": "spark-b", "linux": True, "detected": True, "description": "b"}]
+        infos = [{"host": "spark-a", "linux": True, "detected": True, "description": "a", "python": True}, {"host": "spark-b", "linux": True, "detected": True, "description": "b", "python": True}]
         calls = []
         def fake_remote(host, targets, call_args, **kwargs):
             calls.append((host, list(targets)))
@@ -656,7 +658,7 @@ class UtilityTests(unittest.TestCase):
 
     def test_include_local_applies_local_first_then_remote_peer(self):
         args = self.wizard_args(hosts="user@spark-b", include_local=True, host=None, yes=True, ssh_password_auth=False)
-        remote_info = {"host": "user@spark-b", "linux": True, "detected": True, "description": "DGX Spark", "error": "", "source": "manual"}
+        remote_info = {"host": "user@spark-b", "linux": True, "detected": True, "description": "DGX Spark", "python": True, "error": "", "source": "manual"}
         order = []
         with mock.patch.object(mod, "detect_hardware", return_value=("DGX Spark", "GB10", True)), mock.patch.object(mod, "probe_cluster_candidates", return_value=[remote_info]), mock.patch.object(mod, "apply_targets", side_effect=lambda targets, args: order.append("local")), mock.patch.object(mod, "remote_apply", side_effect=lambda host, targets, args, line_callback=None: order.append(host)):
             mod.perform_cluster_apply(["cpu"], args)
@@ -672,14 +674,14 @@ class UtilityTests(unittest.TestCase):
 
     def test_noninteractive_cluster_apply_requires_passwordless_sudo_before_mutation(self):
         args = self.wizard_args(hosts="user@spark-b", host=None, yes=True, ssh_password_auth=False, dry_run=False)
-        infos = [{"host": "user@spark-b", "linux": True, "detected": True, "description": "DGX Spark", "sudo_nopasswd": False, "error": "", "source": "manual"}]
+        infos = [{"host": "user@spark-b", "linux": True, "detected": True, "description": "DGX Spark", "sudo_nopasswd": False, "python": True, "error": "", "source": "manual"}]
         with mock.patch.object(mod, "probe_cluster_candidates", return_value=infos), mock.patch.object(mod.sys.stdin, "isatty", return_value=False), mock.patch.object(mod, "remote_apply") as remote, self.assertRaises(SystemExit):
             mod.perform_cluster_apply(["cpu"], args)
         remote.assert_not_called()
 
     def test_cluster_preflight_failure_happens_before_any_remote_apply(self):
         args = self.wizard_args(hosts="bad-host", host=None, yes=True, ssh_password_auth=False, allow_non_gb10=False)
-        infos = [{"host": "bad-host", "linux": True, "detected": False, "description": "wrong", "error": "", "source": "manual"}]
+        infos = [{"host": "bad-host", "linux": True, "detected": False, "description": "wrong", "python": True, "error": "", "source": "manual"}]
         with mock.patch.object(mod, "probe_cluster_candidates", return_value=infos), mock.patch.object(mod, "remote_apply") as remote, self.assertRaises(SystemExit):
             mod.perform_cluster_apply(["cpu"], args)
         remote.assert_not_called()
@@ -1009,12 +1011,13 @@ class UtilityTests(unittest.TestCase):
         self.assertIn(f"UserKnownHostsFile={home / '.ssh' / 'known_hosts'}", options)
 
     def test_ssh_probe_parses_linux_gb10(self):
-        result = types.SimpleNamespace(returncode=0, stdout="login noise\n__SPARKTUNER_UNAME__Linux\n--HARDWARE--\nNVIDIA GB10\n--SUDO--\nyes\n", stderr="")
+        result = types.SimpleNamespace(returncode=0, stdout="login noise\n__SPARKTUNER_UNAME__Linux\n--HARDWARE--\nNVIDIA GB10\n--SUDO--\nyes\n--PYTHON--\nyes\n", stderr="")
         with mock.patch.object(mod.subprocess, "run", return_value=result):
             info = mod.ssh_probe_host("user@dgx")
         self.assertTrue(info["linux"])
         self.assertTrue(info["detected"])
         self.assertTrue(info["sudo_nopasswd"])
+        self.assertTrue(info["python"])
         self.assertNotIn("yes", info["description"])
 
     def test_copy_remote_script_parses_temp_path(self):
@@ -1476,6 +1479,59 @@ class UtilityTests(unittest.TestCase):
             mod.undo(args)
         commands = [call.args[0] for call in run.call_args_list]
         self.assertNotIn(["systemctl", "set-default", "graphical.target"], commands)
+
+
+    def test_cpu_helper_reports_incomplete_governor_or_cap_writes(self):
+        helper = mod.cpu_helper_text()
+        self.assertIn("governor_failed=$((governor_failed + 1))", helper)
+        self.assertIn("failed=$((failed + 1))", helper)
+        self.assertIn('[ "$applied" -gt 0 ] && [ "$failed" -eq 0 ] && [ "$governor_failed" -eq 0 ]', helper)
+
+    def test_efi_write_refuses_unknown_immutable_state(self):
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "efi-var"
+            path.write_bytes(b"old")
+            with mock.patch.object(mod, "DISPLAY_REQUEST", path), mock.patch.object(mod, "display_request_immutable", return_value=None), mock.patch.object(mod, "write_bytes_change") as write, self.assertRaisesRegex(RuntimeError, "could not inspect immutable flag"):
+                mod.write_display_request(b"new", False)
+        write.assert_not_called()
+
+    def test_efi_write_raises_when_relock_fails(self):
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "efi-var"
+            path.write_bytes(b"old")
+            ok = types.SimpleNamespace(returncode=0)
+            failed = types.SimpleNamespace(returncode=1)
+            with mock.patch.object(mod, "DISPLAY_REQUEST", path), mock.patch.object(mod, "display_request_immutable", return_value=True), mock.patch.object(mod, "write_bytes_change"), mock.patch.object(mod, "run_change", side_effect=[ok, failed]), self.assertRaisesRegex(RuntimeError, "could not be relocked"):
+                mod.write_display_request(b"new", False)
+
+    def test_chrony_conf_d_rtcsync_snippets_are_detected(self):
+        with tempfile.TemporaryDirectory() as temp:
+            confd = Path(temp)
+            active = confd / "10-custom.conf"
+            commented = confd / "20-commented.conf"
+            active.write_text("rtcsync\n")
+            commented.write_text("# rtcsync\n")
+            with mock.patch.object(mod, "CHRONY_CONF_D", confd):
+                self.assertEqual(mod.chrony_rtcsync_snippets(), [active])
+
+    def test_ssh_probe_reports_missing_python(self):
+        result = types.SimpleNamespace(returncode=0, stdout="__SPARKTUNER_UNAME__Linux\n--HARDWARE--\nNVIDIA GB10\n--SUDO--\nyes\n--PYTHON--\nno\n", stderr="")
+        with mock.patch.object(mod.subprocess, "run", return_value=result):
+            info = mod.ssh_probe_host("user@dgx")
+        self.assertFalse(info["python"])
+
+    def test_nonstreaming_password_apply_uses_stdin_sudo(self):
+        args = self.wizard_args(host="user@dgx", dry_run=False)
+        argv = mod.remote_argv(REMOTE_TEST_PATH, ["cpu"], args, streaming=False, sudo_password=True)
+        self.assertEqual(argv[:4], ["sudo", "-S", "-p", ""])
+
+    def test_completed_undo_consumes_target_originals(self):
+        state = {"originals": {"cpu_policies": {"policy0": {}}, mod.file_original_key(mod.CPU_UNIT): "old"}}
+        args = types.SimpleNamespace(targets=["cpu"], host=None, dry_run=True)
+        with mock.patch.object(mod, "load_state", return_value=state), mock.patch.object(mod, "run_change"), mock.patch.object(mod, "restore_file_original"):
+            mod.undo(args)
+        self.assertNotIn("cpu_policies", state["originals"])
+        self.assertNotIn(mod.file_original_key(mod.CPU_UNIT), state["originals"])
 
     def test_branding_links_are_present(self):
         self.assertEqual(mod.BRAND_NAME, "DGX Spark / GB10 System Optimiser")
