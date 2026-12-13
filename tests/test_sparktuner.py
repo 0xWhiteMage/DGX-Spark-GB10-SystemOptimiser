@@ -831,6 +831,18 @@ AC Power:
         self.assertEqual(writes, [("/sys/class/drm/card1/device/power_dpm_force_performance_level", "high\n")])
         self.assertEqual(state["originals"]["amd_power_levels"], {"/sys/class/drm/card1/device/power_dpm_force_performance_level": "low"})
 
+        state = {"originals": {}}
+        with mock.patch.object(mod, "amd_power_states", return_value=states), mock.patch.object(mod, "write_change"), contextlib.redirect_stdout(io.StringIO()):
+            mod.apply_amd_power(False, state, types.SimpleNamespace(amd_power="high", amd_device="card0"))
+            mod.apply_amd_power(False, state, types.SimpleNamespace(amd_power="high", amd_device="card1"))
+        self.assertEqual(
+            state["originals"]["amd_power_levels"],
+            {
+                "/sys/class/drm/card0/device/power_dpm_force_performance_level": "auto",
+                "/sys/class/drm/card1/device/power_dpm_force_performance_level": "low",
+            },
+        )
+
     def test_amd_power_cap_minimum_uses_driver_floor(self):
         row = self.amd_cap_row()
         self.assertEqual(mod.amd_power_cap_plan("minimum", [row]), {"card0": 272000000})
@@ -1187,6 +1199,11 @@ yes
         mod.remember_original_mapping(state, "gpu_power_limits", {"0": 350.0})
         mod.remember_original_mapping(state, "gpu_power_limits", {"0": 300.0, "1": 250.0})
         self.assertEqual(state["originals"]["gpu_power_limits"], {"0": 350.0, "1": 250.0})
+
+        state = {"originals": {}, "active_apply": {"targets": ["power"], "originals": {}}}
+        mod.remember_original_mapping(state, "gpu_power_limits", {"0": 350.0})
+        mod.remember_original_mapping(state, "gpu_power_limits", {"0": 300.0, "1": 250.0})
+        self.assertEqual(state["active_apply"]["originals"]["gpu_power_limits"], {"0": 350.0, "1": 250.0})
 
     def test_power_undo_restores_recorded_limits(self):
         with tempfile.TemporaryDirectory() as directory:

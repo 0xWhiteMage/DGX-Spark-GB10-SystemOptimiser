@@ -2606,7 +2606,7 @@ def apply_amd_power(dry_run, state, args):
     states = select_amd_power_states(detected_states, getattr(args, "amd_device", "all")) if detected_states else {}
     if not states and not dry_run:
         raise SystemExit("error: no AMD DRM GPU power_dpm_force_performance_level interface was detected")
-    remember(state, "amd_power_levels", states)
+    remember_original_mapping(state, "amd_power_levels", states)
     for name in sorted(states or {"/sys/class/drm/card0/device/power_dpm_force_performance_level": "auto"}):
         write_change(Path(name), mode + "\n", dry_run)
     print("note: AMD GPU performance level is immediate and normally resets at reboot; validate thermals and power draw")
@@ -2693,7 +2693,7 @@ def apply_amd_power_cap(dry_run, state, args):
     originals = {}
     for row in selected:
         originals[str(row["power_cap_path"])] = round((row.get("power_cap") or 0) * 1_000_000)
-    remember(state, "amd_power_caps", originals)
+    remember_original_mapping(state, "amd_power_caps", originals)
     for row in selected:
         write_change(row["power_cap_path"], str(plan[row["card"]]) + "\n", dry_run)
         print(f"note: {row['card']} AMD power cap target is {plan[row['card']] / 1_000_000:g} W")
@@ -2994,13 +2994,16 @@ def apply_gpu(mhz, dry_run, state=None, gpu_index=None):
 def remember_original_mapping(state, key, values):
     if state is None:
         return
-    originals = state.setdefault("originals", {})
-    current = originals.get(key)
-    if not isinstance(current, dict):
-        originals[key] = dict(values)
-        return
-    for item_key, value in values.items():
-        current.setdefault(item_key, value)
+    containers = [state.setdefault("originals", {})]
+    if "active_apply" in state:
+        containers.append(state["active_apply"].setdefault("originals", {}))
+    for originals in containers:
+        current = originals.get(key)
+        if not isinstance(current, dict):
+            originals[key] = dict(values)
+            continue
+        for item_key, value in values.items():
+            current.setdefault(item_key, value)
 
 
 def parse_gpu_indices(value, rows):
