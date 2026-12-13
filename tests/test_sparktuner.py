@@ -83,6 +83,19 @@ class UtilityTests(unittest.TestCase):
         self.assertIn(["systemctl", "enable", "--now", mod.FWUPD_REFRESH_TIMER], commands)
         self.assertNotIn(["systemctl", "disable", "--now", mod.FWUPD_REFRESH_TIMER], commands)
 
+    def test_apply_services_stops_static_units_without_failing_disable(self):
+        state = {}
+        states = iter([
+            {"enabled": "static", "active": "active"},
+            {"enabled": "enabled", "active": "active"},
+        ])
+        with mock.patch.object(mod, "unit_exists", side_effect=[True, True, False]), mock.patch.object(mod, "selected_services", return_value=["static.service", "normal.service"]), mock.patch.object(mod, "unit_state", side_effect=lambda unit: next(states)), mock.patch.object(mod, "run_change") as run:
+            mod.apply_services("standard", False, "vendor", True, state)
+        commands = [call.args[0] for call in run.call_args_list]
+        self.assertIn(["systemctl", "stop", "static.service"], commands)
+        self.assertIn(["systemctl", "disable", "--now", "normal.service"], commands)
+        self.assertNotIn(["systemctl", "disable", "--now", "static.service"], commands)
+
     def test_apply_services_writes_custom_fwupd_schedule(self):
         state = {}
         with mock.patch.object(mod, "unit_exists", return_value=True), mock.patch.object(mod, "unit_state", return_value={"enabled": "enabled", "active": "active"}), mock.patch.object(mod, "run_change") as run, mock.patch.object(mod, "write_change") as write:
@@ -616,6 +629,7 @@ class UtilityTests(unittest.TestCase):
             with mock.patch.object(mod, "GPU_UNIT", unit), mock.patch.object(mod.shutil, "which", return_value="/usr/bin/nvidia-smi"), mock.patch.object(mod, "nvidia_gpu_inventory", return_value=rows), mock.patch.object(mod, "gpu_locked_clocks", return_value={"0": 0, "1": 2100}), mock.patch.object(mod, "run_change", side_effect=lambda cmd, dry, **kwargs: commands.append(cmd)), contextlib.redirect_stdout(io.StringIO()):
                 mod.apply_gpu(1800, False, state, gpu_index="1")
             self.assertEqual(state["originals"]["gpu_locked_clocks"], {"1": 2100})
+            self.assertEqual(state["originals"]["gpu_locked_clock_indices"], [1])
             self.assertIn(["/usr/bin/nvidia-smi", "-i", "1", "-lgc", "0,1800"], commands)
             self.assertNotIn(["/usr/bin/nvidia-smi", "-i", "0", "-lgc", "0,1800"], commands)
             self.assertIn("ExecStart=/usr/bin/nvidia-smi -i 1 -lgc 0,1800", unit.read_text())
@@ -643,6 +657,18 @@ class UtilityTests(unittest.TestCase):
             self.assertIn(["/usr/bin/nvidia-smi", "-i", "0", "-rgc"], commands)
             self.assertIn(["/usr/bin/nvidia-smi", "-i", "1", "-lgc", "0,2100"], commands)
 
+
+    def test_gpu_undo_unqueryable_clocks_reset_only_selected_indices(self):
+        with tempfile.TemporaryDirectory() as directory:
+            unit = Path(directory) / "gpu.service"
+            unit.write_text("[Unit]\n")
+            state = {"originals": {mod.file_original_key(unit): None, "gpu_locked_clocks": {}, "gpu_locked_clock_indices": [1]}, "applied_targets": ["gpu"]}
+            args = types.SimpleNamespace(host=None, dry_run=False, targets=["gpu"], interrupted_rollback=False)
+            commands = []
+            with mock.patch.object(mod, "GPU_UNIT", unit), mock.patch.object(mod, "LEGACY_GPU_UNIT", Path(directory) / "legacy.service"), mock.patch.object(mod.shutil, "which", return_value="/usr/bin/nvidia-smi"), mock.patch.object(mod, "run_change", side_effect=lambda cmd, dry, **kwargs: commands.append(cmd)), mock.patch.object(mod, "require_root"), mock.patch.object(mod, "load_state", return_value=state), mock.patch.object(mod, "save_state"), contextlib.redirect_stdout(io.StringIO()):
+                mod._undo_unlocked(args)
+            self.assertIn(["/usr/bin/nvidia-smi", "-i", "1", "-rgc"], commands)
+            self.assertNotIn(["/usr/bin/nvidia-smi", "-rgc"], commands)
 
     def test_gpu_undo_cleanup_clears_per_gpu_clock_originals(self):
         state = {"originals": {"gpu_locked_clock": 0, "gpu_locked_clocks": {"0": 0}, "other": 1}, "applied_targets": ["gpu"]}
@@ -765,7 +791,7 @@ AC Power:
 
     def test_amd_integrated_hint_does_not_treat_unknown_vram_as_integrated(self):
         self.assertFalse(mod.amd_integrated_hint("744c", None, 65536))
-        self.assertTrue(mod.amd_integrated_hint("744c", 512, 65536))
+        self.assertFalse(mod.amd_integrated_hint("744c", 512, 65536))
         self.assertTrue(mod.amd_integrated_hint("1586", None, None))
 
     def test_amd_inventory_reads_power_memory_pcie_and_topology(self):
@@ -1128,6 +1154,20 @@ yes
         self.assertTrue(info["nv_powercap"])
         self.assertTrue(info["nv_clock"])
         self.assertNotIn("nv-powercap:", info["description"])
+
+    def test_stream_ssh_lines_cancellation_kills_process_group(self):
+        process = mock.Mock()
+        process.pid = 424242
+        process.stdout = iter(["partial\n"])
+        def lines():
+            yield "partial\n"
+            raise KeyboardInterrupt
+        process.stdout = lines()
+        process.wait.return_value = -9
+        with mock.patch.object(mod.subprocess, "Popen", return_value=process) as popen, mock.patch.object(mod.os, "killpg") as killpg, self.assertRaises(KeyboardInterrupt):
+            mod.stream_ssh_lines("user@spark", "true", None, lambda line: None)
+        self.assertTrue(popen.call_args.kwargs.get("start_new_session"))
+        killpg.assert_called_once_with(424242, mod.signal.SIGKILL)
 
     def test_ssh_probe_rejects_malformed_nvidia_capability_rows(self):
         output = """__SPARKTUNER_UNAME__Linux
@@ -2183,6 +2223,11 @@ yes
             setattr(args, field, value)
             with self.assertRaises(SystemExit, msg=field):
                 mod.validate_tune_options(args)
+
+    def test_cluster_gpu_validation_uses_broad_bounds_before_remote_capability_checks(self):
+        args = self.wizard_args(gpu=1700, hosts="rtx-a", remote_hardware_kind=None)
+        mod.validate_tune_options(args)
+        self.assertEqual(args.gpu, 1700)
 
     def test_display_default_depends_on_headless_orientation(self):
         args = self.wizard_args(display=None, keep_desktop=False)
@@ -3450,6 +3495,11 @@ class CoreHardeningRegressionTests(unittest.TestCase):
         with mock.patch.object(Path, "mkdir", side_effect=PermissionError("denied")), self.assertRaisesRegex(RuntimeError, "state lock"), mod.state_lock(False):
             pass
 
+    def test_gpu_locked_clocks_query_failure_marks_driver_default_rollback(self):
+        result = types.SimpleNamespace(returncode=9, stdout="", stderr="invalid query")
+        with mock.patch.object(mod, "probe", return_value=result):
+            self.assertEqual(mod.gpu_locked_clocks("/usr/bin/nvidia-smi"), {})
+
     def test_gpu_locked_clocks_reject_unparseable_value(self):
         result = subprocess.CompletedProcess([], 0, "0, N/A\n", "")
         with mock.patch.object(mod, "probe", return_value=result), self.assertRaisesRegex(RuntimeError, "locked clock"):
@@ -3654,6 +3704,12 @@ class PlatformCorrectnessRegressionTests(unittest.TestCase):
             with self.subTest(pattern=pattern), self.assertRaises(SystemExit):
                 mod.validate_oom_regex(pattern, "--oom-prefer")
         self.assertEqual(mod.validate_oom_regex("vllm|llama-server", "--oom-prefer"), "vllm|llama-server")
+
+    def test_oom_regex_rejects_python_alphabetic_escapes_but_keeps_shared_word_boundaries(self):
+        for pattern in (r"vllm\tserver", r"vllm\x41", r"vllm\0"):
+            with self.subTest(pattern=pattern), self.assertRaises(SystemExit):
+                mod.validate_oom_regex(pattern, "--oom-prefer")
+        self.assertEqual(mod.validate_oom_regex(r"vllm\bserver", "--oom-prefer"), r"vllm\bserver")
 
     def test_posix_oom_regex_accepts_glibc_word_boundary_but_rejects_backreference(self):
         self.assertEqual(mod.validate_oom_regex(r"\bfoo", "--oom-prefer"), r"\bfoo")

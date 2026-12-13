@@ -157,7 +157,8 @@ AMD_INTEGRATED_PCI_IDS = {"1506", "150e", "1586", "15bf", "15c8", "164c", "164d"
 
 
 def amd_integrated_hint(pci_id, vram_total_mib, gtt_total_mib):
-    return str(pci_id or "").lower() in AMD_INTEGRATED_PCI_IDS or bool(gtt_total_mib and vram_total_mib is not None and vram_total_mib < 4096)
+    # shortcut: only PCI IDs are trusted as positive integrated topology; low VRAM also occurs on small discrete cards. Upgrade when sysfs exposes a reliable APU topology bit.
+    return str(pci_id or "").lower() in AMD_INTEGRATED_PCI_IDS
 
 
 def probe(cmd, timeout=20):
@@ -1003,7 +1004,7 @@ def nvidia_memory_metrics(smi):
         if index is not None:
             metrics[int(index)] = {
                 "memory_clock": numeric_field(parts[1]),
-                "memory_clock_max": numeric_field(parts[2]),
+                "memory_clock_max": numeric_field(parts[2]) if len(parts) > 2 else None,
                 "memory_temp": numeric_field(parts[3]) if len(parts) > 3 else None,
             }
     return metrics
@@ -1812,6 +1813,7 @@ def stream_ssh_lines(host, remote_command, password, line_callback, input_text=N
         text=True,
         errors="replace",
         bufsize=1,
+        start_new_session=True,
         **kwargs,
     )
     if input_text is not None:
@@ -1826,7 +1828,13 @@ def stream_ssh_lines(host, remote_command, password, line_callback, input_text=N
             line_callback(line.rstrip("\r\n"))
         return process.wait()
     except BaseException:
-        process.kill()
+        try:
+            os.killpg(process.pid, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError, OSError):
+            try:
+                process.kill()
+            except ProcessLookupError:
+                pass
         try:
             process.wait(timeout=5)
         except subprocess.TimeoutExpired:
@@ -2371,7 +2379,7 @@ def parse_firmware_refresh_time(value):
 
 def validate_tune_options(args):
     args.cpu = parse_cpu_value(args.cpu, args.force)
-    args.gpu = parse_gpu_value(args.gpu, planned_hardware_kind(args) == "nvidia-pcie" and not cluster_batch_requested(args))
+    args.gpu = parse_gpu_value(args.gpu, planned_hardware_kind(args) == "nvidia-pcie" or cluster_batch_requested(args))
     args.display_explicit = args.display is not None
     if args.display is None:
         args.display = "auto" if args.keep_desktop else "0.5"
@@ -3251,8 +3259,8 @@ def gpu_locked_clock_mhz(smi):
 def gpu_locked_clocks(smi):
     result = probe([smi, "--query-gpu=index,clocks.locked.graphics", "--format=csv,noheader,nounits"])
     if getattr(result, "returncode", 0) or not result.stdout.strip():
-        first = gpu_locked_clock_mhz(smi)
-        return {"0": first}
+        # shortcut: several supported NVIDIA drivers cannot query locked clocks; rollback resets them instead. Upgrade if NVIDIA exposes a reliable query.
+        return {}
     values = {}
     for parts in csv.reader(result.stdout.strip().splitlines()):
         if len(parts) < 2:
@@ -3278,7 +3286,11 @@ def remember_gpu_clock(state, smi, dry_run, selected=None):
         if wanted:
             clocks = {index: clock for index, clock in clocks.items() if index in wanted}
     remember_original_mapping(state, "gpu_locked_clocks", clocks)
-    if "0" in clocks:
+    if selected is not None:
+        remember(state, "gpu_locked_clock_indices", [index for index in selected if index is not None])
+    if not clocks:
+        print("note: this driver cannot report locked GPU clocks; undo will reset the selected clocks to the driver default rather than restoring exact prior values")
+    elif "0" in clocks:
         remember(state, "gpu_locked_clock", clocks["0"])
 
 
@@ -4324,8 +4336,8 @@ def validate_oom_regex(value, option):
         raise SystemExit(f"error: {option} must be a single-line regex without whitespace, quotes, or percent signs")
     if re.search(r"\(\?", text):
         raise SystemExit(f"error: {option} must use POSIX ERE; Python/Perl-style constructs such as (?=...) are unsupported")
-    if re.search(r"\\(?:[1-9]|[AZzsdDwW])", text):
-        raise SystemExit(f"error: {option} must use POSIX ERE; Python-style backreferences and escapes are unsupported")
+    if re.search(r"\\(?:[0-9]|(?![bB])[A-Za-z])", text):
+        raise SystemExit(f"error: {option} must use POSIX ERE; backreferences and Python-only alphabetic escapes are unsupported")
     if re.search(r"\[\[:|\[\[\.|\[\[=", text):
         raise SystemExit(f"error: {option} POSIX character classes such as [[:alpha:]] are unsupported because the memory guard uses Python regex semantics")
     if re.search(r"(?:[*+?]|\{\d+(?:,\d*)?\})[?+]", text):
@@ -5054,8 +5066,12 @@ def apply_services(mode, keep_dashboard, refresh_time, dry_run, state):
         if not unit_exists(unit):
             print(f"skip {unit}: not installed")
             continue
-        remember(state, f"service.{unit}", unit_state(unit))
-        result = run_change(["systemctl", "disable", "--now", unit], dry_run, check=False)
+        prior = unit_state(unit)
+        remember(state, f"service.{unit}", prior)
+        if prior.get("enabled") in {"static", "indirect", "generated", "transient"}:
+            result = run_change(["systemctl", "stop", unit], dry_run, check=False)
+        else:
+            result = run_change(["systemctl", "disable", "--now", unit], dry_run, check=False)
         if isinstance(result, subprocess.CompletedProcess) and result.returncode:
             raise RuntimeError(f"could not disable {unit} ({result.returncode}); service reduction is incomplete")
     apply_firmware_refresh(refresh_time, dry_run, state)
@@ -5914,7 +5930,7 @@ def wizard_customise_value(args, key):
     try:
         if key in {"cpu", "gpu"}:
             value = entered.lower()
-            parsed = parse_cpu_value(value, getattr(args, "force", False)) if key == "cpu" else parse_gpu_value(value, planned_hardware_kind(args) == "nvidia-pcie" and not cluster_batch_requested(args))
+            parsed = parse_cpu_value(value, getattr(args, "force", False)) if key == "cpu" else parse_gpu_value(value, planned_hardware_kind(args) == "nvidia-pcie" or cluster_batch_requested(args))
             setattr(args, key, parsed)
         elif key == "memory":
             parts = [part.strip() for part in re.split(r"[,\s]+", entered) if part.strip()]
@@ -8939,7 +8955,7 @@ def clear_completed_undo_originals(state, target):
         exact.update({"cpu_policies", f"service.{CPU_UNIT.name}"})
         exact.update(file_keys(CPU_HELPER, CPU_UNIT))
     elif target == "gpu":
-        exact.update({"gpu_locked_clock", "gpu_locked_clocks", f"service.{GPU_UNIT.name}", f"service.{LEGACY_GPU_UNIT.name}"})
+        exact.update({"gpu_locked_clock", "gpu_locked_clocks", "gpu_locked_clock_indices", f"service.{GPU_UNIT.name}", f"service.{LEGACY_GPU_UNIT.name}"})
         exact.update(file_keys(GPU_UNIT, LEGACY_GPU_UNIT))
     elif target == "power":
         exact.update({"gpu_power_limits", f"service.{GPU_POWER_UNIT.name}"})
@@ -9149,16 +9165,23 @@ def _undo_unlocked(args):
                         if smi or args.dry_run:
                             run_change(command, args.dry_run)
                 elif smi or args.dry_run:
-                    command = [smi or "/usr/bin/nvidia-smi"]
                     legacy_clock = originals.get("gpu_locked_clock")
                     legacy_value = numeric_field(legacy_clock)
                     if legacy_clock is not None and legacy_value is None:
                         raise RuntimeError(f"invalid recorded GPU clock {legacy_clock!r}")
-                    if legacy_value:
-                        command += ["-lgc", f"0,{int(legacy_value)}"]
+                    selected_indices = originals.get("gpu_locked_clock_indices")
+                    if not clock_map and isinstance(selected_indices, list) and selected_indices:
+                        if not all(isinstance(index, int) and not isinstance(index, bool) and index >= 0 for index in selected_indices):
+                            raise RuntimeError("invalid recorded GPU clock rollback indices")
+                        for index in selected_indices:
+                            run_change([smi or "/usr/bin/nvidia-smi", "-i", str(index), "-rgc"], args.dry_run)
                     else:
-                        command.append("-rgc")
-                    run_change(command, args.dry_run)
+                        command = [smi or "/usr/bin/nvidia-smi"]
+                        if legacy_value:
+                            command += ["-lgc", f"0,{int(legacy_value)}"]
+                        else:
+                            command.append("-rgc")
+                        run_change(command, args.dry_run)
             elif target == "power":
                 power_prior = originals.get(f"service.{GPU_POWER_UNIT.name}", {})
                 if power_prior:
