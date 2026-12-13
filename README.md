@@ -90,6 +90,8 @@ Evidence, measurements, exclusions, and source links live in [docs/research.md](
 
 The optimiser does **not** invent per-series magic settings. The evidence shows that model datatype, batching, engine choice, cooling, board power limits, and workload phase usually matter more than universal operating-system presets. v0.4 therefore detects capability, applies only reversible system actions, and gives advice where the decision belongs to the application.
 
+New addons follow a strict evidence gate: normal recommendations require vendor documentation or reproducible multi-system evidence plus bounded downside and rollback. Mutating ideas supported only by one machine, one engine/version, forum anecdotes, or unvalidated measurements stay in the explicit experimental section; runtime-owned decisions remain advisory. Read-only detection can be added earlier because it does not mutate the machine.
+
 | Family | Detection | AI capability guidance | System actions in v0.4 |
 | --- | --- | --- | --- |
 | RTX 20 / Turing | Compute capability 7.5 or RTX 20xx name | Prefer FP16/INT8 paths; BF16 is unavailable. | Inventory, persistence, storage, headless/services, explicit clock/power experiments, PCIe diagnostics. |
