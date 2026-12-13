@@ -1356,7 +1356,7 @@ SSH_PROBE_SCRIPT = (
     "sh -lc 'printf \"__SPARKTUNER_UNAME__\"; uname -s; printf \"\\n--HARDWARE--\\n\"; "
     "for f in /proc/device-tree/model /sys/class/dmi/id/product_name /sys/class/dmi/id/sys_vendor; do cat \"$f\" 2>/dev/null; echo; done; "
     "if [ \"$(uname -s)\" = Darwin ]; then sw_vers -productVersion 2>/dev/null; uname -m; sysctl -n machdep.cpu.brand_string 2>/dev/null; sysctl -n hw.model 2>/dev/null; fi; "
-    "if command -v nvidia-smi >/dev/null 2>&1; then nvidia-smi --query-gpu=name --format=csv,noheader 2>/dev/null; nvpower=$(nvidia-smi --query-gpu=power.min_limit,power.max_limit --format=csv,noheader,nounits 2>/dev/null); echo \"$nvpower\" | while read -r line; do case \"$line\" in [0-9]*,[[:space:]]*[0-9]*) echo nv-powercap:yes; break;; esac; done; nvclock=$(nvidia-smi --query-gpu=clocks.max.graphics --format=csv,noheader,nounits 2>/dev/null); echo \"$nvclock\" | while read -r line; do case \"$line\" in [0-9]*) echo nv-clock:yes; break;; esac; done; fi; "
+    "if command -v nvidia-smi >/dev/null 2>&1; then nvidia-smi --query-gpu=name --format=csv,noheader 2>/dev/null | while read -r line; do echo \"nvidia-gpu:$line\"; done; nvpower=$(nvidia-smi --query-gpu=power.min_limit,power.max_limit --format=csv,noheader,nounits 2>/dev/null); echo \"$nvpower\" | while read -r line; do case \"$line\" in [0-9]*,[[:space:]]*[0-9]*) echo nv-powercap:yes; break;; esac; done; nvclock=$(nvidia-smi --query-gpu=clocks.max.graphics --format=csv,noheader,nounits 2>/dev/null); echo \"$nvclock\" | while read -r line; do case \"$line\" in [0-9]*) echo nv-clock:yes; break;; esac; done; fi; "
     "for f in /sys/class/drm/card[0-9]*/device/power_dpm_force_performance_level; do if [ -r \"$f\" ]; then echo \"amd-dpm:$f\"; fi; done; "
     "for d in /sys/class/drm/card[0-9]*/device; do if [ -r \"$d/vendor\" ] && [ \"$(cat \"$d/vendor\" 2>/dev/null)\" = 0x1002 ]; then echo amd-gpu:yes; pci=$(sed -n \"s/^PCI_ID=.*://p\" \"$d/uevent\" 2>/dev/null | head -n 1); vram=$(cat \"$d/mem_info_vram_total\" 2>/dev/null); gtt=$(cat \"$d/mem_info_gtt_total\" 2>/dev/null); echo \"amd-device:${pci:-unknown}:${vram}:${gtt}\"; fi; done; "
     "for f in /sys/class/drm/card[0-9]*/device/hwmon/hwmon*/power1_cap; do if [ -r \"$f\" ] && [ -r \"${f}_default\" ]; then echo \"amd-cap:$f\"; fi; done; if [ -e /sys/module/ttm/parameters/pages_limit ]; then echo ttm-pages:yes; fi; "
@@ -1393,14 +1393,20 @@ def ssh_probe_host(host, connect_timeout=4, password=None, strict_known=False, j
         python_available = any(line.strip() == "yes" for line in lines[marker + 1:])
     raw_hardware = " ".join(line.strip() for line in hardware_lines if line.strip())
     raw_lower = raw_hardware.lower()
-    hardware = " ".join(
-        line.strip()
-        for line in hardware_lines
-        if line.strip() and line.strip() != "--HARDWARE--" and not line.strip().startswith(("amd-dpm:", "amd-cap:", "amd-gpu:", "amd-device:", "ttm-pages:", "nv-powercap:", "nv-clock:", "iogpu-wired:", "pmset:", "omarchy:", "powerprofiles:"))
-    )
+    hardware_parts = []
+    capability_prefixes = ("amd-dpm:", "amd-cap:", "amd-gpu:", "amd-device:", "ttm-pages:", "nv-powercap:", "nv-clock:", "iogpu-wired:", "pmset:", "omarchy:", "powerprofiles:")
+    for line in hardware_lines:
+        stripped = line.strip()
+        if not stripped or stripped == "--HARDWARE--" or stripped.startswith(capability_prefixes):
+            continue
+        if stripped.startswith("nvidia-gpu:"):
+            stripped = stripped.removeprefix("nvidia-gpu:")
+        if stripped:
+            hardware_parts.append(stripped)
+    hardware = " ".join(hardware_parts)
     lower = hardware.lower()
     gb10 = any(token in lower for token in GB10_TOKENS)
-    nvidia = gb10 or bool(re.search(r"\b(?:rtx|geforce|quadro|nvidia)\b", lower))
+    nvidia = gb10 or "nvidia-gpu:" in raw_lower
     apple_silicon = system == "Darwin" and any(machine in lower for machine in ("arm64", "aarch64"))
     amd_power = "amd-dpm:" in raw_lower
     amd_gpu = "amd-gpu:yes" in raw_lower or amd_power
@@ -6652,7 +6658,7 @@ def tui_loop(stdscr, args, specs, ssh_targets, scan_status=None):
         write_labeled(stdscr, benefit_y + benefit_lines, right_x, "Trade-off", spec["tradeoff"], right_width, curses.A_BOLD | warn)
 
         footer = "↑↓ Move · ←→ Tune · Space Toggle · X Exp · I Host · C Cluster · P Sudo · Enter Review · ? Help"
-        if width < 92:
+        if width < 100:
             footer = "↑↓ Move · ←→ Tune · Space · X Exp · Enter Review · ? Help"
         if notice["text"] and time.monotonic() < notice["until"]:
             notice_attr = attrs["error"] if notice["error"] else attrs["good"]

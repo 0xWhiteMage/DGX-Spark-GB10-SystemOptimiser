@@ -1093,7 +1093,7 @@ AC Power:
         output = """__SPARKTUNER_UNAME__Linux
 --HARDWARE--
 Workstation
-NVIDIA GeForce RTX 4090
+nvidia-gpu:NVIDIA GeForce RTX 4090
 nv-powercap:yes
 nv-clock:yes
 --SUDO--
@@ -2390,7 +2390,7 @@ yes
         self.assertIn(f"UserKnownHostsFile={home / '.ssh' / 'known_hosts'}", options)
 
     def test_ssh_probe_parses_linux_gb10(self):
-        result = types.SimpleNamespace(returncode=0, stdout="login noise\n__SPARKTUNER_UNAME__Linux\n--HARDWARE--\nNVIDIA GB10\n--SUDO--\nyes\n--PYTHON--\nyes\n", stderr="")
+        result = types.SimpleNamespace(returncode=0, stdout="login noise\n__SPARKTUNER_UNAME__Linux\n--HARDWARE--\nnvidia-gpu:NVIDIA GB10\n--SUDO--\nyes\n--PYTHON--\nyes\n", stderr="")
         with mock.patch.object(mod.subprocess, "run", return_value=result):
             info = mod.ssh_probe_host("user@dgx")
         self.assertTrue(info["linux"])
@@ -2400,12 +2400,14 @@ yes
         self.assertNotIn("yes", info["description"])
 
     def test_ssh_probe_parses_pcie_rtx_as_supported_not_gb10(self):
-        result = types.SimpleNamespace(returncode=0, stdout="__SPARKTUNER_UNAME__Linux\n--HARDWARE--\nNVIDIA GeForce RTX 4090\n--SUDO--\nyes\n--PYTHON--\nyes\n", stderr="")
+        result = types.SimpleNamespace(returncode=0, stdout="__SPARKTUNER_UNAME__Linux\n--HARDWARE--\nnvidia-gpu:NVIDIA GeForce RTX 4090\n--SUDO--\nyes\n--PYTHON--\nyes\n", stderr="")
         with mock.patch.object(mod.subprocess, "run", return_value=result):
             info = mod.ssh_probe_host("user@rtx")
         self.assertTrue(info["detected"])
         self.assertTrue(info["nvidia"])
         self.assertFalse(info["gb10"])
+        self.assertIn("RTX 4090", info["description"])
+        self.assertNotIn("nvidia-gpu:", info["description"])
 
     def test_cluster_greenlight_refuses_platform_specific_mixed_plan(self):
         args = types.SimpleNamespace(allow_non_gb10=False, dry_run=True)
@@ -3064,7 +3066,7 @@ yes
                 self.assertEqual(mod.chrony_rtcsync_snippets(), [active])
 
     def test_ssh_probe_reports_missing_python(self):
-        result = types.SimpleNamespace(returncode=0, stdout="__SPARKTUNER_UNAME__Linux\n--HARDWARE--\nNVIDIA GB10\n--SUDO--\nyes\n--PYTHON--\nno\n", stderr="")
+        result = types.SimpleNamespace(returncode=0, stdout="__SPARKTUNER_UNAME__Linux\n--HARDWARE--\nnvidia-gpu:NVIDIA GB10\n--SUDO--\nyes\n--PYTHON--\nno\n", stderr="")
         with mock.patch.object(mod.subprocess, "run", return_value=result):
             info = mod.ssh_probe_host("user@dgx")
         self.assertFalse(info["python"])
