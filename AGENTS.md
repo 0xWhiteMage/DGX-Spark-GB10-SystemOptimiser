@@ -40,6 +40,6 @@ Do not apply changes until the user explicitly approves that exact plan.
 - Do not bypass sudo, firmware, secure-boot, enterprise, or OEM safety controls.
 - Stop and report if the repository contents differ from this file, the README, or the behavior you audited.
 
-For PCIe RTX systems, treat datatype selection, batching/concurrency, speculative decoding, NUMA affinity, allocator environment variables, driver upgrades, ReBAR/vBIOS changes, kernel-module unlocks, undervolt/overclock offsets, memory overclocking, and IOMMU weakening as advisory-only or prohibited; the utility must not automate them.
+For PCIe RTX systems, treat datatype selection, batching/concurrency, speculative decoding, NUMA affinity, allocator environment variables, driver upgrades, ReBAR/vBIOS changes, kernel-module unlocks, undervolt/overclock offsets, persistent memory-clock locking, memory overclocking, fan-speed policies, PCIe ASPM/boot flags, GSP firmware changes, and IOMMU weakening as advisory-only or prohibited; the utility must not automate them.
 
 If the user only asked for verification, stop after the report. Do not install or apply anything.

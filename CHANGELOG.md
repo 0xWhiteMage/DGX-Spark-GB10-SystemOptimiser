@@ -22,8 +22,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   - GB10/UMA-only targets (`time`, `cpu`, `memory`, `oom`, `display`, `firmware`, `driver`, and `cppc`) are refused on PCIe RTX systems instead of being misapplied;
   - `power` is refused on GB10 because GB10 clock tuning remains the validated path.
 - **Experimental PCIe GPU power limiting** through `power`:
-  - watts or percentage-of-board-default input;
-  - validation against each GPU's reported VBIOS minimum/maximum, refusing cards that do not report those constraints;
+  - watts or percentage-of-board-default input, with TUI presets extended into the measured 60–65% efficiency-knee region while retaining VBIOS validation;
+  - pre-apply validation against each GPU's reported VBIOS minimum/maximum, refusing cards that do not report those constraints;
   - optional `--gpu-index` targeting;
   - immediate per-GPU application plus a persistent systemd unit;
   - first-observed per-GPU rollback, including values captured across separate subset applications.
@@ -31,7 +31,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   - PCIe clock locking remains explicit experimental rather than a stable recommendation;
   - `--gpu-index` can select one or more GPUs;
   - per-GPU locked-clock originals are recorded and restored independently; driver-reported maximum clocks are validated where inventory exposes them.
-- **PCIe AI guidance in `doctor`**, covering persistence, measured/conflicting clock and power evidence, datatype capability, memory temperature/clock behaviour, NUMA/application placement, batching, KV-cache/flash-attention, speculative-decoding, multi-GPU topology, and MoE offload considerations, PCIe link degradation, platform-dependent power support, unexpected power-cap/thermal symptoms, and techniques deliberately not automated.
+- **PCIe AI guidance in `doctor`**, covering persistence, measured/conflicting clock and power evidence, datatype capability, memory temperature/clock behaviour, NUMA/application placement, batching, KV-cache/flash-attention, speculative-decoding, multi-GPU topology/split mode, memory-clock/P-state diagnosis, kernel-stability warnings, and MoE offload considerations, PCIe link degradation, platform-dependent power support, unexpected power-cap/thermal symptoms, and techniques deliberately not automated.
 - **PCIe link findings** in `doctor` when current width or generation is below the maximum reported by the driver, with model-load/offload context.
 - **Remote and multi-host RTX awareness**:
   - manual `--host`/`--hosts` targets can be PCIe NVIDIA machines as well as GB10 systems, with remote platform detection driving the default plan and TUI choices;
