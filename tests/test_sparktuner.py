@@ -464,6 +464,13 @@ class UtilityTests(unittest.TestCase):
             with self.subTest(expected=expected):
                 self.assertEqual(mod.gpu_family(row), expected)
 
+    def test_pcie_ai_guidance_warns_below_blackwell_driver_baseline(self):
+        rows = [{"index": 0, "name": "NVIDIA GeForce RTX 5090", "compute_cap": 12.0, "driver_version": "565.90"}]
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            mod.print_pcie_ai_guidance(rows, "12.8")
+        self.assertIn("below NVIDIA's R570 Blackwell CUDA baseline", output.getvalue())
+
     def test_pcie_ai_guidance_is_generation_specific(self):
         rows = [
             {"index": 0, "name": "NVIDIA GeForce RTX 2080 Ti", "compute_cap": 7.5},

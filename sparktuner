@@ -6664,6 +6664,12 @@ def print_pcie_ai_guidance(rows, cuda_version=None):
         if version and version < (12, 9):
             note += f" — current CUDA driver API {cuda_version} is below that FP8 block-scaling baseline"
         print(note)
+        for row in rows:
+            if "RTX 50" not in gpu_family(row):
+                continue
+            driver = numeric_field(row.get("driver_version"))
+            if driver is not None and driver < 570:
+                print(f"  warning: GPU {row.get('index')} driver {row.get('driver_version')} is below NVIDIA's R570 Blackwell CUDA baseline; update the driver deliberately rather than tuning around it")
     print("  not automated: vBIOS/ReBAR changes, kernel-module unlocks, undervolt/overclock offsets, IOMMU weakening, universal wattage presets, persistent memory-clock locks, memory overclocking, ASPM/boot-flag changes, or GSP firmware changes")
 
 
