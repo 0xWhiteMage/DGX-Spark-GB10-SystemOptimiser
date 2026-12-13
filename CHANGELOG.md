@@ -38,6 +38,21 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   - automatic discovery remains deliberately GB10-specific for trusted Spark sync;
   - mixed GB10/PCIe batches are refused for platform-specific plans and limited to clearly generic targets.
 - **Evidence matrix** at `docs/v0.4-local-ai-evidence.md`, separating vendor-documented mechanisms, measured community evidence, weak evidence, advisory-only decisions, and techniques that must not be automated.
+- **Apple Silicon macOS support**:
+  - ARM64 macOS platform detection through local hardware inventory and remote SSH probing;
+  - macOS-aware install/state paths (`/usr/local/bin` and `/var/db/aituner` on macOS);
+  - read-only unified-memory, wired-limit, and charger-power status/doctor/preflight reporting;
+  - explicit experimental `macgpu` applying `iogpu.wired_limit_mb` immediately with headroom validation, first-value rollback, and no persistence hack because macOS resets it at reboot;
+  - explicit experimental `macpower` applying charger-only `pmset -c powermode` with battery policy unchanged and first-value rollback;
+  - Apple-only target gating so Linux/GB10/NVIDIA mutations cannot be applied to macOS.
+- **Generic Linux, AMD iGPU, and Omarchy/Arch support**:
+  - non-NVIDIA Linux is now a distinct `linux-generic` platform rather than falling through to GB10 defaults;
+  - generic Linux receives only `storage` as a stable default, with inappropriate GB10/NVIDIA targets refused;
+  - `doctor` reports distribution, CPU governors/energy preferences, power-profiles-daemon, ACPI platform profile, AMD DRM performance level, and measurement guidance;
+  - Omarchy is detected and users are directed to native `omarchy powerprofiles set ac performance` rather than having the optimiser fight power-profiles-daemon ownership;
+  - explicit experimental `amdpower` writes AMD `power_dpm_force_performance_level` only when the sysfs interface exists, records original per-device values, and rolls them back;
+  - explicit experimental `linuxpower` sets power-profiles-daemon on non-Omarchy Linux, records/restores the first profile, and is refused on Omarchy so native per-source ownership is preserved;
+  - remote SSH probes report Apple Silicon, AMD power-interface, wired-memory-sysctl, pmset, Omarchy, and power-profiles-daemon capability so mixed manual host batches are green-lit per target before any mutation.
 
 - **Adaptive preflight detection** before local and remote apply:
   - OS, kernel, DGX release where present, NVIDIA driver, and firmware versions where exposed through fwupd;
