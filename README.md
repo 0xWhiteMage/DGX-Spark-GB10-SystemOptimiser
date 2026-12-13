@@ -176,7 +176,7 @@ sparktuner setup --host 192.168.1.20 --ssh-user nvidia
 sparktuner setup --host 192.168.1.20 --ssh-user nvidia --ssh-password
 ```
 
-Password mode requires `sshpass` on the controller only (`sudo apt install sshpass` on Ubuntu). The password is not written to disk, shell history, logs, or the remote copy. Blank password uses keys/agent. Bare-IP detection uses standard SSH port 22 and warns rather than blocking valid SSH-config custom ports.
+Password mode requires `sshpass` on the controller only (`sudo apt install sshpass` on Ubuntu). The password is not written to disk, shell history, logs, or the remote copy. Blank password uses keys/agent. Bare-IP detection honours explicit `[host]:port` targets and SSH-config custom ports, warns when SSH is not reachable, and otherwise uses the standard port 22.
 
 Remote mode copies `sparktuner` to a temporary file, runs the selected command there with `sudo`, then deletes the copy. In the TUI it uses non-interactive sudo for key auth, or the entered SSH password as the sudo password. If those differ, press `p` in the TUI or pass `--sudo-password` to enter a separate remote sudo password; otherwise run a normal non-TUI apply so sudo can prompt.
 
@@ -238,6 +238,8 @@ The agent should stop after verification unless you explicitly approve an apply 
 | `sudo sparktuner firmware` | Refresh and apply LVFS firmware updates. |
 
 `reset`, `undo`, and `revert` are aliases. Remote rollback is available with `--host`, for example `sparktuner reset cpu --host user@spark`.
+
+Rollback is baseline restoration rather than generation-by-generation undo: reapplying a target does not stack intermediate states, and resetting it restores the earliest recorded pre-sparktuner values. This conservative behaviour is intentional because later overlapping memory/OOM ownership cannot always be attributed safely.
 
 <a id="tuning-reference"></a>
 
