@@ -28,9 +28,10 @@ jobs:
       - run: ./sparktweak --help >/dev/null
       - run: ./dgxgb10tweak --help >/dev/null
       - run: ./sparktuner setup --dry-run --yes --allow-non-gb10 >/dev/null
-      - run: ./sparktuner apply docker wifi persistence kdump protect linuxpower --dry-run --yes --allow-non-gb10 >/dev/null
+      - run: ./sparktuner apply docker wifi kdump protect linuxpower --dry-run --yes --allow-non-gb10 >/dev/null
       - name: verify platform-specific mutation is refused on generic CI hardware
         run: |
           if ./sparktuner apply cppc --dry-run --yes --allow-non-gb10 >/dev/null 2>&1; then echo 'cppc unexpectedly allowed' >&2; exit 1; fi
+          if ./sparktuner apply persistence --dry-run --yes --allow-non-gb10 >/dev/null 2>&1; then echo 'persistence unexpectedly allowed' >&2; exit 1; fi
           if ./aituner apply power --power-limit 280 --dry-run --yes --allow-non-gb10 >/dev/null 2>&1; then echo 'power unexpectedly allowed' >&2; exit 1; fi
           if ./sparktuner firmware --dry-run --allow-non-gb10 >/dev/null 2>&1; then echo 'firmware unexpectedly allowed' >&2; exit 1; fi
