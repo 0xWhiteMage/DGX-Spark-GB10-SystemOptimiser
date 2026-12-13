@@ -2941,14 +2941,33 @@ def parse_amd_memory_limit(value, total_mb, page_size=4096):
     return gib, int(gib * (1024**3) / page_size)
 
 
-def ttm_builtin_in_kernel():
-    if not Path("/sys/module/ttm").exists():
+def module_builtin_in_kernel(name):
+    if not Path(f"/sys/module/{name}").exists():
         return False
     try:
         modules = Path("/proc/modules").read_text(errors="ignore").splitlines()
     except OSError:
         return False
-    return not any(line.split(None, 1)[0] == "ttm" for line in modules if line.strip())
+    return not any(line.split(None, 1)[0] == name for line in modules if line.strip())
+
+
+def ttm_builtin_in_kernel():
+    return module_builtin_in_kernel("ttm")
+
+
+def conflicting_module_option_configs(module, parameter, managed_path):
+    conflicts = []
+    pattern = re.compile(r"(?m)^[ \t]*options[ \t]+" + re.escape(module) + r"[ \t]+[^\n#]*\b" + re.escape(parameter) + r"[ \t]*=")
+    for path in sorted(Path("/etc/modprobe.d").glob("*.conf")):
+        if path == managed_path:
+            continue
+        try:
+            text = path.read_text(errors="ignore")
+        except OSError:
+            continue
+        if pattern.search(text):
+            conflicts.append(path)
+    return conflicts
 
 
 def conflicting_ttm_pages_limit_configs():
@@ -2960,7 +2979,7 @@ def conflicting_ttm_pages_limit_configs():
             text = path.read_text(errors="ignore")
         except OSError:
             continue
-        if re.search(r"(?m)^\s*options\s+ttm\s+[^#]*\bpages_limit\s*=", text):
+        if re.search(r"(?m)^[ \t]*options[ \t]+ttm[ \t]+[^\n#]*\bpages_limit[ \t]*=", text):
             conflicts.append(path)
     return conflicts
 
@@ -4001,7 +4020,6 @@ def main():
                 elif now - term_time >= TERM_GRACE_SECONDS and active and KILL_ENABLED:
                     if signal_process(pid, signal.SIGKILL):
                         log(f"escalated pid {pid} to SIGKILL")
-                        kill_times.append(now)
                     terminated.pop(pid, None)
 
             kill_times = [when for when in kill_times if now - when <= 600.0]
@@ -4182,8 +4200,8 @@ def validate_oom_options(args):
     hard = getattr(args, "memguard_hard_gib", 3)
     if not (2 <= soft <= 64):
         raise SystemExit("error: --memguard-soft-gib must be between 2 and 64")
-    if not (1 <= hard < soft):
-        raise SystemExit("error: --memguard-hard-gib must be between 1 and below --memguard-soft-gib")
+    if not (1 <= hard < soft) or hard > 32:
+        raise SystemExit("error: --memguard-hard-gib must be between 1 and 32, and below --memguard-soft-gib")
     args.memguard_soft_gib = soft
     args.memguard_hard_gib = hard
     return policy, term, kill, prefer, avoid
@@ -4412,6 +4430,8 @@ def root_block_device():
         return None
     pkname = probe(["lsblk", "-no", "PKNAME", source]).stdout.strip().splitlines()
     name = pkname[0].strip() if pkname and pkname[0].strip() else Path(source).name
+    if Path(f"/sys/block/{name}").exists():
+        return name if valid_block_name(name) else None
     while name and not Path(f"/sys/block/{name}").exists() and len(name) > 1:
         shortened = re.sub(r"p?\d+$", "", name)
         if shortened == name:
@@ -4424,7 +4444,8 @@ def all_nvme_devices():
     root = Path("/sys/block")
     if not root.exists():
         return []
-    return sorted(p.name for p in root.iterdir() if re.fullmatch(r"nvme\d+n\d+", p.name))
+    patterns = (r"nvme\d+n\d+", r"sd[a-z]+", r"vd[a-z]+", r"xvd[a-z]+", r"mmcblk\d+")
+    return sorted(p.name for p in root.iterdir() if any(re.fullmatch(pattern, p.name) for pattern in patterns))
 
 
 def choose_storage_device(requested, dry_run=False):
@@ -4585,7 +4606,10 @@ def apply_headless(dry_run, state, force=False):
     hottest = hottest_thermal_c()
     if rpms and max(rpms) == 0 and hottest is not None and hottest >= 70:
         print(f"warning: fan tachometer reads 0 RPM at {hottest:.0f} C; check cooling before headless boot")
-    current = probe(["systemctl", "get-default"]).stdout.strip()
+    current_result = probe(["systemctl", "get-default"])
+    current = current_result.stdout.strip()
+    if not dry_run and (current_result.returncode or not current):
+        raise RuntimeError("could not read the current systemd default target; rollback would be incomplete")
     if current:
         remember(state, "default_target", current)
     run_change(["systemctl", "set-default", "multi-user.target"], dry_run)
@@ -4642,7 +4666,7 @@ def regenerate_initramfs(state, path, dry_run):
         run_change(["update-initramfs", "-u"], dry_run, timeout=600)
     except (OSError, RuntimeError):
         print(f"warning: initramfs regeneration failed; restoring {path}")
-        restore_file_original(state.get("originals", {}), path, dry_run)
+        restore_file_original((state or {}).get("originals", {}), path, dry_run)
         run_change(["update-initramfs", "-u"], dry_run, check=False, timeout=600)
         raise
 
@@ -4704,6 +4728,9 @@ def apply_thp(dry_run, state):
 def apply_driver(mode, dry_run, state):
     if mode not in {"numa", "driver"}:
         raise SystemExit("error: apply driver requires --coherent-mode numa or driver")
+    conflicts = conflicting_module_option_configs("nvidia", "NVreg_CoherentGPUMemoryMode", COHERENT_CONF)
+    if conflicts and not dry_run:
+        raise SystemExit("error: conflicting NVIDIA coherent-memory configuration exists in " + ", ".join(str(path) for path in conflicts))
     if mode == "driver":
         if not COHERENT_CONF.exists() and not dry_run:
             print("coherent memory mode is already the driver default; no managed file to remove")
@@ -4734,6 +4761,11 @@ def apply_cppc(dry_run, state):
     if mode not in {"N", "0", "Y", "1"}:
         print(f"skip cppc: unexpected auto_sel_mode value {mode!r}")
         return
+    if module_builtin_in_kernel("cppc_cpufreq") and not dry_run:
+        raise SystemExit("error: cppc_cpufreq is built into this kernel; modprobe.d options cannot apply to built-in modules")
+    conflicts = conflicting_module_option_configs("cppc_cpufreq", "auto_sel_mode", CPPC_CONF)
+    if conflicts and not dry_run:
+        raise SystemExit("error: conflicting cppc_cpufreq auto_sel_mode configuration exists in " + ", ".join(str(path) for path in conflicts))
     if not shutil.which("update-initramfs") and not dry_run:
         raise RuntimeError("update-initramfs was not found; cannot persist a cppc module option")
     remember_file_original(state, CPPC_CONF)
@@ -4785,6 +4817,9 @@ def apply_firmware_refresh(refresh_time, dry_run, state):
         write_change(FWUPD_REFRESH_DROPIN, firmware_refresh_dropin_content(refresh_time), dry_run)
         schedule_changed = True
     elif FWUPD_REFRESH_DROPIN.exists():
+        existing = require_text_capture(original_dropin, FWUPD_REFRESH_DROPIN) or ""
+        if "Managed by sparktuner" not in existing and not dry_run:
+            raise SystemExit(f"error: {FWUPD_REFRESH_DROPIN} is not managed by this utility; refusing to remove a custom fwupd schedule")
         remove_path(FWUPD_REFRESH_DROPIN, dry_run)
         schedule_changed = True
     if schedule_changed:
@@ -4806,7 +4841,9 @@ def apply_services(mode, keep_dashboard, refresh_time, dry_run, state):
             print(f"skip {unit}: not installed")
             continue
         remember(state, f"service.{unit}", unit_state(unit))
-        run_change(["systemctl", "disable", "--now", unit], dry_run, check=False)
+        result = run_change(["systemctl", "disable", "--now", unit], dry_run, check=False)
+        if isinstance(result, subprocess.CompletedProcess) and result.returncode:
+            raise RuntimeError(f"could not disable {unit} ({result.returncode}); service reduction is incomplete")
     apply_firmware_refresh(refresh_time, dry_run, state)
     if keep_dashboard:
         print("note: DGX Dashboard left enabled")

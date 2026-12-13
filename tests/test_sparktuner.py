@@ -3339,3 +3339,26 @@ class RemotePlanValidationTests(unittest.TestCase):
             mod.remote_apply("user@spark", ["cpu", "gpu"], args, line_callback=lambda line: None)
         stream.assert_not_called()
         undo.assert_not_called()
+
+
+class PlatformCorrectnessRegressionTests(unittest.TestCase):
+    def test_memguard_hard_limit_matches_embedded_watchdog_ceiling(self):
+        args = types.SimpleNamespace(oom_policy="backstop", oom_term_mib=None, oom_kill_mib=None, memguard_soft_gib=64, memguard_hard_gib=40)
+        with self.assertRaisesRegex(SystemExit, "between 1 and 32"):
+            mod.validate_oom_options(args)
+
+    def test_module_option_conflict_parser_ignores_comments(self):
+        real_path = mod.Path
+        managed = real_path("/tmp/managed.conf")
+        with tempfile.TemporaryDirectory() as directory:
+            conflict = real_path(directory) / "z.conf"
+            conflict.write_text("# options nvidia NVreg_CoherentGPUMemoryMode=driver\noptions nvidia NVreg_CoherentGPUMemoryMode=numa\n")
+            comment_only = real_path(directory) / "a.conf"
+            comment_only.write_text("# options nvidia NVreg_CoherentGPUMemoryMode=numa\n")
+            root = mock.Mock()
+            root.glob.return_value = [comment_only, conflict]
+            def path_factory(value):
+                return root if value == "/etc/modprobe.d" else real_path(value)
+            with mock.patch.object(mod, "Path", side_effect=path_factory):
+                conflicts = mod.conflicting_module_option_configs("nvidia", "NVreg_CoherentGPUMemoryMode", managed)
+        self.assertEqual(conflicts, [conflict])
