@@ -6595,6 +6595,7 @@ def print_pcie_ai_guidance(rows, cuda_version=None):
     print("  measurement: use before/after tokens/s plus `nvidia-smi dmon -s pcu` or equivalent power/clock/temperature logging; short burst benchmarks can hide sustained throttling")
     print("  memory: decode is often VRAM-bandwidth-bound; monitor memory clock/temperature and do not assume lower memory clocks are an efficiency win")
     print("  phase: power caps often cost much more prefill/prompt-processing speed than decode; benchmark both phases rather than copying a single wattage")
+    print("  platform: mobile/workstation cards may reject `nvidia-smi -pl` depending on driver/VBIOS/platform design; use the vendor platform profile instead of forcing unsupported settings")
     print("  mps: multiple small model processes can improve aggregate utilisation, but measured vLLM latency can worsen sharply; compare TTFT/TPOT, not only total throughput")
     print("  pcie: resident decode may tolerate a narrow link, while model load, CPU offload, and MoE expert streaming can be directly PCIe-bandwidth-bound")
     print("  advisory: batching/concurrency, model datatype, KV-cache format, flash-attention support, speculative decoding, NUMA placement, CPU thread count, and application allocator settings usually matter more than universal OS presets")
@@ -6617,7 +6618,7 @@ def print_pcie_ai_guidance(rows, cuda_version=None):
         if version and version < (12, 9):
             note += f" — current CUDA driver API {cuda_version} is below that FP8 block-scaling baseline"
         print(note)
-    print("  not automated: vBIOS/ReBAR changes, kernel-module unlocks, undervolt/overclock offsets, IOMMU weakening, or universal wattage presets")
+    print("  not automated: vBIOS/ReBAR changes, kernel-module unlocks, undervolt/overclock offsets, IOMMU weakening, universal wattage presets, or memory overclocking")
 
 
 def doctor(args):
