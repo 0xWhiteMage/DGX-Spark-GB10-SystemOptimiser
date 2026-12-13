@@ -3362,3 +3362,15 @@ class PlatformCorrectnessRegressionTests(unittest.TestCase):
             with mock.patch.object(mod, "Path", side_effect=path_factory):
                 conflicts = mod.conflicting_module_option_configs("nvidia", "NVreg_CoherentGPUMemoryMode", managed)
         self.assertEqual(conflicts, [conflict])
+
+    def test_gpu_clock_unit_entries_parse_indexed_and_all_gpu_commands(self):
+        text = "ExecStart=/usr/bin/nvidia-smi -lgc 0,2200\nExecStart=/usr/bin/nvidia-smi -i 2 -lgc 0,1800\n"
+        self.assertEqual(mod.gpu_clock_unit_entries(text), {None: 2200, 2: 1800})
+
+    def test_gpu_power_unit_entries_parse_indexed_and_all_gpu_commands(self):
+        text = "ExecStart=/usr/bin/nvidia-smi -pl 350.5\nExecStart=/usr/bin/nvidia-smi -i 1 -pl 250\n"
+        self.assertEqual(mod.gpu_power_unit_entries(text), {None: 350.5, 1: 250.0})
+
+    def test_gpu_clock_unit_description_includes_distinct_values_once(self):
+        unit = mod.gpu_clock_unit_text([(0, 2200), (1, 1800), (2, 2200)])
+        self.assertIn("Description=Local AI GPU clock ceiling (1800/2200 MHz)", unit)

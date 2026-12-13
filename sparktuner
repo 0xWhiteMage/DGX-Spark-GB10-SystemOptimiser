@@ -811,6 +811,7 @@ def detect_hardware():
     gpu = ""
     if smi:
         gpu = probe([smi, "--query-gpu=name", "--format=csv,noheader"]).stdout.strip()
+        gpu = " / ".join(dict.fromkeys(line.strip() for line in gpu.splitlines() if line.strip()))
         pieces.append(gpu)
     text = " | ".join(piece for piece in pieces if piece)
     lower = text.lower()
@@ -3066,8 +3067,14 @@ def apply_time(dry_run, state):
         remember(state, "service.systemd-timesyncd.service", unit_state("systemd-timesyncd.service"))
     if unit_exists(chrony_unit):
         remember(state, f"service.{chrony_unit}", unit_state(chrony_unit))
-    run_change(["systemctl", "disable", "--now", "systemd-timesyncd.service"], dry_run, check=False)
-    run_change(["systemctl", "enable", "--now", chrony_unit], dry_run, check=False)
+    if unit_exists("systemd-timesyncd.service"):
+        result = run_change(["systemctl", "disable", "--now", "systemd-timesyncd.service"], dry_run, check=False)
+        if isinstance(result, subprocess.CompletedProcess) and result.returncode:
+            raise RuntimeError(f"could not disable systemd-timesyncd.service ({result.returncode})")
+    if unit_exists(chrony_unit):
+        result = run_change(["systemctl", "enable", "--now", chrony_unit], dry_run, check=False)
+        if isinstance(result, subprocess.CompletedProcess) and result.returncode:
+            raise RuntimeError(f"could not enable {chrony_unit} ({result.returncode})")
     run_change(["systemctl", "restart", chrony_unit], dry_run)
     print("note: an already-latched EC is not cleared by software; shut down, remove AC power for 1-5 minutes, then boot")
 
@@ -3079,8 +3086,9 @@ def gpu_clock_unit_text(entries, smi_path="/usr/bin/nvidia-smi"):
         selector = f" -i {index}" if index is not None else ""
         starts += f"ExecStart={smi_path}{selector} -lgc 0,{mhz}\n"
         stops += f"ExecStop=-{smi_path}{selector} -rgc\n"
+    clock_summary = "/".join(str(value) for value in sorted({clock for _index, clock in entries}))
     return f"""[Unit]
-Description=Local AI GPU clock ceiling ({mhz} MHz)
+Description=Local AI GPU clock ceiling ({clock_summary} MHz)
 After=nvidia-persistenced.service
 StartLimitIntervalSec=0
 
@@ -3106,6 +3114,10 @@ def gpu_clock_unit_entries(text):
         match = re.fullmatch(r"ExecStart=\S+ -i (\d+) -lgc 0,(\d+)", line.strip())
         if match:
             entries[int(match.group(1))] = int(match.group(2))
+            continue
+        match = re.fullmatch(r"ExecStart=\S+ -lgc 0,(\d+)", line.strip())
+        if match:
+            entries[None] = int(match.group(1))
     return entries
 
 
@@ -3220,7 +3232,12 @@ def apply_gpu(mhz, dry_run, state=None, gpu_index=None):
     except OSError:
         existing_text = ""
     current_indices = {row["index"] for row in rows}
-    persisted = {index: clock for index, clock in gpu_clock_unit_entries(existing_text).items() if index in current_indices and index not in entries}
+    existing_entries = gpu_clock_unit_entries(existing_text)
+    wildcard_clock = existing_entries.pop(None, None)
+    if wildcard_clock is not None:
+        for index in current_indices:
+            existing_entries.setdefault(index, wildcard_clock)
+    persisted = {index: clock for index, clock in existing_entries.items() if index in current_indices and index not in entries}
     persisted.update(entries)
     unit_entries = sorted(persisted.items()) if persisted else [(index, mhz) for index in indices]
     write_change(GPU_UNIT, gpu_clock_unit_text(unit_entries, smi or "/usr/bin/nvidia-smi"), dry_run)
@@ -3319,6 +3336,10 @@ def gpu_power_unit_entries(text):
         match = re.fullmatch(r"ExecStart=\S+ -i (\d+) -pl ([0-9]+(?:\.[0-9]+)?)", line.strip())
         if match:
             entries[int(match.group(1))] = float(match.group(2))
+            continue
+        match = re.fullmatch(r"ExecStart=\S+ -pl ([0-9]+(?:\.[0-9]+)?)", line.strip())
+        if match:
+            entries[None] = float(match.group(1))
     return entries
 
 
@@ -3362,7 +3383,12 @@ def apply_power(dry_run, state, args):
     except OSError:
         existing_text = ""
     current_indices = {row["index"] for row in rows}
-    persisted = {index: watts for index, watts in gpu_power_unit_entries(existing_text).items() if index in current_indices and index not in entries}
+    existing_entries = gpu_power_unit_entries(existing_text)
+    wildcard_watts = existing_entries.pop(None, None)
+    if wildcard_watts is not None:
+        for index in current_indices:
+            existing_entries.setdefault(index, wildcard_watts)
+    persisted = {index: watts for index, watts in existing_entries.items() if index in current_indices and index not in entries}
     persisted.update(entries)
     unit_entries = sorted(persisted.items())
     for index, watts in entries.items():
@@ -3581,11 +3607,11 @@ PROTECT_TEXT = os.environ.get(
 try:
     PREFER = re.compile(PREFER_TEXT)
 except re.error:
-    PREFER = re.compile("vllm|llama-server|ollama")
+    PREFER = re.compile("vllm|VLLM|llama-server|ollama")
 try:
     PROTECT = re.compile(PROTECT_TEXT)
 except re.error:
-    PROTECT = re.compile("systemd|sshd|dockerd|containerd")
+    PROTECT = re.compile("systemd|sshd|dockerd|containerd|dgxgb10-memory")
 
 
 def log(message):
@@ -3864,9 +3890,7 @@ def protected_process(info):
 def nvidia_descriptor_present(pid):
     fd_dir = Path(f"/proc/{pid}/fd")
     try:
-        for index, fd in enumerate(fd_dir.iterdir()):
-            if index >= 256:
-                break
+        for fd in fd_dir.iterdir():
             try:
                 if os.readlink(fd).startswith("/dev/nvidia"):
                     return True
@@ -5071,7 +5095,7 @@ def apply_kdump(dry_run, state):
     elif crashkernel_active(cmdline):
         print("warning: crashkernel is active but no managed GRUB entry was found; inspect the boot configuration manually")
     else:
-        print("no active kdump reservation detected")
+        print("skip kdump: service and managed GRUB crashkernel configuration were not present")
 
 
 def canonical_name(name):
@@ -8810,15 +8834,19 @@ def _undo_unlocked(args):
                             run_change(command, args.dry_run)
                 elif smi or args.dry_run:
                     command = [smi or "/usr/bin/nvidia-smi"]
-                    if originals.get("gpu_locked_clock"):
-                        command += ["-lgc", f"0,{originals['gpu_locked_clock']}"]
+                    legacy_clock = originals.get("gpu_locked_clock")
+                    legacy_value = numeric_field(legacy_clock)
+                    if legacy_clock is not None and legacy_value is None:
+                        raise RuntimeError(f"invalid recorded GPU clock {legacy_clock!r}")
+                    if legacy_value:
+                        command += ["-lgc", f"0,{int(legacy_value)}"]
                     else:
                         command.append("-rgc")
                     run_change(command, args.dry_run)
             elif target == "power":
                 run_change(["systemctl", "disable", "--now", GPU_POWER_UNIT.name], args.dry_run, check=False)
                 if not restore_file_original(originals, GPU_POWER_UNIT, args.dry_run):
-                    remove_path(GPU_POWER_UNIT, args.dry_run)
+                    print(f"no recorded power apply for {GPU_POWER_UNIT}; leaving current file unchanged")
                 run_change(["systemctl", "daemon-reload"], args.dry_run)
                 smi = shutil.which("nvidia-smi")
                 power_originals = originals.get("gpu_power_limits", {})
@@ -8857,7 +8885,7 @@ def _undo_unlocked(args):
                 failures = []
                 for name, mode in levels.items():
                     path = Path(name)
-                    if mode not in {"auto", "low", "high"} or not str(path).startswith("/sys/class/drm/card"):
+                    if mode not in {"auto", "low", "high"} or not re.fullmatch(r"/sys/class/drm/card\d+/device/power_dpm_force_performance_level", str(path)):
                         failures.append(f"{path}: invalid recorded AMD power level")
                         continue
                     print(f"+ restore {path} to {mode}")
@@ -8875,7 +8903,7 @@ def _undo_unlocked(args):
                 failures = []
                 for name, micro in caps.items():
                     path = Path(name)
-                    if not str(path).startswith("/sys/class/drm/card") or not isinstance(micro, int) or micro <= 0:
+                    if not re.fullmatch(r"/sys/class/drm/card\d+/device/hwmon/hwmon\d+/power1_cap", str(path)) or not isinstance(micro, int) or isinstance(micro, bool) or micro <= 0:
                         failures.append(f"{path}: invalid recorded power cap")
                         continue
                     print(f"+ restore {path} to {micro} microW")
@@ -9001,11 +9029,14 @@ def _undo_unlocked(args):
                 for key, value in originals.items():
                     if key.startswith("readahead_kb."):
                         name = key.split(".", 1)[1]
+                        if not valid_block_name(name) or numeric_field(value) is None or float(value) < 0:
+                            storage_failures.append(f"{name}: invalid recorded readahead value")
+                            continue
                         path = Path(f"/sys/block/{name}/queue/read_ahead_kb")
                         print(f"+ restore {path} to {value}")
                         if not args.dry_run and path.exists():
                             try:
-                                path.write_text(str(value))
+                                path.write_text(str(int(float(value))))
                             except OSError as exc:
                                 storage_failures.append(f"{path}: {exc}")
                                 print(f"warning: could not restore {path}: {exc}", file=sys.stderr)
