@@ -2409,6 +2409,14 @@ yes
         self.assertIn("RTX 4090", info["description"])
         self.assertNotIn("nvidia-gpu:", info["description"])
 
+    def test_ssh_probe_does_not_treat_dmi_nvidia_text_as_a_gpu(self):
+        output = "__SPARKTUNER_UNAME__Linux\n--HARDWARE--\nWorkstation\nNVIDIA\n--SUDO--\nyes\n--PYTHON--\nyes\n"
+        result = types.SimpleNamespace(returncode=0, stdout=output, stderr="")
+        with mock.patch.object(mod.subprocess, "run", return_value=result):
+            info = mod.ssh_probe_host("user@linux")
+        self.assertFalse(info["nvidia"])
+        self.assertEqual(mod.ssh_info_kind(info), "linux-generic")
+
     def test_cluster_greenlight_refuses_platform_specific_mixed_plan(self):
         args = types.SimpleNamespace(allow_non_gb10=False, dry_run=True)
         infos = [
