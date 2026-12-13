@@ -497,6 +497,9 @@ def load_state():
     active = state.get("active_apply", {})
     if not isinstance(originals, dict) or not isinstance(active, dict):
         raise RuntimeError(f"rollback state {STATE_PATH} has an invalid shape; move it aside or restore it before applying")  # noqa: TRY004
+    applied_targets = state.get("applied_targets", [])
+    if not isinstance(applied_targets, list) or not all(isinstance(target, str) for target in applied_targets):
+        raise RuntimeError(f"rollback state {STATE_PATH} has an invalid applied-target history; move it aside or restore it before applying")
     return state
 
 
@@ -4898,6 +4901,22 @@ def tui_setup(args):
         raise SystemExit("apply failed: " + applied["error"])
     return result["targets"], True
 
+def record_applied_target(state, target):
+    if "applied_targets" not in state:
+        # shortcut: legacy states cannot identify exactly which targets wrote their originals,
+        # so retain legacy undo reach for migrated states rather than falsely skipping real changes.
+        state["applied_targets"] = sorted(SIMPLE_TWEAKS - {"firmware"}) if state.get("originals") else []
+    applied = state["applied_targets"]
+    if target not in applied:
+        applied.append(target)
+
+
+def target_was_applied(state, target):
+    if "applied_targets" not in state:
+        return True
+    return target in state.get("applied_targets", [])
+
+
 def _apply_targets_unlocked(targets, args):
     print_preflight(targets, args)
     state = load_state()
@@ -4906,7 +4925,7 @@ def _apply_targets_unlocked(targets, args):
         existing_active = state.get("active_apply") or {}
         if existing_active.get("targets"):
             raise SystemExit("error: an interrupted apply journal already exists; run `sudo sparktuner reset --interrupted-rollback` to inspect/rollback before applying again")
-        state["active_apply"] = {"targets": journal}
+        state["active_apply"] = {"targets": journal, "preexisting_applied": list(state.get("applied_targets", []))}
         save_state(state)
         args.apply_started = True
     completed = False
@@ -4959,6 +4978,7 @@ def _apply_targets_unlocked(targets, args):
                     apply_cppc(args.dry_run, state)
                 elif target == "firmware":
                     firmware_update(args.dry_run)
+                record_applied_target(state, target)
             finally:
                 save_state(state, args.dry_run)
         completed = True
@@ -5659,6 +5679,9 @@ def undo_expand_targets(targets):
 
 def clear_completed_undo_originals(state, target):
     originals = state.get("originals", {})
+    applied = state.get("applied_targets")
+    if isinstance(applied, list) and target in applied:
+        applied.remove(target)
 
     def file_keys(*paths):
         keys = set()
@@ -5750,6 +5773,10 @@ def _undo_unlocked(args):
     completed_undo_targets = []
     for target in targets:
         print(f"\n== undo {target} ==")
+        if not getattr(args, "interrupted_rollback", False) and not target_was_applied(state, target):
+            print(f"skip {target}: no completed apply is recorded")
+            completed_undo_targets.append(target)
+            continue
         failures = getattr(args, "_undo_failures", None)
         if failures is None:
             failures = []
@@ -5993,6 +6020,13 @@ def _undo_unlocked(args):
         restore_services_or_raise([(key.split(".", 1)[1], prior) for key, prior in originals.items() if key.startswith("service.")], args.dry_run)
     active = state.get("active_apply")
     if active:
+        if getattr(args, "interrupted_rollback", False):
+            preexisting = set(active.get("preexisting_applied", []))
+            applied = state.get("applied_targets")
+            if isinstance(applied, list):
+                for target in completed_undo_targets:
+                    if target not in preexisting and target in applied:
+                        applied.remove(target)
         remaining = [target for target in active.get("targets", []) if target not in completed_undo_targets]
         if remaining:
             active["targets"] = remaining

@@ -1590,6 +1590,54 @@ class UtilityTests(unittest.TestCase):
         text = output.getvalue()
         self.assertLess(text.index("scaling_max_freq"), text.index("scaling_min_freq"))
 
+
+
+    def test_legacy_state_migration_retains_existing_undo_reach(self):
+        state = {"originals": {"cpu_policies": {}}}
+        mod.record_applied_target(state, "memory")
+        self.assertIn("cpu", state["applied_targets"])
+        self.assertIn("memory", state["applied_targets"])
+        fresh = {"originals": {}}
+        mod.record_applied_target(fresh, "memory")
+        self.assertEqual(fresh["applied_targets"], ["memory"])
+
+    def test_undo_skips_target_without_completed_apply_history(self):
+        state = {"originals": {}, "applied_targets": []}
+        args = types.SimpleNamespace(targets=["cpu"], host=None, dry_run=True)
+        output = io.StringIO()
+        with mock.patch.object(mod, "load_state", return_value=state), mock.patch.object(mod, "run_change") as run, contextlib.redirect_stdout(output):
+            mod.undo(args)
+        self.assertIn("skip cpu: no completed apply is recorded", output.getvalue())
+        run.assert_not_called()
+
+    def test_completed_apply_history_marker_is_cleared_after_undo(self):
+        state = {"originals": {}, "applied_targets": ["cpu"]}
+        args = types.SimpleNamespace(targets=["cpu"], host=None, dry_run=True)
+        with mock.patch.object(mod, "load_state", return_value=state), contextlib.redirect_stdout(io.StringIO()):
+            mod.undo(args)
+        self.assertNotIn("cpu", state["applied_targets"])
+
+
+    def test_interrupted_rollback_removes_only_new_apply_markers(self):
+        state = {
+            "originals": {},
+            "applied_targets": ["cpu"],
+            "active_apply": {"targets": ["cpu"], "originals": {}, "files": {}, "preexisting_applied": []},
+        }
+        args = types.SimpleNamespace(targets=[], host=None, dry_run=True, interrupted_rollback=True)
+        with mock.patch.object(mod, "load_state", return_value=state), contextlib.redirect_stdout(io.StringIO()):
+            mod.undo(args)
+        self.assertNotIn("cpu", state["applied_targets"])
+
+        state = {
+            "originals": {},
+            "applied_targets": ["cpu"],
+            "active_apply": {"targets": ["cpu"], "originals": {}, "files": {}, "preexisting_applied": ["cpu"]},
+        }
+        with mock.patch.object(mod, "load_state", return_value=state), contextlib.redirect_stdout(io.StringIO()):
+            mod.undo(args)
+        self.assertIn("cpu", state["applied_targets"])
+
     def test_undo_gpu_restores_recorded_locked_clock(self):
         originals = {"gpu_locked_clock": 2000}
         args = types.SimpleNamespace(targets=["gpu"], host=None, dry_run=True)
