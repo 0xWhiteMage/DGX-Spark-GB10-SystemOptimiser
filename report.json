@@ -1,12 +1,12 @@
 {
   "version": "1.205.0",
   "verdict": "YELLOW",
-  "why": "No critical issues; 0 high, 4 medium, 7 low findings worth a look",
+  "why": "No critical issues; 0 high, 4 medium, 8 low findings worth a look",
   "counts": {
     "critical": 0,
     "high": 0,
     "medium": 4,
-    "low": 7,
+    "low": 8,
     "info": 4
   },
   "meta": {
@@ -17,18 +17,18 @@
     "mode": "docker (--network none, read-only)",
     "profile": "balanced",
     "files": 19,
-    "seconds": 9.8,
-    "scanned_at": "2026-12-13T11:04:38Z",
+    "seconds": 8.9,
+    "scanned_at": "2026-12-13T13:05:06Z",
     "tools": {
       "gitleaks": {
         "findings": 0,
-        "seconds": 0.7,
+        "seconds": 0.6,
         "ok": true,
         "version": "8.30.1"
       },
       "semgrep": {
         "findings": 0,
-        "seconds": 2.6,
+        "seconds": 1.7,
         "ok": true,
         "version": "1.188.0"
       },
@@ -40,19 +40,19 @@
       },
       "bandit": {
         "findings": 10,
-        "seconds": 0.9,
+        "seconds": 0.6,
         "ok": true,
         "version": "1.9.4"
       },
       "agent-checks": {
-        "findings": 14,
-        "seconds": 3.3,
+        "findings": 15,
+        "seconds": 2.0,
         "ok": true,
         "files": 19
       },
       "osv-scanner": {
         "findings": 0,
-        "seconds": 0.1,
+        "seconds": 0.0,
         "ok": true,
         "version": "2.7.0"
       }
@@ -106,7 +106,7 @@
         "critical": 0,
         "high": 0,
         "medium": 4,
-        "low": 7,
+        "low": 8,
         "info": 4
       }
     },
@@ -116,8 +116,8 @@
         {
           "value": "github.com",
           "file": "CHANGELOG.md",
-          "line": 154,
-          "count": 53,
+          "line": 169,
+          "count": 56,
           "doc": true,
           "test": false,
           "verified": false,
@@ -126,7 +126,7 @@
         {
           "value": "forums.developer.nvidia.com",
           "file": "README.md",
-          "line": 532,
+          "line": 588,
           "count": 24,
           "doc": true,
           "test": false,
@@ -136,7 +136,7 @@
         {
           "value": "docs.nvidia.com",
           "file": "README.md",
-          "line": 283,
+          "line": 335,
           "count": 20,
           "doc": true,
           "test": false,
@@ -166,7 +166,7 @@
         {
           "value": "al-engr.com",
           "file": "README.md",
-          "line": 535,
+          "line": 591,
           "count": 4,
           "doc": true,
           "test": false,
@@ -176,7 +176,7 @@
         {
           "value": "technotim.com",
           "file": "README.md",
-          "line": 542,
+          "line": 598,
           "count": 4,
           "doc": true,
           "test": false,
@@ -186,7 +186,7 @@
         {
           "value": "www.junczys.net",
           "file": "README.md",
-          "line": 283,
+          "line": 335,
           "count": 4,
           "doc": true,
           "test": false,
@@ -196,7 +196,7 @@
         {
           "value": "adithya-rajendran.com",
           "file": "README.md",
-          "line": 535,
+          "line": 591,
           "count": 2,
           "doc": true,
           "test": false,
@@ -216,7 +216,7 @@
         {
           "value": "geetachauhan.substack.com",
           "file": "README.md",
-          "line": 538,
+          "line": 594,
           "count": 2,
           "doc": true,
           "test": false,
@@ -236,7 +236,7 @@
         {
           "value": "kearugalabs.com",
           "file": "README.md",
-          "line": 582,
+          "line": 638,
           "count": 2,
           "doc": true,
           "test": false,
@@ -256,7 +256,17 @@
         {
           "value": "kernelsparks.com",
           "file": "README.md",
-          "line": 545,
+          "line": 601,
+          "count": 2,
+          "doc": true,
+          "test": false,
+          "verified": false,
+          "source": "static"
+        },
+        {
+          "value": "omarchylinux.org",
+          "file": "docs/v0.4-local-ai-evidence.md",
+          "line": 200,
           "count": 2,
           "doc": true,
           "test": false,
@@ -266,7 +276,7 @@
         {
           "value": "sparkrun.dev",
           "file": "README.md",
-          "line": 545,
+          "line": 601,
           "count": 2,
           "doc": true,
           "test": false,
@@ -276,7 +286,17 @@
         {
           "value": "www.kernel.org",
           "file": "README.md",
-          "line": 283,
+          "line": 335,
+          "count": 2,
+          "doc": true,
+          "test": false,
+          "verified": false,
+          "source": "static"
+        },
+        {
+          "value": "www.phoronix.com",
+          "file": "docs/v0.4-local-ai-evidence.md",
+          "line": 160,
           "count": 2,
           "doc": true,
           "test": false,
@@ -296,7 +316,17 @@
         {
           "value": "arxiv.org",
           "file": "docs/v0.4-local-ai-evidence.md",
-          "line": 154,
+          "line": 173,
+          "count": 1,
+          "doc": true,
+          "test": false,
+          "verified": false,
+          "source": "static"
+        },
+        {
+          "value": "blog.mfilipe.eu",
+          "file": "docs/v0.4-local-ai-evidence.md",
+          "line": 198,
           "count": 1,
           "doc": true,
           "test": false,
@@ -306,7 +336,7 @@
         {
           "value": "blog.saikirans.com",
           "file": "docs/v0.4-local-ai-evidence.md",
-          "line": 133,
+          "line": 152,
           "count": 1,
           "doc": true,
           "test": false,
@@ -316,7 +346,7 @@
         {
           "value": "chrystianschutz.com",
           "file": "docs/v0.4-local-ai-evidence.md",
-          "line": 145,
+          "line": 164,
           "count": 1,
           "doc": true,
           "test": false,
@@ -334,9 +364,19 @@
           "source": "static"
         },
         {
+          "value": "docs.kernel.org",
+          "file": "docs/v0.4-local-ai-evidence.md",
+          "line": 195,
+          "count": 1,
+          "doc": true,
+          "test": false,
+          "verified": false,
+          "source": "static"
+        },
+        {
           "value": "docs.pytorch.org",
           "file": "docs/v0.4-local-ai-evidence.md",
-          "line": 128,
+          "line": 147,
           "count": 1,
           "doc": true,
           "test": false,
@@ -346,7 +386,7 @@
         {
           "value": "doug.sh",
           "file": "docs/v0.4-local-ai-evidence.md",
-          "line": 160,
+          "line": 179,
           "count": 1,
           "doc": true,
           "test": false,
@@ -366,7 +406,7 @@
         {
           "value": "gpuwerk.com",
           "file": "docs/v0.4-local-ai-evidence.md",
-          "line": 131,
+          "line": 150,
           "count": 1,
           "doc": true,
           "test": false,
@@ -386,7 +426,7 @@
         {
           "value": "insiderllm.com",
           "file": "docs/v0.4-local-ai-evidence.md",
-          "line": 143,
+          "line": 162,
           "count": 1,
           "doc": true,
           "test": false,
@@ -396,7 +436,7 @@
         {
           "value": "jeanfbrito.github.io",
           "file": "docs/v0.4-local-ai-evidence.md",
-          "line": 142,
+          "line": 161,
           "count": 1,
           "doc": true,
           "test": false,
@@ -407,6 +447,16 @@
           "value": "ko-fi.com",
           "file": "README.md",
           "line": 19,
+          "count": 1,
+          "doc": true,
+          "test": false,
+          "verified": false,
+          "source": "static"
+        },
+        {
+          "value": "ml-explore.github.io",
+          "file": "docs/v0.4-local-ai-evidence.md",
+          "line": 190,
           "count": 1,
           "doc": true,
           "test": false,
@@ -426,7 +476,7 @@
         {
           "value": "nvidia.github.io",
           "file": "docs/v0.4-local-ai-evidence.md",
-          "line": 127,
+          "line": 146,
           "count": 1,
           "doc": true,
           "test": false,
@@ -436,7 +486,7 @@
         {
           "value": "racksandwatts.com",
           "file": "docs/v0.4-local-ai-evidence.md",
-          "line": 137,
+          "line": 156,
           "count": 1,
           "doc": true,
           "test": false,
@@ -456,7 +506,7 @@
         {
           "value": "reddit.sentinel-team.org",
           "file": "docs/v0.4-local-ai-evidence.md",
-          "line": 138,
+          "line": 157,
           "count": 1,
           "doc": true,
           "test": false,
@@ -466,7 +516,7 @@
         {
           "value": "retrivium.ai",
           "file": "docs/v0.4-local-ai-evidence.md",
-          "line": 163,
+          "line": 182,
           "count": 1,
           "doc": true,
           "test": false,
@@ -477,6 +527,16 @@
           "value": "semver.org",
           "file": "CHANGELOG.md",
           "line": 5,
+          "count": 1,
+          "doc": true,
+          "test": false,
+          "verified": false,
+          "source": "static"
+        },
+        {
+          "value": "support.apple.com",
+          "file": "docs/v0.4-local-ai-evidence.md",
+          "line": 191,
           "count": 1,
           "doc": true,
           "test": false,
@@ -504,9 +564,29 @@
           "source": "static"
         },
         {
+          "value": "wccftech.com",
+          "file": "docs/v0.4-local-ai-evidence.md",
+          "line": 194,
+          "count": 1,
+          "doc": true,
+          "test": false,
+          "verified": false,
+          "source": "static"
+        },
+        {
+          "value": "www.kyu.co",
+          "file": "docs/v0.4-local-ai-evidence.md",
+          "line": 193,
+          "count": 1,
+          "doc": true,
+          "test": false,
+          "verified": false,
+          "source": "static"
+        },
+        {
           "value": "www.mauriziofonte.it",
           "file": "docs/v0.4-local-ai-evidence.md",
-          "line": 151,
+          "line": 170,
           "count": 1,
           "doc": true,
           "test": false,
@@ -516,17 +596,7 @@
         {
           "value": "www.nvidia.com",
           "file": "docs/v0.4-local-ai-evidence.md",
-          "line": 129,
-          "count": 1,
-          "doc": true,
-          "test": false,
-          "verified": false,
-          "source": "static"
-        },
-        {
-          "value": "www.phoronix.com",
-          "file": "docs/v0.4-local-ai-evidence.md",
-          "line": 141,
+          "line": 148,
           "count": 1,
           "doc": true,
           "test": false,
@@ -539,7 +609,7 @@
         {
           "value": "exec(",
           "file": "tests/test_sparktuner.py",
-          "line": 2299,
+          "line": 2537,
           "count": 1,
           "doc": false,
           "test": true,
@@ -553,9 +623,9 @@
     "coverage": {
       "files_total": 19,
       "files_scanned": 10,
-      "bytes_total": 985107,
-      "bytes_scanned": 298855,
-      "bytes_scanned_pct": 30.3,
+      "bytes_total": 1055042,
+      "bytes_scanned": 331491,
+      "bytes_scanned_pct": 31.4,
       "skipped": {
         "archive": 0,
         "binary": 0,
@@ -587,7 +657,7 @@
     },
     "evidence": {
       "counts": {
-        "static": 15,
+        "static": 16,
         "manifest": 0,
         "dependency": 0,
         "api": 0,
@@ -599,7 +669,8 @@
     },
     "privacy_summary": {
       "pii": [
-        "log line with PII"
+        "log line with PII",
+        "logged object likely containing PII"
       ],
       "network": [
         "kearugalabs.com",
@@ -612,7 +683,7 @@
         "privacy policy present"
       ]
     },
-    "privacy_profile": "Privacy profile: 0 tracker vendor(s), 2 third-party host(s), 1 PII item(s)",
+    "privacy_profile": "Privacy profile: 0 tracker vendor(s), 2 third-party host(s), 2 PII item(s)",
     "checks": {
       "gha-curl-pipe-shell": {
         "evaluated": true,
@@ -717,13 +788,14 @@
     "image_ref": "ghcr.io/javierbits/repobeagle:v1.205.0",
     "image_digest": "ghcr.io/javierbits/repobeagle@sha256:3c8d2d88be8508a71d4c941e9fcf4b911150b5bd13423e9f95b361ec6f0528f2",
     "toolchain_ref": "04f272460f6c36b5debb90ce8a03b927800a9bae",
-    "run_url": "https://github.com/0xWhiteMage/DGX-Spark-GB10-SystemOptimiser/actions/runs/49101659743",
+    "run_url": "https://github.com/0xWhiteMage/DGX-Spark-GB10-SystemOptimiser/actions/runs/49113063805",
     "scanned_repo": "0xWhiteMage/DGX-Spark-GB10-SystemOptimiser",
-    "scanned_sha": "aebcad2228e0fa0a70c4ac6b915c2162ce1eaae2"
+    "scanned_sha": "a39fd430259a48e655c2fb4f6db31234492ff5a9"
   },
   "privacy_summary": {
     "pii": [
-      "log line with PII"
+      "log line with PII",
+      "logged object likely containing PII"
     ],
     "network": [
       "kearugalabs.com",
@@ -743,9 +815,9 @@
       "severity": "medium",
       "rule": "Bandit B108",
       "file": "tests/test_sparktuner.py",
-      "line": 1344,
+      "line": 1582,
       "title": "Bandit B108: hardcoded_tmp_directory",
-      "snippet": "1343 return 0 1344 with mock.patch.object(mod, \"copy_remote_script\", return_value=\"/tmp/sparktuner\"), mock.patch.object(mod, \"stream_ssh_lines\", side_effect=str",
+      "snippet": "1581 return 0 1582 with mock.patch.object(mod, \"copy_remote_script\", return_value=\"/tmp/sparktuner\"), mock.patch.object(mod, \"stream_ssh_lines\", side_effect=str",
       "meaning": "Probable insecure usage of temp file/directory.",
       "evidence": "static",
       "remediation": "read the bandit rule documentation for the flagged call and fix the call site",
@@ -756,9 +828,9 @@
       "severity": "medium",
       "rule": "Bandit B108",
       "file": "tests/test_sparktuner.py",
-      "line": 1354,
+      "line": 1592,
       "title": "Bandit B108: hardcoded_tmp_directory",
-      "snippet": "1353 returns = iter([0, 0, 1]) 1354 with mock.patch.object(mod, \"copy_remote_script\", return_value=\"/tmp/sparktuner\"), mock.patch.object(mod, \"stream_ssh_lines\"",
+      "snippet": "1591 returns = iter([0, 0, 1]) 1592 with mock.patch.object(mod, \"copy_remote_script\", return_value=\"/tmp/sparktuner\"), mock.patch.object(mod, \"stream_ssh_lines\"",
       "meaning": "Probable insecure usage of temp file/directory.",
       "evidence": "static",
       "remediation": "read the bandit rule documentation for the flagged call and fix the call site",
@@ -769,9 +841,9 @@
       "severity": "medium",
       "rule": "Bandit B108",
       "file": "tests/test_sparktuner.py",
-      "line": 1363,
+      "line": 1601,
       "title": "Bandit B108: hardcoded_tmp_directory",
-      "snippet": "1362 args = self.wizard_args(host=\"user@spark\", dry_run=True) 1363 with mock.patch.object(mod, \"copy_remote_script\", return_value=\"/tmp/sparktuner\"), mock.patch",
+      "snippet": "1600 args = self.wizard_args(host=\"user@spark\", dry_run=True) 1601 with mock.patch.object(mod, \"copy_remote_script\", return_value=\"/tmp/sparktuner\"), mock.patch",
       "meaning": "Probable insecure usage of temp file/directory.",
       "evidence": "static",
       "remediation": "read the bandit rule documentation for the flagged call and fix the call site",
@@ -782,9 +854,9 @@
       "severity": "medium",
       "rule": "Bandit B108",
       "file": "tests/test_sparktuner.py",
-      "line": 1374,
+      "line": 1612,
       "title": "Bandit B108: hardcoded_tmp_directory",
-      "snippet": "1373 return 0 1374 with mock.patch.object(mod, \"copy_remote_script\", return_value=\"/tmp/sparktuner\"), mock.patch.object(mod, \"stream_ssh_lines\", side_effect=can",
+      "snippet": "1611 return 0 1612 with mock.patch.object(mod, \"copy_remote_script\", return_value=\"/tmp/sparktuner\"), mock.patch.object(mod, \"stream_ssh_lines\", side_effect=can",
       "meaning": "Probable insecure usage of temp file/directory.",
       "evidence": "static",
       "remediation": "read the bandit rule documentation for the flagged call and fix the call site",
@@ -808,9 +880,9 @@
       "severity": "low",
       "rule": "Bandit B105",
       "file": "tests/test_sparktuner.py",
-      "line": 1102,
+      "line": 1338,
       "title": "Bandit B105: hardcoded_password_string",
-      "snippet": "1101 args = self.wizard_args(hosts=\"user@spark-b\", host=None, yes=True, ssh_password_auth=False, dry_run=False) 1102 args.sudo_password_text = \"sudosecret\" 1103",
+      "snippet": "1337 args = self.wizard_args(hosts=\"user@spark-b\", host=None, yes=True, ssh_password_auth=False, dry_run=False) 1338 args.sudo_password_text = \"sudosecret\" 1339",
       "meaning": "Possible hardcoded password: 'sudosecret'",
       "evidence": "static",
       "remediation": "read the bandit rule documentation for the flagged call and fix the call site",
@@ -821,9 +893,9 @@
       "severity": "low",
       "rule": "Bandit B105",
       "file": "tests/test_sparktuner.py",
-      "line": 1118,
+      "line": 1354,
       "title": "Bandit B105: hardcoded_password_string",
-      "snippet": "1117 args = self.wizard_args(dry_run=False) 1118 args.sudo_password_text = \"sudosecret\" 1119 infos = [{\"host\": \"user@spark-b\", \"linux\": True, \"detected\": True,",
+      "snippet": "1353 args = self.wizard_args(dry_run=False) 1354 args.sudo_password_text = \"sudosecret\" 1355 infos = [{\"host\": \"user@spark-b\", \"linux\": True, \"detected\": True,",
       "meaning": "Possible hardcoded password: 'sudosecret'",
       "evidence": "static",
       "remediation": "read the bandit rule documentation for the flagged call and fix the call site",
@@ -834,9 +906,9 @@
       "severity": "low",
       "rule": "Bandit B105",
       "file": "tests/test_sparktuner.py",
-      "line": 1337,
+      "line": 1575,
       "title": "Bandit B105: hardcoded_password_string",
-      "snippet": "1336 args = self.wizard_args(host=\"user@spark\", dry_run=False) 1337 args.sudo_password_text = \"sudosecret\" 1338 seen = {}",
+      "snippet": "1574 args = self.wizard_args(host=\"user@spark\", dry_run=False) 1575 args.sudo_password_text = \"sudosecret\" 1576 seen = {}",
       "meaning": "Possible hardcoded password: 'sudosecret'",
       "evidence": "static",
       "remediation": "read the bandit rule documentation for the flagged call and fix the call site",
@@ -847,9 +919,9 @@
       "severity": "low",
       "rule": "Bandit B105",
       "file": "tests/test_sparktuner.py",
-      "line": 1381,
+      "line": 1619,
       "title": "Bandit B105: hardcoded_password_string",
-      "snippet": "1380 args = self.wizard_args() 1381 args.ssh_password_text = \"samepassword\" 1382 args.ssh_password_auth = True",
+      "snippet": "1618 args = self.wizard_args() 1619 args.ssh_password_text = \"samepassword\" 1620 args.ssh_password_auth = True",
       "meaning": "Possible hardcoded password: 'samepassword'",
       "evidence": "static",
       "remediation": "read the bandit rule documentation for the flagged call and fix the call site",
@@ -860,9 +932,9 @@
       "severity": "low",
       "rule": "Bandit B105",
       "file": "tests/test_sparktuner.py",
-      "line": 1384,
+      "line": 1622,
       "title": "Bandit B105: hardcoded_password_string",
-      "snippet": "1383 self.assertEqual(mod.sudo_password_value(args), \"samepassword\") 1384 args.sudo_password_text = \"different\" 1385 self.assertEqual(mod.sudo_password_value(ar",
+      "snippet": "1621 self.assertEqual(mod.sudo_password_value(args), \"samepassword\") 1622 args.sudo_password_text = \"different\" 1623 self.assertEqual(mod.sudo_password_value(ar",
       "meaning": "Possible hardcoded password: 'different'",
       "evidence": "static",
       "remediation": "read the bandit rule documentation for the flagged call and fix the call site",
@@ -873,10 +945,23 @@
       "severity": "low",
       "rule": "pii-log",
       "file": "sparktuner",
-      "line": 6644,
+      "line": 7256,
       "title": "pii-log: log line with PII",
       "snippet": "print(\" platform: mobile/workstation cards may reject `nvidia-smi -pl` depending on driver/VBIOS/platform design; use the vendor platform profile instead of for",
       "meaning": "A log/print statement names personal data: it can end up in log files, log shippers and crash reports.",
+      "evidence": "static",
+      "remediation": "log an id instead of the object; truncate/hash the address before logging",
+      "owner": "unowned"
+    },
+    {
+      "tool": "privacy",
+      "severity": "low",
+      "rule": "pii-log",
+      "file": "sparktuner",
+      "line": 7197,
+      "title": "pii-log: logged object likely containing PII",
+      "snippet": "print(\" ACPI platform profile: \" + snapshot[\"platform_profile\"])",
+      "meaning": "The logged argument name suggests personal data (user/account/profile/\u2026); verify the destination and retention.",
       "evidence": "static",
       "remediation": "log an id instead of the object; truncate/hash the address before logging",
       "owner": "unowned"
@@ -899,7 +984,7 @@
       "severity": "info",
       "rule": "external-endpoint",
       "file": "tests/test_sparktuner.py",
-      "line": 2359,
+      "line": 2597,
       "title": "external-endpoint: kearugalabs.com",
       "snippet": "self.assertEqual(mod.COMPANY_URL, \"https://kearugalabs.com\")",
       "meaning": "Unknown third-party host kearugalabs.com: test fixture URL.",
@@ -911,7 +996,7 @@
       "severity": "info",
       "rule": "external-endpoint",
       "file": "tests/test_sparktuner.py",
-      "line": 2358,
+      "line": 2596,
       "title": "external-endpoint: x.com",
       "snippet": "self.assertEqual(mod.X_URL, \"https://x.com/0xWhiteMage\")",
       "meaning": "Network destination x.com (known platform/infrastructure).",
@@ -977,7 +1062,7 @@
       "severity": "low",
       "rule": "pii-email",
       "file": "sparktuner",
-      "line": 39,
+      "line": 40,
       "title": "pii-email: m***@kearugalabs.com",
       "snippet": "CONTACT_EMAIL = \"m***@kearugalabs.com\"",
       "meaning": "Hardcoded email address (a person's PII or a DSN); check it is intended to be public.",
@@ -1120,7 +1205,7 @@
       }
     }
   ],
-  "raw_findings_count": 24,
+  "raw_findings_count": 25,
   "notes": [
     "guarddog: no python/npm package manifest at repo root (skipped)",
     "suppressed 9 finding(s) via .repobeagleignore: data-retention, gha-write-permissions, pii-email, referrer-policy, upload-limit",
