@@ -396,48 +396,87 @@ def validated_update_payload(revision):
     return payload
 
 
+def checkout_status_clean(root):
+    status = probe(git_repo_command(root, "status", "--porcelain"))
+    return status.returncode == 0 and not status.stdout.strip()
+
+
+def rollback_checkout_update(root, previous_revision):
+    if not valid_revision(previous_revision) or not checkout_status_clean(root):
+        return False
+    env = os.environ.copy()
+    env["GIT_TERMINAL_PROMPT"] = "0"
+    reset = subprocess.run(git_repo_command(root, "reset", "--hard", previous_revision), text=True, capture_output=True, timeout=30, check=False, env=env)
+    return reset.returncode == 0
+
+
+def restore_bytes_best_effort(path, content, mode):
+    try:
+        if content is None:
+            path.unlink(missing_ok=True)
+        else:
+            atomic_write_bytes(path, content, mode)
+        return True
+    except OSError as exc:
+        print(f"warning: could not restore {path} after failed update: {exc}", file=sys.stderr)
+        return False
+
+
 def perform_update(result):
     revision = result["remote"]
     local = result["local"]
     if local["source"] == "checkout":
         validated_update_payload(revision)
+        previous = probe(git_repo_command(local["root"], "rev-parse", "HEAD"))
+        previous_revision = previous.stdout.strip()
+        if previous.returncode or not valid_revision(previous_revision):
+            raise RuntimeError("could not determine the checkout's current revision; refusing to update it")
         env = os.environ.copy()
         env["GIT_TERMINAL_PROMPT"] = "0"
-        fetch = subprocess.run(git_repo_command(local["root"], "fetch", "--no-tags", f"{REPO_URL}.git", "main"), text=True, capture_output=True, timeout=30, check=False, env=env)
-        if fetch.returncode:
-            raise RuntimeError(fetch.stderr.strip() or "git fetch from the official repository failed")
-        merge = subprocess.run(git_repo_command(local["root"], "merge", "--ff-only", "FETCH_HEAD"), text=True, capture_output=True, timeout=30, check=False, env=env)
-        if merge.returncode:
-            raise RuntimeError(merge.stderr.strip() or "git fast-forward to the approved main revision failed")
-        head = probe(git_repo_command(local["root"], "rev-parse", "HEAD")).stdout.strip()
-        if head != revision:
-            raise RuntimeError("main advanced during the update check; no unapproved newer revision was installed")
-        script = local["root"] / "sparktuner"
-        compile(script.read_bytes(), "sparktuner", "exec")
+        merged = False
+        try:
+            fetch = subprocess.run(git_repo_command(local["root"], "fetch", "--no-tags", f"{REPO_URL}.git", "main"), text=True, capture_output=True, timeout=30, check=False, env=env)
+            if fetch.returncode:
+                raise RuntimeError(fetch.stderr.strip() or "git fetch from the official repository failed")
+            merge = subprocess.run(git_repo_command(local["root"], "merge", "--ff-only", "FETCH_HEAD"), text=True, capture_output=True, timeout=30, check=False, env=env)
+            if merge.returncode:
+                raise RuntimeError(merge.stderr.strip() or "git fast-forward to the approved main revision failed")
+            merged = True
+            head = probe(git_repo_command(local["root"], "rev-parse", "HEAD")).stdout.strip()
+            if head != revision:
+                raise RuntimeError("main advanced during the update check; no unapproved newer revision was installed")
+            script = local["root"] / "sparktuner"
+            compile(script.read_bytes(), "sparktuner", "exec")
+        except Exception as exc:
+            if merged and rollback_checkout_update(local["root"], previous_revision):
+                raise RuntimeError(f"{exc}; checkout was restored to its prior revision") from exc
+            if merged:
+                raise RuntimeError(f"{exc}; checkout rollback was not safe or did not complete; inspect the checkout before retrying") from exc
+            raise
         return "checkout"
 
     target = local["path"]
     if not os.access(target.parent, os.W_OK):
         raise RuntimeError(f"{target.parent} is not writable; rerun with sudo")
     payload = validated_update_payload(revision)
-    fd, temporary_name = tempfile.mkstemp(prefix="sparktuner.", dir=target.parent)
     try:
-        with os.fdopen(fd, "wb") as temporary:
-            temporary.write(payload)
-            temporary.flush()
-            os.fsync(temporary.fileno())
-        os.chmod(temporary_name, 0o755)
-        os.replace(temporary_name, target)
-        fsync_directory(target.parent)
-    finally:
-        try:
-            os.unlink(temporary_name)
-        except FileNotFoundError:
-            pass
+        target_backup = target.read_bytes()
+    except FileNotFoundError:
+        target_backup = None
     try:
-        write_update_metadata(revision)
+        metadata_backup = UPDATE_METADATA.read_bytes()
+    except FileNotFoundError:
+        metadata_backup = None
     except OSError as exc:
-        print(f"warning: updated executable but could not write install metadata: {exc}")
+        raise RuntimeError(f"could not back up existing install metadata before update: {exc}") from exc
+    try:
+        atomic_write_bytes(target, payload, 0o755)
+        write_update_metadata(revision)
+    except Exception as exc:
+        executable_restored = restore_bytes_best_effort(target, target_backup, 0o755)
+        metadata_restored = restore_bytes_best_effort(UPDATE_METADATA, metadata_backup, 0o600)
+        detail = "prior executable and metadata were restored" if executable_restored and metadata_restored else "rollback of the prior executable/metadata may be incomplete"
+        raise RuntimeError(f"update failed after replacing the executable: {exc}; {detail}") from exc
     return "installed"
 
 

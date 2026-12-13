@@ -1374,16 +1374,16 @@ class UtilityTests(unittest.TestCase):
             self.assertEqual(metadata_json["revision"], revision)
             self.assertEqual(metadata_json["branch"], "main")
 
-    def test_perform_update_metadata_failure_does_not_report_update_failure(self):
+    def test_perform_update_metadata_failure_restores_prior_executable(self):
         revision = "e" * 40
         payload = b"#!/usr/bin/env python3\nprint('ok')\n"
         with tempfile.TemporaryDirectory() as tmp:
             target = Path(tmp) / "sparktuner"
             target.write_text("old")
             result = {"remote": revision, "local": {"source": "installed", "path": target}}
-            with mock.patch.object(mod, "fetch_remote_script", return_value=payload), mock.patch.object(mod, "write_update_metadata", side_effect=OSError("read-only state")):
-                self.assertEqual(mod.perform_update(result), "installed")
-            self.assertEqual(target.read_bytes(), payload)
+            with mock.patch.object(mod, "fetch_remote_script", return_value=payload), mock.patch.object(mod, "write_update_metadata", side_effect=OSError("read-only state")), self.assertRaisesRegex(RuntimeError, "prior executable"):
+                mod.perform_update(result)
+            self.assertEqual(target.read_text(), "old")
 
     def test_perform_update_checkout_disables_prompts_and_validates_head(self):
         revision = "c" * 40
@@ -1393,9 +1393,23 @@ class UtilityTests(unittest.TestCase):
             (root / "sparktuner").write_bytes(payload)
             git_result = types.SimpleNamespace(returncode=0, stderr="")
             result = {"remote": revision, "local": {"source": "checkout", "root": root}}
-            with mock.patch.object(mod, "fetch_remote_script", return_value=payload), mock.patch.object(mod.subprocess, "run", return_value=git_result) as run, mock.patch.object(mod, "probe", return_value=types.SimpleNamespace(stdout=revision + "\n")):
+            with mock.patch.object(mod, "fetch_remote_script", return_value=payload), mock.patch.object(mod.subprocess, "run", return_value=git_result) as run, mock.patch.object(mod, "probe", return_value=types.SimpleNamespace(stdout=revision + "\n", returncode=0)):
                 self.assertEqual(mod.perform_update(result), "checkout")
             self.assertEqual(run.call_args.kwargs["env"]["GIT_TERMINAL_PROMPT"], "0")
+
+
+    def test_checkout_update_rollback_only_runs_on_clean_checkout(self):
+        root = Path("/nonexistent-checkout")
+        clean = types.SimpleNamespace(returncode=0, stdout="", stderr="")
+        reset = types.SimpleNamespace(returncode=0, stdout="", stderr="")
+        with mock.patch.object(mod, "probe", return_value=clean), mock.patch.object(mod.subprocess, "run", return_value=reset) as run:
+            self.assertTrue(mod.rollback_checkout_update(root, "a" * 40))
+        self.assertIn("reset", run.call_args.args[0])
+
+        dirty = types.SimpleNamespace(returncode=0, stdout=" M sparktuner\n", stderr="")
+        with mock.patch.object(mod, "probe", return_value=dirty), mock.patch.object(mod.subprocess, "run") as no_reset:
+            self.assertFalse(mod.rollback_checkout_update(root, "a" * 40))
+        no_reset.assert_not_called()
 
     def test_perform_update_rejects_non_script_payload(self):
         with tempfile.TemporaryDirectory() as tmp:
