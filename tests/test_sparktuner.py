@@ -592,6 +592,9 @@ class UtilityTests(unittest.TestCase):
         with self.assertRaises(SystemExit):
             mod.validate_clock_rows(rows, [0], 3000)
         mod.validate_clock_rows(rows, [0], 2400)
+        mod.validate_clock_rows([{"index": 0, "name": "GB10"}], [0], 2400)
+        with self.assertRaisesRegex(SystemExit, "does not report"):
+            mod.validate_clock_rows([{"index": 0, "name": "RTX 4090"}], [0], 2400, require_reported_max=True)
 
     def test_power_validation_refuses_missing_vbios_constraints(self):
         row = {"index": 0, "power_default": 350.0, "power_limit": 350.0, "power_min": None, "power_max": 420.0}
@@ -728,7 +731,7 @@ AC Power:
         state = {"originals": {}}
         args = types.SimpleNamespace(mac_gpu_limit="80%")
         commands = []
-        with mock.patch.object(mod, "mac_total_memory_mb", return_value=65536), mock.patch.object(mod, "mac_wired_limit_mb", return_value=0), mock.patch.object(mod, "run_change", side_effect=lambda cmd, dry, **kwargs: commands.append(cmd)):
+        with mock.patch.object(mod, "mac_total_memory_mb", return_value=65536), mock.patch.object(mod, "mac_wired_limit_mb", side_effect=[0, 0, 52428]), mock.patch.object(mod, "run_change", side_effect=lambda cmd, dry, **kwargs: commands.append(cmd)):
             mod.apply_macgpu(False, state, args)
         self.assertEqual(state["originals"]["mac_gpu_wired_limit"], 0)
         self.assertEqual(commands, [["sysctl", "-w", "iogpu.wired_limit_mb=52428"]])
@@ -740,11 +743,19 @@ AC Power:
             mod._undo_unlocked(args)
         self.assertEqual(commands, [["sysctl", "-w", "iogpu.wired_limit_mb=0"]])
 
+    def test_macgpu_and_macpower_reject_writes_that_do_not_take_effect(self):
+        args = types.SimpleNamespace(mac_gpu_limit="80%")
+        with mock.patch.object(mod, "mac_total_memory_mb", return_value=65536), mock.patch.object(mod, "mac_wired_limit_mb", return_value=0), mock.patch.object(mod, "run_change"), self.assertRaisesRegex(RuntimeError, "did not apply"):
+            mod.apply_macgpu(False, {"originals": {}}, args)
+        args = types.SimpleNamespace(mac_power="high")
+        with mock.patch.object(mod.shutil, "which", return_value="/usr/sbin/pmset"), mock.patch.object(mod, "mac_charger_power_mode", return_value=0), mock.patch.object(mod, "run_change"), self.assertRaisesRegex(RuntimeError, "did not apply"):
+            mod.apply_macpower(False, {"originals": {}}, args)
+
     def test_macpower_apply_and_undo_restore_charger_mode(self):
         state = {"originals": {}}
         args = types.SimpleNamespace(mac_power="high")
         commands = []
-        with mock.patch.object(mod.shutil, "which", return_value="/usr/sbin/pmset"), mock.patch.object(mod, "mac_charger_power_mode", return_value=0), mock.patch.object(mod, "run_change", side_effect=lambda cmd, dry, **kwargs: commands.append(cmd)), contextlib.redirect_stdout(io.StringIO()):
+        with mock.patch.object(mod.shutil, "which", return_value="/usr/sbin/pmset"), mock.patch.object(mod, "mac_charger_power_mode", side_effect=[0, 2]), mock.patch.object(mod, "run_change", side_effect=lambda cmd, dry, **kwargs: commands.append(cmd)), contextlib.redirect_stdout(io.StringIO()):
             mod.apply_macpower(False, state, args)
         self.assertEqual(state["originals"]["mac_power_mode_charger"], 0)
         self.assertEqual(commands, [["/usr/sbin/pmset", "-c", "powermode", "2"]])
@@ -774,6 +785,14 @@ AC Power:
         self.assertEqual(str(call.args[0]), "/sys/class/drm/card0/device/power_dpm_force_performance_level")
         self.assertEqual(call.args[1], "auto\n")
 
+    def test_amd_power_undo_restores_manual_profile_modes(self):
+        paths = {"/sys/class/drm/card0/device/power_dpm_force_performance_level": "manual"}
+        state = {"originals": {"amd_power_levels": paths}, "applied_targets": ["amdpower"]}
+        args = types.SimpleNamespace(host=None, dry_run=False, targets=["amdpower"], interrupted_rollback=False)
+        with mock.patch.object(mod, "require_root"), mock.patch.object(mod, "load_state", return_value=state), mock.patch.object(mod, "save_state"), mock.patch.object(mod.Path, "write_text", autospec=True, return_value=7) as write_text, contextlib.redirect_stdout(io.StringIO()):
+            mod._undo_unlocked(args)
+        self.assertEqual(write_text.call_args.args[1], "manual\n")
+
     def amd_cap_row(self, card="card0", cap=303.0):
         return {
             "card": card,
@@ -788,6 +807,11 @@ AC Power:
             "power_cap_default": 303.0,
             "integrated_hint": False,
         }
+
+    def test_gpu_family_prefers_generation_words_over_ambiguous_workstation_numbers(self):
+        self.assertEqual(mod.gpu_family({"name": "NVIDIA RTX 5000 Ada Generation"}), "RTX 40 / Ada")
+        self.assertEqual(mod.gpu_family({"name": "NVIDIA RTX 2000 Ada Generation"}), "RTX 40 / Ada")
+        self.assertEqual(mod.gpu_family({"name": "GeForce RTX 5090"}), "RTX 50 / Blackwell")
 
     def test_amd_integrated_hint_does_not_treat_unknown_vram_as_integrated(self):
         self.assertFalse(mod.amd_integrated_hint("744c", None, 65536))
@@ -2277,7 +2301,7 @@ yes
         with mock.patch.object(mod, "copy_remote_script", return_value="/tmp/sparktuner"), mock.patch.object(mod, "validate_remote_plan"), mock.patch.object(mod, "stream_ssh_lines", side_effect=lambda *args_, **kwargs: next(returns)) as stream, mock.patch.object(mod, "remote_undo") as undo, mock.patch.object(mod, "cleanup_remote_script"), self.assertRaisesRegex(RuntimeError, "memory"):
             mod.remote_apply("user@spark", ["cpu", "gpu", "memory"], args, line_callback=lambda line: None)
         self.assertEqual(stream.call_count, 3)
-        undo.assert_called_once_with("user@spark", ["gpu", "cpu"], args, strict_known=False)
+        undo.assert_called_once_with("user@spark", ["cpu", "gpu"], args, strict_known=False)
 
 
     def test_remote_validation_uses_strict_dry_run_checks(self):
@@ -3619,6 +3643,11 @@ class PlatformCorrectnessRegressionTests(unittest.TestCase):
                 mock.patch.object(mod, "perform_update", return_value="installed"):
             self.assertEqual(mod.plain_update_gate(args), "updated")
 
+    def test_bracketed_ipv6_without_port_is_accepted(self):
+        self.assertEqual(mod.bracketed_ssh_target_parts("user@[::1]"), ("user", "::1", 22))
+        args = types.SimpleNamespace(ssh_user="ubuntu")
+        self.assertEqual(mod.normalize_cluster_host("[::1]", args), "ubuntu@[::1]:22")
+
     def test_manual_cluster_hosts_reject_empty_and_unbracketed_port_shapes(self):
         args = types.SimpleNamespace(cluster_hosts=["user@"], hosts=None, ssh_user=None)
         with self.assertRaisesRegex(SystemExit, "invalid SSH target"):
@@ -3668,6 +3697,12 @@ class PlatformCorrectnessRegressionTests(unittest.TestCase):
             mod._undo_unlocked(args)
         self.assertTrue(undo_mock.call_args.kwargs["interrupted"])
 
+    def test_remote_undo_passes_explicit_targets_in_apply_order_for_remote_reversal(self):
+        args = types.SimpleNamespace(host="user@spark", targets=["gpu", "cpu"], interrupted_rollback=False)
+        with mock.patch.object(mod, "validate_remote_target"), mock.patch.object(mod, "remote_undo") as undo_mock:
+            mod._undo_unlocked(args)
+        self.assertEqual(undo_mock.call_args.args[1], ["gpu", "cpu"])
+
     def test_remote_undo_without_targets_leaves_target_selection_to_remote_state(self):
         args = types.SimpleNamespace(host="user@spark", targets=[], dry_run=True, interrupted_rollback=False, skip=None, keep_desktop=False)
         with mock.patch.object(mod, "validate_remote_target"), mock.patch.object(mod, "remote_undo") as undo_mock:
@@ -3710,6 +3745,12 @@ class PlatformCorrectnessRegressionTests(unittest.TestCase):
             with self.subTest(pattern=pattern), self.assertRaises(SystemExit):
                 mod.validate_oom_regex(pattern, "--oom-prefer")
         self.assertEqual(mod.validate_oom_regex(r"vllm\bserver", "--oom-prefer"), r"vllm\bserver")
+
+    def test_earlyoom_environment_file_escapes_regex_backslashes_for_systemd(self):
+        args = types.SimpleNamespace(oom_policy="backstop", oom_term_mib=None, oom_kill_mib=None, oom_prefer=r"\bfoo", oom_avoid=None, oom_prefer_explicit=True, oom_avoid_explicit=False, oom_kill_group=False, memguard_soft_gib=8, memguard_hard_gib=3, oom_regex_flags_captured=False)
+        text = mod.earlyoom_config_text("", args)
+        self.assertIn("'\\\\bfoo'", text)
+        self.assertNotIn("'\\bfoo'", text.replace("'\\\\bfoo'", ""))
 
     def test_posix_oom_regex_accepts_glibc_word_boundary_but_rejects_backreference(self):
         self.assertEqual(mod.validate_oom_regex(r"\bfoo", "--oom-prefer"), r"\bfoo")

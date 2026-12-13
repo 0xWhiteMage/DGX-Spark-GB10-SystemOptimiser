@@ -89,10 +89,10 @@ case "$revision" in
   *[!0-9a-f]*|"") revision="" ;;
 esac
 if [ -n "$revision" ]; then
-  mkdir -p "$state_dir"
-  metadata_tmp="$(mktemp "$state_dir/.install.json.XXXXXX")"
-  trap 'rm -f "$metadata_tmp"' EXIT HUP INT TERM
-  python3 - "$revision" "$branch" "$metadata_tmp" <<'PY'
+  if mkdir -p "$state_dir" 2>/dev/null && [ -w "$state_dir" ]; then
+    metadata_tmp="$(mktemp "$state_dir/.install.json.XXXXXX")"
+    trap 'rm -f "$metadata_tmp"' EXIT HUP INT TERM
+    python3 - "$revision" "$branch" "$metadata_tmp" <<'PY'
 import json
 import os
 import sys
@@ -102,9 +102,9 @@ with open(sys.argv[3], "w", encoding="utf-8") as handle:
     handle.flush()
     os.fsync(handle.fileno())
 PY
-  chmod 0600 "$metadata_tmp"
-  mv "$metadata_tmp" "$state_dir/install.json"
-  python3 - "$state_dir" <<'FSYNC_STATE_EOF'
+    chmod 0600 "$metadata_tmp"
+    mv "$metadata_tmp" "$state_dir/install.json"
+    python3 - "$state_dir" <<'FSYNC_STATE_EOF'
 import os
 import sys
 
@@ -114,9 +114,12 @@ try:
 finally:
     os.close(fd)
 FSYNC_STATE_EOF
-  trap - EXIT HUP INT TERM
+    trap - EXIT HUP INT TERM
+  else
+    echo "warning: $state_dir is not writable; update provenance metadata was not recorded" >&2
+  fi
 else
-  rm -f "$state_dir/install.json"
+  rm -f "$state_dir/install.json" 2>/dev/null || true
   echo "warning: clean git provenance was unavailable; future update checks may fall back to file comparison" >&2
 fi
 echo "installed Local AI System Optimiser as $target"
