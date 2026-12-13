@@ -414,6 +414,11 @@ class UtilityTests(unittest.TestCase):
         with mock.patch.object(mod, "probe", side_effect=[failed, clocks_only]):
             self.assertEqual(mod.nvidia_memory_metrics("/usr/bin/nvidia-smi")[0]["memory_clock_max"], 9501.0)
 
+    def test_nvidia_kernel_issue_counts_classify_stability_errors(self):
+        text = "NVRM: Xid (PCI:0000:01:00): 79, GPU has fallen off the bus.\nNVRM: Xid (PCI:0000:01:00): 13, Graphics Engine Exception\nGSP firmware halt timeout\n"
+        self.assertEqual(mod.nvidia_kernel_issue_counts(text), {"xid": 2, "fallen_off_bus": 1, "gsp": 1})
+        self.assertEqual(mod.nvidia_kernel_issue_counts("ordinary boot message"), {"xid": 0, "fallen_off_bus": 0, "gsp": 0})
+
     def test_doctor_reports_hot_pcie_memory(self):
         row = {"index": 0, "name": "RTX 3090", "pcie_width": 16.0, "pcie_width_max": 16.0, "pcie_gen": 4.0, "pcie_gen_max": 4.0}
         output = io.StringIO()
@@ -589,6 +594,13 @@ class UtilityTests(unittest.TestCase):
         self.assertNotIn("gpu_locked_clock", state["originals"])
         self.assertNotIn("gpu_locked_clocks", state["originals"])
         self.assertEqual(state["originals"]["other"], 1)
+
+    def test_validate_experiment_values_refuses_below_vbios_minimum_before_apply(self):
+        row = {"index": 0, "name": "RTX 5090", "power_min": 400.0, "power_max": 600.0, "power_default": 600.0, "power_limit": 600.0}
+        args = types.SimpleNamespace(gpu_index=None, gpu="1800", power_limit="60%", remote_hardware_kind="nvidia-pcie")
+        with mock.patch.object(mod.shutil, "which", return_value="/usr/bin/nvidia-smi"), mock.patch.object(mod, "nvidia_gpu_inventory", return_value=[row]), self.assertRaises(SystemExit) as raised:
+            mod.validate_experiment_values(["power"], args)
+        self.assertIn("outside VBIOS constraints", str(raised.exception))
 
     def test_power_unit_entries_parse_managed_commands(self):
         text = "ExecStart=/usr/bin/nvidia-smi -i 0 -pl 280\nExecStart=/usr/bin/nvidia-smi -i 2 -pl 297.5\n"

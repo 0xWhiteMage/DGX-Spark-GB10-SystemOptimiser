@@ -915,6 +915,29 @@ def throttle_active(value):
     return str(value or "").strip().lower() in {"active", "yes", "true", "1"}
 
 
+def nvidia_kernel_issue_counts(text):
+    counts = {"xid": 0, "fallen_off_bus": 0, "gsp": 0}
+    for line in str(text or "").splitlines():
+        lower = line.lower()
+        if "nvrm: xid" in lower:
+            counts["xid"] += 1
+        if "fallen off the bus" in lower:
+            counts["fallen_off_bus"] += 1
+        if "gsp" in lower and any(word in lower for word in ("error", "fail", "fault", "halt", "timeout")):
+            counts["gsp"] += 1
+    return counts
+
+
+def nvidia_kernel_issues():
+    journalctl = shutil.which("journalctl")
+    if not journalctl:
+        return {}
+    result = probe([journalctl, "-k", "-b", "--since", "7 days ago", "-n", "5000", "--no-pager", "-o", "cat"], timeout=8)
+    if getattr(result, "returncode", 0) or not result.stdout:
+        return {}
+    return {key: value for key, value in nvidia_kernel_issue_counts(result.stdout).items() if value}
+
+
 def nvidia_cuda_version(smi):
     if not smi:
         return None
@@ -4669,7 +4692,7 @@ TUI_ADJUST_STEPS = {
     "oom": ("oom_policy", ["backstop", "ram-only"]),
     "display": ("display", ["auto", "0.5", "1", "2", "4"]),
     "services": ("services", ["basic", "standard", "extended"]),
-    "power": ("power_limit", ["95%", "90%", "85%", "80%", "75%", "70%"]),
+    "power": ("power_limit", ["95%", "90%", "85%", "80%", "75%", "70%", "65%", "60%"]),
 }
 
 
@@ -5860,6 +5883,26 @@ def record_applied_target(state, target):
         applied.append(target)
 
 
+def validate_experiment_values(targets, args):
+    if not {"gpu", "power"}.intersection(targets):
+        return
+    kind = planned_hardware_kind(args)
+    smi = shutil.which("nvidia-smi")
+    rows = nvidia_gpu_inventory(smi) if smi else []
+    if not rows:
+        return
+    selected = parse_gpu_indices(getattr(args, "gpu_index", None), rows)
+    if "gpu" in targets and kind == "nvidia-pcie" and str(args.gpu).lower() != "uncapped":
+        validate_clock_rows(rows, selected, parse_gpu_value(args.gpu, True))
+    if "power" in targets:
+        spec = parse_power_limit(getattr(args, "power_limit", None))
+        watts_by_index = {}
+        for row in rows:
+            if row["index"] in selected:
+                watts_by_index[row["index"]] = resolve_power_limit(spec, row)
+        validate_power_rows(rows, selected, watts_by_index)
+
+
 def target_was_applied(state, target):
     if "applied_targets" not in state:
         return True
@@ -5868,6 +5911,7 @@ def target_was_applied(state, target):
 
 def _apply_targets_unlocked(targets, args):
     validate_targets_for_platform(targets)
+    validate_experiment_values(targets, args)
     print_preflight(targets, args)
     state = load_state()
     journal = []
@@ -6594,7 +6638,8 @@ def print_pcie_ai_guidance(rows, cuda_version=None):
     print("  experimental: sweep one clock/power variable at a time in small steps; keep it only when tokens/s per watt, TTFT/TPOT, temperature, and stability all remain acceptable")
     print("  measurement: use before/after tokens/s plus `nvidia-smi dmon -s pcu` or equivalent power/clock/temperature logging; short burst benchmarks can hide sustained throttling")
     print("  memory: decode is often VRAM-bandwidth-bound; monitor memory clock/temperature and do not assume lower memory clocks are an efficiency win")
-    print("  phase: power caps often cost much more prefill/prompt-processing speed than decode; benchmark both phases rather than copying a single wattage")
+    print("  memory locking: dramatic P8/low-memory-clock split-GPU evidence is primarily Windows/WDDM-specific; on Linux test temporary `-lmc` only if memory clocks stay low during active decode, and reset it after benchmarking")
+    print("  phase: power caps often cost much more prefill/prompt-processing speed than decode; memory-bound decode may never reach the cap, so compare actual draw rather than assuming the cap is active")
     print("  platform: mobile/workstation cards may reject `nvidia-smi -pl` depending on driver/VBIOS/platform design; use the vendor platform profile instead of forcing unsupported settings")
     print("  mps: multiple small model processes can improve aggregate utilisation, but measured vLLM latency can worsen sharply; compare TTFT/TPOT, not only total throughput")
     print("  pcie: resident decode may tolerate a narrow link, while model load, CPU offload, and MoE expert streaming can be directly PCIe-bandwidth-bound")
@@ -6602,6 +6647,7 @@ def print_pcie_ai_guidance(rows, cuda_version=None):
     if len(rows) > 1:
         print("  multi-gpu: check `nvidia-smi topo -m`, peer-to-peer support, per-card PCIe width, and per-card temperatures before tensor splitting; a chipset x4/no-P2P or hotter card can set the pace")
         print("  multi-gpu power: tensor-parallel cards usually work in lock-step, so benchmark matched power/clock settings before asymmetric per-GPU experiments")
+        print("  multi-gpu split: layer split often adds capacity without adding decode speed, while tensor parallelism is interconnect-sensitive; measure split modes before assuming more GPUs are faster")
     nodes = numa_node_count()
     if nodes > 1:
         print(f"  numa: {nodes} CPU memory nodes detected; use nvidia-smi topo -m plus runtime affinity rather than a global system setting")
@@ -6609,7 +6655,7 @@ def print_pcie_ai_guidance(rows, cuda_version=None):
     if any("RTX 20" in family for family in families):
         print("  RTX 20/Turing: prefer FP16/INT8 paths; BF16 is unavailable")
     if any("RTX 30" in family for family in families):
-        print("  RTX 30/Ampere: BF16 is available; FP8 is not a Transformer Engine datatype on CC 8.6")
+        print("  RTX 30/Ampere: BF16 is available; true W8A8 INT8 can use IMMA tensor cores for prefill when runtime/model support exists; FP8 is not a Transformer Engine datatype on CC 8.6")
     if any("RTX 40" in family for family in families):
         print("  RTX 40/Ada: per-tensor FP8 depends on a sufficiently new CUDA/cuBLASLt/runtime stack")
     if any("RTX 50" in family for family in families):
@@ -6618,7 +6664,7 @@ def print_pcie_ai_guidance(rows, cuda_version=None):
         if version and version < (12, 9):
             note += f" — current CUDA driver API {cuda_version} is below that FP8 block-scaling baseline"
         print(note)
-    print("  not automated: vBIOS/ReBAR changes, kernel-module unlocks, undervolt/overclock offsets, IOMMU weakening, universal wattage presets, or memory overclocking")
+    print("  not automated: vBIOS/ReBAR changes, kernel-module unlocks, undervolt/overclock offsets, IOMMU weakening, universal wattage presets, persistent memory-clock locks, memory overclocking, ASPM/boot-flag changes, or GSP firmware changes")
 
 
 def doctor(args):
@@ -6677,6 +6723,16 @@ def doctor(args):
     available = meminfo_value("MemAvailable") - meminfo_value("KReclaimable") + meminfo_value("SReclaimable")
     if available and available < 8 * 1024 * 1024:
         findings.append(f"conservative free memory is {max(available, 0) // 1024} MiB; stop or shrink the largest GPU workload.")
+    kernel_issues = nvidia_kernel_issues() if kind in {"nvidia-pcie", "gb10"} else {}
+    if kernel_issues:
+        details = []
+        if kernel_issues.get("xid"):
+            details.append(f"{kernel_issues['xid']} Xid entr{'y' if kernel_issues['xid'] == 1 else 'ies'}")
+        if kernel_issues.get("fallen_off_bus"):
+            details.append("GPU fallen-off-bus event")
+        if kernel_issues.get("gsp"):
+            details.append(f"{kernel_issues['gsp']} GSP error/timeout entr{'y' if kernel_issues['gsp'] == 1 else 'ies'}")
+        findings.append("recent kernel logs contain " + ", ".join(details) + "; treat this as a driver/power/cabling/hardware stability issue, not something clock tuning should hide")
     topology = network_topology()
     if topology.get("classification") in {"switchless-likely", "switchless-possible"}:
         for row in topology.get("rows", []):
