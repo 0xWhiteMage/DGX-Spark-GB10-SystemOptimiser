@@ -32,19 +32,19 @@ class UtilityTests(unittest.TestCase):
 
     def test_default_is_one_shot_setup(self):
         self.assertEqual(
-            mod.expand_targets([]),
+            mod.expand_targets([], types.SimpleNamespace(remote_hardware_kind="gb10")),
             ["time", "cpu", "gpu", "memory", "storage", "display", "headless", "services"],
         )
 
     def test_legacy_names_map_to_simple_names(self):
-        self.assertEqual(mod.expand_targets(["time-sync", "gpu-clock-cap", "readahead", "earlyoom"]), ["time", "gpu", "storage", "oom"])
+        self.assertEqual(mod.expand_targets(["time-sync", "gpu-clock-cap", "readahead", "earlyoom"], types.SimpleNamespace(remote_hardware_kind="gb10")), ["time", "gpu", "storage", "oom"])
 
     def test_setup_never_includes_firmware(self):
-        self.assertNotIn("firmware", mod.expand_targets(["setup"]))
+        self.assertNotIn("firmware", mod.expand_targets(["setup"], types.SimpleNamespace(remote_hardware_kind="gb10")))
 
     def test_apply_all_is_rejected_as_ambiguous(self):
         with self.assertRaises(SystemExit):
-            mod.expand_targets(["all"])
+            mod.expand_targets(["all"], types.SimpleNamespace(remote_hardware_kind="gb10"))
 
     def test_firmware_refresh_time_validation(self):
         args = mod.build_parser().parse_args(["setup"])
@@ -146,8 +146,9 @@ class UtilityTests(unittest.TestCase):
 
     def test_optional_v03_targets_are_explicit_not_setup_defaults(self):
         for target in ("docker", "wifi", "persistence", "kdump"):
-            self.assertEqual(mod.expand_targets([target]), [target])
-            self.assertNotIn(target, mod.expand_targets(["setup"]))
+            gb10 = types.SimpleNamespace(remote_hardware_kind="gb10")
+            self.assertEqual(mod.expand_targets([target], gb10), [target])
+            self.assertNotIn(target, mod.expand_targets(["setup"], gb10))
 
     def test_memory_watchdog_uses_fragmentation_and_headroom_gates(self):
         script = mod.memory_watchdog_text()
@@ -514,15 +515,21 @@ class UtilityTests(unittest.TestCase):
         args = types.SimpleNamespace(remote_hardware_kind="nvidia-pcie")
         self.assertEqual(set(mod.undo_expand_targets([], args)), {"services", "headless", "persistence", "storage"})
 
+    def test_mac_and_generic_linux_default_undo_are_platform_scoped(self):
+        mac = types.SimpleNamespace(remote_hardware_kind="apple-silicon")
+        generic = types.SimpleNamespace(remote_hardware_kind="linux-generic")
+        self.assertEqual(set(mod.undo_expand_targets([], mac)), {"macgpu", "macpower"})
+        self.assertEqual(mod.undo_expand_targets([], generic), ["storage"])
+
     def test_pcie_platform_plan_hides_gb10_only_stable_targets(self):
-        args = self.wizard_args()
+        args = self.wizard_args(remote_hardware_kind="nvidia-pcie")
         with mock.patch.object(mod, "hardware_kind", return_value="nvidia-pcie"):
-            self.assertEqual(mod.default_setup_targets(), mod.PCIE_SETUP)
+            self.assertEqual(mod.default_setup_targets(args), mod.PCIE_SETUP)
             self.assertEqual([spec["key"] for spec in mod.choice_specs(args)], ["persistence", "headless", "services"])
             experimental = {spec["key"] for spec in mod.experimental_choice_specs(args)}
             self.assertEqual(experimental, {"gpu", "thp", "power"})
             with self.assertRaisesRegex(SystemExit, "GB10/UMA-specific"):
-                mod.validate_targets_for_platform(["cpu", "firmware", "storage"])
+                mod.validate_targets_for_platform(["cpu", "firmware", "storage"], args)
 
     def test_power_percent_resolution_and_vbios_validation(self):
         row = {"index": 0, "power_default": 350.0, "power_limit": 350.0, "power_min": 100.0, "power_max": 420.0}
@@ -628,6 +635,235 @@ class UtilityTests(unittest.TestCase):
             self.assertIn("-i 0 -pl 280", text)
             self.assertIn("-i 1 -pl 300", text)
 
+    def test_mac_gpu_limit_validation(self):
+        self.assertEqual(mod.parse_mac_gpu_limit("80%", 65536), 52428)
+        self.assertEqual(mod.parse_mac_gpu_limit("default", 65536), 0)
+        self.assertEqual(mod.parse_mac_gpu_limit("8192", 65536), 8192)
+        with self.assertRaisesRegex(SystemExit, "without validating safe headroom"):
+            mod.parse_mac_gpu_limit("8192", None)
+        with self.assertRaisesRegex(SystemExit, "between 50% and 95%"):
+            mod.parse_mac_gpu_limit("97%", 65536)
+        with self.assertRaisesRegex(SystemExit, "at least 2048 MiB"):
+            mod.parse_mac_gpu_limit("95%", 4096)
+        with self.assertRaisesRegex(SystemExit, "MiB, a percentage"):
+            mod.parse_mac_gpu_limit("huge", 65536)
+
+    def test_pmset_power_mode_parser(self):
+        text = """Battery Power:
+ powermode         1
+AC Power:
+ powermode         2
+"""
+        self.assertEqual(mod.pmset_power_modes(text), {"battery power": 1, "ac power": 2})
+
+    def test_macgpu_apply_and_undo_use_recorded_limit(self):
+        state = {"originals": {}}
+        args = types.SimpleNamespace(mac_gpu_limit="80%")
+        commands = []
+        with mock.patch.object(mod, "mac_total_memory_mb", return_value=65536), mock.patch.object(mod, "mac_wired_limit_mb", return_value=0), mock.patch.object(mod, "run_change", side_effect=lambda cmd, dry, **kwargs: commands.append(cmd)):
+            mod.apply_macgpu(False, state, args)
+        self.assertEqual(state["originals"]["mac_gpu_wired_limit"], 0)
+        self.assertEqual(commands, [["sysctl", "-w", "iogpu.wired_limit_mb=52428"]])
+
+        state = {"originals": {"mac_gpu_wired_limit": 0}, "applied_targets": ["macgpu"]}
+        args = types.SimpleNamespace(host=None, dry_run=False, targets=["macgpu"], interrupted_rollback=False)
+        commands = []
+        with mock.patch.object(mod, "require_root"), mock.patch.object(mod, "load_state", return_value=state), mock.patch.object(mod, "save_state"), mock.patch.object(mod, "run_change", side_effect=lambda cmd, dry, **kwargs: commands.append(cmd)), contextlib.redirect_stdout(io.StringIO()):
+            mod._undo_unlocked(args)
+        self.assertEqual(commands, [["sysctl", "-w", "iogpu.wired_limit_mb=0"]])
+
+    def test_macpower_apply_and_undo_restore_charger_mode(self):
+        state = {"originals": {}}
+        args = types.SimpleNamespace(mac_power="high")
+        commands = []
+        with mock.patch.object(mod.shutil, "which", return_value="/usr/sbin/pmset"), mock.patch.object(mod, "mac_charger_power_mode", return_value=0), mock.patch.object(mod, "run_change", side_effect=lambda cmd, dry, **kwargs: commands.append(cmd)), contextlib.redirect_stdout(io.StringIO()):
+            mod.apply_macpower(False, state, args)
+        self.assertEqual(state["originals"]["mac_power_mode_charger"], 0)
+        self.assertEqual(commands, [["/usr/sbin/pmset", "-c", "powermode", "2"]])
+
+        state = {"originals": {"mac_power_mode_charger": 1}, "applied_targets": ["macpower"]}
+        args = types.SimpleNamespace(host=None, dry_run=False, targets=["macpower"], interrupted_rollback=False)
+        commands = []
+        with mock.patch.object(mod, "require_root"), mock.patch.object(mod, "load_state", return_value=state), mock.patch.object(mod, "save_state"), mock.patch.object(mod.shutil, "which", return_value="/usr/sbin/pmset"), mock.patch.object(mod, "run_change", side_effect=lambda cmd, dry, **kwargs: commands.append(cmd)), contextlib.redirect_stdout(io.StringIO()):
+            mod._undo_unlocked(args)
+        self.assertEqual(commands, [["/usr/sbin/pmset", "-c", "powermode", "1"]])
+
+    def test_amd_power_apply_and_undo_restore_recorded_levels(self):
+        state = {"originals": {}}
+        args = types.SimpleNamespace(amd_power="high")
+        paths = {"/sys/class/drm/card0/device/power_dpm_force_performance_level": "auto"}
+        writes = []
+        with mock.patch.object(mod, "amd_power_states", return_value=paths), mock.patch.object(mod, "write_change", side_effect=lambda path, text, dry: writes.append((str(path), text))), contextlib.redirect_stdout(io.StringIO()):
+            mod.apply_amd_power(False, state, args)
+        self.assertEqual(state["originals"]["amd_power_levels"], paths)
+        self.assertEqual(writes, [("/sys/class/drm/card0/device/power_dpm_force_performance_level", "high\n")])
+
+        state = {"originals": {"amd_power_levels": paths}, "applied_targets": ["amdpower"]}
+        args = types.SimpleNamespace(host=None, dry_run=False, targets=["amdpower"], interrupted_rollback=False)
+        with mock.patch.object(mod, "require_root"), mock.patch.object(mod, "load_state", return_value=state), mock.patch.object(mod, "save_state"), mock.patch.object(mod.Path, "write_text", autospec=True, return_value=5) as write_text, contextlib.redirect_stdout(io.StringIO()):
+            mod._undo_unlocked(args)
+        call = write_text.call_args
+        self.assertEqual(str(call.args[0]), "/sys/class/drm/card0/device/power_dpm_force_performance_level")
+        self.assertEqual(call.args[1], "auto\n")
+
+    def test_linuxpower_apply_and_undo_restore_recorded_profile(self):
+        state = {"originals": {}}
+        args = types.SimpleNamespace(linux_power="performance")
+        commands = []
+        with mock.patch.object(mod, "omarchy_detected", return_value=False), mock.patch.object(mod.shutil, "which", return_value="/usr/bin/powerprofilesctl"), mock.patch.object(mod, "linux_power_profile", return_value="balanced"), mock.patch.object(mod, "run_change", side_effect=lambda cmd, dry, **kwargs: commands.append(cmd)), contextlib.redirect_stdout(io.StringIO()):
+            mod.apply_linux_power(False, state, args)
+        self.assertEqual(state["originals"]["linux_power_profile"], "balanced")
+        self.assertEqual(commands, [["/usr/bin/powerprofilesctl", "set", "performance"]])
+
+        state = {"originals": {"linux_power_profile": "power-saver"}, "applied_targets": ["linuxpower"]}
+        args = types.SimpleNamespace(host=None, dry_run=False, targets=["linuxpower"], interrupted_rollback=False)
+        commands = []
+        with mock.patch.object(mod, "require_root"), mock.patch.object(mod, "load_state", return_value=state), mock.patch.object(mod, "save_state"), mock.patch.object(mod.shutil, "which", return_value="/usr/bin/powerprofilesctl"), mock.patch.object(mod, "run_change", side_effect=lambda cmd, dry, **kwargs: commands.append(cmd)), contextlib.redirect_stdout(io.StringIO()):
+            mod._undo_unlocked(args)
+        self.assertEqual(commands, [["/usr/bin/powerprofilesctl", "set", "power-saver"]])
+
+    def test_linuxpower_refuses_to_override_omarchy(self):
+        args = types.SimpleNamespace(linux_power="performance", dry_run=False)
+        with mock.patch.object(mod, "omarchy_detected", return_value=True), self.assertRaisesRegex(SystemExit, "Omarchy owns"):
+            mod.validate_experiment_values(["linuxpower"], args)
+
+    def test_remote_argv_passes_linuxpower_value(self):
+        args = self.wizard_args(host="user@linux", linux_power="balanced")
+        argv = mod.remote_argv(REMOTE_TEST_PATH, ["linuxpower"], args)
+        index = argv.index("--linux-power")
+        self.assertEqual(argv[index + 1], "balanced")
+
+    def test_generic_linux_defaults_and_gb10_targets_are_gated(self):
+        args = self.wizard_args(remote_hardware_kind="linux-generic")
+        self.assertEqual(mod.default_setup_targets(args), ["storage"])
+        for target in ("time", "cpu", "memory", "oom", "display", "driver", "cppc", "firmware", "gpu", "power", "macgpu", "macpower"):
+            with self.assertRaises(SystemExit, msg=target):
+                mod.validate_targets_for_platform([target], args)
+        mod.validate_targets_for_platform(["storage", "thp", "amdpower"], args)
+        self.assertEqual(mod.choice_specs(args), [])
+        self.assertEqual([spec["key"] for spec in mod.experimental_choice_specs(args)], ["thp"])
+        self.assertNotIn("dashboard", [spec["key"] for spec in mod.tui_choice_specs(args, set())])
+
+    def test_apple_platform_accepts_only_mac_experimental_targets(self):
+        args = types.SimpleNamespace(remote_hardware_kind="apple-silicon", mac_gpu_limit="80%", mac_power="high")
+        with mock.patch.object(mod.platform, "system", return_value="Darwin"):
+            mod.validate_targets_for_platform(["macgpu", "macpower"], args)
+            with self.assertRaisesRegex(SystemExit, "Linux-specific"):
+                mod.validate_targets_for_platform(["storage"], args)
+        specs = mod.experimental_choice_specs(args)
+        self.assertEqual([spec["key"] for spec in specs], ["macgpu", "macpower"])
+        self.assertTrue(all(spec["experimental"] for spec in specs))
+
+    def test_ssh_probe_detects_apple_silicon(self):
+        output = """__SPARKTUNER_UNAME__Darwin
+--HARDWARE--
+15.2
+arm64
+Apple M4 Max
+Mac16,5
+iogpu-wired:yes
+pmset:yes
+--SUDO--
+yes
+--PYTHON--
+yes
+"""
+        result = types.SimpleNamespace(returncode=0, stdout=output, stderr="")
+        with mock.patch.object(mod.subprocess, "run", return_value=result):
+            info = mod.ssh_probe_host("mac.example")
+        self.assertTrue(info["apple_silicon"])
+        self.assertTrue(info["detected"])
+        self.assertIn("Apple M4 Max", info["description"])
+        self.assertTrue(info["mac_wired"])
+        self.assertTrue(info["mac_pmset"])
+
+    def test_ssh_probe_detects_supported_generic_linux(self):
+        output = """__SPARKTUNER_UNAME__Linux
+--HARDWARE--
+Framework
+powerprofiles:yes
+--SUDO--
+yes
+--PYTHON--
+yes
+"""
+        result = types.SimpleNamespace(returncode=0, stdout=output, stderr="")
+        with mock.patch.object(mod.subprocess, "run", return_value=result):
+            info = mod.ssh_probe_host("linux.example")
+        self.assertTrue(info["linux"])
+        self.assertTrue(info["detected"])
+        self.assertTrue(info["powerprofiles"])
+        self.assertNotIn("powerprofiles:", info["description"])
+
+    def test_platform_target_compatibility_matrix(self):
+        self.assertEqual(mod.incompatible_targets_for_kind(["macgpu", "macpower"], "apple-silicon"), [])
+        self.assertEqual(mod.incompatible_targets_for_kind(["storage"], "apple-silicon"), ["storage"])
+        self.assertEqual(mod.incompatible_targets_for_kind(["power"], "gb10"), ["power"])
+        self.assertEqual(mod.incompatible_targets_for_kind(["cpu", "storage"], "nvidia-pcie"), ["cpu"])
+        self.assertEqual(mod.incompatible_targets_for_kind(["gpu", "power", "storage", "thp"], "linux-generic"), ["gpu", "power"])
+
+    def test_cluster_greenlight_blocks_linuxpower_without_or_conflicting_with_power_policy(self):
+        base = {"host": "linux", "linux": True, "detected": True, "python": True, "sudo_nopasswd": True, "description": "Linux", "source": "manual"}
+        args = types.SimpleNamespace(dry_run=False, allow_non_gb10=True, ssh_via=None, hosts="linux")
+        omarchy = dict(base, omarchy=True, powerprofiles=True)
+        out = io.StringIO()
+        with mock.patch.object(mod, "sudo_password_value", return_value=None), contextlib.redirect_stdout(out), self.assertRaisesRegex(SystemExit, "Omarchy owns"):
+            mod.cluster_greenlight([omarchy], args, require_sudo_nopasswd=True, targets=["linuxpower"])
+
+        missing = dict(base, omarchy=False, powerprofiles=False)
+        with mock.patch.object(mod, "sudo_password_value", return_value=None), contextlib.redirect_stdout(io.StringIO()), self.assertRaisesRegex(SystemExit, "power-profiles-daemon"):
+            mod.cluster_greenlight([missing], args, require_sudo_nopasswd=True, targets=["linuxpower"])
+
+    def test_omarchy_detection_checks_invoking_user_install(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            install = home / ".local/share/omarchy"
+            install.mkdir(parents=True)
+            with mock.patch.object(mod.shutil, "which", return_value=None), mock.patch.object(mod.Path, "home", return_value=home), mock.patch.object(mod.glob, "glob", return_value=[]):
+                self.assertTrue(mod.omarchy_detected())
+
+    def test_cluster_greenlight_checks_remote_mac_capabilities_before_mutation(self):
+        info = {
+            "host": "mac.example",
+            "source": "manual",
+            "system": "Darwin",
+            "linux": False,
+            "apple_silicon": True,
+            "detected": True,
+            "gb10": False,
+            "nvidia": False,
+            "description": "Apple M4 Max",
+            "sudo_nopasswd": True,
+            "python": True,
+            "mac_wired": False,
+            "mac_pmset": True,
+            "amd_power": False,
+            "error": "",
+        }
+        args = types.SimpleNamespace(allow_non_gb10=False, dry_run=False, ssh_via=None)
+        output = io.StringIO()
+        with mock.patch.object(mod, "sudo_password_value", return_value=None), contextlib.redirect_stdout(output), self.assertRaisesRegex(SystemExit, "wired-memory"):
+            mod.cluster_greenlight([info], args, require_sudo_nopasswd=True, targets=["macgpu"])
+        self.assertIn("no hosts were changed", output.getvalue() + "no hosts were changed")
+
+    def test_linux_guidance_is_omarchy_aware(self):
+        snapshot = {
+            "omarchy": True,
+            "distro": "arch",
+            "power_profile": "power-saver",
+            "platform_profile": "low-power",
+            "cpu_governors": ["powersave"],
+            "energy_preferences": ["power"],
+            "amd_power": {"/sys/class/drm/card0/device/power_dpm_force_performance_level": "auto"},
+        }
+        output = io.StringIO()
+        with mock.patch.object(mod, "linux_power_snapshot", return_value=snapshot), contextlib.redirect_stdout(output):
+            mod.print_linux_ai_guidance()
+        text = output.getvalue()
+        self.assertIn("omarchy powerprofiles set ac performance", text)
+        self.assertIn("low-power profile", text)
+        self.assertIn("roughly double", text)
+
     def test_power_originals_merge_across_subset_applications(self):
         state = {"originals": {}}
         mod.remember_original_mapping(state, "gpu_power_limits", {"0": 350.0})
@@ -652,7 +888,7 @@ class UtilityTests(unittest.TestCase):
         self.assertIn("experimental", tui_specs)
         self.assertNotIn("oom", tui_specs)
         experimental = {spec["key"]: spec for spec in mod.experimental_choice_specs(args)}
-        self.assertEqual(set(experimental), {"thp", "oom", "driver", "cppc", "power"})
+        self.assertEqual(set(experimental), {"thp", "oom", "driver", "cppc"})
         self.assertTrue(all(spec["experimental"] for spec in experimental.values()))
         enabled = {"cpu": True, "memory": True, "display": True, "headless": True, "services": True, "thp": True, "oom": True, "driver": True, "cppc": True, "experimental": False}
         self.assertEqual(mod.targets_from_tui_enabled(args, enabled), ["time", "cpu", "memory", "thp", "oom", "storage", "display", "headless", "services", "driver", "cppc"])
@@ -972,7 +1208,7 @@ class UtilityTests(unittest.TestCase):
 
     def test_cluster_apply_processes_peers_sequentially_and_restores_host(self):
         args = self.wizard_args(host=None, cluster=True, yes=True, ssh_password_auth=False, ssh_user=None)
-        infos = [{"host": "spark-a", "linux": True, "detected": True, "description": "a", "python": True}, {"host": "spark-b", "linux": True, "detected": True, "description": "b", "python": True}]
+        infos = [{"host": "spark-a", "linux": True, "detected": True, "gb10": True, "description": "a", "python": True}, {"host": "spark-b", "linux": True, "detected": True, "gb10": True, "description": "b", "python": True}]
         calls = []
         def fake_remote(host, targets, call_args, **kwargs):
             calls.append((host, list(targets)))
@@ -1154,6 +1390,7 @@ class UtilityTests(unittest.TestCase):
             force=False,
             disk=None,
             readahead=8192,
+            remote_hardware_kind="gb10",
         )
         for key, value in overrides.items():
             setattr(args, key, value)
@@ -1217,7 +1454,8 @@ class UtilityTests(unittest.TestCase):
         self.assertIn("Experimental — evidence emerging", output.getvalue())
 
     def test_undo_without_targets_includes_optional_oom(self):
-        self.assertEqual(mod.undo_expand_targets([]), list(reversed(mod.INTERACTIVE_SETUP)))
+        gb10 = types.SimpleNamespace(remote_hardware_kind="gb10")
+        self.assertEqual(mod.undo_expand_targets([], gb10), list(reversed(mod.INTERACTIVE_SETUP)))
 
     def test_interactive_skip_leaves_low_impact_baseline(self):
         args = self.wizard_args(skip=["cpu,gpu,memory,oom,display,headless,services"])
@@ -1741,7 +1979,7 @@ class UtilityTests(unittest.TestCase):
             args.apply_started = True
             raise KeyboardInterrupt
 
-        with mock.patch.object(mod.sys, "argv", ["sparktuner", "apply", "time", "--yes"]), mock.patch.object(mod, "prepare_target"), mock.patch.object(mod, "perform_apply", side_effect=interrupted_apply), mock.patch.object(mod, "rollback_interrupted_apply", return_value="done") as rollback_mock, self.assertRaises(SystemExit) as raised:
+        with mock.patch.object(mod.sys, "argv", ["sparktuner", "apply", "time", "--yes"]), mock.patch.object(mod, "planned_hardware_kind", return_value="gb10"), mock.patch.object(mod, "prepare_target"), mock.patch.object(mod, "perform_apply", side_effect=interrupted_apply), mock.patch.object(mod, "rollback_interrupted_apply", return_value="done") as rollback_mock, self.assertRaises(SystemExit) as raised:
             mod.main()
         self.assertEqual(raised.exception.code, 130)
         rollback_mock.assert_called_once()
