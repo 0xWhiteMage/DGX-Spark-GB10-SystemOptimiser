@@ -2803,9 +2803,11 @@ def choose_storage_device(requested):
     if root:
         return root
     nvme = all_nvme_devices()
-    if nvme:
+    if len(nvme) == 1:
         return nvme[0]
-    raise SystemExit("error: could not detect a block device; pass --disk")
+    if len(nvme) > 1:
+        raise SystemExit("error: multiple NVMe devices found and the root block device is ambiguous; pass --disk explicitly")
+    raise SystemExit("error: could not detect a whole block device; pass --disk explicitly")
 
 
 def apply_storage(kb, device, dry_run, state):

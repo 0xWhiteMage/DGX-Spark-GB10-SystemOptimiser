@@ -1481,6 +1481,13 @@ class UtilityTests(unittest.TestCase):
                 mod.perform_update(result)
             self.assertEqual(target.read_text(), "old")
 
+
+    def test_storage_fallback_refuses_ambiguous_multiple_nvme_devices(self):
+        with mock.patch.object(mod, "root_block_device", return_value=None), mock.patch.object(mod, "all_nvme_devices", return_value=["nvme0n1", "nvme1n1"]), self.assertRaisesRegex(SystemExit, "pass --disk"):
+            mod.choose_storage_device(None)
+        with mock.patch.object(mod, "root_block_device", return_value=None), mock.patch.object(mod, "all_nvme_devices", return_value=["nvme0n1"]):
+            self.assertEqual(mod.choose_storage_device(None), "nvme0n1")
+
     def test_root_block_device_stops_when_name_cannot_shorten(self):
         def fake_probe(cmd):
             if cmd[:3] == ["findmnt", "-n", "-o"]:
