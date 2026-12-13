@@ -699,6 +699,16 @@ class UtilityTests(unittest.TestCase):
             mod.perform_cluster_apply(["cpu"], args)
         remote.assert_not_called()
 
+
+    def test_cluster_preflight_can_verify_explicit_sudo_password_before_mutation(self):
+        args = self.wizard_args(dry_run=False)
+        args.sudo_password_text = "sudosecret"
+        infos = [{"host": "user@spark-b", "linux": True, "detected": True, "description": "DGX Spark", "sudo_nopasswd": False, "python": True, "error": "", "source": "manual"}]
+        with mock.patch.object(mod, "ssh_probe_sudo_with_password", return_value=True) as probe, contextlib.redirect_stdout(io.StringIO()) as output:
+            mod.cluster_greenlight(infos, args, require_sudo_nopasswd=True)
+        probe.assert_called_once()
+        self.assertIn("sudo password verified", output.getvalue())
+
     def test_cluster_preflight_failure_happens_before_any_remote_apply(self):
         args = self.wizard_args(hosts="bad-host", host=None, yes=True, ssh_password_auth=False, allow_non_gb10=False)
         infos = [{"host": "bad-host", "linux": True, "detected": False, "description": "wrong", "python": True, "error": "", "source": "manual"}]
@@ -736,6 +746,27 @@ class UtilityTests(unittest.TestCase):
             setattr(args, key, value)
         return args
 
+
+    def test_plain_wizard_customises_values_with_enter_keeping_current(self):
+        args = self.wizard_args()
+        answers = iter(["2808", "uncapped", "768,120", "0.5gb", "basic", "ram-only,3072,1536"])
+        for key in ("cpu", "gpu", "memory", "display", "services", "oom"):
+            with mock.patch("builtins.input", side_effect=lambda prompt="", answers=answers: next(answers)):
+                mod.wizard_customise_value(args, key)
+        self.assertEqual(args.cpu, "2808")
+        self.assertEqual(args.gpu, "uncapped")
+        self.assertEqual((args.min_free_mb, args.watermark), (768, 120))
+        self.assertEqual(args.display, "0.5")
+        self.assertEqual(args.services, "basic")
+        self.assertEqual((args.oom_policy, args.oom_term_mib, args.oom_kill_mib), ("ram-only", 3072, 1536))
+
+    def test_plain_wizard_invalid_custom_value_reverts(self):
+        args = self.wizard_args()
+        with mock.patch("builtins.input", return_value="bogus"), contextlib.redirect_stdout(io.StringIO()) as output:
+            mod.wizard_customise_value(args, "memory")
+        self.assertEqual((args.min_free_mb, args.watermark), (512, 100))
+        self.assertIn("invalid value", output.getvalue())
+
     def test_interactive_defaults_select_full_setup(self):
         args = self.wizard_args()
         output = io.StringIO()
@@ -749,7 +780,7 @@ class UtilityTests(unittest.TestCase):
     def test_interactive_can_explicitly_enable_oom(self):
         args = self.wizard_args()
         answers = iter(["", "", "", "", "y", "", "", "", "", "y"])
-        with mock.patch("builtins.input", side_effect=lambda _prompt="": next(answers)), contextlib.redirect_stdout(io.StringIO()):
+        with mock.patch("builtins.input", side_effect=lambda prompt="": "" if "Custom value" in prompt else next(answers)), contextlib.redirect_stdout(io.StringIO()):
             targets = mod.interactive_setup(args)
         self.assertIn("oom", targets)
         self.assertEqual(targets, mod.INTERACTIVE_SETUP)
@@ -776,7 +807,7 @@ class UtilityTests(unittest.TestCase):
     def test_interactive_dashboard_no_sets_keep_flag(self):
         args = self.wizard_args()
         answers = iter(["", "", "", "", "", "", "", "", "n", "y"])
-        with mock.patch("builtins.input", side_effect=lambda _prompt: next(answers)), contextlib.redirect_stdout(io.StringIO()):
+        with mock.patch("builtins.input", side_effect=lambda prompt="": "" if "Custom value" in prompt else next(answers)), contextlib.redirect_stdout(io.StringIO()):
             mod.interactive_setup(args)
         self.assertTrue(args.keep_dashboard)
 
@@ -859,6 +890,36 @@ class UtilityTests(unittest.TestCase):
         self.assertEqual(argv[:3], ["sudo", "-n", REMOTE_TEST_PATH])
         argv = mod.remote_argv(REMOTE_TEST_PATH, ["cpu"], args, streaming=True, sudo_password=True)
         self.assertEqual(argv[:5], ["sudo", "-S", "-p", "", REMOTE_TEST_PATH])
+
+
+    def test_remote_apply_uses_explicit_sudo_password_without_ssh_password(self):
+        args = self.wizard_args(host="user@spark", dry_run=False)
+        args.sudo_password_text = "sudosecret"
+        seen = {}
+        def stream(host, command, password, callback, input_text=None, **kwargs):
+            seen["command"] = command
+            seen["ssh_password"] = password
+            seen["input_text"] = input_text
+            return 0
+        with mock.patch.object(mod, "copy_remote_script", return_value="/tmp/sparktuner"), mock.patch.object(mod, "stream_ssh_lines", side_effect=stream), mock.patch.object(mod, "cleanup_remote_script"):
+            mod.remote_apply("user@spark", ["cpu"], args, line_callback=lambda line: None)
+        self.assertIn("sudo -S", seen["command"])
+        self.assertIsNone(seen["ssh_password"])
+        self.assertEqual(seen["input_text"], "sudosecret\n")
+
+    def test_sudo_password_falls_back_to_ssh_password(self):
+        args = self.wizard_args()
+        args.ssh_password_text = "samepassword"
+        args.ssh_password_auth = True
+        self.assertEqual(mod.sudo_password_value(args), "samepassword")
+        args.sudo_password_text = "different"
+        self.assertEqual(mod.sudo_password_value(args), "different")
+
+    def test_sudo_password_flag_is_available_for_apply_and_undo(self):
+        apply_args = mod.parse_cli_args(["apply", "cpu", "--sudo-password"])
+        self.assertTrue(apply_args.sudo_password_auth)
+        undo_args = mod.parse_cli_args(["undo", "cpu", "--sudo-password"])
+        self.assertTrue(undo_args.sudo_password_auth)
 
     def test_remote_payload_is_hidden_but_passed_to_remote_apply(self):
         args = mod.build_parser().parse_args(["apply", "cpu", "--remote-payload"])
