@@ -1393,13 +1393,13 @@ def validate_ssh_via(args):
 
 
 SSH_PROBE_SCRIPT = (
-    "sh -lc 'printf \"__SPARKTUNER_UNAME__\"; uname -s; printf \"\\n--HARDWARE--\\n\"; "
+    "sh -c 'PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:$PATH; export PATH; printf \"__SPARKTUNER_UNAME__\"; uname -s; printf \"\\n--HARDWARE--\\n\"; "
     "for f in /proc/device-tree/model /sys/class/dmi/id/product_name /sys/class/dmi/id/sys_vendor; do cat \"$f\" 2>/dev/null; echo; done; "
     "if [ \"$(uname -s)\" = Darwin ]; then sw_vers -productVersion 2>/dev/null; uname -m; sysctl -n machdep.cpu.brand_string 2>/dev/null; sysctl -n hw.model 2>/dev/null; fi; "
     "if command -v nvidia-smi >/dev/null 2>&1; then nvidia-smi --query-gpu=name --format=csv,noheader 2>/dev/null | while read -r line; do echo \"nvidia-gpu:$line\"; done; nvpower=$(nvidia-smi --query-gpu=power.min_limit,power.max_limit --format=csv,noheader,nounits 2>/dev/null); echo \"$nvpower\" | while read -r line; do case \"$line\" in *[A-Za-z/]*) ;; [0-9]*,[[:space:]]*[0-9]*) echo nv-powercap:yes; break;; esac; done; nvclock=$(nvidia-smi --query-gpu=clocks.max.graphics --format=csv,noheader,nounits 2>/dev/null); echo \"$nvclock\" | while read -r line; do case \"$line\" in *[A-Za-z/]*) ;; [0-9]*) echo nv-clock:yes; break;; esac; done; fi; "
     "for f in /sys/class/drm/card[0-9]*/device/power_dpm_force_performance_level; do if [ -r \"$f\" ]; then echo \"amd-dpm:$f\"; fi; done; "
     "for d in /sys/class/drm/card[0-9]*/device; do if [ -r \"$d/vendor\" ] && [ \"$(cat \"$d/vendor\" 2>/dev/null)\" = 0x1002 ]; then echo amd-gpu:yes; pci=$(sed -n \"s/^PCI_ID=.*://p\" \"$d/uevent\" 2>/dev/null | head -n 1); vram=$(cat \"$d/mem_info_vram_total\" 2>/dev/null); gtt=$(cat \"$d/mem_info_gtt_total\" 2>/dev/null); echo \"amd-device:${pci:-unknown}:${vram}:${gtt}\"; fi; done; "
-    "for f in /sys/class/drm/card[0-9]*/device/hwmon/hwmon*/power1_cap; do if [ -r \"$f\" ] && [ -r \"${f}_default\" ]; then cap=$(cat \"$f\" 2>/dev/null); def=$(cat \"${f}_default\" 2>/dev/null); case \"$cap\" in ''|*[!0-9]*) continue;; esac; case \"$def\" in ''|*[!0-9]*) continue;; esac; if [ \"$def\" -gt 0 ]; then echo \"amd-cap:$f\"; fi; fi; done; if [ -e /sys/module/ttm/parameters/pages_limit ]; then echo ttm-pages:yes; fi; "
+    "for f in /sys/class/drm/card[0-9]*/device/hwmon/hwmon*/power1_cap; do if [ -r \"$f\" ] && [ -r \"${f}_default\" ]; then cap=$(cat \"$f\" 2>/dev/null); def=$(cat \"${f}_default\" 2>/dev/null); case \"$cap\" in \"\"|*[!0-9]*) continue;; esac; case \"$def\" in \"\"|*[!0-9]*) continue;; esac; if [ \"$def\" -gt 0 ]; then echo \"amd-cap:$f\"; fi; fi; done; if [ -e /sys/module/ttm/parameters/pages_limit ]; then echo ttm-pages:yes; fi; "
     "if command -v omarchy >/dev/null 2>&1 || [ -x \"$HOME/.local/share/omarchy/bin/omarchy\" ]; then echo omarchy:yes; fi; if command -v powerprofilesctl >/dev/null 2>&1; then pp=$(powerprofilesctl get 2>/dev/null); case \"$pp\" in performance|balanced|power-saver) echo powerprofiles:yes;; esac; fi; "
     "if [ \"$(uname -s)\" = Darwin ]; then if sysctl -n iogpu.wired_limit_mb >/dev/null 2>&1; then echo iogpu-wired:yes; fi; if command -v pmset >/dev/null 2>&1; then echo pmset:yes; fi; fi; "
     "printf \"\\n--SUDO--\\n\"; if sudo -n true 2>/dev/null; then echo yes; else echo no; fi; "
@@ -1520,6 +1520,8 @@ def prepare_ssh_connection(args):
 
 
 def validate_remote_target(args):
+    if getattr(args, "targets", None):
+        expand_targets(args.targets, args)
     password = prepare_ssh_connection(args)
     host = args.host
     auth_note = "password" if uses_password_auth(password) else "key/agent"
@@ -1576,7 +1578,8 @@ def ssh_config_hosts(config, seen, depth=0):
             expanded = str(config.parent.parent / pattern[2:]) if config.parent.name == ".ssh" else str(controller_ssh_home() / pattern[2:])
         else:
             expanded = os.path.expanduser(pattern)
-        include_pattern = Path(expanded) if os.path.isabs(expanded) else controller_ssh_home() / ".ssh" / expanded
+        include_base = Path("/etc/ssh") if str(config).startswith("/etc/ssh") else controller_ssh_home() / ".ssh"
+        include_pattern = Path(expanded) if os.path.isabs(expanded) else include_base / expanded
         for included in sorted(glob.glob(str(include_pattern))):
             hosts.extend(ssh_config_hosts(Path(included), seen, depth + 1))
     return hosts
@@ -1592,9 +1595,9 @@ def ssh_candidates(limit=16):
         if value and valid_shape and not any(char in value for char in "*?") and not value.startswith("!") and value not in candidates:
             candidates.append(value)
 
-    config = controller_ssh_home() / ".ssh" / "config"
-    for token in ssh_config_hosts(config, set()):
-        add(token)
+    for config in (controller_ssh_home() / ".ssh" / "config", Path("/etc/ssh/ssh_config")):
+        for token in ssh_config_hosts(config, set()):
+            add(token)
 
     known_hosts = controller_ssh_home() / ".ssh" / "known_hosts"
     try:
@@ -1680,7 +1683,7 @@ def copy_remote_script(host, password=None, strict_known=False, jump=None):
 
 def remote_argv(remote_path, targets, args, streaming=False, sudo_password=False):
     validate_oom_options(args)
-    argv = [remote_path, "apply", *targets, "--yes", "--remote-payload"]
+    argv = ["python3", remote_path, "apply", *targets, "--yes", "--remote-payload"]
     if args.dry_run:
         argv.append("--dry-run")
     if args.allow_non_gb10:
@@ -1846,7 +1849,7 @@ def remote_apply(host, targets, args, line_callback=None):
 
 
 def remote_undo_argv(remote_path, targets, args, interrupted=False, sudo_password=False):
-    argv = [remote_path, "undo", *targets]
+    argv = ["python3", remote_path, "undo", *targets]
     if interrupted:
         argv.append("--interrupted-rollback")
     if args.dry_run:
@@ -1883,7 +1886,7 @@ def remote_undo(host, targets, args, interrupted=False):
 def remote_status(host, password=None, jump=None):
     remote_path = copy_remote_script(host, password, jump=jump)
     try:
-        result = subprocess.run(ssh_command(host, shlex.quote(remote_path) + " status", password=password, jump=jump), check=False, timeout=90, **ssh_kwargs(password))
+        result = subprocess.run(ssh_command(host, "python3 " + shlex.quote(remote_path) + " status", password=password, jump=jump), check=False, timeout=90, **ssh_kwargs(password))
         if result.returncode:
             raise RuntimeError(f"remote status failed on {host} ({result.returncode})")
     finally:
@@ -8753,7 +8756,7 @@ def _undo_unlocked(args):
     if args.host:
         validate_remote_target(args)
         targets = undo_expand_targets(args.targets, args)
-        remote_undo(args.host, targets, args)
+        remote_undo(args.host, targets, args, interrupted=getattr(args, "interrupted_rollback", False))
         return
     require_root(args.dry_run)
     state = load_state()
@@ -9189,7 +9192,12 @@ def rollback_interrupted_apply(args):
         return "none"
     rollback_host = getattr(args, "host", None) or getattr(args, "cluster_interrupted_host", None)
     if not rollback_host:
-        active = load_state().get("active_apply", {}).get("targets", [])
+        try:
+            active = load_state().get("active_apply", {}).get("targets", [])
+        except RuntimeError as exc:
+            print(f"rollback state could not be read: {exception_text(exc)}", file=sys.stderr)
+            print("move or repair the corrupt state file, then run `sudo aituner reset --interrupted-rollback`", file=sys.stderr)
+            return "failed"
         if not active:
             return "none"
     print("\nInterrupted; rolling back applied steps...", file=sys.stderr, flush=True)

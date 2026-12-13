@@ -2108,7 +2108,7 @@ yes
     def test_remote_argv_uses_sudo_only_for_real_apply(self):
         args = self.wizard_args(host="user@dgx", dry_run=True)
         argv = mod.remote_argv(REMOTE_TEST_PATH, ["cpu", "gpu"], args)
-        self.assertEqual(argv[:4], [REMOTE_TEST_PATH, "apply", "cpu", "gpu"])
+        self.assertEqual(argv[:5], ["python3", REMOTE_TEST_PATH, "apply", "cpu", "gpu"])
         self.assertNotIn("sudo", argv)
         args.dry_run = False
         argv = mod.remote_argv(REMOTE_TEST_PATH, ["cpu"], args)
@@ -2118,9 +2118,9 @@ yes
     def test_streaming_remote_argv_uses_noninteractive_or_stdin_sudo(self):
         args = self.wizard_args(host="user@dgx", dry_run=False)
         argv = mod.remote_argv(REMOTE_TEST_PATH, ["cpu"], args, streaming=True)
-        self.assertEqual(argv[:3], ["sudo", "-n", REMOTE_TEST_PATH])
+        self.assertEqual(argv[:4], ["sudo", "-n", "python3", REMOTE_TEST_PATH])
         argv = mod.remote_argv(REMOTE_TEST_PATH, ["cpu"], args, streaming=True, sudo_password=True)
-        self.assertEqual(argv[:5], ["sudo", "-S", "-p", "", REMOTE_TEST_PATH])
+        self.assertEqual(argv[:6], ["sudo", "-S", "-p", "", "python3", REMOTE_TEST_PATH])
 
 
     def test_remote_apply_uses_explicit_sudo_password_without_ssh_password(self):
@@ -2344,10 +2344,10 @@ yes
     def test_remote_undo_argv_uses_sudo_only_for_real_undo(self):
         args = self.wizard_args(dry_run=True)
         argv = mod.remote_undo_argv(REMOTE_TEST_PATH, ["cpu"], args)
-        self.assertEqual(argv, [REMOTE_TEST_PATH, "undo", "cpu", "--dry-run"])
+        self.assertEqual(argv, ["python3", REMOTE_TEST_PATH, "undo", "cpu", "--dry-run"])
         args.dry_run = False
         argv = mod.remote_undo_argv(REMOTE_TEST_PATH, ["gpu"], args)
-        self.assertEqual(argv, ["sudo", REMOTE_TEST_PATH, "undo", "gpu"])
+        self.assertEqual(argv, ["sudo", "python3", REMOTE_TEST_PATH, "undo", "gpu"])
 
     def test_cpu_tui_copy_tracks_the_selected_clock(self):
         args = self.wizard_args(cpu=2808)
@@ -3396,3 +3396,21 @@ class PlatformCorrectnessRegressionTests(unittest.TestCase):
     def test_manual_cluster_hosts_deduplicate_after_bare_ip_normalisation(self):
         args = types.SimpleNamespace(cluster_hosts=["127.0.0.1", "worker@127.0.0.1"], hosts=None, ssh_user="worker")
         self.assertEqual(mod.manual_cluster_hosts(args), ["worker@127.0.0.1"])
+
+    def test_remote_probe_script_executes_without_shell_syntax_errors(self):
+        import shlex
+        inner = shlex.split(mod.SSH_PROBE_SCRIPT)[2]
+        result = subprocess.run(["sh", "-n"], input=inner, text=True, capture_output=True, check=False)
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_validate_remote_target_rejects_unknown_target_before_ssh(self):
+        args = types.SimpleNamespace(targets=["not-a-target"], host="user@example")
+        with mock.patch.object(mod, "prepare_ssh_connection") as prepare, self.assertRaises(SystemExit):
+            mod.validate_remote_target(args)
+        prepare.assert_not_called()
+
+    def test_remote_undo_propagates_interrupted_rollback_flag(self):
+        args = types.SimpleNamespace(host="user@spark", targets=["cpu"], dry_run=True, interrupted_rollback=True, skip=None, keep_desktop=False)
+        with mock.patch.object(mod, "validate_remote_target"), mock.patch.object(mod, "remote_undo") as undo_mock:
+            mod._undo_unlocked(args)
+        self.assertTrue(undo_mock.call_args.kwargs["interrupted"])
