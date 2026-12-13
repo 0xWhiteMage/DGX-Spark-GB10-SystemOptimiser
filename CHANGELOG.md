@@ -16,7 +16,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - **NVIDIA GPU inventory and capability classification** for GB10 and PCIe NVIDIA systems:
   - GPU name, RTX 20/30/40/50 or GB10 family, compute capability, driver version, CUDA driver API, VRAM use, power constraints, maximum clocks, optional memory clocks/temperature, Resizable BAR state, and PCIe current/maximum generation/width where exposed by the driver;
   - robust fallback query sets for older `nvidia-smi` implementations;
-  - AI datatype guidance for Turing, Ampere, Ada, consumer Blackwell, and GB10.
+  - AI datatype guidance for Turing, Ampere, Ada, consumer Blackwell, and GB10, including the R570/CUDA 12.8 Blackwell baseline warning.
 - **Hardware-adaptive platform plans**:
   - PCIe NVIDIA systems default to `storage`, `persistence`, `headless`, and `services`;
   - GB10/UMA-only targets (`time`, `cpu`, `memory`, `oom`, `display`, `firmware`, `driver`, and `cppc`) are refused on PCIe RTX systems instead of being misapplied;
