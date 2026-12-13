@@ -4895,8 +4895,8 @@ def dynamic_spec_copy(spec, args):
         copy["benefit"] = "2200 MHz balanced; less heat" if clock == 2200 else ("1800 MHz efficient; slower prefill" if clock == 1800 else f"{clock} MHz; more compute")
         copy["tradeoff"] = "Prefill slows more; decode similar" if clock == 1800 else ("Small prefill cost; decode similar" if clock <= 2200 else "More heat and power")
     elif key == "gpu":
-        copy["benefit"] = f"{args.gpu} MHz clock lock; may improve efficiency or benchmark consistency"
-        copy["tradeoff"] = "Board/workload-specific; can reduce peak speed or increase idle power"
+        copy["benefit"] = f"{args.gpu} MHz clock ceiling; only useful when measured efficiency or consistency outweighs the speed cost"
+        copy["tradeoff"] = "Removes burst boost; measured RTX 5090 decode cost can exceed a power cap"
     elif key == "memory":
         copy["benefit"] = f"{args.min_free_mb} MiB floor plus fragmentation watchdog"
     elif key == "display":
@@ -5151,7 +5151,7 @@ def tui_confirm_apply(stdscr, args, targets, ssh_targets, scan_status=None):
         if "power" in targets:
             warnings.append("GPU power limits are board/workload-specific; benchmark before keeping them")
         if "gpu" in targets and planned_hardware_kind(args) == "nvidia-pcie":
-            warnings.append("PCIe GPU clock locking may reduce boost performance or increase idle power")
+            warnings.append("PCIe GPU clock locking removes burst boost and can cost more speed than a power cap")
         if "driver" in targets or "cppc" in targets:
             warnings.append("Driver/CPPC experiments regenerate initramfs and need reboot")
         if "oom" in targets:
@@ -6639,6 +6639,7 @@ def print_pcie_ai_guidance(rows, cuda_version=None):
     print("  measurement: use before/after tokens/s plus `nvidia-smi dmon -s pcu` or equivalent power/clock/temperature logging; short burst benchmarks can hide sustained throttling")
     print("  memory: decode is often VRAM-bandwidth-bound; monitor memory clock/temperature and do not assume lower memory clocks are an efficiency win")
     print("  memory locking: dramatic P8/low-memory-clock split-GPU evidence is primarily Windows/WDDM-specific; on Linux test temporary `-lmc` only if memory clocks stay low during active decode, and reset it after benchmarking")
+    print("  clock ceiling: detailed RTX 5090 measurements show a core clock ceiling can cost much more decode speed than an equivalent power cap because it removes burst boost; test both separately")
     print("  phase: power caps often cost much more prefill/prompt-processing speed than decode; memory-bound decode may never reach the cap, so compare actual draw rather than assuming the cap is active")
     print("  platform: mobile/workstation cards may reject `nvidia-smi -pl` depending on driver/VBIOS/platform design; use the vendor platform profile instead of forcing unsupported settings")
     print("  mps: multiple small model processes can improve aggregate utilisation, but measured vLLM latency can worsen sharply; compare TTFT/TPOT, not only total throughput")
