@@ -866,6 +866,15 @@ def split_ssh_target(target):
     return None, target
 
 
+def ssh_target_with_user(target, user):
+    bracketed = bracketed_ssh_target_parts(target)
+    if bracketed:
+        _old_user, hostname, port = bracketed
+        return f"{user}@[{hostname}]:{port}"
+    _old_user, hostname = split_ssh_target(target)
+    return f"{user}@{hostname}"
+
+
 def literal_ip(hostname):
     try:
         ipaddress.ip_address(hostname.strip("[]"))
@@ -888,9 +897,10 @@ def ssh_configured_port(hostname):
     return 22
 
 
-def ssh_service_open(hostname, timeout=1.5):
+def ssh_service_open(target, timeout=1.5):
+    _user, hostname = split_ssh_target(target)
     try:
-        with socket.create_connection((hostname.strip("[]"), ssh_configured_port(hostname)), timeout=timeout):
+        with socket.create_connection((hostname.strip("[]"), ssh_configured_port(target)), timeout=timeout):
             return True
     except OSError:
         return False
@@ -904,8 +914,7 @@ def normalize_bare_ip_host(args):
         raise SystemExit(f"error: --ssh-user {requested_user} conflicts with SSH target user {user}")
     if user is None and literal_ip(hostname):
         user = getattr(args, "ssh_user", None) or getpass.getuser()
-        bracketed = bracketed_ssh_target_parts(original)
-        args.host = f"{user}@[{hostname}]:{bracketed[2]}" if bracketed else f"{user}@{hostname}"
+        args.host = ssh_target_with_user(original, user)
     else:
         args.host = original
 
@@ -1029,10 +1038,11 @@ def prepare_ssh_connection(args):
     validate_password_auth(password)
     _, hostname = split_ssh_target(args.host)
     if literal_ip(hostname) and not getattr(args, "ssh_via", None):
-        if ssh_service_open(hostname):
-            print(f"ssh service: {hostname}:{ssh_configured_port(hostname)} reachable", flush=True)
+        port = ssh_configured_port(args.host)
+        if ssh_service_open(args.host):
+            print(f"ssh service: {hostname}:{port} reachable", flush=True)
         else:
-            print(f"warning: no SSH service detected on {hostname}:{ssh_configured_port(hostname)}; trying SSH anyway", flush=True)
+            print(f"warning: no SSH service detected on {hostname}:{port}; trying SSH anyway", flush=True)
     return password
 
 
@@ -1270,10 +1280,12 @@ def remote_apply(host, targets, args, line_callback=None):
             args.apply_started = True
         cancel = getattr(args, "cancel_apply", None)
         completed_targets = []
-        for index, target in enumerate(targets):
+        target_groups = [targets] if args.dry_run else [[target] for target in targets]
+        for index, target_group in enumerate(target_groups):
             if cancel is not None and cancel.is_set():
                 raise KeyboardInterrupt
-            argv = remote_argv(remote_path, [target], args, streaming=streaming, sudo_password=sudo_password)
+            target_label = ",".join(target_group)
+            argv = remote_argv(remote_path, target_group, args, streaming=streaming, sudo_password=sudo_password)
             remote_command = " ".join(shlex.quote(str(part)) for part in argv)
             if streaming:
                 if index == 0:
@@ -1288,8 +1300,8 @@ def remote_apply(host, targets, args, line_callback=None):
                 result = subprocess.run(ssh_command(host, remote_command, tty=tty, password=password, strict_known=strict_known, jump=jump), input=input_data, check=False, **ssh_kwargs(password))
                 returncode = result.returncode
             if returncode:
-                raise RuntimeError(f"remote apply failed on {host} while applying {target} ({returncode})")
-            completed_targets.append(target)
+                raise RuntimeError(f"remote apply failed on {host} while applying {target_label} ({returncode})")
+            completed_targets.extend(target_group)
         args.apply_started = False
     except BaseException:
         if completed_targets and not args.dry_run:
@@ -1372,7 +1384,7 @@ def normalize_cluster_host(value, args):
     user, hostname = split_ssh_target(value)
     if user is None and literal_ip(hostname):
         user = getattr(args, "ssh_user", None) or getpass.getuser()
-        return f"{user}@{hostname}"
+        return ssh_target_with_user(value, user)
     return value
 
 
@@ -3533,15 +3545,15 @@ def configure_interactive_target(args):
         return
     user, hostname = split_ssh_target(entered)
     if user is None and literal_ip(hostname):
-        port = ssh_configured_port(hostname)
-        service_note = f"SSH service detected on port {port}" if ssh_service_open(hostname) else f"warning: no SSH service detected on port {port}"
+        port = ssh_configured_port(entered)
+        service_note = f"SSH service detected on port {port}" if ssh_service_open(entered) else f"warning: no SSH service detected on port {port}"
         print(service_note)
         default_user = getpass.getuser()
         try:
             user = input(f"SSH user for {hostname} [{default_user}]: ").strip() or default_user
         except EOFError:
             raise SystemExit("aborted") from None
-        entered = f"{user}@{hostname}"
+        entered = ssh_target_with_user(entered, user)
     args.cluster = False
     args.cluster_hosts = []
     args.host = entered
@@ -4111,17 +4123,18 @@ def draw_status_panel(stdscr, message, spinner, attrs):
     stdscr.refresh()
 
 
-def tui_probe_ssh_service(stdscr, hostname, attrs):
+def tui_probe_ssh_service(stdscr, target, attrs):
     result = {}
 
     def probe_service():
-        result["open"] = ssh_service_open(hostname)
+        result["open"] = ssh_service_open(target)
 
     worker = threading.Thread(target=probe_service, daemon=True)
     worker.start()
     frame = 0
     while worker.is_alive():
-        draw_status_panel(stdscr, f"checking SSH on {hostname}:{ssh_configured_port(hostname)}", SPINNER_FRAMES[frame % len(SPINNER_FRAMES)], attrs)
+        _user, hostname = split_ssh_target(target)
+        draw_status_panel(stdscr, f"checking SSH on {hostname}:{ssh_configured_port(target)}", SPINNER_FRAMES[frame % len(SPINNER_FRAMES)], attrs)
         frame += 1
         time.sleep(0.08)
     worker.join()
@@ -4705,11 +4718,12 @@ def tui_loop(stdscr, args, specs, ssh_targets, scan_status=None):
                 tui_manual_hosts = []
                 user, hostname = split_ssh_target(entered)
                 if user is None and literal_ip(hostname):
-                    service_open = tui_probe_ssh_service(stdscr, hostname, attrs)
-                    service_note = "SSH detected" if service_open else "No SSH on port 22"
+                    service_open = tui_probe_ssh_service(stdscr, entered, attrs)
+                    port = ssh_configured_port(entered)
+                    service_note = f"SSH detected on port {port}" if service_open else f"No SSH on port {port}"
                     default_user = getpass.getuser()
                     user = tui_text_input(stdscr, f"{service_note}; user for {hostname} [{default_user}]") or default_user
-                    entered = f"{user}@{hostname}"
+                    entered = ssh_target_with_user(entered, user)
                 password = tui_text_input(stdscr, "SSH password (blank = keys/agent)", echo=False)
                 args.ssh_password_text = password or None
                 args.ssh_password_auth = bool(password)

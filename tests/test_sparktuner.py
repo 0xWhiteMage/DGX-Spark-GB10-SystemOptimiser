@@ -917,6 +917,14 @@ class UtilityTests(unittest.TestCase):
         self.assertEqual(stream.call_count, 2)
         undo.assert_called_once_with("user@spark", ["cpu"], args)
 
+
+    def test_remote_dry_run_uses_one_payload_invocation(self):
+        args = self.wizard_args(host="user@spark", dry_run=True)
+        with mock.patch.object(mod, "copy_remote_script", return_value="/tmp/sparktuner"), mock.patch.object(mod, "stream_ssh_lines", return_value=0) as stream, mock.patch.object(mod, "cleanup_remote_script"):
+            mod.remote_apply("user@spark", ["cpu", "gpu"], args, line_callback=lambda line: None)
+        self.assertEqual(stream.call_count, 1)
+        self.assertIn("apply cpu gpu", stream.call_args.args[1])
+
     def test_remote_apply_cancellation_stops_before_next_target(self):
         args = self.wizard_args(host="user@spark", dry_run=False)
         args.cancel_apply = threading.Event()
@@ -987,6 +995,15 @@ class UtilityTests(unittest.TestCase):
         with mock.patch.object(mod.getpass, "getuser", return_value="ubuntu"):
             mod.normalize_bare_ip_host(args)
         self.assertEqual(args.host, "ubuntu@[192.0.2.10]:2222")
+
+
+    def test_bracketed_manual_cluster_host_and_service_probe_preserve_port(self):
+        args = types.SimpleNamespace(hosts="[192.0.2.10]:2222", cluster_hosts=None, ssh_user=None)
+        with mock.patch.object(mod.getpass, "getuser", return_value="ubuntu"):
+            self.assertEqual(mod.manual_cluster_hosts(args), ["ubuntu@[192.0.2.10]:2222"])
+        with mock.patch.object(mod.socket, "create_connection", return_value=mock.MagicMock()) as connect:
+            self.assertTrue(mod.ssh_service_open("ubuntu@[192.0.2.10]:2222"))
+        self.assertEqual(connect.call_args.args[0], ("192.0.2.10", 2222))
 
     def test_password_ssh_uses_sshpass_without_batchmode(self):
         command = mod.ssh_command("user@dgx", "uname -s", password=TEST_ONLY_CREDENTIAL)
