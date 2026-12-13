@@ -296,9 +296,109 @@ class UtilityTests(unittest.TestCase):
         self.assertIn("-M 3145728,1572864", arguments)
         self.assertIn("-s 10,5", arguments)
         self.assertNotIn(" -g ", " " + arguments + " ")
-        specs = {spec["key"]: spec for spec in mod.tui_choice_specs(args, set())}
-        self.assertFalse(specs["oom"]["enabled"])
+        specs = {spec["key"]: spec for spec in mod.experimental_choice_specs(args)}
+        self.assertFalse(specs["oom"]["default"])
         self.assertIn("backstop", specs["oom"]["value"])
+        self.assertTrue(specs["oom"]["experimental"])
+
+
+    def test_thp_apply_captures_and_changes_experimental_modes(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            conf = root / "thp.conf"
+            enabled = root / "enabled"
+            defrag = root / "defrag"
+            enabled.write_text("always [madvise] never\n")
+            defrag.write_text("always defer [defer+madvise] madvise never\n")
+            state = {}
+            with mock.patch.object(mod, "THP_CONF", conf), mock.patch.object(mod, "THP_ENABLED_PATH", enabled), mock.patch.object(mod, "THP_DEFRAG_PATH", defrag), contextlib.redirect_stdout(io.StringIO()):
+                mod.apply_thp(False, state)
+            self.assertEqual(enabled.read_text(), "never")
+            self.assertEqual(defrag.read_text(), "never")
+            self.assertIn("transparent_hugepage/enabled", conf.read_text())
+            self.assertEqual(state["originals"]["thp_enabled"], "madvise")
+            self.assertEqual(state["originals"]["thp_defrag"], "defer+madvise")
+
+    def test_thp_undo_restores_recorded_modes(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            conf = root / "thp.conf"
+            enabled = root / "enabled"
+            defrag = root / "defrag"
+            conf.write_text("managed\n")
+            enabled.write_text("never")
+            defrag.write_text("never")
+            state = {
+                "originals": {
+                    mod.file_original_key(conf): None,
+                    "thp_enabled": "madvise",
+                    "thp_defrag": "defer+madvise",
+                },
+                "applied_targets": ["thp"],
+            }
+            args = types.SimpleNamespace(host=None, dry_run=False, targets=["thp"], interrupted_rollback=False)
+            with mock.patch.object(mod, "THP_CONF", conf), mock.patch.object(mod, "THP_ENABLED_PATH", enabled), mock.patch.object(mod, "THP_DEFRAG_PATH", defrag), mock.patch.object(mod, "require_root"), mock.patch.object(mod, "load_state", return_value=state), mock.patch.object(mod, "save_state"), contextlib.redirect_stdout(io.StringIO()):
+                mod._undo_unlocked(args)
+            self.assertFalse(conf.exists())
+            self.assertEqual(enabled.read_text(), "madvise")
+            self.assertEqual(defrag.read_text(), "defer+madvise")
+
+    def test_experimental_specs_are_separate_and_target_order_is_stable(self):
+        args = self.wizard_args()
+        tui_specs = {spec["key"]: spec for spec in mod.tui_choice_specs(args, set())}
+        self.assertIn("experimental", tui_specs)
+        self.assertNotIn("oom", tui_specs)
+        experimental = {spec["key"]: spec for spec in mod.experimental_choice_specs(args)}
+        self.assertEqual(set(experimental), {"thp", "oom", "driver", "cppc"})
+        self.assertTrue(all(spec["experimental"] for spec in experimental.values()))
+        enabled = {"cpu": True, "memory": True, "display": True, "headless": True, "services": True, "thp": True, "oom": True, "driver": True, "cppc": True, "experimental": False}
+        self.assertEqual(mod.targets_from_tui_enabled(args, enabled), ["time", "cpu", "memory", "thp", "oom", "storage", "display", "headless", "services", "driver", "cppc"])
+
+
+
+    def test_tui_experimental_selection_still_honours_skip(self):
+        args = self.wizard_args(skip="thp,oom")
+        enabled = {"time": True, "storage": True, "thp": True, "oom": True, "driver": True, "cppc": True}
+        self.assertEqual(mod.targets_from_tui_enabled(args, enabled), ["time", "storage", "driver", "cppc"])
+
+    def test_experimental_confirmation_ignores_timeout_before_keypress(self):
+        class FakeScreen:
+            def __init__(self):
+                self.keys = iter([-1, ord("y")])
+
+            def erase(self):
+                pass
+
+            def refresh(self):
+                pass
+
+            def getmaxyx(self):
+                return (32, 100)
+
+            def addnstr(self, *args):
+                pass
+
+            def getch(self):
+                return next(self.keys)
+
+        attrs = {key: 0 for key in ("primary", "secondary", "muted", "inverse", "accent", "good", "warn", "error", "bold")}
+        spec = mod.experimental_choice_specs(self.wizard_args())[0]
+        self.assertTrue(mod.tui_confirm_experimental(FakeScreen(), spec, attrs))
+
+    def test_interactive_driver_selection_defaults_to_numa_mode(self):
+        args = self.wizard_args()
+
+        def answer(prompt=""):
+            if "Custom value" in prompt:
+                return ""
+            if "Review experimental optimisations?" in prompt or "coherent-memory NUMA mode" in prompt or "Apply this setup now?" in prompt:
+                return "y"
+            return ""
+
+        with mock.patch("builtins.input", side_effect=answer), contextlib.redirect_stdout(io.StringIO()):
+            targets = mod.interactive_setup(args)
+        self.assertIn("driver", targets)
+        self.assertEqual(args.coherent_mode, "numa")
 
     def test_oom_validation_rejects_bad_thresholds_and_regex(self):
         args = self.wizard_args(oom_term_mib=128)
@@ -799,11 +899,19 @@ class UtilityTests(unittest.TestCase):
 
     def test_interactive_can_explicitly_enable_oom(self):
         args = self.wizard_args()
-        answers = iter(["", "", "", "", "y", "", "", "", "", "y"])
-        with mock.patch("builtins.input", side_effect=lambda prompt="": "" if "Custom value" in prompt else next(answers)), contextlib.redirect_stdout(io.StringIO()):
+
+        def answer(prompt=""):
+            if "Custom value" in prompt:
+                return ""
+            if "Review experimental optimisations?" in prompt or "memory guard" in prompt or "Apply this setup now?" in prompt:
+                return "y"
+            return ""
+
+        with mock.patch("builtins.input", side_effect=answer), contextlib.redirect_stdout(io.StringIO()) as output:
             targets = mod.interactive_setup(args)
         self.assertIn("oom", targets)
         self.assertEqual(targets, mod.INTERACTIVE_SETUP)
+        self.assertIn("Experimental — evidence emerging", output.getvalue())
 
     def test_undo_without_targets_includes_optional_oom(self):
         self.assertEqual(mod.undo_expand_targets([]), list(reversed(mod.INTERACTIVE_SETUP)))
@@ -826,8 +934,17 @@ class UtilityTests(unittest.TestCase):
 
     def test_interactive_dashboard_no_sets_keep_flag(self):
         args = self.wizard_args()
-        answers = iter(["", "", "", "", "", "", "", "", "n", "y"])
-        with mock.patch("builtins.input", side_effect=lambda prompt="": "" if "Custom value" in prompt else next(answers)), contextlib.redirect_stdout(io.StringIO()):
+
+        def answer(prompt=""):
+            if "Custom value" in prompt:
+                return ""
+            if "Disable DGX Dashboard too?" in prompt:
+                return "n"
+            if "Apply this setup now?" in prompt:
+                return "y"
+            return ""
+
+        with mock.patch("builtins.input", side_effect=answer), contextlib.redirect_stdout(io.StringIO()):
             mod.interactive_setup(args)
         self.assertTrue(args.keep_dashboard)
 

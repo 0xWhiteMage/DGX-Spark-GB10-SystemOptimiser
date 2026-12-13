@@ -76,12 +76,16 @@ PROTECT_USER_SLICE_DROPIN = Path("/etc/systemd/system/user.slice.d/10-sparktuner
 COHERENT_CONF = Path("/etc/modprobe.d/zz-dgxgb10-coherent.conf")
 CPPC_CONF = Path("/etc/modprobe.d/zz-dgxgb10-cppc.conf")
 CPPC_MODE_PATH = Path("/sys/module/cppc_cpufreq/parameters/auto_sel_mode")
+THP_CONF = Path("/etc/tmpfiles.d/sparktuner-thp.conf")
+THP_ENABLED_PATH = Path("/sys/kernel/mm/transparent_hugepage/enabled")
+THP_DEFRAG_PATH = Path("/sys/kernel/mm/transparent_hugepage/defrag")
 
 MANAGED_FILES = {
     "time": (CHRONY_CONF,),
     "cpu": (CPU_HELPER, CPU_UNIT),
     "gpu": (GPU_UNIT, LEGACY_GPU_UNIT),
     "memory": (MEMORY_SYSCTL, MEMORY_WATCHDOG, MEMORY_WATCHDOG_UNIT),
+    "thp": (THP_CONF,),
     "oom": (EARLYOOM_DEFAULT, MEMORY_WATCHDOG, MEMORY_WATCHDOG_UNIT, MEMORY_WATCHDOG_GUARD_DROPIN, *OOM_PROTECT_DROPINS.values()),
     "storage": (READAHEAD_RULE,),
     "services": (FWUPD_REFRESH_DROPIN,),
@@ -102,8 +106,10 @@ MANAGED_UNITS = {
 
 SETUP = ["time", "cpu", "gpu", "memory", "storage", "display", "headless", "services"]
 INTERACTIVE_SETUP = ["time", "cpu", "gpu", "memory", "oom", "storage", "display", "headless", "services"]
+EXPERIMENTAL_TARGETS = ["thp", "driver", "cppc"]
+TUI_TARGET_ORDER = ["time", "cpu", "gpu", "memory", "thp", "oom", "storage", "display", "headless", "services", "driver", "cppc"]
 CORE = ["time", "cpu", "gpu", "memory", "storage", "display"]
-SIMPLE_TWEAKS = {"time", "cpu", "gpu", "memory", "oom", "storage", "display", "headless", "services", "firmware", "docker", "wifi", "persistence", "kdump", "protect", "driver", "cppc"}
+SIMPLE_TWEAKS = {"time", "cpu", "gpu", "memory", "thp", "oom", "storage", "display", "headless", "services", "firmware", "docker", "wifi", "persistence", "kdump", "protect", "driver", "cppc"}
 ALIASES = {
     "time-sync": "time",
     "gpu-clock-cap": "gpu",
@@ -3078,6 +3084,60 @@ def regenerate_initramfs(state, path, dry_run):
         raise
 
 
+def thp_mode_from_sysfs(text):
+    match = re.search(r"\[([^\]]+)\]", text)
+    if match:
+        return match.group(1)
+    parts = text.strip().split()
+    return parts[0] if parts else None
+
+
+def thp_conf_content():
+    return (
+        "# Managed by sparktuner. Remove with: sparktuner undo thp\n"
+        "# Experimental: THP never can reduce fragmentation but may reduce large-copy bandwidth.\n"
+        "w /sys/kernel/mm/transparent_hugepage/enabled - - - - never\n"
+        "w /sys/kernel/mm/transparent_hugepage/defrag - - - - never\n"
+    )
+
+
+def apply_thp(dry_run, state):
+    paths = (("thp_enabled", THP_ENABLED_PATH, "never"), ("thp_defrag", THP_DEFRAG_PATH, "never"))
+    available = []
+    for key, path, desired in paths:
+        if path.exists() or dry_run:
+            available.append((key, path, desired))
+    if not available:
+        print("skip THP experiment: transparent hugepage sysfs controls are unavailable")
+        return
+    remember_file_original(state, THP_CONF)
+    write_change(THP_CONF, thp_conf_content(), dry_run)
+    failures = []
+    for key, path, desired in available:
+        try:
+            current = thp_mode_from_sysfs(path.read_text()) if path.exists() else None
+        except OSError as exc:
+            failures.append(f"{path}: {exc}")
+            continue
+        if current is None:
+            print(f"skip {path}: could not determine the active THP mode")
+            continue
+        remember(state, key, current)
+        if current == desired:
+            print(f"{path} already uses {desired}")
+            continue
+        print(f"+ write {desired} to {path} (was {current})")
+        if not dry_run:
+            try:
+                path.write_text(desired)
+            except OSError as exc:
+                failures.append(f"{path}: {exc}")
+                print(f"warning: could not write {path}: {exc}", file=sys.stderr)
+    if failures:
+        raise RuntimeError("THP experiment incomplete: " + "; ".join(failures))
+    print("note: experimental THP never mode is applied immediately and persisted for future boots; benchmark AI workloads before keeping it (the strongest memory-reclaim evidence is specific to 64 KiB kernels)")
+
+
 def apply_driver(mode, dry_run, state):
     if mode not in {"numa", "driver"}:
         raise SystemExit("error: apply driver requires --coherent-mode numa or driver")
@@ -3438,6 +3498,8 @@ def expand_targets(targets):
 
 
 def split_names(values):
+    if isinstance(values, str):
+        values = [values]
     names = []
     for value in values or []:
         names.extend(part.strip() for part in value.split(",") if part.strip())
@@ -3468,6 +3530,11 @@ def confirm_plan(targets, args):
         print("warning: docker hardening may restart Docker and interrupt running containers")
     if "kdump" in targets:
         print("warning: disabling kdump reduces crash diagnostics and reclaims memory only after reboot")
+    experimental = [target for target in targets if target in {"thp", "oom", "driver", "cppc"}]
+    if experimental:
+        print("warning: experimental selections are evidence-emerging and hardware-validation-limited: " + ", ".join(experimental))
+    if "thp" in targets:
+        print("warning: THP never mode can reduce fragmentation but may reduce large-copy bandwidth or regress some AI workloads")
     if "driver" in targets or "cppc" in targets:
         print("warning: driver/cppc module options regenerate initramfs and require reboot; verify the exact hardware/kernel guidance first")
     if args.dry_run or args.yes:
@@ -3639,15 +3706,6 @@ def choice_specs(args):
             "value": f"{args.min_free_mb} MiB / scale {args.watermark}",
         },
         {
-            "key": "oom",
-            "title": "UMA Memory Guard",
-            "benefit": "Pressure-aware reclaim and workload termination",
-            "tradeoff": "May terminate the selected GPU workload; optional",
-            "question": f"Enable GB10 memory guard with earlyoom backstop ({oom_summary(args)})?",
-            "value": oom_summary(args),
-            "default": False,
-        },
-        {
             "key": "display",
             "title": "Display Memory",
             "benefit": "Auto recommended; saves ~1.5 GiB",
@@ -3670,6 +3728,63 @@ def choice_specs(args):
             "tradeoff": "Bluetooth, printing, snaps stop",
             "question": "Disable idle services?",
             "value": args.services,
+        },
+    ]
+
+
+def experimental_choice_specs(args):
+    return [
+        {
+            "key": "thp",
+            "title": "THP Never Mode",
+            "benefit": "May reduce memory fragmentation and allocation-pressure stalls",
+            "tradeoff": "Can reduce large-copy bandwidth and regress some AI workloads",
+            "question": "Enable experimental transparent hugepage never mode?",
+            "value": "never",
+            "default": False,
+            "experimental": True,
+            "evidence": "Kernel/community evidence; workload-dependent; not hardware-validated here",
+            "short_evidence": "workload-dependent",
+            "risk": "Immediate memory-behaviour change; benchmark before keeping it",
+        },
+        {
+            "key": "oom",
+            "title": "UMA Memory Guard",
+            "benefit": "Pressure-aware reclaim and workload termination",
+            "tradeoff": "May terminate the selected GPU workload; optional",
+            "question": f"Enable experimental GB10 memory guard with earlyoom backstop ({oom_summary(args)})?",
+            "value": oom_summary(args),
+            "default": False,
+            "experimental": True,
+            "evidence": "New GB10 userspace mitigation; physically unvalidated in this repository",
+            "short_evidence": "new mitigation",
+            "risk": "Can terminate a workload if memory pressure crosses the guard thresholds",
+        },
+        {
+            "key": "driver",
+            "title": "Coherent NUMA Mode",
+            "benefit": "May avoid specific CUDA weight-loading stalls on affected systems",
+            "tradeoff": "Initramfs and reboot; changes NVIDIA coherent-memory behaviour",
+            "question": "Enable experimental NVIDIA coherent-memory NUMA mode?",
+            "value": "numa",
+            "default": False,
+            "experimental": True,
+            "evidence": "Community-reported workaround; exact kernel/driver validation required",
+            "short_evidence": "community workaround",
+            "risk": "Reboot required; rollback restores the driver default but needs another reboot",
+        },
+        {
+            "key": "cppc",
+            "title": "CPPC Frequency Fix",
+            "benefit": "May correct CPU frequency-floor behaviour on affected DGX OS kernels",
+            "tradeoff": "Initramfs and reboot; only useful on affected kernels",
+            "question": "Enable experimental CPPC auto_sel_mode fix?",
+            "value": "auto_sel=1",
+            "default": False,
+            "experimental": True,
+            "evidence": "Hardware-specific workaround; requires DGX OS/kernel validation",
+            "short_evidence": "hardware-specific",
+            "risk": "Reboot required; unsupported kernels are skipped rather than forced",
         },
     ]
 
@@ -3775,12 +3890,41 @@ def interactive_setup(args):
                 )
                 args.keep_dashboard = not disable_dashboard
 
-    targets = [target for target in INTERACTIVE_SETUP if target in chosen]
+    print()
+    wizard_rule()
+    print(styled("Experimental — evidence emerging, off by default", "1"))
+    print("These techniques may help but are not commonly proven or physically validated here.")
+    experimental_available = any(spec["key"] not in skipped for spec in experimental_choice_specs(args))
+    review_experiments = experimental_available and wizard_choice(
+        "experimental-menu",
+        "Experimental Optimisations",
+        "Promising techniques separated from stable setup",
+        "Higher risk; validation is limited; rollback is best-effort",
+        "Review experimental optimisations?",
+        set(),
+        False,
+    )
+    if review_experiments:
+        for spec in experimental_choice_specs(args):
+            if wizard_choice(spec["key"], spec["title"], spec["benefit"], spec["tradeoff"] + "; " + spec["risk"], spec["question"], skipped, False):
+                chosen.add(spec["key"])
+                wizard_customise_value(args, spec["key"])
+
+    if "driver" in chosen and not getattr(args, "coherent_mode", None):
+        args.coherent_mode = "numa"
+    targets = [target for target in TUI_TARGET_ORDER if target in chosen]
     print()
     wizard_rule()
     print(styled("Selected Setup", "1"))
     print("  Target: " + target_review_text(args))
     print("  Steps:  " + ", ".join(targets))
+    experimental = [target for target in targets if target in {"thp", "oom", "driver", "cppc"}]
+    if experimental:
+        print("  Experimental: " + ", ".join(experimental) + " — evidence emerging, validation limited")
+    if "thp" in targets:
+        print("  THP never can reduce fragmentation but may regress memory-bandwidth-sensitive workloads")
+    if "driver" in targets or "cppc" in targets:
+        print("  Driver/CPPC experiments regenerate initramfs and require reboot")
     if not targets:
         raise SystemExit("aborted: nothing selected")
     if not ask_yes_no("Apply this setup now?", False):
@@ -3805,6 +3949,19 @@ def tui_choice_specs(args, skipped):
             "value": "Requires Services",
             "enabled": not args.keep_dashboard,
             "disabled": args.keep_dashboard,
+        }
+    )
+    specs.append(
+        {
+            "key": "experimental",
+            "title": "Experimental…",
+            "benefit": "Open a separate evidence-labelled experimental menu",
+            "tradeoff": "Off by default; techniques are not commonly proven",
+            "question": "Open experimental optimisations?",
+            "value": "X open",
+            "enabled": False,
+            "disabled": False,
+            "menu": True,
         }
     )
     return specs
@@ -4334,8 +4491,8 @@ def tui_cluster_hosts(args, ssh_targets):
 
 def targets_from_tui_enabled(args, enabled):
     skipped = set(split_names(args.skip))
-    chosen = ({"time", "storage"} - skipped) | {key for key, value in enabled.items() if value and key != "dashboard"}
-    return [target for target in INTERACTIVE_SETUP if target in chosen]
+    chosen = (({"time", "storage"} | {key for key, value in enabled.items() if value and key not in {"dashboard", "experimental"}}) - skipped)
+    return [target for target in TUI_TARGET_ORDER if target in chosen]
 
 
 def cluster_review_hosts(args, ssh_targets):
@@ -4400,6 +4557,13 @@ def tui_confirm_apply(stdscr, args, targets, ssh_targets, scan_status=None):
             warnings.append("Dry run only: no system changes will be written")
         if getattr(args, "include_local", False) and not args.dry_run and hasattr(os, "geteuid") and os.geteuid() != 0:
             warnings.append("Including this machine requires root before apply")
+        experimental = [target for target in targets if target in {"thp", "oom", "driver", "cppc"}]
+        if experimental:
+            warnings.append("Experimental: " + ", ".join(experimental) + " — evidence emerging, validation limited")
+        if "thp" in targets:
+            warnings.append("THP never mode may regress memory-bandwidth-sensitive workloads")
+        if "driver" in targets or "cppc" in targets:
+            warnings.append("Driver/CPPC experiments regenerate initramfs and need reboot")
         if "oom" in targets:
             warnings.append("Memory guard may terminate the selected GPU workload")
         if "display" in targets:
@@ -4414,7 +4578,7 @@ def tui_confirm_apply(stdscr, args, targets, ssh_targets, scan_status=None):
             row += 1
             tui_write(stdscr, row, x, "Before you continue", attrs["warn"] | attrs["bold"])
             row += 1
-            for warning in warnings[:4]:
+            for warning in warnings:
                 for line in clipped_wrap("• " + warning, content_width - 4, 1):
                     tui_write(stdscr, row, x + 2, line, attrs["warn"])
                     row += 1
@@ -4441,7 +4605,8 @@ def tui_help_screen(stdscr):
     rows = [
         ("↑ / ↓", "move through recommendations"),
         ("← / →", "adjust CPU, GPU, memory, OOM, display, or services"),
-        ("Space", "toggle the highlighted recommendation"),
+        ("Space", "toggle the highlighted recommendation or open Experimental"),
+        ("X", "open evidence-labelled experimental optimisations"),
         ("I", "enter one host, a comma-separated host list, or local"),
         ("T", "cycle local and trusted discovered SSH targets"),
         ("C", "toggle multi-Spark cluster mode"),
@@ -4468,6 +4633,103 @@ def tui_help_screen(stdscr):
     stdscr.timeout(100)
 
 
+def experimental_selection_count(enabled):
+    return sum(1 for key in EXPERIMENTAL_TARGETS + ["oom"] if enabled.get(key, False))
+
+
+def tui_confirm_experimental(stdscr, spec, attrs):
+    while True:
+        stdscr.erase()
+        height, width = stdscr.getmaxyx()
+        content_width = min(width - 8, 72)
+        x = max(2, (width - content_width) // 2)
+        y = max(1, height // 2 - 8)
+        tui_center(stdscr, y, "Experimental selection", attrs["warn"] | attrs["bold"])
+        tui_center(stdscr, y + 1, "evidence emerging — off by default", attrs["warn"])
+        row = y + 3
+        tui_write(stdscr, row, x, spec["title"], attrs["primary"] | attrs["bold"])
+        row += 2
+        row += write_labeled(stdscr, row, x, "Benefit", spec["benefit"], content_width, attrs["good"] | attrs["bold"])
+        row += write_labeled(stdscr, row, x, "Evidence", spec.get("evidence", "Limited evidence"), content_width, attrs["accent"] | attrs["bold"])
+        row += write_labeled(stdscr, row, x, "Risk", spec.get("risk", spec["tradeoff"]), content_width, attrs["warn"] | attrs["bold"])
+        row += write_labeled(stdscr, row, x, "Trade-off", spec["tradeoff"], content_width, attrs["warn"] | attrs["bold"])
+        row += 1
+        for line in clipped_wrap("Selecting it only adds it to the review. Nothing changes until you approve the final apply screen. Rollback is best-effort.", content_width - 2, 2):
+            tui_write(stdscr, row, x, line, attrs["muted"])
+            row += 1
+        tui_center(stdscr, height - 1, "Y select for review · any other key cancel", attrs["warn"] | attrs["bold"])
+        stdscr.refresh()
+        while True:
+            key = stdscr.getch()
+            if key != -1:
+                return key in (ord("y"), ord("Y"))
+
+
+def tui_experimental_menu(stdscr, args, enabled, confirmed):
+    import curses
+
+    specs = experimental_choice_specs(args)
+    skipped = set(split_names(args.skip))
+    selected = 0
+    while True:
+        stdscr.erase()
+        height, width = stdscr.getmaxyx()
+        if height < 24 or width < 76:
+            return "fallback"
+        attrs = init_tui_colors(curses)
+        content_width = min(width - 8, 78)
+        x = max(2, (width - content_width) // 2)
+        y = 2
+        tui_center(stdscr, y, "Experimental optimisations", attrs["warn"] | attrs["bold"])
+        tui_center(stdscr, y + 1, "promising techniques, not commonly proven", attrs["warn"])
+        tui_center(stdscr, y + 2, "off by default · review required · rollback best-effort", attrs["muted"])
+        row = y + 4
+        tui_write(stdscr, row, x, "Use  Experiment", attrs["muted"])
+        tui_write(stdscr, row, x + content_width - 15, "Evidence", attrs["muted"])
+        row += 1
+        for index, spec in enumerate(specs):
+            key = spec["key"]
+            state = "-- " if key in skipped else "Yes" if enabled.get(key, False) else "No "
+            marker = "›" if index == selected else " "
+            attr = attrs["inverse"] if index == selected else attrs["muted"] if key in skipped else attrs["primary"]
+            evidence = spec.get("short_evidence", "emerging")
+            line = f"{marker} [{state}] {spec['title']:<28} {evidence:>22}"
+            tui_write(stdscr, row, x, line, attr)
+            row += 1
+        row += 1
+        spec = dynamic_spec_copy(specs[selected], args)
+        row += write_labeled(stdscr, row, x, "Benefit", spec["benefit"], content_width, attrs["good"] | attrs["bold"])
+        row += write_labeled(stdscr, row, x, "Evidence", spec.get("evidence", "Limited evidence"), content_width, attrs["accent"] | attrs["bold"])
+        row += write_labeled(stdscr, row, x, "Risk", spec.get("risk", spec["tradeoff"]), content_width, attrs["warn"] | attrs["bold"])
+        row += write_labeled(stdscr, row, x, "Trade-off", spec["tradeoff"], content_width, attrs["warn"] | attrs["bold"])
+        footer = "↑↓ Move · ←→ Tune where offered · Space Select · Enter/Esc Back"
+        tui_center(stdscr, height - 1, footer, attrs["muted"])
+        stdscr.refresh()
+        key = stdscr.getch()
+        if key in (curses.KEY_UP, ord("k")):
+            selected = (selected - 1) % len(specs)
+        elif key in (curses.KEY_DOWN, ord("j")):
+            selected = (selected + 1) % len(specs)
+        elif key in (curses.KEY_LEFT, curses.KEY_RIGHT, ord("h"), ord("l")):
+            direction = -1 if key in (curses.KEY_LEFT, ord("h")) else 1
+            adjust_setting(args, specs[selected]["key"], direction)
+        elif key == ord(" "):
+            key_name = specs[selected]["key"]
+            if key_name in skipped:
+                continue
+            if enabled.get(key_name, False):
+                enabled[key_name] = False
+            else:
+                if key_name not in confirmed and not tui_confirm_experimental(stdscr, specs[selected], attrs):
+                    continue
+                confirmed.add(key_name)
+                enabled[key_name] = True
+                if key_name == "driver" and not getattr(args, "coherent_mode", None):
+                    args.coherent_mode = "numa"
+        elif key in (10, 13, curses.KEY_ENTER, 27, ord("q"), ord("Q"), ord("x"), ord("X")):
+            return None
+
+
 def tui_loop(stdscr, args, specs, ssh_targets, scan_status=None):
     import curses
 
@@ -4477,6 +4739,9 @@ def tui_loop(stdscr, args, specs, ssh_targets, scan_status=None):
     attrs = init_tui_colors(curses)
     selected = 0
     enabled = {spec["key"]: spec["enabled"] for spec in specs}
+    for spec in experimental_choice_specs(args):
+        enabled.setdefault(spec["key"], False)
+    confirmed_experimental = set()
     target_options = [None] + list(ssh_targets)
     if args.host and args.host not in target_options:
         target_options.append(args.host)
@@ -4530,8 +4795,8 @@ def tui_loop(stdscr, args, specs, ssh_targets, scan_status=None):
         art_y = body_y + max(0, (body_height - art_height) // 2)
         draw_ansi_art(stdscr, art_y, content_x, art, art_colors)
 
-        selectable_count = sum(1 for spec in specs if not tui_spec_disabled(spec, enabled, args))
-        selected_count = sum(1 for spec in specs if enabled[spec["key"]] and not tui_spec_disabled(spec, enabled, args))
+        selectable_count = sum(1 for spec in specs if not spec.get("menu") and not tui_spec_disabled(spec, enabled, args))
+        selected_count = sum(1 for spec in specs if not spec.get("menu") and enabled[spec["key"]] and not tui_spec_disabled(spec, enabled, args))
         count_text = f"{selected_count}/{selectable_count} on"
         count_x = right_x + right_width - len(count_text)
         scanning_targets = bool(scan_status and not scan_status.get("done", True))
@@ -4597,7 +4862,11 @@ def tui_loop(stdscr, args, specs, ssh_targets, scan_status=None):
             if disabled:
                 attr |= curses.A_DIM
             title = spec["title"][:title_width]
-            value = ellipsize(short_value(spec, args, value_width), value_width)
+            if key == "experimental":
+                value = f"{experimental_selection_count(enabled)}/{len(experimental_choice_specs(args))} on"
+                state = "›› "
+            else:
+                value = ellipsize(short_value(spec, args, value_width), value_width)
             line = f"{marker} [{state}] {title:<{title_width}} {value:>{value_width}}"
             tui_write(stdscr, row, right_x, line, attr)
 
@@ -4611,9 +4880,9 @@ def tui_loop(stdscr, args, specs, ssh_targets, scan_status=None):
         benefit_lines = write_labeled(stdscr, benefit_y, right_x, "Benefit", spec["benefit"], right_width, curses.A_BOLD | good)
         write_labeled(stdscr, benefit_y + benefit_lines, right_x, "Trade-off", spec["tradeoff"], right_width, curses.A_BOLD | warn)
 
-        footer = "↑↓ Move · ←→ Tune · Space · I Host · C Cluster · P Sudo · Enter Review · ? Help"
+        footer = "↑↓ Move · ←→ Tune · Space · X Exp · I Host · C Cluster · P Sudo · Enter · ? Help"
         if width < 92:
-            footer = "↑↓ Move · ←→ Tune · Space Toggle · I Host · Enter Review · ? Help"
+            footer = "↑↓ Move · ←→ Tune · Space · X Exp · Enter Review · ? Help"
         if notice["text"] and time.monotonic() < notice["until"]:
             notice_attr = attrs["error"] if notice["error"] else attrs["good"]
             tui_center(stdscr, height - 2, ellipsize(notice["text"], width - 8), notice_attr | curses.A_BOLD)
@@ -4635,7 +4904,9 @@ def tui_loop(stdscr, args, specs, ssh_targets, scan_status=None):
         elif key == ord(" "):
             current = specs[selected]["key"]
             disabled = tui_spec_disabled(specs[selected], enabled, args)
-            if not disabled:
+            if current == "experimental":
+                tui_experimental_menu(stdscr, args, enabled, confirmed_experimental)
+            elif not disabled:
                 enabled[current] = not enabled[current]
                 if current == "headless" and not getattr(args, "display_explicit", False) and not getattr(args, "display_touched", False):
                     if enabled[current] and display_value(args.display) == "auto":
@@ -4739,9 +5010,14 @@ def tui_loop(stdscr, args, specs, ssh_targets, scan_status=None):
             password = tui_text_input(stdscr, "Remote sudo password (blank clears; SSH password reused if unset)", echo=False)
             args.sudo_password_text = password or None
             set_notice("remote sudo password set" if password else "remote sudo password cleared")
+        elif key in (ord("x"), ord("X")):
+            tui_experimental_menu(stdscr, args, enabled, confirmed_experimental)
         elif key in (ord("?"), curses.KEY_F1):
             tui_help_screen(stdscr)
         elif key in (ord("\n"), ord("\r"), curses.KEY_ENTER, ord("a"), ord("A")):
+            if specs[selected]["key"] == "experimental":
+                tui_experimental_menu(stdscr, args, enabled, confirmed_experimental)
+                continue
             review_targets = targets_from_tui_enabled(args, enabled)
             if not review_targets:
                 set_notice("nothing selected", error=True)
@@ -5021,6 +5297,8 @@ def _apply_targets_unlocked(targets, args):
                 elif target == "memory":
                     apply_memory(args.min_free_mb, args.watermark, args.dry_run, state)
                     watchdog_planned = True
+                elif target == "thp":
+                    apply_thp(args.dry_run, state)
                 elif target == "oom":
                     apply_oom(args.dry_run, state, args, install_watchdog=not watchdog_planned)
                 elif target == "storage":
@@ -5444,6 +5722,18 @@ def print_preflight(targets, args=None):
         print(f"preflight fan: module={'loaded' if module else 'absent'}; daemon={'active' if fan_active else 'inactive' if fan_units else 'absent'}")
     if "cppc" in targets or "cpu" in targets:
         print("preflight cppc: auto_sel_mode=" + (cppc_mode() or "unavailable"))
+    if "thp" in targets:
+        try:
+            enabled = thp_mode_from_sysfs(THP_ENABLED_PATH.read_text()) if THP_ENABLED_PATH.exists() else "unavailable"
+        except OSError:
+            enabled = "unreadable"
+        try:
+            page_size = os.sysconf("SC_PAGESIZE")
+        except (AttributeError, OSError, ValueError):
+            page_size = 0
+        print(f"preflight THP: enabled={enabled or 'unknown'}; page_size={page_size or 'unknown'}")
+        if page_size and page_size != 65536:
+            print("preflight THP note: the measured multi-GiB watermark recovery was reported on a 64 KiB kernel; this target does not install or require that kernel")
     if args is not None and not getattr(args, "dry_run", False):
         if "gpu" in targets and not shutil.which("nvidia-smi"):
             raise SystemExit("error: gpu target requires nvidia-smi; no targets were changed")
@@ -5557,6 +5847,11 @@ def print_status():
     print("oom: earlyoom=" + (probe(["systemctl", "is-active", "earlyoom"]).stdout.strip() or "unknown") + "; args=" + running_earlyoom_args())
     print("memory watchdog: " + (probe(["systemctl", "is-active", MEMORY_WATCHDOG_UNIT.name]).stdout.strip() or "unknown") + f"; mode={memory_watchdog_mode_text()}")
     print("systemd-oomd: " + (probe(["systemctl", "is-active", "systemd-oomd"]).stdout.strip() or "unknown"))
+    try:
+        thp_enabled = thp_mode_from_sysfs(THP_ENABLED_PATH.read_text()) if THP_ENABLED_PATH.exists() else "unavailable"
+    except OSError:
+        thp_enabled = "unreadable"
+    print(f"thp: enabled={thp_enabled or 'unknown'}; config={'present' if THP_CONF.exists() else 'absent'}")
     print("driver: coherent-memory=" + coherent_mode())
     print("nvidia persistence: " + (probe(["systemctl", "is-active", PERSISTENCE_UNIT]).stdout.strip() or "unknown"))
     protect_files = applied_protect_names()
@@ -5771,6 +6066,9 @@ def clear_completed_undo_originals(state, target):
     elif target == "gpu":
         exact.add("gpu_locked_clock")
         exact.update(file_keys(GPU_UNIT, LEGACY_GPU_UNIT))
+    elif target == "thp":
+        exact.update({"thp_enabled", "thp_defrag"})
+        exact.update(file_keys(THP_CONF))
     elif target == "memory":
         exact.add("memory_sysctls")
         exact.update(file_keys(MEMORY_SYSCTL))
@@ -5910,6 +6208,25 @@ def _undo_unlocked(args):
                         run_change([smi, "-lgc", f"0,{originals['gpu_locked_clock']}"], args.dry_run)
                     else:
                         run_change([smi, "-rgc"], args.dry_run)
+            elif target == "thp":
+                restore_file_original(originals, THP_CONF, args.dry_run)
+                thp_failures = []
+                for key, path in (("thp_enabled", THP_ENABLED_PATH), ("thp_defrag", THP_DEFRAG_PATH)):
+                    value = originals.get(key)
+                    if value is None:
+                        continue
+                    if not re.fullmatch(r"[A-Za-z0-9_+-]+", str(value)):
+                        thp_failures.append(f"{path}: invalid recorded mode {value!r}")
+                        continue
+                    print(f"+ restore {path} to {value}")
+                    if not args.dry_run and path.exists():
+                        try:
+                            path.write_text(str(value))
+                        except OSError as exc:
+                            thp_failures.append(f"{path}: {exc}")
+                            print(f"warning: could not restore {path}: {exc}", file=sys.stderr)
+                if thp_failures:
+                    raise RuntimeError("THP undo incomplete: " + "; ".join(thp_failures))
             elif target == "memory":
                 sysctl_key = file_original_key(MEMORY_SYSCTL)
                 memory_recorded = sysctl_key in originals or "memory_sysctls" in originals
