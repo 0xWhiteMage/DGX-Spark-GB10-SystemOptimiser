@@ -46,6 +46,12 @@ class UtilityTests(unittest.TestCase):
         with self.assertRaises(SystemExit):
             mod.expand_targets(["all"], types.SimpleNamespace(remote_hardware_kind="gb10"))
 
+    def test_wizard_rule_adapts_to_narrow_terminals(self):
+        output = io.StringIO()
+        with mock.patch.object(mod.shutil, "get_terminal_size", return_value=os.terminal_size((40, 24))), contextlib.redirect_stdout(output):
+            mod.wizard_rule()
+        self.assertEqual(len(output.getvalue().strip()), 38)
+
     def test_firmware_refresh_time_validation(self):
         args = mod.build_parser().parse_args(["setup"])
         mod.validate_tune_options(args)
@@ -377,6 +383,23 @@ class UtilityTests(unittest.TestCase):
         self.assertIn("--gpu-index", argv)
         self.assertIn("1,2", argv)
 
+
+    def test_nvidia_inventory_skips_rows_without_a_valid_gpu_index(self):
+        output = 'bad, NVIDIA GeForce RTX 3090, 8.6, 580.1, 350.00, 100.00, 420.00, 350.00, 2100, 3, 16, 4, 16, 24576, 1024\n1, NVIDIA GeForce RTX 4090, 8.9, 580.1, 450.00, 100.00, 600.00, 450.00, 3120, 4, 16, 5, 16, 24564, 2048\n'
+        result = subprocess.CompletedProcess(["nvidia-smi"], 0, output, "")
+        with mock.patch.object(mod.shutil, "which", return_value="/usr/bin/nvidia-smi"), mock.patch.object(mod, "probe", return_value=result):
+            rows = mod.nvidia_gpu_inventory()
+        self.assertEqual([row["index"] for row in rows], [1])
+
+    def test_amd_device_paths_support_multi_digit_cards_and_ignore_connectors(self):
+        names = [
+            "/sys/class/drm/card0/device/vendor",
+            "/sys/class/drm/card10/device/vendor",
+            "/sys/class/drm/card0-eDP-1/device/vendor",
+        ]
+        with mock.patch.object(mod.glob, "glob", return_value=names), mock.patch.object(mod, "sysfs_text", return_value="0x1002"):
+            devices = mod.amd_device_paths()
+        self.assertEqual([path.parent.name for path in devices], ["card0", "card10"])
 
     def test_nvidia_inventory_falls_back_when_extended_fields_are_unsupported(self):
         calls = []
@@ -721,6 +744,11 @@ AC Power:
             "integrated_hint": False,
         }
 
+    def test_amd_integrated_hint_does_not_treat_unknown_vram_as_integrated(self):
+        self.assertFalse(mod.amd_integrated_hint("744c", None, 65536))
+        self.assertTrue(mod.amd_integrated_hint("744c", 512, 65536))
+        self.assertTrue(mod.amd_integrated_hint("1586", None, None))
+
     def test_amd_inventory_reads_power_memory_pcie_and_topology(self):
         with tempfile.TemporaryDirectory() as directory:
             device = Path(directory) / "card0" / "device"
@@ -760,6 +788,13 @@ AC Power:
         line = mod.amd_inventory_line(row)
         self.assertIn("power cap 272 W", line)
         self.assertIn("integrated/unified hint", line)
+
+    def test_amdmem_refuses_discrete_only_topology_even_when_explicitly_requested(self):
+        row = dict(self.amd_cap_row(), integrated_hint=False)
+        args = self.wizard_args(amd_memory_limit="65%")
+        with mock.patch.object(mod, "amd_gpu_inventory", return_value=[row]), mock.patch.object(mod, "AMD_TTM_PARAM_PATH") as param, self.assertRaisesRegex(SystemExit, "unified-memory"):
+            param.exists.return_value = True
+            mod.apply_amd_memory(False, {"targets": {}}, args)
 
     def test_amd_power_cap_plan_validates_factory_and_driver_bounds(self):
         row = self.amd_cap_row()
@@ -1004,6 +1039,12 @@ AC Power:
         self.assertEqual(rows[0]["fan_speed"], 43.0)
         self.assertEqual(rows[1]["fan_speed"], 0.0)
 
+    def test_linux_power_profile_rejects_unrecognised_output(self):
+        with mock.patch.object(mod.shutil, "which", return_value="/usr/bin/powerprofilesctl"), mock.patch.object(mod, "probe", return_value=types.SimpleNamespace(returncode=0, stdout="unknown\n")):
+            self.assertIsNone(mod.linux_power_profile())
+        with mock.patch.object(mod.shutil, "which", return_value="/usr/bin/powerprofilesctl"), mock.patch.object(mod, "probe", return_value=types.SimpleNamespace(returncode=0, stdout="performance\n")):
+            self.assertEqual(mod.linux_power_profile(), "performance")
+
     def test_mac_low_power_and_swap_parsers(self):
         pmset_out = "System-wide power settings:\n lowpowermode 1\n"
         swap_out = "total = 2048.00M  used = 512.25M  free = 1535.75M\n"
@@ -1032,9 +1073,51 @@ AC Power:
             mod.validate_targets_for_platform(["macgpu", "macpower"], args)
             with self.assertRaisesRegex(SystemExit, "Linux-specific"):
                 mod.validate_targets_for_platform(["storage"], args)
-        specs = mod.experimental_choice_specs(args)
+        with mock.patch.object(mod.platform, "system", return_value="Darwin"), mock.patch.object(mod, "mac_wired_limit_mb", return_value=0), mock.patch.object(mod.shutil, "which", return_value="/usr/bin/pmset"):
+            specs = mod.experimental_choice_specs(args)
         self.assertEqual([spec["key"] for spec in specs], ["macgpu", "macpower"])
         self.assertTrue(all(spec["experimental"] for spec in specs))
+
+    def test_remote_apple_probe_capabilities_shape_experimental_choices(self):
+        args = self.wizard_args(host="user@mac", remote_hardware_kind="apple-silicon")
+        args.remote_probe_info = {"mac_wired": False, "mac_pmset": True}
+        keys = [spec["key"] for spec in mod.experimental_choice_specs(args)]
+        self.assertNotIn("macgpu", keys)
+        self.assertIn("macpower", keys)
+
+    def test_ssh_probe_nvidia_power_capability_requires_min_and_max_constraints(self):
+        self.assertIn("power.min_limit,power.max_limit", mod.SSH_PROBE_SCRIPT)
+        self.assertIn("[0-9]*,[[:space:]]*[0-9]*", mod.SSH_PROBE_SCRIPT)
+
+    def test_ssh_probe_detects_nvidia_mutation_capabilities(self):
+        output = """__SPARKTUNER_UNAME__Linux
+--HARDWARE--
+Workstation
+NVIDIA GeForce RTX 4090
+nv-powercap:yes
+nv-clock:yes
+--SUDO--
+yes
+--PYTHON--
+yes
+"""
+        result = types.SimpleNamespace(returncode=0, stdout=output, stderr="")
+        with mock.patch.object(mod.subprocess, "run", return_value=result):
+            info = mod.ssh_probe_host("rtx.example")
+        self.assertTrue(info["nvidia"])
+        self.assertTrue(info["nv_powercap"])
+        self.assertTrue(info["nv_clock"])
+        self.assertNotIn("nv-powercap:", info["description"])
+
+    def test_remote_nvidia_probe_hides_unsupported_power_and_clock_choices(self):
+        args = self.wizard_args(host="user@rtx", remote_hardware_kind="nvidia-pcie")
+        args.remote_probe_info = {"nvidia": True, "nv_powercap": False, "nv_clock": True}
+        keys = [spec["key"] for spec in mod.experimental_choice_specs(args)]
+        self.assertIn("gpu", keys)
+        self.assertNotIn("power", keys)
+        args.remote_probe_info["nv_clock"] = False
+        keys = [spec["key"] for spec in mod.experimental_choice_specs(args)]
+        self.assertNotIn("gpu", keys)
 
     def test_ssh_probe_detects_apple_silicon(self):
         output = """__SPARKTUNER_UNAME__Darwin
@@ -1100,6 +1183,76 @@ yes
         self.assertTrue(info["amd_ttm"])
         self.assertNotIn("amd-cap:", info["description"])
 
+    def test_ssh_probe_detects_amd_integrated_memory_topology(self):
+        output = """__SPARKTUNER_UNAME__Linux
+--HARDWARE--
+Minisforum AI X1 Pro
+amd-gpu:yes
+amd-device:1506:536870912:33285996544
+ttm-pages:yes
+--SUDO--
+yes
+--PYTHON--
+yes
+"""
+        result = types.SimpleNamespace(returncode=0, stdout=output, stderr="")
+        with mock.patch.object(mod.subprocess, "run", return_value=result):
+            info = mod.ssh_probe_host("amd-apu.example")
+        self.assertTrue(info["amd_integrated"])
+        self.assertNotIn("amd-device:", info["description"])
+        sparse = types.SimpleNamespace(returncode=0, stdout=output.replace("amd-device:1506:536870912:33285996544", "amd-device:1506::"), stderr="")
+        with mock.patch.object(mod.subprocess, "run", return_value=sparse):
+            self.assertTrue(mod.ssh_probe_host("amd-apu.example")["amd_integrated"])
+
+    def test_unknown_remote_platform_does_not_offer_controller_linux_or_amd_options(self):
+        args = self.wizard_args(host="user@unknown", remote_hardware_kind="unknown")
+        args.remote_probe_info = {"powerprofiles": True, "omarchy": False, "amd_power": True, "amd_powercap": True, "amd_gpu": True, "amd_ttm": True, "amd_integrated": True}
+        self.assertEqual(mod.experimental_choice_specs(args), [])
+
+    def test_experimental_capability_detection_is_cached_per_target(self):
+        args = self.wizard_args(remote_hardware_kind="linux-generic")
+        with mock.patch.object(mod, "linux_power_profile", return_value="performance") as power_profile, mock.patch.object(mod, "omarchy_detected", return_value=False), mock.patch.object(mod, "amd_gpu_inventory", return_value=[]), mock.patch.object(mod, "amd_power_states", return_value={}):
+            mod.experimental_choice_specs(args)
+            mod.experimental_choice_specs(args)
+        self.assertEqual(power_profile.call_count, 1)
+        args.remote_probe_info = {"powerprofiles": False}
+        args.host = "user@linux.example"
+        with mock.patch.object(mod, "linux_power_profile", return_value="performance") as power_profile:
+            mod.experimental_choice_specs(args)
+        self.assertEqual(power_profile.call_count, 0)
+
+    def test_remote_probe_capabilities_shape_experimental_choices(self):
+        args = self.wizard_args(host="user@amd", remote_hardware_kind="linux-generic")
+        args.remote_probe_info = {
+            "powerprofiles": True,
+            "omarchy": False,
+            "amd_power": True,
+            "amd_powercap": True,
+            "amd_gpu": True,
+            "amd_ttm": True,
+            "amd_integrated": True,
+        }
+        keys = [spec["key"] for spec in mod.experimental_choice_specs(args)]
+        self.assertIn("linuxpower", keys)
+        self.assertIn("amdpower", keys)
+        self.assertIn("amdpowercap", keys)
+        self.assertIn("amdmem", keys)
+        args.remote_probe_info["amd_integrated"] = False
+        keys = [spec["key"] for spec in mod.experimental_choice_specs(args)]
+        self.assertNotIn("amdmem", keys)
+
+    def test_fallback_customisation_defers_remote_hardware_constraints_to_the_target(self):
+        args = self.wizard_args(host="user@amd.example", amd_power_cap="90%", amd_memory_limit="65%", mac_gpu_limit="80%")
+        with mock.patch("builtins.input", return_value="272"):
+            mod.wizard_customise_value(args, "amdpowercap")
+        self.assertEqual(args.amd_power_cap, "272")
+        with mock.patch("builtins.input", return_value="70%"):
+            mod.wizard_customise_value(args, "amdmem")
+        self.assertEqual(args.amd_memory_limit, "70%")
+        with mock.patch("builtins.input", return_value="85%"), mock.patch.object(mod, "mac_total_memory_mb", return_value=None):
+            mod.wizard_customise_value(args, "macgpu")
+        self.assertEqual(args.mac_gpu_limit, "85%")
+
     def test_remote_argv_passes_amd_tuning_values(self):
         args = self.wizard_args(host="user@amd", amd_power_cap="272", amd_device="card1", amd_memory_limit="70%")
         argv = mod.remote_argv(REMOTE_TEST_PATH, ["amdpowercap", "amdmem"], args)
@@ -1117,6 +1270,16 @@ yes
         self.assertIn("amdpowercap", keys)
         self.assertIn("amdmem", keys)
 
+    def test_cluster_greenlight_checks_nvidia_mutation_capabilities(self):
+        base = {"host": "rtx", "linux": True, "detected": True, "nvidia": True, "python": True, "sudo_nopasswd": True, "description": "RTX Linux", "source": "manual"}
+        args = types.SimpleNamespace(dry_run=False, allow_non_gb10=True, ssh_via=None, hosts="rtx")
+        with mock.patch.object(mod, "sudo_password_value", return_value=None), contextlib.redirect_stdout(io.StringIO()), self.assertRaisesRegex(SystemExit, "power-limit constraints"):
+            mod.cluster_greenlight([dict(base, nv_powercap=False, nv_clock=True)], args, require_sudo_nopasswd=True, targets=["power"])
+        with mock.patch.object(mod, "sudo_password_value", return_value=None), contextlib.redirect_stdout(io.StringIO()), self.assertRaisesRegex(SystemExit, "clock-limit reporting"):
+            mod.cluster_greenlight([dict(base, nv_powercap=True, nv_clock=False)], args, require_sudo_nopasswd=True, targets=["gpu"])
+        with mock.patch.object(mod, "sudo_password_value", return_value=None), contextlib.redirect_stdout(io.StringIO()):
+            mod.cluster_greenlight([dict(base, nv_powercap=True, nv_clock=True)], args, require_sudo_nopasswd=True, targets=["power", "gpu"])
+
     def test_cluster_greenlight_checks_amd_capabilities_before_mutation(self):
         base = {"host": "amd", "linux": True, "detected": True, "python": True, "sudo_nopasswd": True, "description": "AMD Linux", "source": "manual", "amd_power": True}
         args = types.SimpleNamespace(dry_run=False, allow_non_gb10=True, ssh_via=None, hosts="amd")
@@ -1127,12 +1290,26 @@ yes
         with mock.patch.object(mod, "sudo_password_value", return_value=None), contextlib.redirect_stdout(io.StringIO()), self.assertRaisesRegex(SystemExit, "TTM"):
             mod.cluster_greenlight([ttm_missing], args, require_sudo_nopasswd=True, targets=["amdmem"])
 
+    def test_remote_linux_validation_is_not_blocked_by_a_macos_controller(self):
+        args = types.SimpleNamespace(remote_hardware_kind="linux-generic", host="linux.example")
+        with mock.patch.object(mod.platform, "system", return_value="Darwin"):
+            mod.validate_targets_for_platform(["storage", "thp"], args)
+
     def test_platform_target_compatibility_matrix(self):
         self.assertEqual(mod.incompatible_targets_for_kind(["macgpu", "macpower"], "apple-silicon"), [])
         self.assertEqual(mod.incompatible_targets_for_kind(["storage"], "apple-silicon"), ["storage"])
         self.assertEqual(mod.incompatible_targets_for_kind(["power"], "gb10"), ["power"])
         self.assertEqual(mod.incompatible_targets_for_kind(["cpu", "storage"], "nvidia-pcie"), ["cpu"])
         self.assertEqual(mod.incompatible_targets_for_kind(["gpu", "power", "storage", "thp"], "linux-generic"), ["gpu", "power"])
+
+    def test_cluster_greenlight_requires_integrated_amd_topology_for_shared_memory(self):
+        info = {"host": "amd", "linux": True, "detected": True, "python": True, "sudo_nopasswd": True, "description": "AMD Linux", "source": "manual", "amd_power": True, "amd_powercap": True, "amd_gpu": True, "amd_ttm": True, "amd_integrated": False}
+        args = types.SimpleNamespace(dry_run=False, allow_non_gb10=True, ssh_via=None, hosts="amd")
+        with mock.patch.object(mod, "sudo_password_value", return_value=None), contextlib.redirect_stdout(io.StringIO()), self.assertRaisesRegex(SystemExit, "unified-memory"):
+            mod.cluster_greenlight([info], args, require_sudo_nopasswd=True, targets=["amdmem"])
+        info["amd_integrated"] = True
+        with mock.patch.object(mod, "sudo_password_value", return_value=None), contextlib.redirect_stdout(io.StringIO()):
+            mod.cluster_greenlight([info], args, require_sudo_nopasswd=True, targets=["amdmem"])
 
     def test_cluster_greenlight_blocks_linuxpower_without_or_conflicting_with_power_policy(self):
         base = {"host": "linux", "linux": True, "detected": True, "python": True, "sudo_nopasswd": True, "description": "Linux", "source": "manual"}
@@ -1149,8 +1326,9 @@ yes
     def test_omarchy_detection_checks_invoking_user_install(self):
         with tempfile.TemporaryDirectory() as tmp:
             home = Path(tmp)
-            install = home / ".local/share/omarchy"
+            install = home / ".local/share/omarchy/bin"
             install.mkdir(parents=True)
+            (install / "omarchy").write_text("#!/bin/sh\\n")
             with mock.patch.object(mod.shutil, "which", return_value=None), mock.patch.object(mod.Path, "home", return_value=home), mock.patch.object(mod.glob, "glob", return_value=[]):
                 self.assertTrue(mod.omarchy_detected())
 
@@ -1615,6 +1793,43 @@ yes
         args = self.wizard_args(include_local=True, cluster=True, cluster_hosts=["spark-b"])
         self.assertEqual(mod.cluster_review_hosts(args, ["spark-b", "spark-c"]), ["local", "spark-b", "spark-c"])
 
+    def test_review_step_labels_include_exact_values_and_device_selectors(self):
+        args = self.wizard_args(amd_device="card1", gpu_index="2", power_limit="272", min_free_mb=1024, watermark=100)
+        self.assertEqual(mod.review_step_label("storage", args), "storage (8192 KiB)")
+        self.assertEqual(mod.review_step_label("memory", args), "memory (1024 MiB / scale 100)")
+        self.assertEqual(mod.review_step_label("power", args), "power (272; GPU 2)")
+        self.assertEqual(mod.review_step_label("amdpowercap", args), "amdpowercap (90%; device card1)")
+
+    def test_unknown_or_windows_targets_do_not_pass_linux_platform_validation(self):
+        unknown = types.SimpleNamespace(host="user@unknown.example", remote_hardware_kind="unknown")
+        with self.assertRaisesRegex(SystemExit, "Linux-specific"):
+            mod.validate_targets_for_platform(["storage"], unknown)
+        local = types.SimpleNamespace(host=None, remote_hardware_kind=None)
+        with mock.patch.object(mod.platform, "system", return_value="Windows"), self.assertRaisesRegex(SystemExit, "Linux-specific"):
+            mod.validate_targets_for_platform(["storage"], local)
+
+    def test_fallback_target_entry_probes_remote_platform_and_local_entry_clears_it(self):
+        args = types.SimpleNamespace(host=None, cluster=False, cluster_hosts=[], include_local=False, ssh_user=None, ssh_via=None, remote_hardware_kind=None, remote_probe_info={})
+        info = {"linux": True, "apple_silicon": False, "gb10": False, "nvidia": True, "description": "RTX workstation"}
+        with mock.patch("builtins.input", return_value="user@rtx.example"), mock.patch.object(mod, "ask_yes_no", return_value=False), mock.patch.object(mod, "ssh_probe_host", return_value=info), contextlib.redirect_stdout(io.StringIO()):
+            mod.configure_interactive_target(args)
+        self.assertEqual(args.remote_hardware_kind, "nvidia-pcie")
+        self.assertIs(args.remote_probe_info, info)
+
+        with mock.patch("builtins.input", return_value="local"), contextlib.redirect_stdout(io.StringIO()):
+            mod.configure_interactive_target(args)
+        self.assertIsNone(args.remote_hardware_kind)
+        self.assertEqual(args.remote_probe_info, {})
+
+    def test_unprobed_remote_target_does_not_inherit_local_hardware_kind(self):
+        args = types.SimpleNamespace(host="user@unknown.example", remote_hardware_kind=None)
+        with mock.patch.object(mod, "hardware_kind", return_value="gb10"):
+            self.assertEqual(mod.planned_hardware_kind(args), "unknown")
+
+    def test_ssh_probe_classification_uses_full_remote_kind_matrix(self):
+        self.assertEqual(mod.ssh_info_kind({"apple_silicon": True, "linux": False, "gb10": False, "nvidia": False}), "apple-silicon")
+        self.assertEqual(mod.ssh_info_kind({"linux": True, "gb10": False, "nvidia": False}), "linux-generic")
+
     def test_tui_target_scan_is_asynchronous_and_updates_shared_result(self):
         args = self.wizard_args(host=None)
         details = ([{"host": "spark-a"}], ["spark-b: ssh unavailable"])
@@ -1625,6 +1840,7 @@ yes
         self.assertEqual(targets, ["spark-a"])
         self.assertTrue(status["done"])
         self.assertIn("spark-b: ssh unavailable", status["error"])
+        self.assertEqual(status["infos"]["spark-a"], {"host": "spark-a"})
 
     def test_plain_single_host_selection_leaves_cluster_mode(self):
         args = self.wizard_args(cluster=True, cluster_hosts=["user@spark-b"], host=None)
@@ -2131,13 +2347,23 @@ yes
         argv = mod.remote_undo_argv(REMOTE_TEST_PATH, ["gpu"], args)
         self.assertEqual(argv, ["sudo", REMOTE_TEST_PATH, "undo", "gpu"])
 
+    def test_cpu_tui_copy_tracks_the_selected_clock(self):
+        args = self.wizard_args(cpu=2808)
+        spec = {"key": "cpu", "benefit": "old", "tradeoff": "old"}
+        copy = mod.dynamic_spec_copy(spec, args)
+        self.assertIn("2808 MHz efficient", copy["benefit"])
+        args.cpu = 3400
+        copy = mod.dynamic_spec_copy(spec, args)
+        self.assertIn("3400 MHz", copy["benefit"])
+        self.assertIn("Higher power", copy["tradeoff"])
+
     def test_uncapped_tui_copy_updates_dynamically(self):
         args = self.wizard_args(cpu="uncapped")
         spec = {"key": "cpu", "benefit": "old", "tradeoff": "old"}
         updated = mod.dynamic_spec_copy(spec, args)
         self.assertEqual(updated["benefit"], "Maximum speed; more heat")
         args.cpu = 3000
-        self.assertIs(mod.dynamic_spec_copy(spec, args), spec)
+        self.assertEqual(mod.dynamic_spec_copy(spec, args)["benefit"], "3000 MHz recommended; less heat")
 
     def test_reset_alias_supports_remote_undo_flags(self):
         args = mod.build_parser().parse_args(["reset", "cpu", "--host", "user@spark", "--ssh-password"])
