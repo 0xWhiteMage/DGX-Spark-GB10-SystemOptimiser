@@ -1,5 +1,7 @@
 # Research notes: DGX Spark / GB10 system tuning
 
+> v0.4 generalises the utility beyond GB10. RTX/local-AI hardware capability, power/clock evidence, advisory-only decisions, and non-automation exclusions are documented separately in [v0.4-local-ai-evidence.md](v0.4-local-ai-evidence.md).
+
 Research date: 2026-12-09
 
 These notes explain why the utility makes each choice. Evidence is separated into:

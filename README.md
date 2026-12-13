@@ -1,13 +1,13 @@
 <div align="center">
-  <h1>⚡ DGX Spark / GB10 System Optimiser</h1>
+  <h1>⚡ Local AI System Optimiser</h1>
   <p>
-    <strong>by thewhitemage.</strong> · <strong>v0.3-dev</strong><br>
-    Tune NVIDIA DGX Spark and GB10 systems for more usable memory, lower thermals, and fewer background interruptions — in one guided, reversible setup.
+    <strong>by thewhitemage.</strong> · <strong>v0.4-dev</strong><br>
+    Tune NVIDIA GB10/DGX Spark and RTX-powered Linux systems for local AI — hardware-aware, evidence-labelled, reversible, and guided.
   </p>
   <p>
     <a href="https://github.com/0xWhiteMage/DGX-Spark-GB10-SystemOptimiser/actions/workflows/test.yml"><img src="https://github.com/0xWhiteMage/DGX-Spark-GB10-SystemOptimiser/actions/workflows/test.yml/badge.svg" alt="CI"></a>
     <a href="https://github.com/0xWhiteMage/DGX-Spark-GB10-SystemOptimiser/tree/repobeagle"><img src="https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/0xWhiteMage/DGX-Spark-GB10-SystemOptimiser/repobeagle/badge.json" alt="RepoBeagle security scan"></a>
-    <a href="README.md"><img src="https://img.shields.io/badge/version-v0.3--dev-111111?style=for-the-badge" alt="Version"></a>
+    <a href="README.md"><img src="https://img.shields.io/badge/version-v0.4--dev-111111?style=for-the-badge" alt="Version"></a>
     <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-green?style=for-the-badge" alt="License: MIT"></a>
     <a href="sparktuner"><img src="https://img.shields.io/badge/python-stdlib%20only-blue?style=for-the-badge&logo=python&logoColor=white" alt="Python stdlib"></a>
   </p>
@@ -21,7 +21,7 @@
   </p>
   <p>
     <a href="#what-you-get">Benefits</a> ·
-    <a href="#whats-new-v03">New in v0.3</a> ·
+    <a href="#whats-new-v04">New in v0.4</a> ·
     <a href="#quick-start">Quick start</a> ·
     <a href="#safety-first">Safety</a> ·
     <a href="#guided-tui">TUI</a> ·
@@ -36,10 +36,10 @@
 ---
 
 <p align="center">
-  <img src="docs/screenshots/tui-usage.gif" width="88%" alt="guided DGX Spark and GB10 optimisation demo">
+  <img src="docs/screenshots/tui-usage.gif" width="88%" alt="TUI optimisation demo">
 </p>
 <p align="center">
-  <sub>Tune for a cooler, cleaner Spark: target by IP, choose the trade-offs, watch each step, and revert anytime.</sub>
+  <sub>Tune for a cooler, cleaner local-AI machine: detect the hardware, choose the trade-offs, watch each step, and revert anytime.</sub>
 </p>
 <details>
 <summary>View the compact 80×24 layout</summary>
@@ -54,63 +54,79 @@
 
 | You want | This utility gives you |
 | --- | --- |
-| 🚀 A faster path to a tuned Spark | One guided setup instead of copying commands from scattered posts. |
-| 🧠 More memory headroom | Headless boot and a 0.5 GB display reservation; a production eight-Spark baseline measured about +2.0 GiB versus the stock desktop setup, with steadier memory watermarks on top. |
-| 🌡️ Lower heat and wasted power | Balanced 2200 MHz GPU / 3000 MHz P-core caps, with 1800 MHz available for maximum efficiency and `uncapped` always available. |
-| 🧹 Fewer background services | Safe reduction of idle desktop, dashboard update-check, and snap refresh services without purging packages. |
-| 📦 Easier large-model loading | Persistent NVMe read-ahead, memory reserves, fragmentation compaction, and an optional UMA-aware memory-pressure guard. |
-| 🌐 Control across your network | Run locally or target a Spark by name/IP over SSH with keys, agent, or optional password authentication; existing SSH host-key trust is required for safety. |
-| 🛟 Confidence to experiment | Dry-run mode, visible trade-offs, live in-TUI progress, safe value bounds, `uncapped`, and best-effort `reset`. |
+| 🚀 A faster path to a tuned local-AI machine | Hardware detection plus one guided setup instead of copying commands from scattered posts. |
+| 🎛️ Hardware-aware recommendations | GB10/DGX Spark keeps its UMA-specific memory, display, thermal, and firmware logic; PCIe NVIDIA systems get RTX-safe persistence, storage, headless/service, clock, and power choices instead. |
+| 🧠 More memory headroom on GB10 | Headless boot and a 0.5 GB display reservation; a production eight-Spark baseline measured about +2.0 GiB versus the stock desktop setup, with steadier memory watermarks on top. |
+| 🌡️ Lower heat and wasted power | Balanced GB10 GPU/CPU caps plus explicit, reversible RTX power-limit and clock experiments — never a claim that one wattage fits every card. |
+| 📦 Easier large-model loading | Persistent storage read-ahead, NVIDIA persistence mode where available, PCIe link diagnostics, and application-level datatype/NUMA guidance. |
+| 🧹 Fewer background interruptions | Safe reduction of idle desktop and background services without purging packages. |
+| 🌐 Control across your network | Run locally or target machines by name/IP over SSH with keys, agent, or optional password authentication; existing SSH host-key trust is required for safety. |
+| 🛟 Confidence to experiment | Dry-run mode, evidence labels, visible trade-offs, live in-TUI progress, safe value bounds, `uncapped`, and best-effort `reset`. |
 
 Evidence, measurements, exclusions, and source links live in [docs/research.md](docs/research.md).
 
-<a id="whats-new-v03"></a>
+<a id="whats-new-v04"></a>
 
-## 🆕 What is new in v0.3
+## 🆕 What is new in v0.4
 
-> **Status:** v0.3 is the development branch and is not yet the stable release. Current `main` remains v0.2. The full, versioned notes are in [CHANGELOG.md](CHANGELOG.md).
+> **Status:** v0.4 is the development branch and is not yet the stable release. Current `main` remains v0.2; v0.3 is still the GB10-focused validation branch. The full, versioned notes are in [CHANGELOG.md](CHANGELOG.md).
 
-| Area | What changes in v0.3 | Why it helps |
+| Area | What changes in v0.4 | Why it helps |
 | --- | --- | --- |
-| 🧠 Unified-memory protection | A non-lethal pressure/fragmentation watchdog is the default memory guard; `oom` becomes explicit opt-in and can enable guarded victim selection with NVML attribution. | Large-model memory pressure is handled more carefully than by a RAM-only earlyoom rule. |
-| 🧯 earlyoom rebalanced | earlyoom is a configurable conventional-memory backstop, with swap-aware 3 GiB TERM / 1.5 GiB KILL defaults and preservation of safe user configuration. | Existing administrator customisations are respected without restoring the unsafe fixed v0.2 policy. |
-| 🔍 Preflight detection | Every apply reports OS/kernel/DGX/driver/firmware capability, ConnectX topology, display EFI support, fan state, and CPPC capability before mutation. | The optimiser adapts to the machine instead of assuming every GB10 system is identical. |
-| 🩺 `doctor` | New read-only health diagnostics cover GPU throttle symptoms, firmware/fans, memory pressure, OOM conflicts, display support, and network fabric warnings. | One command explains common Spark problems before users tune or reboot. |
-| 🌐 One-shot multi-Spark apply | `sparktuner cluster` detects trusted GB10 SSH peers; `apply --cluster` or `--hosts` green-lights every target first, then applies the same reviewed plan without installing the utility permanently on peers. | Multi-Spark users can reproduce a setup in one shot while keeping trust and failure handling explicit. |
-| 🧰 Optional hardware workarounds | New explicit `protect`, `driver --coherent-mode`, and `cppc` targets are available outside the default setup. | Advanced users can evaluate firmware/driver-specific fixes without making them universal defaults. |
-| 🛡️ Hardware guards | Display memory writes are skipped when firmware lacks the EFI variables; headless mode warns/refuses unmanaged fan-control states; competing tuners are surfaced. | Risky optimisations fail closed or make the trade-off visible. |
-| 🖥️ Lower-friction TUI | Bare `sparktuner` opens guided setup, trusted-peer discovery is nonblocking, Enter opens a final exact-target review, `?` shows key help, and apply progress identifies the current cluster host. | Users can understand and correct the plan before anything is written. |
-| 🐳 Runtime hardening | Optional Docker, Wi-Fi power-save, NVIDIA persistence, kdump, and ConnectX diagnostics round out the v0.3 target set. | Common production hardening steps are reversible and deliberately opt-in. |
+| 🧭 Generic local-AI positioning | The project becomes **Local AI System Optimiser**, with `aituner` as the primary installed command and `sparktuner` retained as a compatibility alias. | The utility is no longer conceptually limited to DGX Spark while remaining backwards-compatible for existing users. |
+| 🔍 NVIDIA hardware inventory | `status`, `doctor`, and preflight report GPU name, RTX/GB10 family, compute capability, driver/CUDA capability, power constraints, clocks, Resizable BAR state, and PCIe generation/width where the driver exposes them. | Recommendations are based on the installed GPU instead of a one-size-fits-all preset. |
+| 🎮 RTX 20/30/40/50 awareness | Turing, Ampere, Ada, and consumer Blackwell receive datatype-capability guidance: FP16/INT8 on Turing, BF16 on Ampere, FP8 software dependencies on Ada/Blackwell, and CUDA 12.9+ caveats for FP8 block scaling. | Users see which AI runtime paths are plausible without the tool pretending model-format choice is a system tweak. |
+| ⚡ PCIe power experiments | New explicit `power` target validates user-selected watts or percentage against each GPU's reported VBIOS power range and refuses cards that do not report that range, applies per-GPU limits, persists them through systemd, and restores first-observed limits on rollback. | Performance-per-watt, thermal, acoustic, and sustained-throughput experiments become reversible without hard-coding a universal wattage. |
+| ⏱️ Multi-GPU clock control | Experimental PCIe clock locking can target all GPUs or selected `--gpu-index` values and records/restores per-GPU locked clocks. | Benchmark consistency and efficiency tests work on multi-GPU workstations rather than assuming one GB10 GPU. |
+| 🧷 RTX-safe default setup | PCIe NVIDIA systems use `storage`, `persistence`, `headless`, and `services`; GB10-only UMA memory, display, CPPC, coherent-driver, and timing tweaks are refused rather than misapplied. | Generic does not mean careless: platform-specific mutation stays platform-specific. |
+| 🩺 PCIe AI doctor | Read-only guidance covers persistence, evidence-labelled power/clock experiments, PCIe link degradation, datatype capability, NUMA placement, batching, and techniques deliberately not automated. | Users get practical next steps without unsafe firmware, driver, vBIOS, or kernel-module mutation. |
+| 🧪 Experimental UX retained | v0.3's separate default-off experimental menu, evidence/risk acknowledgement, final-review warnings, and rollback-first design remain intact. | Newer techniques are easy to try without being mistaken for stable defaults. |
+
+<a id="rtx-support"></a>
+
+## 🎮 RTX series support matrix
+
+The optimiser does **not** invent per-series magic settings. The evidence shows that model datatype, batching, engine choice, cooling, board power limits, and workload phase usually matter more than universal operating-system presets. v0.4 therefore detects capability, applies only reversible system actions, and gives advice where the decision belongs to the application.
+
+| Family | Detection | AI capability guidance | System actions in v0.4 |
+| --- | --- | --- | --- |
+| RTX 20 / Turing | Compute capability 7.5 or RTX 20xx name | Prefer FP16/INT8 paths; BF16 is unavailable. | Inventory, persistence, storage, headless/services, explicit clock/power experiments, PCIe diagnostics. |
+| RTX 30 / Ampere | Compute capability 8.6 or RTX 30xx name | BF16 is available; FP8 is not a Transformer Engine datatype on CC 8.6. | Same cross-series actions; power measurements are explicitly treated as conflicting and board-specific. |
+| RTX 40 / Ada | Compute capability 8.9 or RTX 40xx name | Per-tensor FP8 depends on a sufficiently new CUDA/cuBLASLt/runtime stack. | Same cross-series actions plus software-capability guidance. |
+| RTX 50 / consumer Blackwell | Compute capability 12.0 or RTX 50xx name | FP8 block scaling needs CUDA 12.9+; NVFP4 support is partial on consumer 12.x GPUs. | Same cross-series actions with stronger driver/CUDA currency warnings. |
+| GB10 / DGX Spark | Compute capability 12.1, GB10/DGX Spark/Ascent GX10 platform identity | Unified-memory behaviour requires the separate GB10 memory/display/thermal model. | Full v0.3 GB10 optimisation set, memory guard, display reservation, firmware/fan guards, and cross-Spark sync. |
+
+The detailed evidence labels, measurements, conflicting results, and excluded techniques are in [docs/v0.4-local-ai-evidence.md](docs/v0.4-local-ai-evidence.md).
 
 <a id="quick-start"></a>
 
 ## 🚀 Quick start
 
-> **Target machine:** Linux DGX Spark or GB10. Windows is not a tuning target.
+> **Target machine:** Linux with a supported NVIDIA GB10/DGX Spark or RTX GPU. Windows is not a tuning target.
 
 ```bash
 git clone https://github.com/0xWhiteMage/DGX-Spark-GB10-SystemOptimiser.git
 cd DGX-Spark-GB10-SystemOptimiser
 
 # 1. Inspect the exact plan first. Nothing is written.
-./sparktuner setup --dry-run --yes
+./aituner setup --dry-run --yes
 
 # 2. Install and open the guided optimiser.
 sudo ./install.sh
-sudo sparktuner setup
-# Bare `sudo sparktuner` opens the same guided setup.
+sudo aituner setup
+# Bare `sudo aituner` opens the same guided setup.
 ```
 
 Prefer automation?
 
 ```bash
-sudo sparktuner setup --yes                              # accept recommendations
-sudo sparktuner setup --yes --skip headless,services     # customise noninteractively
+sudo aituner setup --yes                              # accept recommendations
+sudo aituner setup --yes --skip headless,services     # customise noninteractively
 ```
 
-`sparktweak` and `dgxgb10tweak` remain compatibility aliases; `sparktuner` is the primary command.
+`aituner` is the primary installed command. `sparktuner`, `sparktweak`, and `dgxgb10tweak` remain compatibility aliases.
 
-Stable interactive builds open with a brief branded update check against the GitHub `main` commit. If the installed build differs, they ask before downloading the exact approved commit, syntax-checking it, and installing it transactionally. Update payloads are not cryptographically signed yet because no maintainer release-signing key exists; use a manual verified checkout if you require that stronger supply-chain guarantee. Development builds such as `0.3-dev` skip that check because they intentionally differ from stable `main`. Noninteractive `--yes` and dry runs skip it; use `--no-update-check` or `SPARKTUNER_NO_UPDATE_CHECK=1` to opt out.
+Stable interactive builds open with a brief branded update check against the GitHub `main` commit. If the installed build differs, they ask before downloading the exact approved commit, syntax-checking it, and installing it transactionally. Update payloads are not cryptographically signed yet because no maintainer release-signing key exists; use a manual verified checkout if you require that stronger supply-chain guarantee. Development builds such as `0.4-dev` skip that check because they intentionally differ from stable `main`. Noninteractive `--yes` and dry runs skip it; use `--no-update-check` or `SPARKTUNER_NO_UPDATE_CHECK=1` to opt out.
 
 <a id="safety-first"></a>
 
@@ -121,20 +137,20 @@ This utility is designed to tune, not damage. The guardrails are:
 | Guardrail | What it means |
 | --- | --- |
 | ✅ Dry run first | `--dry-run` prints the plan without writing changes. |
-| ✅ Explicit high-impact choices | Headless boot, services, display memory, CPU/GPU, memory, and the optional OOM guard are selectable; only `time` and `storage` are baseline. |
-| ✅ Bounded values | CPU, GPU, memory, watermark, read-ahead, display, and service modes are validated before any mutation. |
+| ✅ Hardware-adaptive choices | GB10 exposes UMA memory/display/firmware choices; PCIe RTX systems expose persistence, storage, headless/services, clock, and power choices instead. Only low-impact baseline items are automatic. |
+| ✅ Bounded values | CPU, GPU, memory, watermark, read-ahead, display, service modes, GPU indices, power limits, and PCIe clock ceilings are validated before any mutation; power is checked against each VBIOS-reported range and clock locks against driver-reported maxima where available. |
 | ✅ No package purges | Services are disabled, not masked; desktop packages are never removed. |
 | ✅ Firmware separated | Firmware is never part of `setup`; it requires a deliberate command. |
 | ✅ Rollback state | First-observed values and managed configuration snapshots are stored owner-only in `/var/lib/dgxgb10tweak/state.json` so rollback can restore them. |
 | ✅ Interrupt rollback | Ctrl+C during apply attempts to undo the interrupted invocation before exiting. |
-| ✅ Uncapped presets | CPU and GPU can be returned to an uncapped state from the same TUI/CLI. |
+| ✅ Uncapped/restorable presets | CPU and GPU can be returned to an uncapped state; per-GPU power and clock originals are recorded before experiments. |
 | ✅ EFI care | Display-request immutable flags are restored after writing. |
 | ✅ Remote cleanup | Remote copies are temporary and deleted after use. |
-| ✅ Static safety scan | RepoBeagle scans `main`, `v0.3`, tags, and pull requests, then publishes a signed report/badge. |
+| ✅ Static safety scan | RepoBeagle scans `main`, release branches, tags, and pull requests, then publishes a signed report/badge. |
 | ✅ Consent-based updates | Stable interactive builds check the official GitHub repo, syntax-check the downloaded executable, and never install without approval. Development builds skip that check. |
 | ✅ No telemetry | The utility does not collect analytics or upload local system data; see [PRIVACY.md](PRIVACY.md). |
 
-Still read the trade-offs. `headless`, service reduction, the OOM guard, firmware, and display memory can change how you access or update the machine.
+Still read the trade-offs. `headless`, service reduction, the OOM guard, firmware, display memory, GPU clocks, and power limits can change how you access, cool, or use the machine.
 
 <a id="guided-tui"></a>
 
@@ -145,7 +161,7 @@ On a normal terminal, `setup` opens the TUI:
 | Key | Action |
 | --- | --- |
 | ↑ / ↓ | Move through recommendations |
-| ← / → | Tune CPU, GPU, memory, OOM policy, display, or service values |
+| ← / → | Tune CPU, GPU, memory, OOM policy, display, service, or power values |
 | Space | Toggle a recommendation |
 | `t` | Cycle detected SSH GB10 targets |
 | `c` | Toggle cluster mode using trusted discovered peers and/or typed hosts |
@@ -157,7 +173,7 @@ On a normal terminal, `setup` opens the TUI:
 | Enter | Review the exact target(s), warnings, and selected steps before applying |
 | `q` | Quit before mutation |
 
-Trusted SSH peer discovery runs in the background, so the menu opens immediately and updates when discovery finishes. Bare IPs are checked for SSH before prompting for a username/password. Enter never mutates immediately: it opens a final review of the exact target list, warnings, and steps. During apply, an indeterminate spinner, per-step status, current cluster host, and bounded live output replace the raw shell drop; Ctrl+C is explained as stop-after-current-step plus rollback. Colour is used sparingly for hierarchy and state. Small terminals fall back to plain yes/no prompts with the same choices, inline value customisation, and final review.
+Trusted SSH peer discovery runs in the background, so the menu opens immediately and updates when discovery finishes. Typed single-host targets are probed for GB10 versus PCIe RTX before the menu is used, so the visible recommendations adapt to the remote machine. Bare IPs are checked for SSH before prompting for a username/password. Enter never mutates immediately: it opens a final review of the exact target list, warnings, and steps. During apply, an indeterminate spinner, per-step status, current cluster host, and bounded live output replace the raw shell drop; Ctrl+C is explained as stop-after-current-step plus rollback. Colour is used sparingly for hierarchy and state. Small terminals fall back to plain yes/no prompts with the same choices, inline value customisation, and final review.
 
 <a id="linux-and-ssh-targets"></a>
 
@@ -166,23 +182,25 @@ Trusted SSH peer discovery runs in the background, so the menu opens immediately
 Run as your normal user for remote control so OpenSSH uses your keys/agent, not root's:
 
 ```bash
-sparktuner setup --host user@dgx-spark
-sparktuner status --host user@dgx-spark
+aituner setup --host user@dgx-spark
+aituner status --host user@dgx-spark
 
 # Bare IP: checks port 22, then uses --ssh-user or your current username.
-sparktuner setup --host 192.168.1.20 --ssh-user nvidia
+aituner setup --host 192.168.1.20 --ssh-user nvidia
 
 # Optional password auth; the password is prompted hidden, never a CLI argument.
-sparktuner setup --host 192.168.1.20 --ssh-user nvidia --ssh-password
+aituner setup --host 192.168.1.20 --ssh-user nvidia --ssh-password
 ```
 
 Password mode requires `sshpass` on the controller only (`sudo apt install sshpass` on Ubuntu). The password is not written to disk, shell history, logs, or the remote copy. Blank password uses keys/agent. Bare-IP detection honours explicit `[host]:port` targets and SSH-config custom ports, warns when SSH is not reachable, and otherwise uses the standard port 22.
 
-Remote mode copies `sparktuner` to a temporary file, runs the selected command there with `sudo`, then deletes the copy. In the TUI it uses non-interactive sudo for key auth, or the entered SSH password as the sudo password. If those differ, press `p` in the TUI or pass `--sudo-password` to enter a separate remote sudo password; otherwise run a normal non-TUI apply so sudo can prompt.
+Remote targets may be supported GB10 or PCIe NVIDIA/RTX Linux machines. The remote probe accepts either platform; the copied payload then applies the same hardware gating as a local run. Automatic SSH discovery remains deliberately GB10-specific because it is designed for trusted Spark-to-Spark sync, while typed `--hosts` entries can be RTX machines.
+
+Remote mode copies `aituner` to a temporary file, runs the selected command there with `sudo`, then deletes the copy. In the TUI it uses non-interactive sudo for key auth, or the entered SSH password as the sudo password. If those differ, press `p` in the TUI or pass `--sudo-password` to enter a separate remote sudo password; otherwise run a normal non-TUI apply so sudo can prompt.
 
 ### Cross-Spark detection and sync
 
-`sparktuner cluster` inspects the local ConnectX fabric heuristically (standalone/unlinked, likely direct/switchless, likely switched, or unknown) and lists trusted GB10 peers already present in SSH config/known_hosts. It does not scan arbitrary networks and does not accept new host keys automatically during discovery.
+`aituner cluster` inspects the local ConnectX fabric heuristically (standalone/unlinked, likely direct/switchless, likely switched, or unknown) and lists trusted GB10 peers already present in SSH config/known_hosts. It does not scan arbitrary networks and does not accept new host keys automatically during discovery.
 
 The low-friction path is the TUI: press `c` to use discovered trusted peers, or press `i` and enter a comma-separated list such as `spark2,spark3,user@192.168.100.12`. Bare IPs use `--ssh-user` or your current username. On a GB10 controller, TUI cluster mode includes that machine as the first target so one reviewed selection is applied everywhere in one shot. Every host is probed and green-lit before any mutation.
 
@@ -190,26 +208,26 @@ The equivalent CLI forms are:
 
 ```bash
 # Discovered trusted peers only; run as the user who owns the SSH keys/agent.
-sparktuner apply cpu gpu memory storage --cluster --dry-run --yes
-sparktuner apply cpu gpu memory storage --cluster --yes
+aituner apply cpu gpu memory storage --cluster --dry-run --yes
+aituner apply cpu gpu memory storage --cluster --yes
 
 # Explicit hosts; the local machine first, then both peers.
 # This needs root for the local apply while preserving the user's SSH key/agent trust.
-sudo -E sparktuner apply cpu gpu memory storage --include-local --hosts spark2,spark3 --yes
+sudo -E aituner apply cpu gpu memory storage --include-local --hosts spark2,spark3 --yes
 
 # Bare IPs use --ssh-user or the current username.
-sparktuner apply cpu gpu memory storage --hosts 192.168.100.11,192.168.100.12 --ssh-user nvidia --yes
+aituner apply cpu gpu memory storage --hosts 192.168.100.11,192.168.100.12 --ssh-user nvidia --yes
 ```
 
-Hosts are processed one at a time. The first failure stops the sync and reports which hosts completed. Cluster/multi-host mode uses existing key/agent trust only; use `--host` for password or one-off custom targets. Peer-only runs do not need controller root because the remote payload invokes sudo on each Spark. Noninteractive/TUI runs require passwordless sudo on each target or a verified shared remote sudo password entered with `p`/`--sudo-password`; interactive CLI runs warn when sudo may prompt. `--include-local` does need controller root; if `sudo -E` does not preserve your agent or host trust in your environment, use peer-only mode and apply locally separately.
+Hosts are processed one at a time. The first failure stops the sync and reports which hosts completed. Mixed GB10/RTX batches are refused for platform-specific plans because one clock, memory, display, power, or firmware plan cannot safely describe both architectures; run those platforms separately. Only clearly generic `storage`, `headless`, `services`, and `persistence` plans may be shared across mixed NVIDIA hosts. Cluster/multi-host mode uses existing key/agent trust only; use `--host` for password or one-off custom targets. Peer-only runs do not need controller root because the remote payload invokes sudo on each Spark. Noninteractive/TUI runs require passwordless sudo on each target or a verified shared remote sudo password entered with `p`/`--sudo-password`; interactive CLI runs warn when sudo may prompt. `--include-local` does need controller root; if `sudo -E` does not preserve your agent or host trust in your environment, use peer-only mode and apply locally separately.
 
 If peers are reachable only through one bastion Spark, use OpenSSH ProxyJump relay mode:
 
 ```bash
-sparktuner apply cpu gpu memory storage --hosts spark2,spark3 --ssh-via user@relay-spark --yes
+aituner apply cpu gpu memory storage --hosts spark2,spark3 --ssh-via user@relay-spark --yes
 ```
 
-The relay is green-lit first, then every target is probed through it. `sparktuner` is still copied only to temporary files on the final targets; the relay does not need the utility installed and does not become an unattended cluster agent. This keeps the trust boundary explicit while giving the one-command operational experience.
+The relay is green-lit first, then every target is probed through it. `aituner` is still copied only to temporary files on the final targets; the relay does not need the utility installed and does not become an unattended cluster agent. This keeps the trust boundary explicit while giving the one-command operational experience.
 
 <a id="verify-with-an-agent-first"></a>
 
@@ -221,25 +239,25 @@ If you do not want to install or run the executable directly, give the whole rep
 Audit https://github.com/0xWhiteMage/DGX-Spark-GB10-SystemOptimiser as a safety review before I use it on my DGX Spark/GB10. Read AGENTS.md and the whole repository. Inventory every system change and network/SSH operation, check for malicious intent or hidden behaviour, compare the implementation with the documentation and rollback claims, and explain the benefits, trade-offs, reboot requirements, and risks in plain language. Run only read-only/local validation. Do not install or apply anything until I explicitly approve the exact plan.
 ```
 
-The agent should stop after verification unless you explicitly approve an apply plan. This path does not require installing `sparktuner`.
+The agent should stop after verification unless you explicitly approve an apply plan. This path does not require installing `aituner`.
 
 ## 📋 Commands
 
 | Command | Meaning |
 | --- | --- |
-| `sparktuner status` | Read-only status report, including firmware/fan/CPPC and ConnectX-7 topology diagnostics; add `--host user@spark` for SSH. |
-| `sparktuner doctor` | Read-only GPU, firmware, memory, fan, OOM, display-support, and network issue checks. |
-| `sparktuner cluster` | Detect local fabric topology and trusted GB10 SSH peers. |
-| `sudo sparktuner` / `sudo sparktuner setup` | Open the guided TUI and apply the chosen setup after review. |
-| `sudo sparktuner apply cpu gpu` | Apply only selected tweaks. |
-| `sudo sparktuner reset cpu` | Restore the recorded original CPU values. |
-| `sudo sparktuner clean` | Drop caches and compact memory once. |
-| `sudo sparktuner undo` | Best-effort rollback of the setup. |
-| `sudo sparktuner firmware` | Refresh and apply LVFS firmware updates. |
+| `aituner status` | Read-only hardware/platform status, GPU inventory/capability, firmware/fan/CPPC on GB10, and ConnectX-7 topology diagnostics; add `--host user@spark` for SSH. |
+| `aituner doctor` | Read-only GPU, PCIe-link, AI-capability, firmware, memory, fan, OOM, display-support, and network issue checks. |
+| `aituner cluster` | Detect local fabric topology and trusted GB10 SSH peers. |
+| `sudo aituner` / `sudo aituner setup` | Open the guided TUI and apply the chosen setup after review. |
+| `sudo aituner apply cpu gpu` | Apply only selected tweaks. |
+| `sudo aituner reset cpu` | Restore the recorded original CPU values. |
+| `sudo aituner clean` | Drop caches and compact memory once. |
+| `sudo aituner undo` | Best-effort rollback of the setup. |
+| `sudo aituner firmware` | Refresh and apply LVFS firmware updates on supported GB10 systems; refused on PCIe RTX. |
 
-`reset`, `undo`, and `revert` are aliases. Remote rollback is available with `--host`, for example `sparktuner reset cpu --host user@spark`.
+`reset`, `undo`, and `revert` are aliases. Remote rollback is available with `--host`, for example `aituner reset cpu --host user@spark`.
 
-Rollback is baseline restoration rather than generation-by-generation undo: reapplying a target does not stack intermediate states, and resetting it restores the earliest recorded pre-sparktuner values. This conservative behaviour is intentional because later overlapping memory/OOM ownership cannot always be attributed safely.
+Rollback is baseline restoration rather than generation-by-generation undo: reapplying a target does not stack intermediate states, and resetting it restores the earliest recorded pre-aituner values. This conservative behaviour is intentional because later overlapping memory/OOM ownership cannot always be attributed safely.
 
 ## 🧪 Experimental optimisations
 
@@ -247,6 +265,8 @@ Experimental techniques are **separated from the stable setup** and are always o
 
 | Experiment | Evidence status | Possible benefit | Important risk |
 | --- | --- | --- | --- |
+| `power` (PCIe NVIDIA) | Vendor-supported mechanism; measured LLM evidence is real but conflicting across boards/workloads | May improve performance-per-watt, thermals, acoustics, or sustained throughput | Too low can severely reduce inference speed; requires benchmarking |
+| `gpu` clock lock (PCIe NVIDIA) | Vendor-supported mechanism; benefit evidence is measured but conflicting | May improve efficiency or benchmark consistency | Can reduce peak speed or increase idle power; board/workload-specific |
 | `thp` | Kernel/community evidence; workload-dependent; not hardware-validated here | May reduce fragmentation and allocation-pressure stalls; the strongest watermark recovery evidence is specific to 64 KiB kernels | Can reduce large-copy bandwidth or regress some AI workloads |
 | `oom` | New GB10 userspace mitigation; physically unvalidated in this repository | Pressure-aware reclaim and careful workload termination | May terminate the selected GPU workload |
 | `driver` | Community-reported workaround; exact kernel/driver validation required | May avoid specific CUDA weight-loading stalls | Initramfs change and reboot; rollback needs another reboot |
@@ -255,39 +275,42 @@ Experimental techniques are **separated from the stable setup** and are always o
 These are not part of normal `setup`. Inspect first, then opt in explicitly, for example:
 
 ```bash
-sudo sparktuner apply thp --dry-run --yes
-sudo sparktuner apply thp --yes
-sudo sparktuner reset thp
+sudo aituner apply thp --dry-run --yes
+sudo aituner apply thp --yes
+sudo aituner reset thp
 ```
 
 Evidence anchors: [Linux THP documentation](https://www.kernel.org/doc/html/latest/admin-guide/mm/transhuge.html), [NVIDIA Grace performance tuning guide](https://docs.nvidia.com/dccpu/grace-perf-tuning-guide/os-settings.html), and a [measured DGX Spark 64 KiB kernel/THP write-up](https://www.junczys.net/blog/recovering-4-1-gib-dgx-spark/). The 64 KiB kernel itself is deliberately not installed by `thp`.
 
-Higher-risk research leads are still **not automated**: alternative 64 KiB kernels, patched `nvidia-uvm` memory savers, display-carveout reclaim, automatic fan control, CPU isolation/IRQ affinity, and zswap redesigns. They carry boot, firmware, conflicting-evidence, or workload-specific risks that are not appropriate for a one-click experimental toggle yet.
+Higher-risk research leads are still **not automated**: alternative 64 KiB kernels, patched `nvidia-uvm` memory savers, display-carveout reclaim, automatic fan control, CPU isolation/IRQ affinity, zswap redesigns, vBIOS/ReBAR mutation, kernel-module tensor unlocks, undervolt/overclock offsets, IOMMU weakening, automatic driver upgrades, and universal wattage presets. They carry boot, firmware, security, conflicting-evidence, or workload-specific risks that are not appropriate for a one-click experimental toggle yet.
 
 <a id="tuning-reference"></a>
 
 ## 🎛️ Tuning reference
+
+Platform gating is deliberate: `time`, `cpu`, `memory`, `oom`, `display`, `driver`, and `cppc` are GB10/UMA-specific and are refused on PCIe RTX systems. PCIe RTX systems use `storage`, `persistence`, `headless`, and `services` as the stable plan; `gpu` clock locking and `power` remain explicit experiments there.
 
 | Tweak | Setup choice | Default | What it does | Customise / restore |
 | --- | --- | --- | --- | --- |
 | `time` | automatic baseline | chrony, no `rtcsync` | Keeps NTP time but stops the kernel's periodic EFI RTC write associated with the GB10 clock-latch investigation. | `reset time` |
 | `storage` | automatic baseline | root disk, 8192 KiB | Raises sequential read-ahead and persists it through udev. | `--disk nvme0n1 --readahead 8192`; `reset storage` |
 | `cpu` | asked | `3000` MHz, `schedutil` | Caps only Cortex-X925 P-core policies; E-cores are not capped. | `--cpu 3000`, `--cpu uncapped`; `reset cpu` |
-| `gpu` | asked | `2200` MHz | Applies `nvidia-smi -lgc 0,2200` now and at boot. | `--gpu 1800`, `--gpu uncapped`; `reset gpu` |
+| `gpu` | asked on GB10; experimental on PCIe | `2200` MHz GB10 starting point | Applies a locked graphics-clock ceiling now and at boot; PCIe mode can target `--gpu-index` and records per-GPU originals. | `--gpu 1800`, `--gpu uncapped`, `--gpu-index 0,1`; `reset gpu` |
+| `power` | experimental on PCIe NVIDIA, off by default | user-selected watts/percent, TUI starting point 90% | Validates against each VBIOS-reported power range, applies per-GPU limits immediately, and persists them through systemd. | `sudo aituner apply power --power-limit 280` or `--power-limit 85%`; `reset power` |
 | `memory` | asked | 512 MiB floor, watermark 100, boost off | Gives kswapd a larger, steadier free-memory reserve for sudden unified-memory GPU allocations and runs a non-lethal pressure/fragmentation watchdog that reclaims file cache, compacts memory, and logs what it would kill. | `--min-free-mb 512 --watermark 100`; `reset memory` |
-| `thp` | experimental, off by default | transparent hugepages `never` | May reduce fragmentation/allocation stalls, but can regress bandwidth-sensitive workloads. Applies immediately and persists through tmpfiles. | `sudo sparktuner apply thp`; `reset thp` |
-| `oom` | optional, off by default | swap-aware 3 GiB TERM / 1.5 GiB KILL backstop | Enables the watchdog's UMA-aware kill mode and installs earlyoom only as a conventional-memory backstop with workload `--prefer` and critical-service `--avoid` patterns. NetworkManager, systemd-resolved, journald, logind, dbus, and earlyoom receive OOM protection. SSH is deliberately not OOM-protected because child inference processes would inherit that protection. | `sudo sparktuner apply oom`; `--oom-policy ram-only`; `reset oom` |
+| `thp` | experimental, off by default | transparent hugepages `never` | May reduce fragmentation/allocation stalls, but can regress bandwidth-sensitive workloads. Applies immediately and persists through tmpfiles. | `sudo aituner apply thp`; `reset thp` |
+| `oom` | optional, off by default | swap-aware 3 GiB TERM / 1.5 GiB KILL backstop | Enables the watchdog's UMA-aware kill mode and installs earlyoom only as a conventional-memory backstop with workload `--prefer` and critical-service `--avoid` patterns. NetworkManager, systemd-resolved, journald, logind, dbus, and earlyoom receive OOM protection. SSH is deliberately not OOM-protected because child inference processes would inherit that protection. | `sudo aituner apply oom`; `--oom-policy ram-only`; `reset oom` |
 | `display` | asked | `0.5` GB headless / `auto` desktop | Requests the UEFI display reservation. Headless servers use 0.5 GB by default; desktop/keep-desktop setups use Auto. Applies at next boot. | `--display auto` or `--display 0.5`; `reset display` + reboot |
 | `headless` | asked | `multi-user.target` | Boots without starting the desktop; packages remain installed. | `--keep-desktop`; `reset headless` + reboot |
 | `services` | asked | `standard` | Disables unused desktop/background services and schedules firmware metadata refresh. | `--services basic\|standard\|extended`; `reset services` |
-| `docker` | explicit target | NVIDIA runtime, bounded logs, high nofile, unlimited memlock | Merges missing Docker defaults without overwriting existing daemon settings; restarts Docker when needed. | `sudo sparktuner apply docker`; `reset docker` |
-| `wifi` | explicit target | NetworkManager power-save off | Disables Wi-Fi power saving when a NetworkManager Wi-Fi interface is present. | `sudo sparktuner apply wifi`; `reset wifi` |
-| `persistence` | explicit target | `nvidia-persistenced` enabled | Reduces repeated GPU initialisation latency at a small idle cost. | `sudo sparktuner apply persistence`; `reset persistence` |
-| `kdump` | explicit target | crashkernel/kdump disabled | Reclaims crashkernel memory after reboot, at the cost of kernel crash dumps. | `sudo sparktuner apply kdump`; `reset kdump` + reboot |
-| `protect` | explicit target | memory/CPU/IO weighting | Protects the SSH listener, journald, and user slice with weighting only. It deliberately avoids strong SSH OOM-score protection because SSH-launched workloads can inherit it. | `sudo sparktuner apply protect`; `reset protect` |
-| `driver` | explicit target | coherent memory mode | Optionally sets NVIDIA `NVreg_CoherentGPUMemoryMode=numa`, or returns to the driver default. Reboot/initramfs-dependent and workload-specific. | `sudo sparktuner apply driver --coherent-mode numa`; `reset driver` |
-| `cppc` | explicit target | `auto_sel_mode=1` | Enables CPPC auto-selection only when the kernel exposes the parameter and it is currently disabled. Reboot/initramfs-dependent. | `sudo sparktuner apply cppc`; `reset cppc` |
-| `firmware` | manual only | manual | Runs `fwupdmgr refresh` and `fwupdmgr upgrade`. | no rollback |
+| `docker` | explicit target | NVIDIA runtime, bounded logs, high nofile, unlimited memlock | Merges missing Docker defaults without overwriting existing daemon settings; restarts Docker when needed. | `sudo aituner apply docker`; `reset docker` |
+| `wifi` | explicit target | NetworkManager power-save off | Disables Wi-Fi power saving when a NetworkManager Wi-Fi interface is present. | `sudo aituner apply wifi`; `reset wifi` |
+| `persistence` | explicit target | `nvidia-persistenced` enabled | Reduces repeated GPU initialisation latency at a small idle cost. | `sudo aituner apply persistence`; `reset persistence` |
+| `kdump` | explicit target | crashkernel/kdump disabled | Reclaims crashkernel memory after reboot, at the cost of kernel crash dumps. | `sudo aituner apply kdump`; `reset kdump` + reboot |
+| `protect` | explicit target | memory/CPU/IO weighting | Protects the SSH listener, journald, and user slice with weighting only. It deliberately avoids strong SSH OOM-score protection because SSH-launched workloads can inherit it. | `sudo aituner apply protect`; `reset protect` |
+| `driver` | explicit target | coherent memory mode | Optionally sets NVIDIA `NVreg_CoherentGPUMemoryMode=numa`, or returns to the driver default. Reboot/initramfs-dependent and workload-specific. | `sudo aituner apply driver --coherent-mode numa`; `reset driver` |
+| `cppc` | explicit target | `auto_sel_mode=1` | Enables CPPC auto-selection only when the kernel exposes the parameter and it is currently disabled. Reboot/initramfs-dependent. | `sudo aituner apply cppc`; `reset cppc` |
+| `firmware` | manual only, GB10 only | manual | Runs `fwupdmgr refresh` and `fwupdmgr upgrade`. | no rollback |
 | `clean` | manual only | manual | Drops caches and compacts memory once before a large load. | no persistent change |
 
 ## ↔️ Value presets and safe ranges
@@ -297,7 +320,8 @@ TUI ←/→ presets:
 | Setting | Presets | Recommended | Stock / maximum |
 | --- | --- | --- | --- |
 | CPU P-core cap | 2808 / 3000 / 3200 / 3400 / 3900 MHz / Uncapped | 3000 MHz | Uncapped |
-| GPU clock cap | 1800 / 2000 / 2200 / 2400 / 2600 / 3003 MHz / Uncapped | 2200 MHz | Uncapped |
+| GPU clock cap | GB10: 1800–3003 MHz presets; PCIe: broader 1200–3000 MHz presets / Uncapped | 2200 MHz GB10 starting point | Uncapped |
+| GPU power limit | 95 / 90 / 85 / 80 / 75 / 70% | user-selected after benchmarking | VBIOS/board default |
 | Memory reserve | 256 / 512 / 1024 / 2048 / 4096 MiB | 512 MiB | 4096 MiB expert preset |
 | OOM policy | backstop / ram-only | backstop | off unless `oom` is selected |
 | Display memory | Auto / 0.5 / 1 / 2 / 4 GB | 0.5 GB headless / Auto desktop | Auto |
@@ -308,7 +332,9 @@ CLI safety bounds:
 | Value | Accepted range |
 | --- | --- |
 | CPU | 1378–3900 MHz; below 2808 requires `--force`; or `uncapped` |
-| GPU | 1800–3003 MHz, or `uncapped` |
+| GPU | GB10: 1800–3003 MHz; PCIe NVIDIA: 300–4000 MHz; or `uncapped` |
+| Power limit | positive watts or 1–200% of the driver-reported board default, additionally bounded by each VBIOS-reported min/max |
+| GPU index | comma-separated detected NVIDIA GPU indices, or all |
 | Memory floor | 128–4096 MiB |
 | Watermark | 10–500 |
 | Read-ahead | 128–32768 KiB |
@@ -327,82 +353,93 @@ Fast clock restoration:
 
 ```bash
 # Remove CPU/GPU caps and their persistent units.
-sudo sparktuner apply cpu --cpu uncapped
-sudo sparktuner apply gpu --gpu uncapped
+sudo aituner apply cpu --cpu uncapped
+sudo aituner apply gpu --gpu uncapped
 
-# Restore the first values observed before sparktuner changed them.
-sudo sparktuner reset cpu
-sudo sparktuner reset gpu
+# Restore the first values observed before aituner changed them.
+sudo aituner reset cpu
+sudo aituner reset gpu
 
 # Remote rollback.
-sparktuner reset cpu gpu --host user@spark
+aituner reset cpu gpu --host user@spark
 ```
 
 `uncapped` removes artificial clock ceilings. It does not change the CPU governor; use `reset cpu` to restore the recorded original frequency and governor values. Rollback is best-effort because packages installed by apt remain installed and firmware cannot be rolled back.
 
 | Tweak | Restore command | Notes |
 | --- | --- | --- |
-| `time` | `sudo sparktuner reset time` | Restores chrony config and prior time-service state. |
-| `storage` | `sudo sparktuner reset storage` | Restores the prior udev rule when one existed, otherwise removes the managed rule, and restores recorded read-ahead. |
-| `cpu` | `sudo sparktuner reset cpu` | Restores recorded scaling min/max/governor values. |
-| `gpu` | `sudo sparktuner reset gpu` | Restores the recorded locked GPU clock when one existed, otherwise unlocks it, and restores or removes persistent unit files according to the recorded originals. |
-| `memory` | `sudo sparktuner reset memory` | Restores or removes the recorded sysctl and watchdog files, then restores recorded values. |
-| `thp` | `sudo sparktuner reset thp` | Restores recorded transparent-hugepage modes and removes or restores the tmpfiles rule. |
-| `oom` | `sudo sparktuner reset oom` | Restores the prior earlyoom config/service state, watchdog kill-mode drop-in, and OOM-score drop-ins; package remains installed. |
-| `display` | `sudo sparktuner reset display` | Requests the recorded display mode; reboot required. |
-| `headless` | `sudo sparktuner reset headless` | Restores the prior default boot target; reboot required. |
-| `services` | `sudo sparktuner reset services` | Re-enables/starts previously enabled/active services and restores the prior fwupd refresh schedule. |
-| `docker` | `sudo sparktuner reset docker` | Restores or removes the recorded `/etc/docker/daemon.json`. |
-| `wifi` | `sudo sparktuner reset wifi` | Restores or removes the NetworkManager power-save drop-in. |
-| `persistence` | `sudo sparktuner reset persistence` | Restores the recorded `nvidia-persistenced` service state. |
-| `kdump` | `sudo sparktuner reset kdump` | Restores GRUB/kdump service state; reboot required. |
-| `protect` | `sudo sparktuner reset protect` | Removes managed SSH/journald/user-slice weighting drop-ins; units are not restarted. |
-| `driver` | `sudo sparktuner reset driver` | Restores the prior coherent-memory module configuration and regenerates initramfs; reboot required. |
-| `cppc` | `sudo sparktuner reset cppc` | Restores the prior CPPC module configuration and regenerates initramfs; reboot required. |
+| `time` | `sudo aituner reset time` | Restores chrony config and prior time-service state. |
+| `storage` | `sudo aituner reset storage` | Restores the prior udev rule when one existed, otherwise removes the managed rule, and restores recorded read-ahead. |
+| `cpu` | `sudo aituner reset cpu` | Restores recorded scaling min/max/governor values. |
+| `gpu` | `sudo aituner reset gpu` | Restores each recorded locked GPU clock when one existed, otherwise unlocks it, and restores or removes persistent unit files according to the recorded originals. |
+| `power` | `sudo aituner reset power` | Disables/removes the managed power-limit unit and restores first-observed per-GPU power limits where recorded. |
+| `memory` | `sudo aituner reset memory` | Restores or removes the recorded sysctl and watchdog files, then restores recorded values. |
+| `thp` | `sudo aituner reset thp` | Restores recorded transparent-hugepage modes and removes or restores the tmpfiles rule. |
+| `oom` | `sudo aituner reset oom` | Restores the prior earlyoom config/service state, watchdog kill-mode drop-in, and OOM-score drop-ins; package remains installed. |
+| `display` | `sudo aituner reset display` | Requests the recorded display mode; reboot required. |
+| `headless` | `sudo aituner reset headless` | Restores the prior default boot target; reboot required. |
+| `services` | `sudo aituner reset services` | Re-enables/starts previously enabled/active services and restores the prior fwupd refresh schedule. |
+| `docker` | `sudo aituner reset docker` | Restores or removes the recorded `/etc/docker/daemon.json`. |
+| `wifi` | `sudo aituner reset wifi` | Restores or removes the NetworkManager power-save drop-in. |
+| `persistence` | `sudo aituner reset persistence` | Restores the recorded `nvidia-persistenced` service state. |
+| `kdump` | `sudo aituner reset kdump` | Restores GRUB/kdump service state; reboot required. |
+| `protect` | `sudo aituner reset protect` | Removes managed SSH/journald/user-slice weighting drop-ins; units are not restarted. |
+| `driver` | `sudo aituner reset driver` | Restores the prior coherent-memory module configuration and regenerates initramfs; reboot required. |
+| `cppc` | `sudo aituner reset cppc` | Restores the prior CPPC module configuration and regenerates initramfs; reboot required. |
 
 ## 🧰 Common customisations
 
 ```bash
 # Everything, but keep the graphical desktop and DGX Dashboard.
-sudo sparktuner setup --keep-desktop --keep-dashboard
+sudo aituner setup --keep-desktop --keep-dashboard
 
 # Everything except memory watermarks and service disabling.
-sudo sparktuner setup --skip memory,services
+sudo aituner setup --skip memory,services
 
-# Lower-power GPU cap, custom model disk, and explicit CPU cap.
-sudo sparktuner setup --gpu 2000 --cpu 3000 --disk nvme0n1
+# GB10: lower-power GPU cap, custom model disk, and explicit CPU cap.
+sudo aituner setup --gpu 2000 --cpu 3000 --disk nvme0n1
+
+# PCIe RTX: inspect capability/link health, then try an explicit measured power experiment.
+aituner doctor
+sudo aituner apply power --power-limit 85% --gpu-index 0 --dry-run --yes
+sudo aituner apply power --power-limit 85% --gpu-index 0 --yes
+sudo aituner reset power
+
+# PCIe RTX: lock one GPU clock for benchmark consistency, then restore it.
+sudo aituner apply gpu --gpu 1800 --gpu-index 0 --yes
+sudo aituner reset gpu
 
 # Move the daily firmware-metadata refresh to 07:30.
-sudo sparktuner setup --firmware-refresh-time 07:30
+sudo aituner setup --firmware-refresh-time 07:30
 
 # Apply or reapply only one thing.
-sudo sparktuner apply cpu
-sudo sparktuner apply gpu --gpu 2200
+sudo aituner apply cpu
+sudo aituner apply gpu --gpu 2200
 
 # Optional advanced hardening targets; each is reversible but none is in the default setup.
-sudo sparktuner apply docker persistence wifi
-sudo sparktuner apply kdump     # explicit memory-over-crash-diagnostics choice; reboot required
+sudo aituner apply docker persistence wifi
+sudo aituner apply kdump     # explicit memory-over-crash-diagnostics choice; reboot required
 
 # Optional memory-pressure guard. The default policy is the safer swap-aware backstop.
-sudo sparktuner apply oom
-sudo sparktuner apply oom --oom-term-mib 4096 --oom-kill-mib 2048 \
+sudo aituner apply oom
+sudo aituner apply oom --oom-term-mib 4096 --oom-kill-mib 2048 \
   --memguard-soft-gib 10 --memguard-hard-gib 4
 
 # Expert RAM-only mode for GPU allocations that cannot swap. Read the caveats first.
-sudo sparktuner apply oom --oom-policy ram-only \
+sudo aituner apply oom --oom-policy ram-only \
   --oom-prefer 'vllm|VLLM|llama-server|ollama|tensorfold' \
   --oom-avoid 'systemd|sshd|dockerd|containerd|dbus|NetworkManager|pipewire|wireplumber'
 
 # Inspect readiness without changing anything.
-sparktuner doctor
+aituner doctor
 
-# Optional experimental hardware workarounds; validate on your workload first.
-sudo sparktuner apply driver --coherent-mode numa
-sudo sparktuner apply cppc
-sudo sparktuner apply protect
+# Optional GB10 experimental hardware workarounds; validate on your workload first.
+sudo aituner apply driver --coherent-mode numa
+sudo aituner apply cppc
+sudo aituner apply protect
 
-# Apply the same explicit plan to trusted SSH-discovered Sparks, one at a time.
-sudo sparktuner apply cpu gpu memory storage --cluster --dry-run --yes
+# GB10: apply the same explicit plan to trusted SSH-discovered Sparks, one at a time.
+sudo aituner apply cpu gpu memory storage --cluster --dry-run --yes
 ```
 
 Service modes:
@@ -429,7 +466,7 @@ Service modes:
 
 ```bash
 sudo reboot
-sparktuner status
+aituner status
 ```
 
 ## 🧯 Firmware, cache cleaning, and caveats
@@ -447,7 +484,7 @@ sudo fwupdmgr upgrade
 sudo reboot
 ```
 
-`sudo sparktuner firmware` covers only the two `fwupdmgr` commands. Firmware is never part of `setup`, because OEM GB10 systems may use different channels and firmware rollback is outside this tool's scope.
+`sudo aituner firmware` covers only the two `fwupdmgr` commands. Firmware is never part of `setup`, because OEM GB10 systems may use different channels and firmware rollback is outside this tool's scope.
 
 </details>
 
@@ -457,7 +494,7 @@ sudo reboot
 Before loading a very large model:
 
 ```bash
-sudo sparktuner clean
+sudo aituner clean
 ```
 
 This performs `sync`, writes `3` to `drop_caches`, and requests memory compaction. It can stall the machine and is not a recurring timer.
@@ -466,17 +503,19 @@ This performs `sync`, writes `3` to `drop_caches`, and requests memory compactio
 
 Important caveats:
 
-- `setup` is server-oriented and includes `headless` plus service disabling. Use `--keep-desktop` or `--skip` if that is not what you want.
-- The 2200 MHz GPU default is the recommended balance of throughput, power, and heat. Choose 1800–2000 MHz for maximum efficiency when some prefill slowdown is acceptable, or higher/`uncapped` when compute throughput matters most.
+- `setup` is server-oriented and includes `headless` plus service disabling. Use `--keep-desktop` or `--skip` if that is not what you want. PCIe RTX and GB10 plans are intentionally different.
+- The 2200 MHz GPU default is the recommended GB10 balance of throughput, power, and heat. Choose 1800–2000 MHz for maximum efficiency when some prefill slowdown is acceptable, or higher/`uncapped` when compute throughput matters most. PCIe clock locks are experimental and have no universal optimum.
 - The 3000 MHz CPU default is the community P-core efficiency point. E-cores are deliberately not capped.
 - The memory watchdog is intentionally non-lethal unless `oom` is explicitly applied. In dry-run mode it logs the victim it would choose. In kill mode it uses MemAvailable, the GB10-conservative KReclaimable adjustment, MemFree, PSI, allocation-rate projection, and swap-drain rate before acting; it first asks the kernel to reclaim file cache, then uses NVML per-process GPU memory where available with protected-process exclusions, SIGTERM before SIGKILL, cooldowns, and kill-rate limits.
 - The watchdog compacts only when order-10 free blocks are scarce, more than 12 GiB is conservatively available, and at least five minutes have passed since the previous compaction. Compaction can still briefly stall the machine. earlyoom remains useful only as a backstop: its kernel `oom_score` victim selection can still be wrong for NVIDIA UMA allocations, especially in expert RAM-only mode.
+- RTX power limits and clock locks are experimental performance/efficiency changes, not guaranteed speed-ups. Measure tokens/s, watts, temperatures, and stability before keeping them; conflicting RTX 3090 measurements are precisely why no universal wattage is hard-coded.
+- PCIe link generation can downshift at idle. Treat a lower current generation as a prompt to verify under load; width degradation is more consistently actionable.
 - Docker hardening can restart Docker and interrupt running containers. Existing `/etc/docker/daemon.json` values win over the packaged defaults.
 - `kdump` trades kernel crash diagnostics for memory headroom. It is explicit-only and never part of `setup`.
 - Network status only diagnoses ConnectX-7 MTU and link state; it never changes MTU, netplan, subnets, or routes.
 - Larger read-ahead helps sequential eager/no-mmap model loads. It does not fix mmap page-fault overhead.
 - Do not purge the desktop as a substitute for headless boot; package dependency cascades can remove Spark platform packages.
-- Firmware/OTA updates can re-enable disabled services; run `sparktuner status` after major updates.
+- Firmware/OTA updates can re-enable disabled services; run `aituner status` after major updates.
 - If a machine is already in the GB10 low-clock/EC latched state, the chrony tweak does not clear it. Shut down, remove AC power for one to five minutes, boot, then apply `time`.
 
 ## 🙏 Optimisation credits
@@ -504,6 +543,7 @@ This utility packages community research; it does not claim those discoveries as
 | Headless boot and idle-service reduction | jetspark · Techno Tim ([@TechnoTimLive](https://x.com/TechnoTimLive)) · Sggin1 | [Let's optimize DGX Spark](https://forums.developer.nvidia.com/t/lets-optimize-dgx-spark/387929) · [Ubuntu Server on DGX Spark](https://technotim.com/posts/ubuntu-gb10/) · [Memory creep on DGX Spark](https://forums.developer.nvidia.com/t/memory-creep-on-dgx-spark-where-your-128-gb-actually-goes-and-how-to-stop-it/364886) |
 | Clean memory: cache drop and compaction | Christopher Owen ([@christopherowen](https://x.com/christopherowen)) | [spark-ds41f](https://github.com/christopherowen/spark-ds41f) |
 | Firmware metadata refresh scheduling | Peter Morris ([@MrPeterLMorris](https://x.com/MrPeterLMorris)) | Community scheduling feedback |
+| RTX/local-AI evidence model and non-automation policy | NVIDIA documentation plus measured community studies | [v0.4 evidence matrix](docs/v0.4-local-ai-evidence.md) |
 | Firmware update path | NVIDIA | [OS and Component Update Guide](https://docs.nvidia.com/dgx/dgx-spark/os-and-component-update.html) · [DGX Spark release notes](https://docs.nvidia.com/dgx/dgx-spark/release-notes.html) |
 
 † The `trevtravtrev` X account appears likely to belong to the sparktuner author, but that attribution is not confirmed, so only the GitHub source is linked.
@@ -514,25 +554,26 @@ This utility packages community research; it does not claim those discoveries as
 
 | Release | Status | Notes |
 | --- | --- | --- |
-| v0.3 | Development branch | Adaptive preflight detection, UMA-aware memory guarding, cross-Spark sync, friction-reduced TUI review/apply flow, `doctor`, hardware guards, and opt-in driver/CPPC/protect targets. See [CHANGELOG.md](CHANGELOG.md#unreleased). |
+| v0.4 | Development branch | Generic local-AI positioning, `aituner` naming, RTX 20/30/40/50 capability detection, PCIe power/clock experiments, multi-GPU rollback, hardware-adaptive plans, and evidence-matrix documentation. See [CHANGELOG.md](CHANGELOG.md#unreleased). |
+| v0.3 | GB10 validation branch | Adaptive preflight detection, UMA-aware memory guarding, cross-Spark sync, friction-reduced TUI review/apply flow, `doctor`, hardware guards, and opt-in driver/CPPC/protect targets. See [CHANGELOG.md](CHANGELOG.md#unreleased). |
 | v0.2 | Current `main` | Guided TUI, reversible tuning, SSH targets, update checks, rollback hardening, firmware scheduling, and polished documentation. See [CHANGELOG.md](CHANGELOG.md#020---2026-12-10). |
 | v0.1 | Initial release | Dependency-free CLI baseline for clock, memory, display, storage, service, and firmware tuning. See [CHANGELOG.md](CHANGELOG.md#010---2026-12-09). |
 
-The changelog follows the [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) structure. v0.3 entries remain under **Unreleased** until the branch is validated on physical GB10 systems and promoted.
+The changelog follows the [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) structure. v0.3/v0.4 entries remain under **Unreleased** until the branches are validated on physical systems and promoted.
 
 ## 🧪 Development
 
 ```bash
 python3 -m py_compile sparktuner
 python3 -m unittest discover -s tests -v
-./sparktuner setup --dry-run --yes --allow-non-gb10
+./aituner setup --dry-run --yes --allow-non-gb10
 ```
 
-Evidence, measurements, exclusions, and source links: [docs/research.md](docs/research.md).
+Evidence, measurements, exclusions, and source links: [GB10 research](docs/research.md) and the [v0.4 local-AI evidence matrix](docs/v0.4-local-ai-evidence.md).
 
 ---
 
 <div align="center">
-<strong>DGX Spark / GB10 System Optimiser</strong> · <a href="https://x.com/0xWhiteMage">@0xWhiteMage</a> · <a href="https://kearugalabs.com">KearugaLabs</a> · <a href="mailto:mage@kearugalabs.com">mage@kearugalabs.com</a><br>
+<strong>Local AI System Optimiser</strong> · <a href="https://x.com/0xWhiteMage">@0xWhiteMage</a> · <a href="https://kearugalabs.com">KearugaLabs</a> · <a href="mailto:mage@kearugalabs.com">mage@kearugalabs.com</a><br>
 Community tooling, not an NVIDIA-supported product.
 </div>

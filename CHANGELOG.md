@@ -1,21 +1,50 @@
 # Changelog
 
-All notable changes to DGX Spark / GB10 System Optimiser are documented here.
+All notable changes to Local AI System Optimiser (formerly DGX Spark / GB10 System Optimiser) are documented here.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project intends to follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html). Dates use UTC.
 
 ## [Unreleased]
 
-> **Status:** development branch. v0.3 is feature-complete enough for focused hardware validation, but it is not yet promoted to `main` or tagged as a stable release.
+> **Status:** development branch. v0.4 contains the generic local-AI/RTX generalisation on top of the v0.3 GB10 validation work; neither is yet promoted to `main` or tagged as a stable release.
 
 ### Added
+
+#### v0.4 local-AI generalisation
+
+- **Local AI System Optimiser positioning** with `aituner` as the primary installed command; `sparktuner`, `sparktweak`, and `dgxgb10tweak` remain compatibility aliases.
+- **NVIDIA GPU inventory and capability classification** for GB10 and PCIe NVIDIA systems:
+  - GPU name, RTX 20/30/40/50 or GB10 family, compute capability, driver version, CUDA driver API, power constraints, maximum clocks, and PCIe current/maximum generation/width where exposed by the driver;
+  - robust fallback query sets for older `nvidia-smi` implementations;
+  - AI datatype guidance for Turing, Ampere, Ada, consumer Blackwell, and GB10.
+- **Hardware-adaptive platform plans**:
+  - PCIe NVIDIA systems default to `storage`, `persistence`, `headless`, and `services`;
+  - GB10/UMA-only targets (`time`, `cpu`, `memory`, `oom`, `display`, `driver`, and `cppc`) are refused on PCIe RTX systems instead of being misapplied;
+  - `power` is refused on GB10 because GB10 clock tuning remains the validated path.
+- **Experimental PCIe GPU power limiting** through `power`:
+  - watts or percentage-of-board-default input;
+  - validation against each GPU's reported VBIOS minimum/maximum, refusing cards that do not report those constraints;
+  - optional `--gpu-index` targeting;
+  - immediate per-GPU application plus a persistent systemd unit;
+  - first-observed per-GPU rollback, including values captured across separate subset applications.
+- **Multi-GPU clock targeting and rollback**:
+  - PCIe clock locking remains explicit experimental rather than a stable recommendation;
+  - `--gpu-index` can select one or more GPUs;
+  - per-GPU locked-clock originals are recorded and restored independently; driver-reported maximum clocks are validated where inventory exposes them.
+- **PCIe AI guidance in `doctor`**, covering persistence, measured/conflicting clock and power evidence, datatype capability, NUMA/application placement, batching, PCIe link degradation, and techniques deliberately not automated.
+- **PCIe link findings** in `doctor` when current width or generation is below the maximum reported by the driver, with model-load/offload context.
+- **Remote and multi-host RTX awareness**:
+  - manual `--host`/`--hosts` targets can be PCIe NVIDIA machines as well as GB10 systems, with remote platform detection driving the default plan and TUI choices;
+  - automatic discovery remains deliberately GB10-specific for trusted Spark sync;
+  - mixed GB10/PCIe batches are refused for platform-specific plans and limited to clearly generic targets.
+- **Evidence matrix** at `docs/v0.4-local-ai-evidence.md`, separating vendor-documented mechanisms, measured community evidence, weak evidence, advisory-only decisions, and techniques that must not be automated.
 
 - **Adaptive preflight detection** before local and remote apply:
   - OS, kernel, DGX release where present, NVIDIA driver, and firmware versions where exposed through fwupd;
   - passive ConnectX-7 fabric classification as `standalone-or-unlinked`, `switchless-likely`, `switchless-possible`, `switched-likely`, `unknown`, or `no-connectx`;
   - display EFI-variable capability, fan-controller/daemon state, and CPPC `auto_sel_mode` capability.
-- **`sparktuner doctor`**: read-only diagnostics for GPU throttle symptoms, the USB-PD low-clock latch pattern, firmware/fan state, CPPC state, conservative memory headroom, competing OOM daemons, display support, and direct-fabric MTU warnings.
-- **`sparktuner cluster`**: local fabric topology summary plus discovery of trusted GB10 peers already present in SSH config/known_hosts.
+- **`aituner doctor`**: read-only diagnostics for GPU throttle symptoms, the USB-PD low-clock latch pattern, firmware/fan state, CPPC state, conservative memory headroom, competing OOM daemons, display support, and direct-fabric MTU warnings.
+- **`aituner cluster`**: local fabric topology summary plus discovery of trusted GB10 peers already present in SSH config/known_hosts.
 - **One-shot multi-Spark apply** through `apply --cluster` or `--hosts`:
   - applies the same explicit target plan to discovered trusted peers and/or comma-separated manual hosts one at a time;
   - can include the local Spark first through `--include-local`; the TUI does this automatically on a GB10 controller;
@@ -33,7 +62,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   - final review repeats the exact experimental targets before mutation.
 - **Experimental `thp` target**: transparent-hugepage `never` mode can be tested explicitly for fragmentation/pressure-sensitive workloads; it is applied immediately, persisted through tmpfiles, reversible, and warned as bandwidth/workload-dependent.
 - **Friction-reduced guided setup UX**:
-  - bare `sparktuner` opens the same guided setup as `sparktuner setup`;
+  - bare `aituner` opens the same guided setup as `aituner setup`;
   - trusted SSH peer discovery runs in the background instead of blocking menu startup;
   - invalid/empty target and discovery states produce visible notices;
   - Enter opens a final review of exact target(s), selected steps, and safety warnings instead of applying immediately;
@@ -77,16 +106,24 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Changed
 
+- v0.4 branding/versioning now identifies the utility as Local AI System Optimiser `0.4-dev`; internal compatibility names and rollback-state paths remain unchanged so existing v0.2/v0.3 installations continue to work.
+- PCIe NVIDIA stable choices hide GB10 dashboard/display/memory concepts; the TUI baseline line, fallback wizard, target validation, and experimental menu adapt to the detected platform.
+- PCIe clock tuning accepts a broader 300–4000 MHz validation range and offers broader TUI presets, while GB10 keeps the 1800–3003 MHz bounds and 2200 MHz maintainer-directed default.
+
 - `oom` is no longer part of the implicit one-shot setup. It is a separate explicit decision because victim selection is inherently workload- and risk-specific.
 - earlyoom is no longer presented as the primary GB10/UMA defender. It is a conventional-memory backstop behind the GB10-aware watchdog.
 - SSH is deliberately not given strong negative OOM-score protection. SSH-launched inference processes can inherit that protection and hide the real memory consumer.
 - OOM service protection now focuses on NetworkManager, systemd-resolved, journald, logind, dbus, earlyoom, and watchdog guard configuration.
 - SSH discovery used by cluster mode does not accept new host keys automatically. Unknown hosts must first be trusted through normal SSH use or explicit `--host` setup.
-- Remote application forwarding now includes the v0.3 OOM/watchdog and coherent-memory options needed to reproduce the selected plan. Multi-host forwarding can use OpenSSH ProxyJump without turning the relay into an unattended agent.
+- Remote application forwarding now includes the v0.3 OOM/watchdog/coherent-memory options plus v0.4 power-limit and GPU-index options needed to reproduce the selected plan. Multi-host forwarding can use OpenSSH ProxyJump without turning the relay into an unattended agent.
 - Display rollback and status reporting distinguish unsupported firmware from unavailable reservation status.
 - The memory TUI includes expert 4096 MiB selection rather than implying it is a normal recommendation.
 
 ### Fixed
+
+- Apply help no longer crashes when formatting the `%` power-limit default.
+- Power rollback now merges first-observed limits across separate per-GPU applications instead of forgetting later GPUs.
+- GPU rollback recognises systems where only the newer per-GPU clock map exists.
 
 - earlyoom package defaults can no longer run briefly with unmanaged settings: configuration and protection drop-ins are written before package installation.
 - Watchdog compaction startup behaviour, repeat-apply state handling, remote option forwarding, interrupted-apply journaling, managed-file restoration, and target-boundary Ctrl+C handling were hardened across the v0.3 audit.
@@ -106,6 +143,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Documentation
 
+- Added v0.4 RTX/local-AI positioning, hardware support matrix, power/clock examples, rollback rows, safety bounds, evidence-matrix references, and platform-gating explanations to the README.
 - Added a README “What is new in v0.3” section, release-notes table, cross-Spark usage, target reference rows, reboot notes, and opt-in examples.
 - Expanded `docs/research.md` with the memory/OOM architecture, preflight detection, topology heuristic limitations, hardware guards, and cross-Spark design constraints.
 - Updated `PRIVACY.md` for passive local detection and trusted cluster discovery.
@@ -118,6 +156,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - Existing community optimisation credits remain in the README and `docs/research.md`.
 
 ### Hardware-validation status
+
+v0.4 additionally requires physical RTX 20/30/40/50 validation for inventory field compatibility, VBIOS power boundaries, multi-GPU clock capture/rollback, persistence behaviour, PCIe idle-vs-load link interpretation, and mixed-driver query fallbacks. No physical RTX validation has been performed in this branch yet.
 
 The following still require physical GB10 validation before v0.3 is promoted: NVML victim attribution under real UMA pressure, watchdog timing on allocation ramps, ConnectX topology heuristics on direct and switched fabrics, CPPC behaviour on affected kernels, coherent-memory mode workload impact, fan/headless interactions across OEM firmware, initramfs rollback, and sequential SSH sync against real Spark peers.
 
@@ -163,6 +203,6 @@ The following still require physical GB10 validation before v0.3 is promoted: NV
 - One-shot cache drop and memory compaction.
 - Initial best-effort rollback state.
 
-[Unreleased]: https://github.com/0xWhiteMage/DGX-Spark-GB10-SystemOptimiser/compare/main...v0.3
+[Unreleased]: https://github.com/0xWhiteMage/DGX-Spark-GB10-SystemOptimiser/compare/main...v0.4
 [0.2.0]: https://github.com/0xWhiteMage/DGX-Spark-GB10-SystemOptimiser/tree/main
 [0.1.0]: https://github.com/0xWhiteMage/DGX-Spark-GB10-SystemOptimiser/tree/76155f5
