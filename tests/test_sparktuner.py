@@ -948,6 +948,25 @@ class UtilityTests(unittest.TestCase):
         self.assertIn("StrictHostKeyChecking=yes", command)
         self.assertEqual(command[-3:], ["--", "user@dgx", "uname -s"])
 
+
+    def test_bracketed_ssh_target_uses_explicit_port(self):
+        command = mod.ssh_command("user@[192.0.2.10]:2222", "uname -s")
+        self.assertIn("-p", command)
+        self.assertEqual(command[command.index("-p") + 1], "2222")
+        self.assertEqual(command[-3:], ["--", "user@192.0.2.10", "uname -s"])
+        self.assertEqual(mod.split_ssh_target("user@[192.0.2.10]:2222"), ("user", "192.0.2.10"))
+        self.assertEqual(mod.ssh_configured_port("user@[192.0.2.10]:2222"), 2222)
+
+    def test_bare_bracketed_ip_normalization_preserves_user_and_port(self):
+        args = types.SimpleNamespace(host="192.0.2.10]:2222", ssh_user=None)
+        # malformed input is left unchanged rather than rewritten
+        mod.normalize_bare_ip_host(args)
+        self.assertEqual(args.host, "192.0.2.10]:2222")
+        args = types.SimpleNamespace(host="[192.0.2.10]:2222", ssh_user=None)
+        with mock.patch.object(mod.getpass, "getuser", return_value="ubuntu"):
+            mod.normalize_bare_ip_host(args)
+        self.assertEqual(args.host, "ubuntu@[192.0.2.10]:2222")
+
     def test_password_ssh_uses_sshpass_without_batchmode(self):
         command = mod.ssh_command("user@dgx", "uname -s", password=TEST_ONLY_CREDENTIAL)
         self.assertEqual(command[:2], ["sshpass", "-e"])
@@ -1113,11 +1132,12 @@ class UtilityTests(unittest.TestCase):
             ssh_dir = Path(tmp) / ".ssh"
             ssh_dir.mkdir()
             (ssh_dir / "config").write_text("Host spark\n  HostName 10.0.0.8\nHost *.example.com\n")
-            (ssh_dir / "known_hosts").write_text("10.0.0.9 ssh-ed25519 key\n|1|hashed ssh-ed25519 key\n")
+            (ssh_dir / "known_hosts").write_text("10.0.0.9 ssh-ed25519 key\n[10.0.0.10]:2222 ssh-ed25519 key\n|1|hashed ssh-ed25519 key\n")
             with mock.patch.object(mod.Path, "home", return_value=Path(tmp)):
                 candidates = mod.ssh_candidates()
         self.assertIn("spark", candidates)
         self.assertIn("10.0.0.9", candidates)
+        self.assertIn("[10.0.0.10]:2222", candidates)
         self.assertNotIn("*.example.com", candidates)
 
     def test_interrupted_apply_leaves_visible_journal(self):

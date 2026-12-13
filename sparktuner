@@ -824,7 +824,13 @@ def ssh_command(host, remote_command, connect_timeout=4, tty=False, password=Non
     if tty:
         cmd.append("-t")
     cmd.extend(ssh_options(connect_timeout, password_auth, strict_known, jump=jump))
-    cmd.extend(["--", host, remote_command])
+    bracketed = bracketed_ssh_target_parts(host)
+    endpoint = host
+    if bracketed:
+        user, hostname, port = bracketed
+        endpoint = f"{user + '@' if user else ''}{hostname}"
+        cmd.extend(["-p", str(port)])
+    cmd.extend(["--", endpoint, remote_command])
     return cmd
 
 
@@ -836,7 +842,24 @@ def ssh_kwargs(password):
     return {"env": env}
 
 
+BRACKETED_SSH_TARGET_RE = re.compile(r"^(?:([^@\s]+)@)?\[([^\]\s]+)\]:(\d{1,5})$")
+
+
+def bracketed_ssh_target_parts(target):
+    match = BRACKETED_SSH_TARGET_RE.fullmatch(target or "")
+    if not match:
+        return None
+    port = int(match.group(3))
+    if not (1 <= port <= 65535):
+        return None
+    return match.group(1), match.group(2), port
+
+
 def split_ssh_target(target):
+    bracketed = bracketed_ssh_target_parts(target)
+    if bracketed:
+        user, hostname, _port = bracketed
+        return user, hostname
     if "@" in target:
         user, hostname = target.rsplit("@", 1)
         return user or None, hostname
@@ -852,6 +875,9 @@ def literal_ip(hostname):
 
 
 def ssh_configured_port(hostname):
+    bracketed = bracketed_ssh_target_parts(hostname)
+    if bracketed:
+        return bracketed[2]
     if shutil.which("ssh"):
         result = probe(["ssh", *ssh_user_file_options(), "-G", hostname], timeout=2)
         if result.returncode == 0:
@@ -871,15 +897,17 @@ def ssh_service_open(hostname, timeout=1.5):
 
 
 def normalize_bare_ip_host(args):
-    user, hostname = split_ssh_target(args.host.strip())
+    original = args.host.strip()
+    user, hostname = split_ssh_target(original)
     requested_user = getattr(args, "ssh_user", None)
     if user is not None and requested_user and user != requested_user:
         raise SystemExit(f"error: --ssh-user {requested_user} conflicts with SSH target user {user}")
     if user is None and literal_ip(hostname):
         user = getattr(args, "ssh_user", None) or getpass.getuser()
-        args.host = f"{user}@{hostname}"
+        bracketed = bracketed_ssh_target_parts(original)
+        args.host = f"{user}@[{hostname}]:{bracketed[2]}" if bracketed else f"{user}@{hostname}"
     else:
-        args.host = args.host.strip()
+        args.host = original
 
 
 def password_value(args):
@@ -921,6 +949,9 @@ def validate_password_auth(password):
 
 
 def ssh_hostname_key(value):
+    bracketed = bracketed_ssh_target_parts(value or "")
+    if bracketed:
+        return f"{bracketed[1].lower()}:{bracketed[2]}"
     return split_ssh_target(value or "")[1].strip("[]").lower()
 
 
@@ -1059,7 +1090,9 @@ def ssh_candidates(limit=16):
 
     def add(value):
         value = value.strip()
-        if value and not any(char in value for char in "*?") and not value.startswith(("!", "[", "|")) and value not in candidates:
+        bracketed = bracketed_ssh_target_parts(value)
+        valid_shape = bracketed is not None or not value.startswith(("[", "|"))
+        if value and valid_shape and not any(char in value for char in "*?") and not value.startswith("!") and value not in candidates:
             candidates.append(value)
 
     config = controller_ssh_home() / ".ssh" / "config"
