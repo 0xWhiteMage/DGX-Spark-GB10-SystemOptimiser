@@ -580,6 +580,16 @@ def load_state():
     applied_targets = state.get("applied_targets", [])
     if not isinstance(applied_targets, list) or not all(isinstance(target, str) for target in applied_targets):
         raise RuntimeError(f"rollback state {STATE_PATH} has an invalid applied-target history; move it aside or restore it before applying")
+    active_targets = active.get("targets", [])
+    active_files = active.get("files", {})
+    active_originals = active.get("originals", {})
+    if (
+        not isinstance(active_targets, list)
+        or not all(isinstance(target, str) for target in active_targets)
+        or not isinstance(active_files, dict)
+        or not isinstance(active_originals, dict)
+    ):
+        raise RuntimeError(f"rollback state {STATE_PATH} has an invalid interrupted-apply journal; move it aside or restore it before applying")
     return state
 
 
@@ -1469,14 +1479,20 @@ def validate_password_auth(password):
 def ssh_hostname_key(value):
     bracketed = bracketed_ssh_target_parts(value or "")
     if bracketed:
-        hostname, port = bracketed[1].lower(), bracketed[2]
-        return hostname if port == 22 else f"{hostname}:{port}"
-    return split_ssh_target(value or "")[1].strip("[]").lower()
+        user, hostname, port = bracketed
+        hostkey = hostname.lower() if port == 22 else f"{hostname.lower()}:{port}"
+        return f"{user or ''}@{hostkey}"
+    user, hostname = split_ssh_target(value or "")
+    return f"{user or ''}@{hostname.strip('[]').lower()}"
+
+
+def ssh_machine_key(value):
+    return ssh_hostname_key(value).split("@", 1)[1]
 
 
 def effective_ssh_jump(args, host):
     jump = getattr(args, "ssh_via", None)
-    if not jump or ssh_hostname_key(jump) == ssh_hostname_key(host):
+    if not jump or ssh_machine_key(jump) == ssh_machine_key(host):
         return None
     return jump
 
@@ -1499,7 +1515,7 @@ SSH_PROBE_SCRIPT = (
     "if command -v omarchy >/dev/null 2>&1 || [ -x \"$HOME/.local/share/omarchy/bin/omarchy\" ] || [ -x \"$HOME/.local/share/omarchy/omarchy\" ]; then echo omarchy:yes; fi; if command -v powerprofilesctl >/dev/null 2>&1; then pp=$(powerprofilesctl get 2>/dev/null); case \"$pp\" in performance|balanced|power-saver) echo powerprofiles:yes;; esac; fi; "
     "if [ \"$(uname -s)\" = Darwin ]; then if sysctl -n iogpu.wired_limit_mb >/dev/null 2>&1; then echo iogpu-wired:yes; fi; if command -v pmset >/dev/null 2>&1; then echo pmset:yes; fi; fi; "
     "printf \"\\n--SUDO--\\n\"; if sudo -n true 2>/dev/null; then echo yes; else echo no; fi; "
-    "printf \"\\n--PYTHON--\\n\"; if command -v python3 >/dev/null 2>&1; then echo yes; else echo no; fi'"
+    "printf \"\\n--PYTHON--\\n\"; if python3 -c \"import sys; raise SystemExit(sys.version_info < (3, 9))\" >/dev/null 2>&1; then echo yes; else echo no; fi'"
 )
 
 
@@ -1799,7 +1815,10 @@ def copy_remote_script(host, password=None, strict_known=False, jump=None):
     if result.returncode or not marker:
         error = result.stderr.decode(errors="ignore").strip()
         raise RuntimeError(f"could not copy sparktuner to {host}: {error or 'unexpected ssh response'}")
-    return marker.removeprefix("__SPARKTUNER_TMP__")
+    remote_path = marker.removeprefix("__SPARKTUNER_TMP__")
+    if not re.fullmatch(r"/[^\s]+", remote_path):
+        raise RuntimeError(f"could not copy sparktuner to {host}: remote temporary path had an unexpected shape")
+    return remote_path
 
 
 def remote_argv(remote_path, targets, args, streaming=False, sudo_password=False):
@@ -1964,6 +1983,14 @@ def remote_apply(host, targets, args, line_callback=None, strict_known=None):
                 result = subprocess.run(ssh_command(host, remote_command, tty=tty, password=password, strict_known=strict_known, jump=jump), input=input_data, check=False, **ssh_kwargs(password))
                 returncode = result.returncode
             if returncode:
+                if returncode == 255 and not args.dry_run:
+                    print(f"warning: SSH to {host} failed during {target_label}; attempting interrupted remote rollback", file=sys.stderr, flush=True)
+                    try:
+                        remote_undo(host, [], args, interrupted=True, strict_known=strict_known)
+                    except (KeyboardInterrupt, RuntimeError, OSError, subprocess.CalledProcessError, SystemExit) as recovery_error:
+                        print(f"warning: interrupted remote rollback on {host} is incomplete: {exception_text(recovery_error)}", file=sys.stderr)
+                    else:
+                        completed_targets = []
                 raise RuntimeError(f"remote apply failed on {host} while applying {target_label} ({returncode})")
             completed_targets.extend(target_group)
         args.apply_started = False
@@ -3163,10 +3190,16 @@ def ttm_builtin_in_kernel():
     return module_builtin_in_kernel("ttm")
 
 
-def conflicting_module_option_configs(module, parameter, managed_path):
+def conflicting_module_option_configs(module, parameter, managed_path, directories=None):
     conflicts = []
     pattern = re.compile(r"(?m)^[ \t]*options[ \t]+" + re.escape(module) + r"[ \t]+[^\n#]*\b" + re.escape(parameter) + r"[ \t]*=")
-    for path in sorted(Path("/etc/modprobe.d").glob("*.conf")):
+    paths = []
+    for directory in directories or (Path("/run/modprobe.d"), Path("/etc/modprobe.d"), Path("/usr/lib/modprobe.d"), Path("/lib/modprobe.d")):
+        try:
+            paths.extend(directory.glob("*.conf"))
+        except OSError:
+            continue
+    for path in sorted(set(paths)):
         if path == managed_path:
             continue
         try:
@@ -3178,9 +3211,15 @@ def conflicting_module_option_configs(module, parameter, managed_path):
     return conflicts
 
 
-def conflicting_ttm_pages_limit_configs():
+def conflicting_ttm_pages_limit_configs(directories=None):
     conflicts = []
-    for path in sorted(Path("/etc/modprobe.d").glob("*.conf")):
+    paths = []
+    for directory in directories or (Path("/run/modprobe.d"), Path("/etc/modprobe.d"), Path("/usr/lib/modprobe.d"), Path("/lib/modprobe.d")):
+        try:
+            paths.extend(directory.glob("*.conf"))
+        except OSError:
+            continue
+    for path in sorted(set(paths)):
         if path == AMD_TTM_CONF:
             continue
         try:
@@ -4352,13 +4391,18 @@ if __name__ == "__main__":
 """
 
 def memory_watchdog_unit_text():
+    python_path = sys.executable or shutil.which("python3") or "/usr/bin/python3"
+    if any(char.isspace() for char in python_path):
+        raise RuntimeError(f"python3 path {python_path!r} contains whitespace and cannot be used safely in the watchdog service")
+    if any(not char.isprintable() for char in python_path) or "%" in python_path:
+        raise RuntimeError(f"python3 path {python_path!r} cannot be represented safely in the watchdog service")
     return f"""[Unit]
 Description=DGX Spark/GB10 memory fragmentation and pressure watchdog
 Documentation=https://github.com/{REPO_SLUG}
 
 [Service]
 Type=simple
-ExecStart=/usr/bin/python3 {MEMORY_WATCHDOG}
+ExecStart={python_path} {MEMORY_WATCHDOG}
 Restart=always
 RestartSec=5s
 OOMScoreAdjust=-1000
@@ -5264,8 +5308,9 @@ def docker_config_text(original):
             raise RuntimeError(f"existing {DOCKER_DAEMON_JSON} has a non-object {key!r} value; refusing to merge Docker defaults")
     for runtime in config.get("runtimes", {}).values():
         if isinstance(runtime, dict) and "args" in runtime:
-            legacy_args = runtime.pop("args")
-            runtime.setdefault("runtimeArgs", legacy_args)
+            if "runtimeArgs" in runtime:
+                raise RuntimeError(f"existing {DOCKER_DAEMON_JSON} has conflicting legacy args and runtimeArgs entries; refusing to discard one")
+            runtime["runtimeArgs"] = runtime.pop("args")
     changed, preserved = merge_missing_defaults(config, DOCKER_DEFAULTS)
     validate_docker_config_shape(config)
     return json.dumps(config, indent=2, sort_keys=True) + "\n", changed, preserved
@@ -5292,6 +5337,21 @@ def nvidia_container_runtime_available():
     return shutil.which("nvidia-container-runtime") is not None or os.access("/usr/bin/nvidia-container-runtime", os.X_OK)
 
 
+def docker_config_nvidia_runtime_available(content):
+    try:
+        config = json.loads(content)
+    except json.JSONDecodeError:
+        return False
+    runtime = config.get("runtimes", {}).get("nvidia", {})
+    path = runtime.get("path") if isinstance(runtime, dict) else None
+    if not isinstance(path, str) or not path.strip():
+        return False
+    path = path.strip()
+    if "/" in path:
+        return os.access(path, os.X_OK)
+    return shutil.which(path) is not None or os.access("/usr/bin/" + path, os.X_OK)
+
+
 def docker_config_needs_nvidia_runtime(content):
     try:
         config = json.loads(content)
@@ -5312,6 +5372,8 @@ def apply_docker(dry_run, state):
     content, changed, preserved = docker_config_text(original)
     if not dry_run and docker_config_needs_nvidia_runtime(content) and not nvidia_container_runtime_available():
         raise RuntimeError("nvidia-container-runtime was not found; install NVIDIA container toolkit before applying Docker GPU defaults")
+    if not dry_run and not docker_config_needs_nvidia_runtime(content) and not docker_config_nvidia_runtime_available(content):
+        raise RuntimeError("the configured NVIDIA container runtime executable was not found; install NVIDIA container toolkit or fix runtimes.nvidia.path before applying Docker GPU defaults")
     if changed:
         if not dry_run:
             validate_docker_config(content)
@@ -8196,11 +8258,11 @@ def cpu_numbered_path_key(path):
     return int(match.group(1)) if match else 0
 
 
-def cppc_feedback_sample(cpu=5, interval=0.2):
-    base = Path(f"/sys/devices/system/cpu/cpu{cpu}/acpi_cppc")
-    if not base.exists():
+def cppc_feedback_sample(cpu=5, interval=0.2, cpu_root=Path("/sys/devices/system/cpu")):
+    base = cpu_root / f"cpu{cpu}" / "acpi_cppc"
+    if not (base / "feedback_ctrs").exists():
         candidates = sorted(
-            Path("/sys/devices/system/cpu").glob("cpu[0-9]*/acpi_cppc/feedback_ctrs"),
+            cpu_root.glob("cpu[0-9]*/acpi_cppc/feedback_ctrs"),
             key=cpu_numbered_path_key,
         )
         if not candidates:
@@ -9665,6 +9727,8 @@ def _undo_unlocked(args):
                 restore_services_or_raise([("kdump-tools.service", service_prior)], args.dry_run)
                 if grub_restored or service_prior:
                     print("note: GRUB configuration is restored; crashkernel memory remains as currently reserved until reboot")
+            else:
+                raise RuntimeError(f"unknown rollback target {target!r}")
             completed_undo_targets.append(target)
             if not getattr(args, "interrupted_rollback", False):
                 clear_completed_undo_originals(state, target)

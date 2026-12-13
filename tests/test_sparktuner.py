@@ -175,8 +175,16 @@ class UtilityTests(unittest.TestCase):
         self.assertIn('soft={SOFT_KIB // (1024 * 1024)} GiB', text)
         self.assertNotIn('soft={SOFT_KIB // (1024 * 1024)} MiB', text)
 
+    def test_docker_apply_rejects_missing_custom_nvidia_runtime_path(self):
+        config = json.dumps({"runtimes": {"nvidia": {"path": "/missing/nvidia-container-runtime", "runtimeArgs": []}}})
+        with tempfile.TemporaryDirectory() as directory:
+            daemon = Path(directory) / "daemon.json"
+            daemon.write_text(config)
+            with mock.patch.object(mod, "DOCKER_DAEMON_JSON", daemon), mock.patch.object(mod.shutil, "which", side_effect=lambda name: "/usr/bin/docker" if name == "docker" else None), mock.patch.object(mod, "unit_exists", return_value=False), self.assertRaisesRegex(RuntimeError, "configured NVIDIA container runtime"):
+                mod.apply_docker(False, {})
+
     def test_unchanged_docker_hardening_reports_no_change_for_applied_target_tracking(self):
-        with mock.patch.object(mod.shutil, "which", return_value="/usr/bin/docker"), mock.patch.object(mod, "unit_exists", return_value=False), mock.patch.object(mod, "remember_file_original", return_value="{}"), mock.patch.object(mod, "docker_config_text", return_value=("{}\n", False, [])):
+        with mock.patch.object(mod.shutil, "which", return_value="/usr/bin/docker"), mock.patch.object(mod, "unit_exists", return_value=False), mock.patch.object(mod, "remember_file_original", return_value="{}"), mock.patch.object(mod, "docker_config_text", return_value=("{}\n", False, [])), mock.patch.object(mod, "docker_config_nvidia_runtime_available", return_value=True):
             self.assertFalse(mod.apply_docker(False, {"originals": {}}))
 
     def test_unavailable_optional_apply_reports_no_change_for_applied_target_tracking(self):
@@ -225,6 +233,50 @@ class UtilityTests(unittest.TestCase):
         text = mod.memory_watchdog_text()
         self.assertIn("if footprint < MIN_VICTIM_BYTES:", text)
         self.assertNotIn('candidates = [row for row in candidates if row[0] >= MIN_VICTIM_BYTES]', text)
+
+    def test_copy_remote_script_rejects_malformed_temporary_path(self):
+        result = types.SimpleNamespace(returncode=0, stdout=b"__SPARKTUNER_TMP__relative\n", stderr=b"")
+        with mock.patch.object(mod, "controller_script_payload", return_value=b"#!/usr/bin/env python3\n"), mock.patch.object(mod.subprocess, "run", return_value=result), self.assertRaisesRegex(RuntimeError, "unexpected shape"):
+            mod.copy_remote_script("user@spark")
+
+    def test_modprobe_conflict_scans_vendor_and_runtime_directories(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            etc = root / "etc"
+            vendor = root / "vendor"
+            etc.mkdir()
+            vendor.mkdir()
+            (vendor / "vendor.conf").write_text("options nvidia NVreg_CoherentGPUMemoryMode=driver\n")
+            (vendor / "ttm.conf").write_text("options ttm pages_limit=100\n")
+            self.assertEqual(mod.conflicting_module_option_configs("nvidia", "NVreg_CoherentGPUMemoryMode", root / "managed.conf", directories=(etc, vendor)), [vendor / "vendor.conf"])
+            self.assertEqual(mod.conflicting_ttm_pages_limit_configs(directories=(etc, vendor)), [vendor / "ttm.conf"])
+
+    def test_cppc_feedback_falls_back_when_default_cpu_lacks_counters(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            base5 = root / "cpu5" / "acpi_cppc"
+            base2 = root / "cpu2" / "acpi_cppc"
+            base5.mkdir(parents=True)
+            base2.mkdir(parents=True)
+            feedback = base2 / "feedback_ctrs"
+            feedback.write_text("ref:100 del:50\n")
+            (base2 / "reference_perf").write_text("100\n")
+            (base2 / "nominal_perf").write_text("100\n")
+            (base2 / "nominal_freq").write_text("3000\n")
+            def advance(_seconds):
+                feedback.write_text("ref:200 del:150\n")
+            with mock.patch.object(mod.time, "sleep", side_effect=advance):
+                sample = mod.cppc_feedback_sample(cpu=5, interval=0.2, cpu_root=root)
+            self.assertEqual(sample["cpu"], "cpu2")
+            self.assertEqual(sample["mhz"], 3000)
+
+    def test_memory_watchdog_unit_uses_running_python_interpreter(self):
+        with mock.patch.object(mod.sys, "executable", "/opt/python/bin/python3"):
+            text = mod.memory_watchdog_unit_text()
+        self.assertIn("ExecStart=/opt/python/bin/python3 ", text)
+        self.assertNotIn("ExecStart=/usr/bin/python3 ", text)
+        with mock.patch.object(mod.sys, "executable", "/bad path/python3"), self.assertRaisesRegex(RuntimeError, "whitespace"):
+            mod.memory_watchdog_unit_text()
 
     def test_memory_watchdog_uses_fragmentation_and_headroom_gates(self):
         script = mod.memory_watchdog_text()
@@ -715,6 +767,20 @@ class UtilityTests(unittest.TestCase):
             self.assertIn(["/usr/bin/nvidia-smi", "-i", "0", "-rgc"], commands)
             self.assertIn(["/usr/bin/nvidia-smi", "-i", "1", "-lgc", "0,2100"], commands)
 
+
+    def test_undo_rejects_unknown_recorded_target_instead_of_reporting_success(self):
+        state = {"originals": {}, "applied_targets": ["mystery"]}
+        args = types.SimpleNamespace(host=None, dry_run=False, targets=[], interrupted_rollback=False)
+        with mock.patch.object(mod, "require_root"), mock.patch.object(mod, "load_state", return_value=state), mock.patch.object(mod, "save_state"), contextlib.redirect_stdout(io.StringIO()), self.assertRaisesRegex(RuntimeError, "unknown rollback target"):
+            mod._undo_unlocked(args)
+
+    def test_load_state_rejects_malformed_interrupted_journal_shapes(self):
+        payload = {"active_apply": {"targets": "cpu", "files": {}, "originals": {}}}
+        with tempfile.TemporaryDirectory() as directory:
+            state_path = Path(directory) / "state.json"
+            state_path.write_text(json.dumps(payload))
+            with mock.patch.object(mod, "STATE_PATH", state_path), self.assertRaisesRegex(RuntimeError, "interrupted-apply journal"):
+                mod.load_state()
 
     def test_gpu_undo_reports_incomplete_runtime_rollback_when_smi_is_missing(self):
         state = {"originals": {"gpu_locked_clocks": {"0": 2100}}, "applied_targets": ["gpu"]}
@@ -1741,7 +1807,7 @@ yes
         with tempfile.TemporaryDirectory() as tmp:
             daemon = Path(tmp) / "daemon.json"
             daemon.write_text(original)
-            with mock.patch.object(mod, "DOCKER_DAEMON_JSON", daemon), mock.patch.object(mod.shutil, "which", return_value="/usr/bin/docker"), mock.patch.object(mod, "nvidia_container_runtime_available", return_value=False), mock.patch.object(mod, "unit_exists", return_value=False), mock.patch.object(mod, "validate_docker_config"), mock.patch.object(mod, "probe", return_value=types.SimpleNamespace(stdout="inactive\n")):
+            with mock.patch.object(mod, "DOCKER_DAEMON_JSON", daemon), mock.patch.object(mod.shutil, "which", return_value="/usr/bin/docker"), mock.patch.object(mod, "nvidia_container_runtime_available", return_value=False), mock.patch.object(mod.os, "access", return_value=True), mock.patch.object(mod, "unit_exists", return_value=False), mock.patch.object(mod, "validate_docker_config"), mock.patch.object(mod, "probe", return_value=types.SimpleNamespace(stdout="inactive\n")):
                 mod.apply_docker(False, {})
 
     def test_apply_docker_does_not_start_inactive_docker(self):
@@ -2156,6 +2222,40 @@ yes
         command = mod.ssh_command("user@inside", "true", jump="user@relay")
         self.assertIn("-J", command)
         self.assertIn("user@relay", command)
+
+    def test_remote_ssh_drop_attempts_interrupted_rollback_before_reporting_failure(self):
+        args = self.wizard_args(
+            dry_run=False,
+            host="user@spark",
+            strict_validation=False,
+            ssh_password_auth=False,
+            sudo_password_auth=False,
+            cluster=False,
+            cluster_hosts=[],
+            include_local=False,
+            ssh_via=None,
+            power_limit="90%",
+            mac_gpu_limit="80%",
+            mac_power="high",
+            amd_power="high",
+            amd_power_cap="90%",
+            amd_device="all",
+            amd_memory_limit="65%",
+            linux_power="performance",
+            gpu_index=None,
+            oom_policy="backstop",
+            oom_term_mib=None,
+            oom_kill_mib=None,
+            oom_prefer=None,
+            oom_avoid=None,
+            oom_kill_group=False,
+            memguard_soft_gib=8,
+            memguard_hard_gib=3,
+        )
+        result = types.SimpleNamespace(returncode=255)
+        with mock.patch.object(mod, "copy_remote_script", return_value="/tmp/sparktuner.x"), mock.patch.object(mod, "cleanup_remote_script"), mock.patch.object(mod, "validate_remote_plan"), mock.patch.object(mod, "remote_undo") as undo, mock.patch.object(mod.subprocess, "run", return_value=result), self.assertRaisesRegex(RuntimeError, "remote apply failed"):
+            mod.remote_apply("user@spark", ["cpu"], args)
+        undo.assert_called_once_with("user@spark", [], args, interrupted=True, strict_known=False)
 
     def test_include_local_applies_local_first_then_remote_peer(self):
         args = self.wizard_args(hosts="user@spark-b", include_local=True, host=None, yes=True, ssh_password_auth=False)
@@ -3925,6 +4025,7 @@ class PlatformCorrectnessRegressionTests(unittest.TestCase):
     def test_ssh_hostname_key_normalises_explicit_default_port(self):
         self.assertEqual(mod.ssh_hostname_key("user@[spark]:22"), mod.ssh_hostname_key("user@spark"))
         self.assertNotEqual(mod.ssh_hostname_key("user@[spark]:2222"), mod.ssh_hostname_key("user@spark"))
+        self.assertNotEqual(mod.ssh_hostname_key("root@spark"), mod.ssh_hostname_key("user@spark"))
 
     def test_oom_regex_rejects_posix_classes_the_python_guard_cannot_match(self):
         with self.assertRaises(SystemExit):
