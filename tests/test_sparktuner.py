@@ -4,6 +4,7 @@ import importlib.util
 import io
 import json
 import os
+import struct
 import subprocess
 import tempfile
 import threading
@@ -1331,6 +1332,25 @@ class UtilityTests(unittest.TestCase):
                 self.assertEqual(os.getxattr(path, "user.sparktuner-test"), b"yes")
             except OSError:
                 pass
+
+
+    def test_file_snapshot_restores_posix_acl_xattr(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "managed-acl"
+            path.write_text("before")
+            path.chmod(0o644)
+            def entry(tag, permission, identifier=0xFFFFFFFF):
+                return struct.pack("<HHI", tag, permission, identifier)
+            acl = struct.pack("<I", 2) + entry(1, 6) + entry(2, 4, 65534) + entry(4, 4) + entry(16, 4) + entry(32, 4)
+            try:
+                os.setxattr(path, "system.posix_acl_access", acl)
+            except OSError as exc:
+                self.skipTest(f"POSIX ACL xattrs unsupported here: {exc}")
+            content, meta = mod.capture_file_original(path)
+            path.unlink()
+            path.write_text("changed")
+            mod.write_captured_content(path, content, False, meta)
+            self.assertEqual(os.getxattr(path, "system.posix_acl_access"), acl)
 
     def test_cancel_event_terminates_running_mutation_command(self):
         event = threading.Event()
