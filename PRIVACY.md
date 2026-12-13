@@ -4,7 +4,7 @@ Local AI System Optimiser is a local command-line utility. It does not collect a
 
 ## Network access
 
-Network access happens only for the task the user starts. Local preflight/doctor checks read OS, firmware, fan, memory, NVIDIA GPU inventory/capability, PCIe link state, ConnectX, and passive neighbour information already exposed by the machine; they do not transmit that information anywhere:
+Network access happens only for the task the user starts. Local preflight/doctor checks read OS, firmware, fan, memory, NVIDIA/AMD GPU inventory/capability, Apple power/memory state, PCIe link state, ConnectX, and passive neighbour information already exposed by the machine; they do not transmit that information anywhere:
 
 - GitHub is contacted for the interactive update check and for an approved update download. This check is skipped for noninteractive `--yes` runs and dry runs, and can be disabled with `--no-update-check` or `SPARKTUNER_NO_UPDATE_CHECK=1`.
 - SSH is used for hosts explicitly selected or entered by the user. Cluster discovery additionally probes GB10 candidates already present in the user's SSH config/known_hosts with strict host-key checking; it does not scan arbitrary networks or accept new host keys during discovery. Multi-host mode probes all selected targets before mutation. Optional relay mode uses standard OpenSSH ProxyJump through a user-selected bastion; it does not install an agent on that relay.

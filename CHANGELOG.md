@@ -45,14 +45,17 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   - explicit experimental `macgpu` applying `iogpu.wired_limit_mb` immediately with headroom validation, first-value rollback, and no persistence hack because macOS resets it at reboot;
   - explicit experimental `macpower` applying charger-only `pmset -c powermode` with battery policy unchanged and first-value rollback;
   - Apple-only target gating so Linux/GB10/NVIDIA mutations cannot be applied to macOS.
-- **Generic Linux, AMD iGPU, and Omarchy/Arch support**:
+- **Generic Linux, AMD Radeon/Ryzen, and Omarchy/Arch support**:
   - non-NVIDIA Linux is now a distinct `linux-generic` platform rather than falling through to GB10 defaults;
   - generic Linux receives only `storage` as a stable default, with inappropriate GB10/NVIDIA targets refused;
-  - `doctor` reports distribution, CPU governors/energy preferences, power-profiles-daemon, ACPI platform profile, AMD DRM performance level, and measurement guidance;
+  - `doctor` reports distribution, CPU governors/energy preferences, power-profiles-daemon, ACPI platform profile, ROCm presence, AMD DRM inventory, VRAM/GTT use, power draw/cap, temperature, PCIe link state, TTM shared-memory state, and measurement guidance;
   - Omarchy is detected and users are directed to native `omarchy powerprofiles set ac performance` rather than having the optimiser fight power-profiles-daemon ownership;
   - explicit experimental `amdpower` writes AMD `power_dpm_force_performance_level` only when the sysfs interface exists, records original per-device values, and rolls them back;
+  - explicit experimental `amdpowercap` writes AMD `power1_cap` within driver/vBIOS-reported bounds, accepts watts/percent/default, refuses cards without verifiable factory/current caps, refuses increases above factory default, supports `--amd-device` selection, records exact microWatt originals, and rolls them back;
+  - explicit experimental `amdmem` writes managed `/etc/modprobe.d/ttm.conf` TTM/GTT shared-memory configuration for unified-memory Ryzen/RDNA3.5 systems, validates RAM headroom and percentage bounds, refuses user-owned TTM configuration, regenerates initramfs through the available distro tool where possible, and rolls back the prior configuration with reboot required;
+  - AMD guidance now separates reproducible RX 7900 XTX power-cap evidence, AMD RDNA3.5 shared-memory documentation, Strix Point performance-level evidence, runtime-owned ROCm/HIP/Vulkan/speculative-decoding choices, and explicitly non-automated undervolt/OverDrive/fan/unlock/BIOS mechanisms;
   - explicit experimental `linuxpower` sets power-profiles-daemon on non-Omarchy Linux, records/restores the first profile, and is refused on Omarchy so native per-source ownership is preserved;
-  - remote SSH probes report Apple Silicon, AMD power-interface, wired-memory-sysctl, pmset, Omarchy, and power-profiles-daemon capability so mixed manual host batches are green-lit per target before any mutation.
+  - remote SSH probes report Apple Silicon, AMD GPU/power-level/power-cap/TTM capability, wired-memory-sysctl, pmset, Omarchy, and power-profiles-daemon capability so mixed manual host batches are green-lit per target before any mutation.
 
 - **Adaptive preflight detection** before local and remote apply:
   - OS, kernel, DGX release where present, NVIDIA driver, and firmware versions where exposed through fwupd;
@@ -130,7 +133,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - SSH is deliberately not given strong negative OOM-score protection. SSH-launched inference processes can inherit that protection and hide the real memory consumer.
 - OOM service protection now focuses on NetworkManager, systemd-resolved, journald, logind, dbus, earlyoom, and watchdog guard configuration.
 - SSH discovery used by cluster mode does not accept new host keys automatically. Unknown hosts must first be trusted through normal SSH use or explicit `--host` setup.
-- Remote application forwarding now includes the v0.3 OOM/watchdog/coherent-memory options plus v0.4 power-limit and GPU-index options needed to reproduce the selected plan. Multi-host forwarding can use OpenSSH ProxyJump without turning the relay into an unattended agent.
+- Remote application forwarding now includes the v0.3 OOM/watchdog/coherent-memory options plus v0.4 power-limit, GPU-index, Apple, Linux-power, AMD power-level/power-cap/device/shared-memory options needed to reproduce the selected plan. Multi-host forwarding can use OpenSSH ProxyJump without turning the relay into an unattended agent.
 - Display rollback and status reporting distinguish unsupported firmware from unavailable reservation status.
 - The memory TUI includes expert 4096 MiB selection rather than implying it is a normal recommendation.
 

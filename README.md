@@ -2,7 +2,7 @@
   <h1>⚡ Local AI System Optimiser</h1>
   <p>
     <strong>by thewhitemage.</strong> · <strong>v0.4-dev</strong><br>
-    Tune NVIDIA GB10/DGX Spark, RTX-powered Linux, Apple Silicon Macs, and AMD iGPU systems for local AI — hardware-aware, evidence-labelled, reversible, and guided.
+    Tune NVIDIA GB10/DGX Spark, RTX-powered Linux, Apple Silicon Macs, and AMD Radeon/Ryzen systems for local AI — hardware-aware, evidence-labelled, reversible, and guided.
   </p>
   <p>
     <a href="https://github.com/0xWhiteMage/DGX-Spark-GB10-SystemOptimiser/actions/workflows/test.yml"><img src="https://github.com/0xWhiteMage/DGX-Spark-GB10-SystemOptimiser/actions/workflows/test.yml/badge.svg" alt="CI"></a>
@@ -55,7 +55,7 @@
 | You want | This utility gives you |
 | --- | --- |
 | 🚀 A faster path to a tuned local-AI machine | Hardware detection plus one guided setup instead of copying commands from scattered posts. |
-| 🎛️ Hardware-aware recommendations | GB10/DGX Spark keeps its UMA-specific memory, display, thermal, and firmware logic; PCIe NVIDIA systems get RTX-safe persistence, storage, headless/service, clock, and power choices; Apple Silicon and AMD iGPU systems receive only their own explicit experimental controls. |
+| 🎛️ Hardware-aware recommendations | GB10/DGX Spark keeps its UMA-specific memory, display, thermal, and firmware logic; PCIe NVIDIA systems get RTX-safe persistence, storage, headless/service, clock, and power choices; Apple Silicon and AMD Radeon/Ryzen systems receive only their own explicit experimental controls. |
 | 🧠 More memory headroom on GB10 | Headless boot and a 0.5 GB display reservation; a production eight-Spark baseline measured about +2.0 GiB versus the stock desktop setup, with steadier memory watermarks on top. |
 | 🌡️ Lower heat and wasted power | Balanced GB10 GPU/CPU caps plus explicit, reversible RTX power-limit and clock experiments — never a claim that one wattage fits every card. |
 | 📦 Easier large-model loading | Persistent storage read-ahead, NVIDIA persistence mode where available, PCIe link diagnostics, and application-level datatype/NUMA guidance. |
@@ -82,7 +82,7 @@ Evidence, measurements, exclusions, and source links live in [docs/research.md](
 | 🩺 PCIe AI doctor | Read-only guidance covers persistence, evidence-labelled power/clock experiments, PCIe link degradation, datatype capability, memory temperature/clock behaviour, NUMA placement, batching, KV-cache/flash-attention, speculative-decoding, multi-GPU topology/split mode, memory-clock/P-state diagnosis, kernel-stability warnings, and MoE offload considerations, plus techniques deliberately not automated. | Users get practical next steps without unsafe firmware, driver, vBIOS, or kernel-module mutation. |
 | 🧪 Experimental UX retained | v0.3's separate default-off experimental menu, evidence/risk acknowledgement, final-review warnings, and rollback-first design remain intact. | Newer techniques are easy to try without being mistaken for stable defaults. |
 | 🍎 Apple Silicon support | macOS is detected as a unified-memory platform. Explicit experimental `macgpu` can raise the Apple GPU wired-memory ceiling until reboot, while `macpower` can set High/Low/Automatic charger power mode with rollback. | Larger models can remain GPU-resident and supported Macs can avoid severe Low Power throughput losses without pretending those controls are stable universal defaults. |
-| 🐧 Generic Linux, AMD iGPU, and Omarchy awareness | Unknown non-NVIDIA Linux no longer receives GB10 defaults. `doctor` reports distribution, CPU/platform power profile, AMD DRM performance level, and Omarchy ownership; explicit experimental `amdpower` supports affected AMD iGPUs. | Users get useful measurement guidance and safe reversible controls without copying GB10/NVIDIA mutations onto the wrong machine. |
+| 🐧 Generic Linux, AMD Radeon/Ryzen, and Omarchy awareness | Unknown non-NVIDIA Linux no longer receives GB10 defaults. `doctor` reports distribution, CPU/platform power profile, AMD DRM/ROCm inventory, VRAM/GTT, power cap, temperature, PCIe link, and Omarchy ownership; explicit experimental `amdpower`, `amdpowercap`, and `amdmem` support affected AMD systems. | Users get useful measurement guidance and safe reversible controls without copying GB10/NVIDIA mutations onto the wrong machine. |
 
 <a id="rtx-support"></a>
 
@@ -102,12 +102,12 @@ The detailed evidence labels, measurements, conflicting results, and excluded te
 
 <a id="mac-linux-support"></a>
 
-## 🍎 Apple Silicon, AMD iGPU, and generic Linux
+## 🍎 Apple Silicon, AMD Radeon/Ryzen, and generic Linux
 
 | Platform | What v0.4 detects | What it can change | Evidence posture |
 | --- | --- | --- | --- |
 | Apple Silicon macOS | macOS version, ARM64 model/CPU, unified-memory size, `iogpu.wired_limit_mb`, and charger power mode | Explicit experimental `macgpu` and `macpower` only; no invisible stable baseline | Apple documents High Power Mode and MLX documents the wired-limit sysctl, but the sysctl is still implementation-detail-like and resets at reboot. |
-| AMD iGPU Linux | AMD DRM `power_dpm_force_performance_level` interfaces and current values | Explicit experimental `amdpower` with `auto`/`low`/`high`, immediate effect, first-value rollback | Kernel-documented interface plus reproducible Strix Point measurements; power/thermal cost is real and hardware-specific. |
+| AMD Radeon/Ryzen Linux | AMD DRM devices, PCI identity, VRAM/GTT use, `power_dpm_force_performance_level`, `power1_cap` limits/default, power/temperature, PCIe link, ROCm tools, and TTM `pages_limit` | Explicit experimental `amdpower`, `amdpowercap`, and `amdmem`; no automatic power, clock, voltage, fan, runtime, or driver mutation | Kernel/AMD documentation plus reproducible RDNA3/RDNA3.5 measurements; power, thermal, memory-pressure, and hardware-specific risks are explicit. |
 | Generic Linux | Distribution, CPU governor/energy preference, power-profiles-daemon, ACPI platform profile, block-device read-ahead, memory pressure | Stable `storage`; explicit experimental `linuxpower` where power-profiles-daemon is available; experimental `thp` where appropriate; no GB10/NVIDIA mutation | Safe baseline only. Platform-specific controls are refused when the hardware is absent. |
 | Omarchy/Arch | Omarchy command presence plus power-profiles-daemon state | No power-profile takeover; `linuxpower` is refused and `doctor` advises native `omarchy powerprofiles set ac performance` | Omarchy owns per-source power-profile state. The optimiser must not fight that user/desktop policy. |
 
@@ -129,7 +129,7 @@ sudo aituner reset macgpu macpower --yes
 AMD/Linux examples:
 
 ```bash
-# Read distribution, power-profile, Omarchy, and AMD iGPU state.
+# Read distribution, power-profile, Omarchy, ROCm, and AMD GPU/memory state.
 aituner doctor
 
 # Test the measured Strix Point-style fabric-clock workaround on an affected AMD system.
@@ -139,6 +139,24 @@ sudo aituner reset amdpower --yes
 ```
 
 `amdpower` writes only the AMD sysfs performance level, records the original value, and normally resets at reboot. It can substantially increase power, heat, fan noise, and battery drain; benchmark tokens/sec, temperature, power, and memory-bandwidth behaviour before keeping it.
+
+Broader AMD RDNA/RDNA3.5 experiments are explicit and reversible:
+
+```bash
+# Inspect the power cap first; percentages are of the factory default cap.
+sudo aituner apply amdpowercap --amd-power-cap 90% --dry-run --yes
+sudo aituner apply amdpowercap --amd-power-cap 272 --yes
+sudo aituner reset amdpowercap --yes
+
+# On unified-memory Ryzen/RDNA3.5 systems, inspect the boot-time TTM/GTT plan.
+sudo aituner apply amdmem --amd-memory-limit 65% --dry-run --yes
+sudo aituner apply amdmem --amd-memory-limit 96 --yes
+sudo aituner reset amdmem --yes
+```
+
+`amdpowercap` writes `power1_cap` within the driver/vBIOS-reported range, refuses cards that do not expose the factory-default and current cap needed for safety/rollback, refuses to raise a card above its factory default, accepts watts, percent, or `default`, and can target cards with `--amd-device card0,card1`. It is immediate and normally resets at reboot. The 90% starting point is only an experiment: one RX 7900 XTX measurement log found about 2.2% less decode throughput for 9.9% less board power at 272 W versus 303 W, but another card, cooler, model, engine, or prompt/decode mix can behave differently.
+
+`amdmem` is for unified-memory Ryzen/RDNA3.5 systems. It writes a managed `/etc/modprobe.d/ttm.conf` TTM `pages_limit`, regenerates initramfs where a supported tool exists, and requires reboot. AMD documents this shared GTT/TTM approach as preferable to large permanent firmware carve-outs, but it raises memory-pressure risk. The parser refuses values above 90% of RAM or values leaving under 4 GiB for Linux/applications, warns under 8 GiB, and refuses to overwrite a user-owned TTM configuration.
 
 On non-Omarchy Linux with power-profiles-daemon, `linuxpower` is an explicit experiment:
 
@@ -154,7 +172,7 @@ It changes the current daemon profile and records the original profile for rollb
 
 ## 🚀 Quick start
 
-> **Target machine:** Linux with a supported NVIDIA GB10/DGX Spark or RTX GPU, generic Linux for safe baseline/storage guidance, AMD iGPU Linux for explicit `amdpower`, or Apple Silicon macOS for explicit `macgpu`/`macpower`. Windows and Intel Macs are not tuning targets.
+> **Target machine:** Linux with a supported NVIDIA GB10/DGX Spark or RTX GPU, generic Linux for safe baseline/storage guidance, AMD Radeon/Ryzen Linux for explicit `amdpower`/`amdpowercap`/`amdmem`, or Apple Silicon macOS for explicit `macgpu`/`macpower`. Windows and Intel Macs are not tuning targets.
 
 ```bash
 git clone https://github.com/0xWhiteMage/DGX-Spark-GB10-SystemOptimiser.git
@@ -190,7 +208,7 @@ This utility is designed to tune, not damage. The guardrails are:
 | --- | --- |
 | ✅ Dry run first | `--dry-run` prints the plan without writing changes. |
 | ✅ Hardware-adaptive choices | GB10 exposes UMA memory/display/firmware choices; PCIe RTX systems expose persistence, storage, headless/services, clock, and power choices; generic Linux receives only safe generic choices; Apple Silicon exposes only explicit Mac experiments. Only low-impact baseline items are automatic. |
-| ✅ Bounded values | CPU, GPU, memory, watermark, read-ahead, display, service modes, GPU indices, power limits, and PCIe clock ceilings are validated before any mutation; power is checked against each VBIOS-reported range and clock locks against driver-reported maxima where available. |
+| ✅ Bounded values | CPU, GPU, memory, watermark, read-ahead, display, service modes, GPU indices, power limits/caps, shared-memory ceilings, and PCIe clock ceilings are validated before any mutation; NVIDIA power is checked against each VBIOS-reported range, AMD power caps against driver/vBIOS limits, and clock locks against driver-reported maxima where available. |
 | ✅ No package purges | Services are disabled, not masked; desktop packages are never removed. |
 | ✅ Firmware separated | Firmware is never part of `setup`; it requires a deliberate command. |
 | ✅ Rollback state | First-observed values and managed configuration snapshots are stored owner-only in `/var/lib/dgxgb10tweak/state.json` on Linux or `/var/db/aituner/state.json` on macOS so rollback can restore them. |
@@ -246,7 +264,7 @@ aituner setup --host 192.168.1.20 --ssh-user nvidia --ssh-password
 
 Password mode requires `sshpass` on the controller only (`sudo apt install sshpass` on Ubuntu). The password is not written to disk, shell history, logs, or the remote copy. Blank password uses keys/agent. Bare-IP detection honours explicit `[host]:port` targets and SSH-config custom ports, warns when SSH is not reachable, and otherwise uses the standard port 22.
 
-Remote targets may be supported GB10 or PCIe NVIDIA/RTX Linux machines, generic Linux machines for compatible generic targets, or Apple Silicon Macs for explicit `macgpu`/`macpower`. The remote probe detects the platform and capabilities before mutation; the copied payload then applies the same hardware gating as a local run. Automatic SSH discovery remains deliberately GB10-specific because it is designed for trusted Spark-to-Spark sync, while typed `--hosts` entries can be RTX, generic-Linux, AMD iGPU, or Apple Silicon machines.
+Remote targets may be supported GB10 or PCIe NVIDIA/RTX Linux machines, generic Linux machines for compatible generic targets, or Apple Silicon Macs for explicit `macgpu`/`macpower`. The remote probe detects the platform and capabilities before mutation; the copied payload then applies the same hardware gating as a local run. Automatic SSH discovery remains deliberately GB10-specific because it is designed for trusted Spark-to-Spark sync, while typed `--hosts` entries can be RTX, generic-Linux, AMD Radeon/Ryzen, or Apple Silicon machines.
 
 Remote mode copies `aituner` to a temporary file, runs the selected command there with `sudo`, then deletes the copy. In the TUI it uses non-interactive sudo for key auth, or the entered SSH password as the sudo password. If those differ, press `p` in the TUI or pass `--sudo-password` to enter a separate remote sudo password; otherwise run a normal non-TUI apply so sudo can prompt.
 
@@ -318,6 +336,8 @@ Experimental techniques are **separated from the stable setup** and are always o
 | Experiment | Evidence status | Possible benefit | Important risk |
 | --- | --- | --- | --- |
 | `power` (PCIe NVIDIA) | Vendor-supported mechanism; measured LLM evidence is real but conflicting across boards/workloads | May improve performance-per-watt, thermals, acoustics, or sustained throughput | Too low can severely reduce inference speed; requires benchmarking |
+| `amdpowercap` (AMD Radeon) | Kernel-documented `power1_cap`; reproducible RX 7900 XTX measurement logs on one card/workload | May improve tokens per watt, temperature, and acoustics with a small decode cost | Too low can sharply reduce prompt processing; card/cooling/model/phase-specific |
+| `amdmem` (unified-memory Ryzen/RDNA3.5) | AMD-documented TTM/GTT shared-memory configuration | Can expose much more unified memory to large models than the default roughly-half-RAM ceiling | Boot configuration, initramfs regeneration, reboot, and memory-pressure risk |
 | `gpu` clock lock (PCIe NVIDIA) | Vendor-supported mechanism; benefit evidence is measured but conflicting | May improve efficiency or benchmark consistency | Can reduce peak speed or increase idle power; board/workload-specific |
 | `thp` | Kernel/community evidence; workload-dependent; not hardware-validated here | May reduce fragmentation and allocation-pressure stalls; the strongest watermark recovery evidence is specific to 64 KiB kernels | Can reduce large-copy bandwidth or regress some AI workloads |
 | `oom` | New GB10 userspace mitigation; physically unvalidated in this repository | Pressure-aware reclaim and careful workload termination | May terminate the selected GPU workload |
@@ -334,13 +354,13 @@ sudo aituner reset thp
 
 Evidence anchors: [Linux THP documentation](https://www.kernel.org/doc/html/latest/admin-guide/mm/transhuge.html), [NVIDIA Grace performance tuning guide](https://docs.nvidia.com/dccpu/grace-perf-tuning-guide/os-settings.html), and a [measured DGX Spark 64 KiB kernel/THP write-up](https://www.junczys.net/blog/recovering-4-1-gib-dgx-spark/). The 64 KiB kernel itself is deliberately not installed by `thp`.
 
-Higher-risk research leads are still **not automated**: alternative 64 KiB kernels, patched `nvidia-uvm` memory savers, display-carveout reclaim, automatic fan control, CPU isolation/IRQ affinity, zswap redesigns, vBIOS/ReBAR mutation, kernel-module tensor unlocks, undervolt/overclock offsets, memory overclocking, fan-speed policies, PCIe ASPM/boot flags, GSP firmware changes, IOMMU weakening, automatic driver upgrades, and universal wattage presets. They carry boot, firmware, security, conflicting-evidence, or workload-specific risks that are not appropriate for a one-click experimental toggle yet.
+Higher-risk research leads are still **not automated**: alternative 64 KiB kernels, patched `nvidia-uvm` memory savers, display-carveout reclaim, automatic fan control, CPU isolation/IRQ affinity, zswap redesigns, vBIOS/ReBAR mutation, kernel-module tensor unlocks, undervolt/overclock offsets, AMD `pp_od_clk_voltage`/OverDrive clock-voltage control, `ppfeaturemask` unlocking, memory overclocking, fan-speed policies, PCIe ASPM/boot flags, GSP firmware changes, IOMMU weakening, automatic driver upgrades, global ROCm/HIP/RADV environment variables, BIOS memory carve-out mutation, and universal wattage presets. They carry boot, firmware, security, conflicting-evidence, or workload-specific risks that are not appropriate for a one-click experimental toggle yet.
 
 <a id="tuning-reference"></a>
 
 ## 🎛️ Tuning reference
 
-Platform gating is deliberate: `time`, `cpu`, `memory`, `oom`, `display`, `driver`, and `cppc` are GB10/UMA-specific and are refused elsewhere. PCIe RTX systems use `storage`, `persistence`, `headless`, and `services` as the stable plan; `gpu` clock locking and `power` remain explicit experiments there. Generic Linux receives only `storage` as a stable default plus clearly generic experiments/capabilities such as `linuxpower` when supported. Apple Silicon accepts only explicit `macgpu`/`macpower`; AMD systems expose `amdpower` only when the AMD sysfs interface exists.
+Platform gating is deliberate: `time`, `cpu`, `memory`, `oom`, `display`, `driver`, and `cppc` are GB10/UMA-specific and are refused elsewhere. PCIe RTX systems use `storage`, `persistence`, `headless`, and `services` as the stable plan; `gpu` clock locking and `power` remain explicit experiments there. Generic Linux receives only `storage` as a stable default plus clearly generic experiments/capabilities such as `linuxpower` when supported. Apple Silicon accepts only explicit `macgpu`/`macpower`; AMD systems expose `amdpower`, `amdpowercap`, and `amdmem` only when the relevant AMD sysfs capabilities exist.
 
 | Tweak | Setup choice | Default | What it does | Customise / restore |
 | --- | --- | --- | --- | --- |
@@ -352,6 +372,8 @@ Platform gating is deliberate: `time`, `cpu`, `memory`, `oom`, `display`, `drive
 | `macgpu` | experimental on Apple Silicon, off by default | `80%` wired-memory ceiling | Raises the macOS `iogpu.wired_limit_mb` ceiling immediately after validating memory headroom; resets at reboot. | `sudo aituner apply macgpu --mac-gpu-limit 80%`; `reset macgpu` |
 | `macpower` | experimental on supported Apple Silicon, off by default | `high` charger mode | Sets macOS charger power mode to automatic/low/high through `pmset`; battery policy is unchanged and the original charger mode is restored on rollback. | `sudo aituner apply macpower --mac-power high`; `reset macpower` |
 | `amdpower` | experimental on AMD DRM GPUs, off by default | `high` | Forces the AMD sysfs performance level immediately for affected iGPU/local-AI workloads; normally resets at reboot and restores the first recorded value on rollback. | `sudo aituner apply amdpower --amd-power high`; `reset amdpower` |
+| `amdpowercap` | experimental on AMD GPUs exposing `power1_cap`, off by default | `90%` of factory default | Writes the AMD power cap within driver/vBIOS limits, refuses cards without verifiable factory/current caps, refuses increases above factory default, and records/restores original microWatt values. Immediate and normally reset at reboot. | `sudo aituner apply amdpowercap --amd-power-cap 272` or `--amd-power-cap 90%`; `--amd-device card0`; `reset amdpowercap` |
+| `amdmem` | experimental on unified-memory AMD Ryzen/RDNA3.5 systems, off by default | `65%` of RAM | Raises the TTM/GTT shared-memory ceiling through managed modprobe configuration for large-model use. Requires initramfs regeneration/reboot and validates memory headroom. | `sudo aituner apply amdmem --amd-memory-limit 65%` or `--amd-memory-limit 96`; `reset amdmem` + reboot |
 | `linuxpower` | experimental on non-Omarchy Linux with power-profiles-daemon, off by default | `performance` | Sets the current power-profiles-daemon profile and restores the first recorded profile on rollback. Refused on Omarchy because Omarchy owns per-source policy. | `sudo aituner apply linuxpower --linux-power performance`; `reset linuxpower` |
 | `memory` | asked | 512 MiB floor, watermark 100, boost off | Gives kswapd a larger, steadier free-memory reserve for sudden unified-memory GPU allocations and runs a non-lethal pressure/fragmentation watchdog that reclaims file cache, compacts memory, and logs what it would kill. | `--min-free-mb 512 --watermark 100`; `reset memory` |
 | `thp` | experimental, off by default | transparent hugepages `never` | May reduce fragmentation/allocation stalls, but can regress bandwidth-sensitive workloads. Applies immediately and persists through tmpfiles. | `sudo aituner apply thp`; `reset thp` |
@@ -378,6 +400,8 @@ TUI ←/→ presets:
 | CPU P-core cap | 2808 / 3000 / 3200 / 3400 / 3900 MHz / Uncapped | 3000 MHz | Uncapped |
 | GPU clock cap | GB10: 1800–3003 MHz presets; PCIe: broader 1200–3000 MHz presets / Uncapped | 2200 MHz GB10 starting point | Uncapped |
 | GPU power limit | 95 / 90 / 85 / 80 / 75 / 70 / 65 / 60% | user-selected after benchmarking | VBIOS/board default |
+| AMD power cap | 95 / 90 / 85 / 80 / 75% / default | user-selected after benchmarking | factory default |
+| AMD shared AI memory | 50 / 55 / 60 / 65 / 70 / 75 / 80% of RAM | 65% experimental starting point where headroom permits | kernel default, about half of RAM |
 | Memory reserve | 256 / 512 / 1024 / 2048 / 4096 MiB | 512 MiB | 4096 MiB expert preset |
 | OOM policy | backstop / ram-only | backstop | off unless `oom` is selected |
 | Display memory | Auto / 0.5 / 1 / 2 / 4 GB | 0.5 GB headless / Auto desktop | Auto |
