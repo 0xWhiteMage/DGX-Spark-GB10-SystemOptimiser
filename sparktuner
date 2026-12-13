@@ -585,6 +585,7 @@ def remember(state, key, value):
     state.setdefault("originals", {}).setdefault(key, value)
     if "active_apply" in state:
         state["active_apply"].setdefault("originals", {}).setdefault(key, value)
+        save_state(state)
 
 
 def file_original_key(path):
@@ -685,19 +686,26 @@ def write_captured_content(path, content, dry_run, meta=None):
         return
     uid = meta.get("uid", -1)
     gid = meta.get("gid", -1)
-    if uid >= 0 or gid >= 0:
+    if not isinstance(uid, int) or isinstance(uid, bool) or not isinstance(gid, int) or isinstance(gid, bool):
+        print(f"warning: recorded owner/group metadata for {path} is invalid; leaving ownership unchanged", file=sys.stderr)
+    elif uid >= 0 or gid >= 0:
         try:
             os.chown(path, uid, gid, follow_symlinks=False)
         except (AttributeError, PermissionError, OSError) as exc:
             print(f"warning: could not restore owner/group for {path}: {exc}", file=sys.stderr)
     wanted_xattrs = meta.get("xattrs", {})
-    for name, encoded in wanted_xattrs.items():
+    if not isinstance(wanted_xattrs, dict):
+        print(f"warning: recorded xattr metadata for {path} is invalid; leaving extended attributes unchanged", file=sys.stderr)
+        wanted_xattrs = None
+    for name, encoded in (wanted_xattrs or {}).items():
         try:
-            os.setxattr(path, name, base64.b64decode(encoded), follow_symlinks=False)
-        except (AttributeError, PermissionError, OSError) as exc:
+            if not isinstance(name, str) or not isinstance(encoded, str):
+                raise TypeError("invalid recorded xattr entry")
+            os.setxattr(path, name, base64.b64decode(encoded, validate=True), follow_symlinks=False)
+        except (AttributeError, PermissionError, OSError, ValueError, TypeError) as exc:
             print(f"warning: could not restore xattr {name} on {path}: {exc}", file=sys.stderr)
     try:
-        for name in os.listxattr(path, follow_symlinks=False):
+        for name in os.listxattr(path, follow_symlinks=False) if wanted_xattrs is not None else []:
             if name not in wanted_xattrs:
                 try:
                     os.removexattr(path, name, follow_symlinks=False)
@@ -1156,6 +1164,8 @@ def validate_targets_for_platform(targets, args=None):
         raise SystemExit("error: power requires a PCIe NVIDIA GPU with driver-reported constraints")
     if kind not in {"gb10", "nvidia-pcie"} and "gpu" in targets:
         raise SystemExit("error: gpu clock tuning requires a detected GB10 or PCIe NVIDIA GPU")
+    if kind not in {"gb10", "nvidia-pcie"} and "persistence" in targets:
+        raise SystemExit("error: persistence requires a detected NVIDIA GPU")
     if kind in {"nvidia-pcie", "linux-generic", "unknown", "mac-intel"}:
         blocked = [target for target in targets if target in GB10_ONLY_TARGETS]
         if blocked:
@@ -1347,9 +1357,13 @@ def ssh_service_open(target, timeout=1.5):
 def normalize_bare_ip_host(args):
     original = args.host.strip()
     user, hostname = split_ssh_target(original)
+    if not original or not hostname:
+        raise SystemExit("error: invalid empty SSH target")
     requested_user = getattr(args, "ssh_user", None)
     if user is not None and requested_user and user != requested_user:
         raise SystemExit(f"error: --ssh-user {requested_user} conflicts with SSH target user {user}")
+    if not bracketed_ssh_target_parts(original) and ":" in hostname and not literal_ip(hostname):
+        raise SystemExit("error: invalid SSH target; use [host]:port for a custom port")
     if user is None and literal_ip(hostname):
         user = getattr(args, "ssh_user", None) or getpass.getuser()
         args.host = ssh_target_with_user(original, user)
@@ -1420,7 +1434,7 @@ SSH_PROBE_SCRIPT = (
     "sh -c 'PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:$PATH; export PATH; printf \"__SPARKTUNER_UNAME__\"; uname -s; printf \"\\n--HARDWARE--\\n\"; "
     "for f in /proc/device-tree/model /sys/class/dmi/id/product_name /sys/class/dmi/id/sys_vendor; do cat \"$f\" 2>/dev/null; echo; done; "
     "if [ \"$(uname -s)\" = Darwin ]; then sw_vers -productVersion 2>/dev/null; uname -m; sysctl -n machdep.cpu.brand_string 2>/dev/null; sysctl -n hw.model 2>/dev/null; fi; "
-    "if command -v nvidia-smi >/dev/null 2>&1; then nvidia-smi --query-gpu=name --format=csv,noheader 2>/dev/null | while read -r line; do echo \"nvidia-gpu:$line\"; done; nvpower=$(nvidia-smi --query-gpu=power.min_limit,power.max_limit --format=csv,noheader,nounits 2>/dev/null); echo \"$nvpower\" | while read -r line; do case \"$line\" in *[A-Za-z/]*) ;; [0-9]*,[[:space:]]*[0-9]*) echo nv-powercap:yes; break;; esac; done; nvclock=$(nvidia-smi --query-gpu=clocks.max.graphics --format=csv,noheader,nounits 2>/dev/null); echo \"$nvclock\" | while read -r line; do case \"$line\" in *[A-Za-z/]*) ;; [0-9]*) echo nv-clock:yes; break;; esac; done; fi; "
+    "if command -v nvidia-smi >/dev/null 2>&1; then nvidia-smi --query-gpu=name --format=csv,noheader 2>/dev/null | while read -r line; do echo \"nvidia-gpu:$line\"; done; nvpower=$(nvidia-smi --query-gpu=power.min_limit,power.max_limit --format=csv,noheader,nounits 2>/dev/null); echo \"$nvpower\" | while read -r line; do case \"$line\" in *[A-Za-z/]*) ;; *[0-9]*) echo \"nv-powercap-row:$line\"; break;; esac; done; nvclock=$(nvidia-smi --query-gpu=clocks.max.graphics --format=csv,noheader,nounits 2>/dev/null); echo \"$nvclock\" | while read -r line; do case \"$line\" in *[A-Za-z/]*) ;; *[0-9]*) echo \"nv-clock-row:$line\"; break;; esac; done; fi; "
     "for f in /sys/class/drm/card[0-9]*/device/power_dpm_force_performance_level; do if [ -r \"$f\" ]; then echo \"amd-dpm:$f\"; fi; done; "
     "for d in /sys/class/drm/card[0-9]*/device; do if [ -r \"$d/vendor\" ] && [ \"$(cat \"$d/vendor\" 2>/dev/null)\" = 0x1002 ]; then echo amd-gpu:yes; pci=$(sed -n \"s/^PCI_ID=.*://p\" \"$d/uevent\" 2>/dev/null | head -n 1); vram=$(cat \"$d/mem_info_vram_total\" 2>/dev/null); gtt=$(cat \"$d/mem_info_gtt_total\" 2>/dev/null); echo \"amd-device:${pci:-unknown}:${vram}:${gtt}\"; fi; done; "
     "for f in /sys/class/drm/card[0-9]*/device/hwmon/hwmon*/power1_cap; do if [ -r \"$f\" ] && [ -r \"${f}_default\" ]; then cap=$(cat \"$f\" 2>/dev/null); def=$(cat \"${f}_default\" 2>/dev/null); case \"$cap\" in \"\"|*[!0-9]*) continue;; esac; case \"$def\" in \"\"|*[!0-9]*) continue;; esac; if [ \"$def\" -gt 0 ]; then echo \"amd-cap:$f\"; fi; fi; done; if [ -e /sys/module/ttm/parameters/pages_limit ]; then echo ttm-pages:yes; fi; "
@@ -1460,7 +1474,7 @@ def ssh_probe_host(host, connect_timeout=4, password=None, strict_known=False, j
     raw_hardware = " ".join(line.strip() for line in hardware_lines if line.strip())
     raw_lower = raw_hardware.lower()
     hardware_parts = []
-    capability_prefixes = ("amd-dpm:", "amd-cap:", "amd-gpu:", "amd-device:", "ttm-pages:", "nv-powercap:", "nv-clock:", "iogpu-wired:", "pmset:", "omarchy:", "powerprofiles:")
+    capability_prefixes = ("amd-dpm:", "amd-cap:", "amd-gpu:", "amd-device:", "ttm-pages:", "nv-powercap:", "nv-powercap-row:", "nv-clock:", "nv-clock-row:", "iogpu-wired:", "pmset:", "omarchy:", "powerprofiles:")
     for line in hardware_lines:
         stripped = line.strip()
         if not stripped or stripped == "--HARDWARE--" or stripped.startswith(capability_prefixes):
@@ -1494,8 +1508,10 @@ def ssh_probe_host(host, connect_timeout=4, password=None, strict_known=False, j
     mac_pmset = "pmset:yes" in raw_lower
     omarchy = "omarchy:yes" in raw_lower
     powerprofiles = "powerprofiles:yes" in raw_lower
-    nv_powercap = "nv-powercap:yes" in raw_lower
-    nv_clock = "nv-clock:yes" in raw_lower
+    powercap_rows = [line.strip().split(":", 1)[1] for line in hardware_lines if line.strip().lower().startswith("nv-powercap-row:")]
+    clock_rows = [line.strip().split(":", 1)[1] for line in hardware_lines if line.strip().lower().startswith("nv-clock-row:")]
+    nv_powercap = "nv-powercap:yes" in raw_lower or any(re.fullmatch(r"[0-9]+(?:\.[0-9]+)?\s*,\s*[0-9]+(?:\.[0-9]+)?", row) for row in powercap_rows)
+    nv_clock = "nv-clock:yes" in raw_lower or any(re.fullmatch(r"[0-9]+(?:\.[0-9]+)?", row) for row in clock_rows)
     return {
         "host": host,
         "system": system,
@@ -1571,7 +1587,8 @@ def validate_remote_target(args):
     args.remote_probe_info = info
     args.remote_hardware_kind = ssh_info_kind(info)
     print(f"remote platform class: {args.remote_hardware_kind}", flush=True)
-    if not info["detected"] and not getattr(args, "allow_non_gb10", False):
+    recovery_or_read_only = getattr(args, "command", None) in {"status", "undo", "revert", "reset"}
+    if not info["detected"] and not getattr(args, "allow_non_gb10", False) and not recovery_or_read_only:
         planned = apply_skips(expand_targets(getattr(args, "targets", []), args), getattr(args, "skip", None), getattr(args, "keep_desktop", False))
         incompatible = incompatible_targets_for_kind(planned, args.remote_hardware_kind)
         if incompatible or not planned:
@@ -1712,6 +1729,8 @@ def remote_argv(remote_path, targets, args, streaming=False, sudo_password=False
     argv = ["python3", remote_path, "apply", *targets, "--yes", "--remote-payload"]
     if args.dry_run:
         argv.append("--dry-run")
+    if getattr(args, "strict_validation", False):
+        argv.append("--strict-validation")
     if args.allow_non_gb10:
         argv.append("--allow-non-gb10")
     if args.force:
@@ -1809,6 +1828,7 @@ def cleanup_remote_script(host, remote_path, password, strict_known=False, jump=
 def validate_remote_plan(host, remote_path, targets, args, password, strict_known=False, jump=None):
     validation_args = copy.copy(args)
     validation_args.dry_run = True
+    validation_args.strict_validation = True
     validation_argv = remote_argv(remote_path, targets, validation_args)
     validation_command = " ".join(shlex.quote(str(part)) for part in validation_argv)
     validation = subprocess.run(
@@ -3246,8 +3266,9 @@ def selected_gpu_indices(smi, gpu_index, dry_run):
     rows = nvidia_gpu_inventory(smi) if smi else []
     if rows:
         return parse_gpu_indices(gpu_index, rows)
-    if not dry_run and gpu_index not in {None, "", "all"}:
-        raise RuntimeError("NVIDIA GPU inventory is unavailable; cannot validate --gpu-index")
+    if not dry_run:
+        detail = "cannot validate --gpu-index" if gpu_index not in {None, "", "all"} else "no NVIDIA GPUs were reported"
+        raise RuntimeError("NVIDIA GPU inventory is unavailable; " + detail)
     return [None]
 
 
@@ -3342,6 +3363,8 @@ def remember_original_mapping(state, key, values):
             continue
         for item_key, value in values.items():
             current.setdefault(item_key, value)
+    if "active_apply" in state:
+        save_state(state)
 
 
 def parse_gpu_indices(value, rows):
@@ -4283,6 +4306,8 @@ def validate_oom_regex(value, option):
         raise SystemExit(f"error: {option} must use POSIX ERE; Python/Perl-style constructs such as (?=...) are unsupported")
     if re.search(r"\\(?:[1-9]|[AZzsdDwW])", text):
         raise SystemExit(f"error: {option} must use POSIX ERE; Python-style backreferences and escapes are unsupported")
+    if re.search(r"\[\[:|\[\[\.|\[\[=", text):
+        raise SystemExit(f"error: {option} POSIX character classes such as [[:alpha:]] are unsupported because the memory guard uses Python regex semantics")
     try:
         re.compile(text)
     except re.error as exc:
@@ -4342,10 +4367,10 @@ def earlyoom_token_is_safe(token):
 
 
 def earlyoom_existing_tokens(original):
-    match = re.search(r"^\s*EARLYOOM_ARGS\s*=\s*(.*)$", original, re.MULTILINE)
-    if not match:
+    matches = re.findall(r"^\s*EARLYOOM_ARGS\s*=\s*(.*)$", original, flags=re.MULTILINE)
+    if not matches:
         return []
-    value = match.group(1).strip()
+    value = matches[-1].strip()
     if len(value) >= 2 and value[0] == value[-1] and value[0] in {"'", '"'}:
         value = value[1:-1]
     try:
@@ -4519,6 +4544,8 @@ def apply_oom(dry_run, state, args=None, install_watchdog=True):
         remember(state, f"service.{MEMORY_WATCHDOG_UNIT.name}", unit_state(MEMORY_WATCHDOG_UNIT.name))
     if install_watchdog:
         apply_memory_watchdog(dry_run, state)
+    if need_install:
+        apt_install(["earlyoom"], dry_run)
     original = None
     if not dry_run:
         original, _earlyoom_meta = capture_file_original(EARLYOOM_DEFAULT)
@@ -4536,8 +4563,6 @@ def apply_oom(dry_run, state, args=None, install_watchdog=True):
         write_change(path, oom_protection_dropin_text(unit), dry_run)
     remember_file_original(state, MEMORY_WATCHDOG_GUARD_DROPIN)
     write_change(MEMORY_WATCHDOG_GUARD_DROPIN, memory_watchdog_guard_dropin_text(args), dry_run)
-    if need_install:
-        apt_install(["earlyoom"], dry_run)
     run_change(["systemctl", "daemon-reload"], dry_run)
     if unit_exists(MEMORY_WATCHDOG_UNIT.name):
         run_change(["systemctl", "restart", MEMORY_WATCHDOG_UNIT.name], dry_run)
@@ -4579,7 +4604,7 @@ def all_nvme_devices():
     return sorted(p.name for p in root.iterdir() if any(re.fullmatch(pattern, p.name) for pattern in patterns))
 
 
-def choose_storage_device(requested, dry_run=False):
+def choose_storage_device(requested, dry_run=False, strict=False):
     if requested:
         if not valid_block_name(requested):
             raise SystemExit("error: invalid --disk name")
@@ -4591,23 +4616,25 @@ def choose_storage_device(requested, dry_run=False):
     if len(nvme) == 1:
         return nvme[0]
     if len(nvme) > 1:
-        if dry_run:
+        if dry_run and not strict:
             print(f"note: multiple NVMe devices found and root is ambiguous; illustrating with {nvme[0]} only because this is a dry run")
             return nvme[0]
         raise SystemExit("error: multiple NVMe devices found and the root block device is ambiguous; pass --disk explicitly")
     raise SystemExit("error: could not detect a whole block device; pass --disk explicitly")
 
 
-def apply_storage(kb, device, dry_run, state):
+def apply_storage(kb, device, dry_run, state, strict=False):
     if not (128 <= kb <= 32768):
         raise SystemExit("error: --readahead must be between 128 and 32768 KiB")
-    name = choose_storage_device(device, dry_run=dry_run)
+    name = choose_storage_device(device, dry_run=dry_run, strict=strict)
     sysfs = Path(f"/sys/block/{name}/queue/read_ahead_kb")
     try:
         current = int(sysfs.read_text().strip())
         remember(state, f"readahead_kb.{name}", current)
     except (OSError, ValueError):
         current = None
+    if strict and not sysfs.exists():
+        raise RuntimeError(f"{sysfs} does not exist")
     if not dry_run:
         if not sysfs.exists():
             raise RuntimeError(f"{sysfs} does not exist")
@@ -4850,6 +4877,18 @@ def apply_thp(dry_run, state):
     if not available:
         print("skip THP experiment: transparent hugepage sysfs controls are unavailable")
         return
+    if not dry_run:
+        unreadable = []
+        unknown = []
+        for _key, path, _desired in available:
+            try:
+                if thp_mode_from_sysfs(path.read_text()) is None:
+                    unknown.append(path)
+            except OSError as exc:
+                unreadable.append(f"{path}: {exc}")
+        if unreadable or unknown:
+            details = unreadable + [f"{path}: active mode unknown" for path in unknown]
+            raise RuntimeError("could not read the current THP mode; rollback would be incomplete (" + "; ".join(details) + ")")
     remember_file_original(state, THP_CONF)
     write_change(THP_CONF, thp_conf_content(), dry_run)
     failures = []
@@ -5401,7 +5440,12 @@ def configure_interactive_target(args):
             raise SystemExit("aborted") from None
         previous_user = getattr(args, "ssh_user", None)
         args.ssh_user = bare_user
-        args.cluster_hosts = manual_cluster_hosts(types.SimpleNamespace(hosts=entered, cluster_hosts=None, ssh_user=bare_user))
+        try:
+            args.cluster_hosts = manual_cluster_hosts(types.SimpleNamespace(hosts=entered, cluster_hosts=None, ssh_user=bare_user))
+        except SystemExit as exc:
+            args.ssh_user = previous_user
+            print(str(exc).removeprefix("error: ") + "; target unchanged")
+            return
         args.ssh_user = previous_user
         args.cluster = False
         args.host = None
@@ -5422,6 +5466,9 @@ def configure_interactive_target(args):
         except EOFError:
             raise SystemExit("aborted") from None
         entered = ssh_target_with_user(entered, user)
+    if not bracketed_ssh_target_parts(entered) and ":" in hostname and not literal_ip(hostname):
+        print("invalid SSH target; use [host]:port for a custom port; target unchanged")
+        return
     args.cluster = False
     args.cluster_hosts = []
     args.host = entered
@@ -6631,8 +6678,10 @@ def tui_confirm_apply(stdscr, args, targets, ssh_targets, scan_status=None):
         row = y + 4
 
         cluster_mode = cluster_batch_requested(args)
+        scan_pending = bool(cluster_mode and scan_status and not scan_status.get("done", True) and getattr(args, "cluster", False))
+        hosts = cluster_review_hosts(args, ssh_targets) if cluster_mode else []
+        no_cluster_hosts = bool(cluster_mode and not scan_pending and not hosts)
         if cluster_mode:
-            hosts = cluster_review_hosts(args, ssh_targets)
             tui_write(stdscr, row, x, "Targets", attrs["accent"] | attrs["bold"])
             row += 1
             if hosts:
@@ -6708,11 +6757,15 @@ def tui_confirm_apply(stdscr, args, targets, ssh_targets, scan_status=None):
                     tui_write(stdscr, row, x + 2, line, attrs["warn"])
                     row += 1
 
-        footer = "Enter Apply · Esc/B Back" if not args.dry_run else "Enter Run dry run · Esc/B Back"
+        footer = "Trusted-peer scan still running… · Esc/B Back" if scan_pending else ("No cluster hosts selected · Esc/B Back" if no_cluster_hosts else ("Enter Apply · Esc/B Back" if not args.dry_run else "Enter Run dry run · Esc/B Back"))
         tui_center(stdscr, height - 1, footer, attrs["accent"] | attrs["bold"])
         stdscr.refresh()
         key = stdscr.getch()
         if key in (10, 13, curses.KEY_ENTER, ord("y"), ord("Y")):
+            if scan_pending or no_cluster_hosts:
+                continue
+            if cluster_mode:
+                args.cluster_hosts = tui_cluster_hosts(args, ssh_targets)
             return True
         if key in (27, ord("b"), ord("B"), ord("q"), ord("Q"), curses.KEY_BACKSPACE):
             return False
@@ -7478,21 +7531,21 @@ def record_applied_target(state, target):
 
 def validate_experiment_values(targets, args):
     if "macgpu" in targets:
-        validate_macgpu_available(args.dry_run)
+        validate_macgpu_available(args.dry_run and not getattr(args, "strict_validation", False))
         parse_mac_gpu_limit(getattr(args, "mac_gpu_limit", "80%"), mac_total_memory_mb())
     if "macpower" in targets:
         parse_mac_power(getattr(args, "mac_power", "high"))
-        if not args.dry_run and not shutil.which("pmset"):
+        if (not args.dry_run or getattr(args, "strict_validation", False)) and not shutil.which("pmset"):
             raise SystemExit("error: pmset is unavailable; macpower requires macOS power management support")
-        if not args.dry_run and mac_charger_power_mode() is None:
+        if (not args.dry_run or getattr(args, "strict_validation", False)) and mac_charger_power_mode() is None:
             raise SystemExit("error: could not read the current charger power mode; refusing to apply without rollback information")
     if "amdpower" in targets:
         parse_amd_power(getattr(args, "amd_power", "high"))
         detected_states = amd_power_states()
         selected = select_amd_power_states(detected_states, getattr(args, "amd_device", "all")) if detected_states else {}
-        if not selected and not args.dry_run:
+        if not selected and (not args.dry_run or getattr(args, "strict_validation", False)):
             raise SystemExit("error: no AMD DRM GPU power_dpm_force_performance_level interface was detected")
-        if not args.dry_run and parse_amd_device_selector(getattr(args, "amd_device", "all")) is None:
+        if (not args.dry_run or getattr(args, "strict_validation", False)) and parse_amd_device_selector(getattr(args, "amd_device", "all")) is None:
             controlled_devices = {Path(name).parent for name in selected}
             missing = [device.parent.name for device in amd_device_paths() if device not in controlled_devices]
             if missing:
@@ -7500,29 +7553,29 @@ def validate_experiment_values(targets, args):
     if "amdpowercap" in targets:
         inventory = amd_gpu_inventory()
         rows = amd_power_cap_rows(inventory)
-        if not args.dry_run and parse_amd_device_selector(getattr(args, "amd_device", "all")) is None and len(rows) != len(inventory):
+        if (not args.dry_run or getattr(args, "strict_validation", False)) and parse_amd_device_selector(getattr(args, "amd_device", "all")) is None and len(rows) != len(inventory):
             missing = sorted({row["card"] for row in inventory} - {row["card"] for row in rows})
             if missing:
                 raise SystemExit("error: verifiable power1_cap control is missing for " + ",".join(missing) + "; use --amd-device to select only controllable GPUs")
         selected = select_amd_rows(rows, getattr(args, "amd_device", "all"))
-        if not selected and not args.dry_run:
+        if not selected and (not args.dry_run or getattr(args, "strict_validation", False)):
             raise SystemExit("error: no verifiable AMD power1_cap sysfs interface was detected")
         amd_power_cap_plan(getattr(args, "amd_power_cap", "90%"), selected or [])
     if "amdmem" in targets:
         parse_amd_memory_limit(getattr(args, "amd_memory_limit", "65%"), meminfo_value("MemTotal") // 1024)
         amd_rows = amd_gpu_inventory()
-        if not amd_rows and not args.dry_run:
+        if not amd_rows and (not args.dry_run or getattr(args, "strict_validation", False)):
             raise SystemExit("error: no AMD DRM GPU was detected")
-        if amd_rows and not any(row.get("integrated_hint") for row in amd_rows) and not args.dry_run:
+        if amd_rows and not any(row.get("integrated_hint") for row in amd_rows) and (not args.dry_run or getattr(args, "strict_validation", False)):
             raise SystemExit("error: no AMD unified-memory iGPU topology was detected")
-        if not AMD_TTM_PARAM_PATH.exists() and not args.dry_run:
+        if not AMD_TTM_PARAM_PATH.exists() and (not args.dry_run or getattr(args, "strict_validation", False)):
             raise SystemExit("error: /sys/module/ttm/parameters/pages_limit is unavailable")
-        if ttm_builtin_in_kernel() and not args.dry_run:
+        if ttm_builtin_in_kernel() and (not args.dry_run or getattr(args, "strict_validation", False)):
             raise SystemExit("error: TTM is built into this kernel; modprobe.d options cannot apply to built-in modules")
         conflicts = conflicting_ttm_pages_limit_configs()
-        if conflicts and not args.dry_run:
+        if conflicts and (not args.dry_run or getattr(args, "strict_validation", False)):
             raise SystemExit("error: conflicting TTM pages_limit configuration exists in " + ", ".join(str(path) for path in conflicts))
-        if not args.dry_run and AMD_TTM_CONF.exists():
+        if (not args.dry_run or getattr(args, "strict_validation", False)) and AMD_TTM_CONF.exists():
             existing = require_text_capture(capture_file_original(AMD_TTM_CONF)[0], AMD_TTM_CONF) or ""
             if existing.strip() and "Managed by sparktuner" not in existing:
                 raise SystemExit(f"error: {AMD_TTM_CONF} already exists and is not managed by this utility; refusing to overwrite user TTM configuration")
@@ -7531,9 +7584,9 @@ def validate_experiment_values(targets, args):
         if mode not in {"numa", "driver"}:
             raise SystemExit("error: apply driver requires --coherent-mode numa or driver")
         conflicts = conflicting_module_option_configs("nvidia", "NVreg_CoherentGPUMemoryMode", COHERENT_CONF)
-        if conflicts and not args.dry_run:
+        if conflicts and (not args.dry_run or getattr(args, "strict_validation", False)):
             raise SystemExit("error: conflicting NVIDIA coherent-memory configuration exists in " + ", ".join(str(path) for path in conflicts))
-        if not shutil.which("update-initramfs") and not args.dry_run:
+        if not shutil.which("update-initramfs") and (not args.dry_run or getattr(args, "strict_validation", False)):
             raise SystemExit("error: update-initramfs was not found; cannot persist a driver module option")
     if "cppc" in targets:
         mode = cppc_mode()
@@ -7541,18 +7594,18 @@ def validate_experiment_values(targets, args):
             raise SystemExit("error: cppc auto_sel_mode is unavailable on this kernel")
         if mode not in {"N", "0", "Y", "1"}:
             raise SystemExit(f"error: unexpected cppc auto_sel_mode value {mode!r}")
-        if module_builtin_in_kernel("cppc_cpufreq") and not args.dry_run:
+        if module_builtin_in_kernel("cppc_cpufreq") and (not args.dry_run or getattr(args, "strict_validation", False)):
             raise SystemExit("error: cppc_cpufreq is built into this kernel; modprobe.d options cannot apply to built-in modules")
         conflicts = conflicting_module_option_configs("cppc_cpufreq", "auto_sel_mode", CPPC_CONF)
-        if conflicts and not args.dry_run:
+        if conflicts and (not args.dry_run or getattr(args, "strict_validation", False)):
             raise SystemExit("error: conflicting cppc_cpufreq auto_sel_mode configuration exists in " + ", ".join(str(path) for path in conflicts))
-        if not shutil.which("update-initramfs") and not args.dry_run:
+        if not shutil.which("update-initramfs") and (not args.dry_run or getattr(args, "strict_validation", False)):
             raise SystemExit("error: update-initramfs was not found; cannot persist a cppc module option")
     if "linuxpower" in targets:
         parse_linux_power(getattr(args, "linux_power", "performance"))
-        if omarchy_detected() and not args.dry_run:
+        if omarchy_detected() and (not args.dry_run or getattr(args, "strict_validation", False)):
             raise SystemExit("error: Omarchy owns per-source power profiles; use `omarchy powerprofiles set ac performance` instead of overriding power-profiles-daemon")
-        if not linux_power_profile() and not args.dry_run:
+        if not linux_power_profile() and (not args.dry_run or getattr(args, "strict_validation", False)):
             raise SystemExit("error: powerprofilesctl is unavailable or did not report a profile")
     if not {"gpu", "power"}.intersection(targets):
         return
@@ -7635,7 +7688,7 @@ def _apply_targets_unlocked(targets, args):
                 elif target == "oom":
                     apply_oom(args.dry_run, state, args, install_watchdog=not watchdog_planned)
                 elif target == "storage":
-                    apply_storage(args.readahead, args.disk, args.dry_run, state)
+                    apply_storage(args.readahead, args.disk, args.dry_run, state, strict=getattr(args, "strict_validation", False))
                 elif target == "display":
                     apply_display(args.display, args.dry_run, state)
                 elif target == "headless":
@@ -8148,6 +8201,8 @@ def print_preflight(targets, args=None):
     if "cppc" in targets or "cpu" in targets:
         print("preflight cppc: auto_sel_mode=" + (cppc_mode() or "unavailable"))
     if "thp" in targets:
+        if (not THP_ENABLED_PATH.exists() or not THP_DEFRAG_PATH.exists()) and args is not None and (not getattr(args, "dry_run", False) or getattr(args, "strict_validation", False)):
+            raise SystemExit("error: THP sysfs controls are unavailable; no targets were changed")
         try:
             enabled = thp_mode_from_sysfs(THP_ENABLED_PATH.read_text()) if THP_ENABLED_PATH.exists() else "unavailable"
         except OSError:
@@ -8317,7 +8372,7 @@ def print_status():
     rtc_note = "unknown"
     if sta_unsync is not None:
         rtc_note = "RTC writes disarmed" if sta_unsync else "RTC writes may be armed after NTP sync"
-    print(f"time: kernel status {raw}; {rtc_note}; chrony={probe(['systemctl', 'is-active', 'chrony']).stdout.strip() or 'unknown'}")
+    print(f"time: kernel status {raw}; {rtc_note}; chrony={probe(['systemctl', 'is-active', chrony_unit_name()]).stdout.strip() or 'unknown'}")
     smi = shutil.which("nvidia-smi")
     if smi:
         out = gpu_status(smi)
@@ -8936,7 +8991,7 @@ def _undo_unlocked(args):
             prepare_ssh_connection(args)
         else:
             validate_remote_target(args)
-        targets = undo_expand_targets(args.targets, args)
+        targets = undo_expand_targets(args.targets, args) if args.targets else []
         remote_undo(args.host, targets, args, interrupted=getattr(args, "interrupted_rollback", False))
         return
     require_root(args.dry_run)
@@ -8953,8 +9008,12 @@ def _undo_unlocked(args):
             save_state(state, args.dry_run)
             return
         originals = active_apply.get("originals", {})
-    else:
+    elif args.targets:
         targets = undo_expand_targets(args.targets, args)
+    elif isinstance(state.get("applied_targets"), list):
+        targets = list(reversed(state.get("applied_targets", [])))
+    else:
+        targets = undo_expand_targets([], args)
     completed_undo_targets = []
     for target in targets:
         print(f"\n== undo {target} ==")
@@ -9018,7 +9077,7 @@ def _undo_unlocked(args):
                         if field not in row:
                             continue
                         value = row[field]
-                        valid = re.fullmatch(r"[a-z]+", str(value)) if field == "governor" else numeric_field(value) is not None
+                        valid = re.fullmatch(r"[a-z]+", str(value)) if field == "governor" else numeric_field(value) is not None and float(value) >= 0
                         if not valid:
                             cpu_failures.append(f"{policy / filename}: invalid recorded value {value!r}")
                             continue
@@ -9053,7 +9112,7 @@ def _undo_unlocked(args):
                 clock_map = originals.get("gpu_locked_clocks", {})
                 if isinstance(clock_map, dict) and clock_map:
                     for index, clock in clock_map.items():
-                        if not re.fullmatch(r"\d+", str(index)) or numeric_field(clock) is None:
+                        if not re.fullmatch(r"\d+", str(index)) or numeric_field(clock) is None or float(clock) < 0:
                             print(f"warning: invalid recorded GPU clock for GPU {index}; leaving it unchanged", file=sys.stderr)
                             continue
                         command = [smi or "/usr/bin/nvidia-smi", "-i", str(index)]
@@ -9095,7 +9154,7 @@ def _undo_unlocked(args):
                     if watts is None:
                         print(f"warning: GPU {index} had no recorded power limit; leaving current limit unchanged", file=sys.stderr)
                         continue
-                    if not re.fullmatch(r"\d+", str(index)) or numeric_field(watts) is None:
+                    if not re.fullmatch(r"\d+", str(index)) or numeric_field(watts) is None or float(watts) <= 0:
                         power_failures.append(f"GPU {index}: invalid recorded power limit {watts!r}")
                         continue
                     if smi or args.dry_run:
@@ -9210,8 +9269,17 @@ def _undo_unlocked(args):
                     remove_path(MEMORY_SYSCTL, args.dry_run)
                 else:
                     print(f"no recorded memory apply for {MEMORY_SYSCTL}; leaving current file unchanged")
-                for key, value in originals.get("memory_sysctls", {}).items():
-                    run_change(["sysctl", "-w", f"{key}={value}"], args.dry_run)
+                memory_sysctls = originals.get("memory_sysctls", {})
+                if not isinstance(memory_sysctls, dict):
+                    raise RuntimeError("invalid recorded memory sysctls")
+                memory_failures = []
+                for key, value in memory_sysctls.items():
+                    if key not in {"vm.min_free_kbytes", "vm.watermark_scale_factor", "vm.watermark_boost_factor"} or numeric_field(value) is None or float(value) < 0:
+                        memory_failures.append(f"{key}: invalid recorded sysctl value")
+                        continue
+                    run_change(["sysctl", "-w", f"{key}={int(float(value))}"], args.dry_run)
+                if memory_failures:
+                    raise RuntimeError("memory undo incomplete: " + "; ".join(memory_failures))
                 run_change(["systemctl", "daemon-reload"], args.dry_run, check=False)
             elif target == "oom":
                 oom_recorded = (
@@ -9536,6 +9604,7 @@ def build_parser():
     apply_p.add_argument("targets", nargs="*", help="tweak names: time cpu gpu memory thp oom storage display headless services firmware docker wifi persistence power kdump protect driver cppc macgpu macpower amdpower amdpowercap amdmem linuxpower; aliases: setup recommended core")
     add_tune_options(apply_p)
     apply_p.add_argument("--remote-payload", action="store_true", help=argparse.SUPPRESS)
+    apply_p.add_argument("--strict-validation", action="store_true", help=argparse.SUPPRESS)
     apply_p.set_defaults(func=apply)
 
     doctor_p = sub.add_parser("doctor", help="read-only GPU, firmware, memory, fan, and network diagnostics")
