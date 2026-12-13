@@ -706,6 +706,169 @@ AC Power:
         self.assertEqual(str(call.args[0]), "/sys/class/drm/card0/device/power_dpm_force_performance_level")
         self.assertEqual(call.args[1], "auto\n")
 
+    def amd_cap_row(self, card="card0", cap=303.0):
+        return {
+            "card": card,
+            "device": Path(f"/sys/class/drm/{card}/device"),
+            "pci": "0000:08:00.0",
+            "name": "AMD Radeon RX 7900 XTX",
+            "performance_level": "auto",
+            "power_cap_path": Path(f"/sys/class/drm/{card}/device/hwmon/hwmon0/power1_cap"),
+            "power_cap": cap,
+            "power_cap_min": 272.0,
+            "power_cap_max": 339.0,
+            "power_cap_default": 303.0,
+            "integrated_hint": False,
+        }
+
+    def test_amd_inventory_reads_power_memory_pcie_and_topology(self):
+        with tempfile.TemporaryDirectory() as directory:
+            device = Path(directory) / "card0" / "device"
+            hwmon = device / "hwmon" / "hwmon0"
+            hwmon.mkdir(parents=True)
+            (device / "vendor").write_text("0x1002\n")
+            (device / "uevent").write_text("DRIVER=amdgpu\nPCI_ID=1002:1586\n")
+            (device / "product_name").write_text("Radeon 8060S\n")
+            (device / "power_dpm_force_performance_level").write_text("auto\n")
+            (device / "mem_info_vram_total").write_text(str(512 * 1024 * 1024))
+            (device / "mem_info_vram_used").write_text(str(128 * 1024 * 1024))
+            (device / "mem_info_gtt_total").write_text(str(64 * 1024 * 1024 * 1024))
+            (device / "mem_info_gtt_used").write_text(str(1024 * 1024 * 1024))
+            (device / "gpu_busy_percent").write_text("42\n")
+            (device / "current_link_speed").write_text("16.0 GT/s PCIe")
+            (device / "max_link_speed").write_text("16.0 GT/s PCIe")
+            (device / "current_link_width").write_text("16")
+            (device / "max_link_width").write_text("16")
+            (hwmon / "name").write_text("amdgpu\n")
+            (hwmon / "power1_cap").write_text("272000000")
+            (hwmon / "power1_cap_min").write_text("200000000")
+            (hwmon / "power1_cap_max").write_text("320000000")
+            (hwmon / "power1_cap_default").write_text("303000000")
+            (hwmon / "power1_average").write_text("250000000")
+            (hwmon / "temp1_input").write_text("55000")
+            with mock.patch.object(mod.glob, "glob", return_value=[str(device / "vendor")]):
+                rows = mod.amd_gpu_inventory()
+        self.assertEqual(len(rows), 1)
+        row = rows[0]
+        self.assertEqual(row["name"], "Radeon 8060S")
+        self.assertEqual(row["pci_id"], "1586")
+        self.assertEqual(row["power_cap"], 272.0)
+        self.assertEqual(row["power_cap_default"], 303.0)
+        self.assertEqual(row["vram_total_mib"], 512)
+        self.assertEqual(row["gtt_total_mib"], 65536)
+        self.assertTrue(row["integrated_hint"])
+        line = mod.amd_inventory_line(row)
+        self.assertIn("power cap 272 W", line)
+        self.assertIn("integrated/unified hint", line)
+
+    def test_amd_power_cap_plan_validates_factory_and_driver_bounds(self):
+        row = self.amd_cap_row()
+        plan = mod.amd_power_cap_plan("90%", [row])
+        self.assertEqual(plan, {"card0": 272700000})
+        self.assertEqual(mod.amd_power_cap_plan("default", [row]), {"card0": 303000000})
+        self.assertEqual(mod.amd_power_cap_plan("272", [row]), {"card0": 272000000})
+        with self.assertRaisesRegex(SystemExit, "below the driver minimum"):
+            mod.amd_power_cap_plan("200", [row])
+        high = dict(row, power_cap_max=350.0)
+        with self.assertRaisesRegex(SystemExit, "factory default"):
+            mod.amd_power_cap_plan("310", [high])
+
+        missing_default = dict(row)
+        missing_default.pop("power_cap_default")
+        with self.assertRaisesRegex(SystemExit, "stock power cannot be verified"):
+            mod.amd_power_cap_plan("90%", [missing_default])
+        missing_current = dict(row)
+        missing_current["power_cap"] = None
+        with self.assertRaisesRegex(SystemExit, "rollback cannot be recorded"):
+            mod.amd_power_cap_plan("90%", [missing_current])
+
+    def test_amd_power_cap_apply_and_undo_restore_recorded_sysfs_values(self):
+        row = self.amd_cap_row()
+        state = {"originals": {}}
+        args = types.SimpleNamespace(amd_power_cap="90%", amd_device="card0")
+        writes = []
+        with mock.patch.object(mod, "amd_gpu_inventory", return_value=[row]), mock.patch.object(mod, "write_change", side_effect=lambda path, text, dry: writes.append((str(path), text))), contextlib.redirect_stdout(io.StringIO()):
+            mod.apply_amd_power_cap(False, state, args)
+        cap_path = str(row["power_cap_path"])
+        self.assertEqual(state["originals"]["amd_power_caps"], {cap_path: 303000000})
+        self.assertEqual(writes, [(cap_path, "272700000\n")])
+
+        state = {"originals": {"amd_power_caps": {cap_path: 303000000}}, "applied_targets": ["amdpowercap"]}
+        args = types.SimpleNamespace(host=None, dry_run=False, targets=["amdpowercap"], interrupted_rollback=False)
+        with mock.patch.object(mod, "require_root"), mock.patch.object(mod, "load_state", return_value=state), mock.patch.object(mod, "save_state"), mock.patch.object(mod.Path, "write_text", autospec=True, return_value=9) as write_text, contextlib.redirect_stdout(io.StringIO()):
+            mod._undo_unlocked(args)
+        call = write_text.call_args
+        self.assertEqual(str(call.args[0]), cap_path)
+        self.assertEqual(call.args[1], "303000000\n")
+
+    def test_amd_memory_limit_validation_and_config_generation(self):
+        gib, pages = mod.parse_amd_memory_limit("65%", 131072, 4096)
+        self.assertAlmostEqual(gib, 83.2)
+        self.assertEqual(pages, int(gib * (1024**3) / 4096))
+        with self.assertRaisesRegex(SystemExit, "90%"):
+            mod.parse_amd_memory_limit("95%", 131072)
+        with self.assertRaisesRegex(SystemExit, "4 GiB"):
+            mod.parse_amd_memory_limit("13", 16384)
+        self.assertIn("options ttm pages_limit=123", mod.amd_ttm_conf_text(123))
+
+    def test_amd_memory_apply_writes_managed_config_and_refuses_user_config(self):
+        row = dict(self.amd_cap_row(), integrated_hint=True)
+        args = types.SimpleNamespace(amd_memory_limit="65%")
+        with tempfile.TemporaryDirectory() as directory:
+            conf = Path(directory) / "ttm.conf"
+            param = Path(directory) / "pages_limit"
+            param.write_text("1000\n")
+            writes = []
+            state = {"originals": {}}
+            patches = (
+                mock.patch.object(mod, "AMD_TTM_CONF", conf),
+                mock.patch.object(mod, "AMD_TTM_PARAM_PATH", param),
+                mock.patch.object(mod, "amd_gpu_inventory", return_value=[row]),
+                mock.patch.object(mod, "meminfo_value", return_value=131072 * 1024),
+                mock.patch.object(mod, "write_change", side_effect=lambda path, text, dry: writes.append((path, text))),
+                mock.patch.object(mod, "initramfs_regen_command", return_value=None),
+            )
+            with contextlib.ExitStack() as stack:
+                for patch in patches:
+                    stack.enter_context(patch)
+                stack.enter_context(contextlib.redirect_stdout(io.StringIO()))
+                mod.apply_amd_memory(False, state, args)
+            self.assertEqual(writes[0][0], conf)
+            self.assertIn("Managed by sparktuner", writes[0][1])
+            self.assertIn("options ttm pages_limit=", writes[0][1])
+
+            conf.write_text("options ttm pages_limit=1\n")
+            with contextlib.ExitStack() as stack:
+                for patch in patches[:5]:
+                    stack.enter_context(patch)
+                with self.assertRaisesRegex(SystemExit, "not managed"):
+                    mod.apply_amd_memory(False, {"originals": {}}, args)
+
+    def test_amd_memory_initramfs_failure_restores_managed_config(self):
+        state = {"originals": {}}
+        path = Path("/etc/modprobe.d/ttm.conf")
+        calls = []
+        def run_side_effect(command, dry_run, check=True, timeout=120, **kwargs):
+            calls.append((command, check))
+            if len(calls) == 1:
+                raise RuntimeError("regeneration failed")
+            return subprocess.CompletedProcess(command, 0, "", "")
+        with mock.patch.object(mod, "initramfs_regen_command", return_value=["update-initramfs", "-u"]), mock.patch.object(mod, "run_change", side_effect=run_side_effect), mock.patch.object(mod, "restore_file_original") as restore, self.assertRaisesRegex(RuntimeError, "regeneration failed"):
+            mod.regenerate_initramfs_portable(state, path, False)
+        restore.assert_called_once_with(state["originals"], path, False)
+        self.assertEqual(len(calls), 2)
+
+    def test_amd_memory_undo_restores_configuration(self):
+        with tempfile.TemporaryDirectory() as directory:
+            conf = Path(directory) / "ttm.conf"
+            conf.write_text("options ttm pages_limit=123\n")
+            key = mod.file_original_key(conf)
+            state = {"originals": {key: None}, "applied_targets": ["amdmem"]}
+            args = types.SimpleNamespace(host=None, dry_run=False, targets=["amdmem"], interrupted_rollback=False)
+            with mock.patch.object(mod, "AMD_TTM_CONF", conf), mock.patch.object(mod, "require_root"), mock.patch.object(mod, "load_state", return_value=state), mock.patch.object(mod, "save_state"), mock.patch.object(mod, "initramfs_regen_command", return_value=None), contextlib.redirect_stdout(io.StringIO()):
+                mod._undo_unlocked(args)
+            self.assertFalse(conf.exists())
+
     def test_linuxpower_apply_and_undo_restore_recorded_profile(self):
         state = {"originals": {}}
         args = types.SimpleNamespace(linux_power="performance")
@@ -794,6 +957,56 @@ yes
         self.assertTrue(info["detected"])
         self.assertTrue(info["powerprofiles"])
         self.assertNotIn("powerprofiles:", info["description"])
+
+    def test_ssh_probe_detects_amd_power_memory_capabilities(self):
+        output = """__SPARKTUNER_UNAME__Linux
+--HARDWARE--
+Minisforum AI X1 Pro
+amd-gpu:yes
+amd-dpm:/sys/class/drm/card0/device/power_dpm_force_performance_level
+amd-cap:/sys/class/drm/card0/device/hwmon/hwmon0/power1_cap
+ttm-pages:yes
+powerprofiles:yes
+--SUDO--
+yes
+--PYTHON--
+yes
+"""
+        result = types.SimpleNamespace(returncode=0, stdout=output, stderr="")
+        with mock.patch.object(mod.subprocess, "run", return_value=result):
+            info = mod.ssh_probe_host("amd.example")
+        self.assertTrue(info["amd_power"])
+        self.assertTrue(info["amd_gpu"])
+        self.assertTrue(info["amd_powercap"])
+        self.assertTrue(info["amd_ttm"])
+        self.assertNotIn("amd-cap:", info["description"])
+
+    def test_remote_argv_passes_amd_tuning_values(self):
+        args = self.wizard_args(host="user@amd", amd_power_cap="272", amd_device="card1", amd_memory_limit="70%")
+        argv = mod.remote_argv(REMOTE_TEST_PATH, ["amdpowercap", "amdmem"], args)
+        self.assertEqual(argv[argv.index("--amd-power-cap") + 1], "272")
+        self.assertEqual(argv[argv.index("--amd-device") + 1], "card1")
+        self.assertEqual(argv[argv.index("--amd-memory-limit") + 1], "70%")
+
+    def test_experimental_specs_include_amd_power_cap_and_shared_memory_when_available(self):
+        args = self.wizard_args(remote_hardware_kind="linux-generic")
+        row = dict(self.amd_cap_row(), integrated_hint=True)
+        with mock.patch.object(mod, "platform") as platform_mod, mock.patch.object(mod, "amd_gpu_inventory", return_value=[row]), mock.patch.object(mod, "amd_power_states", return_value={}), mock.patch.object(mod, "linux_power_profile", return_value=None), mock.patch.object(mod, "AMD_TTM_PARAM_PATH") as param:
+            platform_mod.system.return_value = "Linux"
+            param.exists.return_value = True
+            keys = [spec["key"] for spec in mod.experimental_choice_specs(args)]
+        self.assertIn("amdpowercap", keys)
+        self.assertIn("amdmem", keys)
+
+    def test_cluster_greenlight_checks_amd_capabilities_before_mutation(self):
+        base = {"host": "amd", "linux": True, "detected": True, "python": True, "sudo_nopasswd": True, "description": "AMD Linux", "source": "manual", "amd_power": True}
+        args = types.SimpleNamespace(dry_run=False, allow_non_gb10=True, ssh_via=None, hosts="amd")
+        cap_missing = dict(base, amd_powercap=False, amd_gpu=True, amd_ttm=True)
+        with mock.patch.object(mod, "sudo_password_value", return_value=None), contextlib.redirect_stdout(io.StringIO()), self.assertRaisesRegex(SystemExit, "power1_cap"):
+            mod.cluster_greenlight([cap_missing], args, require_sudo_nopasswd=True, targets=["amdpowercap"])
+        ttm_missing = dict(base, amd_powercap=True, amd_gpu=True, amd_ttm=False)
+        with mock.patch.object(mod, "sudo_password_value", return_value=None), contextlib.redirect_stdout(io.StringIO()), self.assertRaisesRegex(SystemExit, "TTM"):
+            mod.cluster_greenlight([ttm_missing], args, require_sudo_nopasswd=True, targets=["amdmem"])
 
     def test_platform_target_compatibility_matrix(self):
         self.assertEqual(mod.incompatible_targets_for_kind(["macgpu", "macpower"], "apple-silicon"), [])
@@ -2590,6 +2803,12 @@ yes
                 mod.restore_managed_files(files, False)
             self.assertEqual(calls, [first, second])
             self.assertEqual(second.read_text(), "two")
+
+    def test_sysfs_writes_do_not_use_atomic_replace(self):
+        path = Path("/sys/class/drm/card0/device/power_dpm_force_performance_level")
+        with mock.patch.object(Path, "write_text", autospec=True) as write_text, mock.patch.object(mod, "atomic_write_bytes", side_effect=AssertionError("atomic replace is invalid on sysfs")):
+            mod.write_change(path, "high\n", dry_run=False)
+        write_text.assert_called_once_with(path, "high\n")
 
     def test_branding_links_are_present(self):
         self.assertEqual(mod.BRAND_NAME, "Local AI System Optimiser")

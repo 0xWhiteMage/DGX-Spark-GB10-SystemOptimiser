@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Safety-conscious local-AI system tuning for NVIDIA, AMD iGPU, Linux, and Apple Silicon systems."""
+"""Safety-conscious local-AI system tuning for NVIDIA, AMD Radeon/Ryzen, Linux, and Apple Silicon systems."""
 
 import argparse
 import base64
@@ -81,6 +81,8 @@ COHERENT_CONF = Path("/etc/modprobe.d/zz-dgxgb10-coherent.conf")
 CPPC_CONF = Path("/etc/modprobe.d/zz-dgxgb10-cppc.conf")
 CPPC_MODE_PATH = Path("/sys/module/cppc_cpufreq/parameters/auto_sel_mode")
 THP_CONF = Path("/etc/tmpfiles.d/sparktuner-thp.conf")
+AMD_TTM_PARAM_PATH = Path("/sys/module/ttm/parameters/pages_limit")
+AMD_TTM_CONF = Path("/etc/modprobe.d/ttm.conf")
 THP_ENABLED_PATH = Path("/sys/kernel/mm/transparent_hugepage/enabled")
 THP_DEFRAG_PATH = Path("/sys/kernel/mm/transparent_hugepage/defrag")
 
@@ -100,6 +102,7 @@ MANAGED_FILES = {
     "protect": (PROTECT_SSH_DROPIN, PROTECT_JOURNALD_DROPIN, PROTECT_USER_SLICE_DROPIN),
     "driver": (COHERENT_CONF,),
     "cppc": (CPPC_CONF,),
+    "amdmem": (AMD_TTM_CONF,),
 }
 MANAGED_UNITS = {
     "cpu": (CPU_UNIT.name,),
@@ -112,10 +115,10 @@ MANAGED_UNITS = {
 
 SETUP = ["time", "cpu", "gpu", "memory", "storage", "display", "headless", "services"]
 INTERACTIVE_SETUP = ["time", "cpu", "gpu", "memory", "oom", "storage", "display", "headless", "services"]
-EXPERIMENTAL_TARGETS = ["thp", "driver", "cppc", "power", "macgpu", "macpower", "amdpower", "linuxpower"]
-TUI_TARGET_ORDER = ["time", "cpu", "gpu", "memory", "thp", "oom", "storage", "display", "headless", "services", "persistence", "driver", "cppc", "power", "macgpu", "macpower", "amdpower", "linuxpower"]
+EXPERIMENTAL_TARGETS = ["thp", "driver", "cppc", "power", "macgpu", "macpower", "amdpower", "amdpowercap", "amdmem", "linuxpower"]
+TUI_TARGET_ORDER = ["time", "cpu", "gpu", "memory", "thp", "oom", "storage", "display", "headless", "services", "persistence", "driver", "cppc", "power", "macgpu", "macpower", "amdpower", "amdpowercap", "amdmem", "linuxpower"]
 CORE = ["time", "cpu", "gpu", "memory", "storage", "display"]
-SIMPLE_TWEAKS = {"time", "cpu", "gpu", "memory", "thp", "oom", "storage", "display", "headless", "services", "firmware", "docker", "wifi", "persistence", "kdump", "protect", "driver", "cppc", "power", "macgpu", "macpower", "amdpower", "linuxpower"}
+SIMPLE_TWEAKS = {"time", "cpu", "gpu", "memory", "thp", "oom", "storage", "display", "headless", "services", "firmware", "docker", "wifi", "persistence", "kdump", "protect", "driver", "cppc", "power", "macgpu", "macpower", "amdpower", "amdpowercap", "amdmem", "linuxpower"}
 ALIASES = {
     "time-sync": "time",
     "gpu-clock-cap": "gpu",
@@ -241,6 +244,9 @@ def write_change(path, content, dry_run=False, mode=0o644):
     print(f"+ write {path}")
     if dry_run:
         print(f"  ({len(content.splitlines())} lines)")
+        return
+    if str(path).startswith("/sys/"):
+        Path(path).write_text(content)
         return
     atomic_write_bytes(path, content.encode(), mode)
 
@@ -1007,7 +1013,7 @@ def hardware_kind(refresh=False):
 GB10_ONLY_TARGETS = {"time", "cpu", "memory", "oom", "display", "driver", "cppc", "firmware"}
 APPLE_ONLY_TARGETS = {"macgpu", "macpower"}
 LINUX_ONLY_TARGETS = {
-    "time", "cpu", "gpu", "memory", "thp", "oom", "storage", "display", "headless", "services", "firmware", "docker", "wifi", "persistence", "kdump", "protect", "driver", "cppc", "power", "amdpower", "linuxpower",
+    "time", "cpu", "gpu", "memory", "thp", "oom", "storage", "display", "headless", "services", "firmware", "docker", "wifi", "persistence", "kdump", "protect", "driver", "cppc", "power", "amdpower", "amdpowercap", "amdmem", "linuxpower",
 }
 PCIE_SETUP = ["storage", "persistence", "headless", "services"]
 LINUX_GENERIC_SETUP = ["storage"]
@@ -1312,6 +1318,8 @@ SSH_PROBE_SCRIPT = (
     "if [ \"$(uname -s)\" = Darwin ]; then sw_vers -productVersion 2>/dev/null; uname -m; sysctl -n machdep.cpu.brand_string 2>/dev/null; sysctl -n hw.model 2>/dev/null; fi; "
     "if command -v nvidia-smi >/dev/null 2>&1; then nvidia-smi --query-gpu=name --format=csv,noheader 2>/dev/null; fi; "
     "for f in /sys/class/drm/card[0-9]*/device/power_dpm_force_performance_level; do if [ -r \"$f\" ]; then echo \"amd-dpm:$f\"; fi; done; "
+    "for f in /sys/class/drm/card[0-9]*/device/vendor; do if [ -r \"$f\" ] && [ \"$(cat \"$f\" 2>/dev/null)\" = 0x1002 ]; then echo amd-gpu:yes; fi; done; "
+    "for f in /sys/class/drm/card[0-9]*/device/hwmon/hwmon*/power1_cap; do if [ -r \"$f\" ]; then echo \"amd-cap:$f\"; fi; done; if [ -e /sys/module/ttm/parameters/pages_limit ]; then echo ttm-pages:yes; fi; "
     "if command -v omarchy >/dev/null 2>&1 || [ -x \"$HOME/.local/share/omarchy/bin/omarchy\" ]; then echo omarchy:yes; fi; if command -v powerprofilesctl >/dev/null 2>&1 && powerprofilesctl get >/dev/null 2>&1; then echo powerprofiles:yes; fi; "
     "if [ \"$(uname -s)\" = Darwin ]; then if sysctl -n iogpu.wired_limit_mb >/dev/null 2>&1; then echo iogpu-wired:yes; fi; if command -v pmset >/dev/null 2>&1; then echo pmset:yes; fi; fi; "
     "printf \"\\n--SUDO--\\n\"; if sudo -n true 2>/dev/null; then echo yes; else echo no; fi; "
@@ -1348,13 +1356,16 @@ def ssh_probe_host(host, connect_timeout=4, password=None, strict_known=False, j
     hardware = " ".join(
         line.strip()
         for line in hardware_lines
-        if line.strip() and line.strip() != "--HARDWARE--" and not line.strip().startswith(("amd-dpm:", "iogpu-wired:", "pmset:", "omarchy:", "powerprofiles:"))
+        if line.strip() and line.strip() != "--HARDWARE--" and not line.strip().startswith(("amd-dpm:", "amd-cap:", "amd-gpu:", "ttm-pages:", "iogpu-wired:", "pmset:", "omarchy:", "powerprofiles:"))
     )
     lower = hardware.lower()
     gb10 = any(token in lower for token in GB10_TOKENS)
     nvidia = gb10 or bool(re.search(r"\b(?:rtx|geforce|quadro|nvidia)\b", lower))
     apple_silicon = system == "Darwin" and any(machine in lower for machine in ("arm64", "aarch64"))
     amd_power = "amd-dpm:" in raw_lower
+    amd_gpu = "amd-gpu:yes" in raw_lower or amd_power
+    amd_powercap = "amd-cap:" in raw_lower
+    amd_ttm = "ttm-pages:yes" in raw_lower
     mac_wired = "iogpu-wired:yes" in raw_lower
     mac_pmset = "pmset:yes" in raw_lower
     omarchy = "omarchy:yes" in raw_lower
@@ -1371,6 +1382,9 @@ def ssh_probe_host(host, connect_timeout=4, password=None, strict_known=False, j
         "sudo_nopasswd": sudo_nopasswd,
         "python": python_available,
         "amd_power": amd_power,
+        "amd_gpu": amd_gpu,
+        "amd_powercap": amd_powercap,
+        "amd_ttm": amd_ttm,
         "mac_wired": mac_wired,
         "mac_pmset": mac_pmset,
         "omarchy": omarchy,
@@ -1560,6 +1574,9 @@ def remote_argv(remote_path, targets, args, streaming=False, sudo_password=False
     argv.extend(["--mac-gpu-limit", str(getattr(args, "mac_gpu_limit", "80%"))])
     argv.extend(["--mac-power", str(getattr(args, "mac_power", "high"))])
     argv.extend(["--amd-power", str(getattr(args, "amd_power", "high"))])
+    argv.extend(["--amd-power-cap", str(getattr(args, "amd_power_cap", "90%"))])
+    argv.extend(["--amd-device", str(getattr(args, "amd_device", "all"))])
+    argv.extend(["--amd-memory-limit", str(getattr(args, "amd_memory_limit", "65%"))])
     argv.extend(["--linux-power", str(getattr(args, "linux_power", "performance"))])
     if getattr(args, "gpu_index", None):
         argv.extend(["--gpu-index", str(args.gpu_index)])
@@ -1879,6 +1896,15 @@ def cluster_greenlight(infos, args, require_sudo_nopasswd=False, targets=None):
         elif "amdpower" in (targets or []) and not info.get("amd_power"):
             failures.append(f"{host}: AMD GPU power interface not detected")
             print(f"  ✗ {host} ({source}): AMD GPU power interface not detected")
+        elif "amdpowercap" in (targets or []) and not info.get("amd_powercap"):
+            failures.append(f"{host}: AMD power1_cap interface not detected")
+            print(f"  ✗ {host} ({source}): AMD power1_cap interface not detected")
+        elif "amdmem" in (targets or []) and not info.get("amd_gpu"):
+            failures.append(f"{host}: AMD GPU not detected")
+            print(f"  ✗ {host} ({source}): AMD GPU not detected")
+        elif "amdmem" in (targets or []) and not info.get("amd_ttm"):
+            failures.append(f"{host}: TTM pages_limit interface not detected")
+            print(f"  ✗ {host} ({source}): TTM pages_limit interface not detected")
         elif "linuxpower" in (targets or []) and info.get("omarchy"):
             failures.append(f"{host}: Omarchy owns power profiles; use native omarchy powerprofiles")
             print(f"  ✗ {host} ({source}): Omarchy owns power profiles; use native omarchy powerprofiles")
@@ -1940,6 +1966,9 @@ def local_cluster_info(args):
         "gb10": kind == "gb10",
         "nvidia": kind in {"gb10", "nvidia-pcie"},
         "amd_power": bool(amd_power_states()),
+        "amd_gpu": bool(amd_gpu_inventory()),
+        "amd_powercap": bool(amd_power_cap_rows(amd_gpu_inventory())),
+        "amd_ttm": AMD_TTM_PARAM_PATH.exists(),
         "mac_wired": mac_wired_limit_mb() is not None,
         "mac_pmset": bool(shutil.which("pmset")),
         "omarchy": omarchy_detected(),
@@ -2255,17 +2284,31 @@ def apply_macpower(dry_run, state, args):
     print("note: charger power mode is persistent in macOS power preferences; battery power mode is unchanged")
 
 
+def sysfs_text(path):
+    try:
+        return Path(path).read_text().strip()
+    except OSError:
+        return ""
+
+
+def sysfs_int(path):
+    try:
+        return int(sysfs_text(path))
+    except (TypeError, ValueError):
+        return None
+
+
+def amd_device_paths():
+    devices = []
+    for name in sorted(glob.glob("/sys/class/drm/card[0-9]/device/vendor")):
+        vendor_path = Path(name)
+        if sysfs_text(vendor_path).lower() == "0x1002":
+            devices.append(vendor_path.parent)
+    return devices
+
+
 def amd_power_paths():
-    paths = []
-    for name in sorted(glob.glob("/sys/class/drm/card[0-9]/device/power_dpm_force_performance_level")):
-        path = Path(name)
-        try:
-            vendor = (path.parent / "vendor").read_text().strip().lower()
-        except OSError:
-            vendor = ""
-        if vendor == "0x1002":
-            paths.append(path)
-    return paths
+    return [device / "power_dpm_force_performance_level" for device in amd_device_paths() if (device / "power_dpm_force_performance_level").exists()]
 
 
 def amd_power_states():
@@ -2276,6 +2319,119 @@ def amd_power_states():
         except OSError:
             pass
     return states
+
+
+def amd_hwmon_path(device):
+    for path in sorted((device / "hwmon").glob("hwmon*")):
+        if sysfs_text(path / "name") == "amdgpu":
+            return path
+    return None
+
+
+def sysfs_mib(path):
+    value = sysfs_int(path)
+    return None if value is None else value // (1024 * 1024)
+
+
+def sysfs_watts(path):
+    value = sysfs_int(path)
+    return None if value is None else value / 1_000_000
+
+
+def amd_gpu_inventory():
+    rows = []
+    integrated_ids = {"1506", "150e", "1586", "15bf", "15c8", "164c", "164d", "164e", "164f", "1681", "15d8"}
+    for device in amd_device_paths():
+        card = device.parent.name
+        pci_id = ""
+        driver = ""
+        try:
+            for line in (device / "uevent").read_text(errors="ignore").splitlines():
+                if line.startswith("PCI_ID="):
+                    pci_id = line.split("=", 1)[1].split(":", 1)[-1].lower()
+                elif line.startswith("DRIVER="):
+                    driver = line.split("=", 1)[1]
+        except OSError:
+            pass
+        hwmon = amd_hwmon_path(device)
+        temp = sysfs_int(hwmon / "temp1_input") if hwmon else None
+        row = {
+            "card": card,
+            "device": device,
+            "pci": device.resolve().name,
+            "name": sysfs_text(device / "product_name") or sysfs_text(device / "product") or card,
+            "pci_id": pci_id,
+            "driver": driver,
+            "performance_level": sysfs_text(device / "power_dpm_force_performance_level"),
+            "vram_total_mib": sysfs_mib(device / "mem_info_vram_total"),
+            "vram_used_mib": sysfs_mib(device / "mem_info_vram_used"),
+            "gtt_total_mib": sysfs_mib(device / "mem_info_gtt_total"),
+            "gtt_used_mib": sysfs_mib(device / "mem_info_gtt_used"),
+            "busy_percent": sysfs_int(device / "gpu_busy_percent"),
+            "pcie_speed": sysfs_text(device / "current_link_speed"),
+            "pcie_speed_max": sysfs_text(device / "max_link_speed"),
+            "pcie_width": sysfs_int(device / "current_link_width"),
+            "pcie_width_max": sysfs_int(device / "max_link_width"),
+        }
+        if hwmon:
+            cap = hwmon / "power1_cap"
+            row.update(
+                hwmon=hwmon,
+                power_cap_path=cap if cap.exists() else None,
+                power_cap=sysfs_watts(hwmon / "power1_cap"),
+                power_cap_min=sysfs_watts(hwmon / "power1_cap_min"),
+                power_cap_max=sysfs_watts(hwmon / "power1_cap_max"),
+                power_cap_default=sysfs_watts(hwmon / "power1_cap_default"),
+                power_average=sysfs_watts(hwmon / "power1_average"),
+                power_input=sysfs_watts(hwmon / "power1_input"),
+                temp_c=None if temp is None else temp / 1000,
+            )
+        row["integrated_hint"] = pci_id in integrated_ids or bool(row.get("gtt_total_mib") and (row.get("vram_total_mib") or 0) < 4096)
+        rows.append(row)
+    return rows
+
+
+def amd_inventory_line(row):
+    pieces = [f"{row['card']} {row.get('name') or 'AMD GPU'}"]
+    if row.get("pci"):
+        pieces.append(row["pci"])
+    if row.get("vram_total_mib") is not None:
+        memory = f"VRAM {row.get('vram_used_mib') or 0}/{row['vram_total_mib']} MiB"
+        if row.get("gtt_total_mib") is not None:
+            memory += f"; GTT {row.get('gtt_used_mib') or 0}/{row['gtt_total_mib']} MiB"
+        pieces.append(memory)
+    if row.get("power_cap") is not None:
+        power = f"power cap {row['power_cap']:g} W"
+        if row.get("power_cap_min") is not None and row.get("power_cap_max") is not None:
+            power += f" ({row['power_cap_min']:g}-{row['power_cap_max']:g} W"
+            if row.get("power_cap_default") is not None:
+                power += f", default {row['power_cap_default']:g} W"
+            power += ")"
+        pieces.append(power)
+    draw = row.get("power_average") or row.get("power_input")
+    if draw is not None:
+        pieces.append(f"draw {draw:g} W")
+    if row.get("temp_c") is not None:
+        pieces.append(f"temp {row['temp_c']:g} C")
+    if row.get("performance_level"):
+        pieces.append("level=" + row["performance_level"])
+    if row.get("pcie_width") and row.get("pcie_speed"):
+        link = f"PCIe {row['pcie_speed']} x{row['pcie_width']}"
+        if row.get("pcie_speed_max") and row.get("pcie_width_max"):
+            link += f"/max {row['pcie_speed_max']} x{row['pcie_width_max']}"
+        pieces.append(link)
+    pieces.append("integrated/unified hint" if row.get("integrated_hint") else "discrete/unknown memory topology")
+    return "; ".join(pieces)
+
+
+def rocm_installation_summary():
+    pieces = []
+    for path in sorted(glob.glob("/opt/rocm*")):
+        pieces.append(Path(path).name)
+    tools = [name for name in ("amd-smi", "rocminfo") if shutil.which(name)]
+    if pieces or tools:
+        return "present (" + ", ".join(pieces + tools) + ")"
+    return "not detected"
 
 
 def linux_power_profile():
@@ -2326,6 +2482,170 @@ def apply_amd_power(dry_run, state, args):
     for name in sorted(states or {"/sys/class/drm/card0/device/power_dpm_force_performance_level": "auto"}):
         write_change(Path(name), mode + "\n", dry_run)
     print("note: AMD GPU performance level is immediate and normally resets at reboot; validate thermals and power draw")
+
+
+def select_amd_rows(rows, selector="all"):
+    text = str(selector or "all").strip().lower()
+    if text in {"all", "*"}:
+        return list(rows)
+    names = [part.strip() for part in text.split(",") if part.strip()]
+    if not names or any(not re.fullmatch(r"card[0-9]+", name) for name in names):
+        raise SystemExit("error: --amd-device must be all or a comma-separated list such as card0,card1")
+    by_name = {row["card"]: row for row in rows}
+    missing = [name for name in names if name not in by_name]
+    if missing:
+        raise SystemExit("error: unknown AMD device selector " + ",".join(missing) + "; detected: " + (",".join(by_name) or "none"))
+    return [by_name[name] for name in names]
+
+
+def amd_power_cap_rows(rows):
+    return [row for row in rows if row.get("power_cap_path") and (row.get("power_cap") or 0) > 0 and (row.get("power_cap_default") or 0) > 0]
+
+
+def amd_power_cap_plan(value, rows):
+    text = str(value or "90%").strip().lower()
+    if not rows:
+        raise SystemExit("error: no verifiable AMD power1_cap sysfs interface was detected")
+    if text == "default":
+        percent = None
+        watts = None
+    elif text.endswith("%"):
+        try:
+            percent = float(text[:-1])
+        except ValueError:
+            raise SystemExit("error: --amd-power-cap must be default, watts such as 272, or a percent such as 90%") from None
+        watts = None
+        if not 50 <= percent <= 100:
+            raise SystemExit("error: --amd-power-cap percent must be between 50% and 100%")
+    else:
+        match = re.fullmatch(r"([0-9]+(?:\.[0-9]+)?)w?", text)
+        if not match:
+            raise SystemExit("error: --amd-power-cap must be default, watts such as 272, or a percent such as 90%")
+        watts = float(match.group(1))
+        percent = None
+    plan = {}
+    for row in rows:
+        baseline = row.get("power_cap_default")
+        if baseline is None or baseline <= 0:
+            raise SystemExit(f"error: {row['card']} does not expose a factory-default power cap; refusing because stock power cannot be verified")
+        if row.get("power_cap") is None or row.get("power_cap") <= 0:
+            raise SystemExit(f"error: {row['card']} current power cap is unavailable; refusing because rollback cannot be recorded")
+        target_watts = baseline if text == "default" else (baseline * percent / 100 if percent is not None else watts)
+        micro = round(target_watts * 1_000_000)
+        minimum = row.get("power_cap_min")
+        maximum = row.get("power_cap_max")
+        if minimum is not None and micro < round(minimum * 1_000_000):
+            raise SystemExit(f"error: {row['card']} power cap {target_watts:g} W is below the driver minimum {minimum:g} W")
+        if maximum is not None and micro > round(maximum * 1_000_000):
+            raise SystemExit(f"error: {row['card']} power cap {target_watts:g} W is above the driver maximum {maximum:g} W")
+        if row.get("power_cap_default") is not None and micro > round(row["power_cap_default"] * 1_000_000) + 1000:
+            raise SystemExit(f"error: refusing to raise {row['card']} above its factory default power cap {row['power_cap_default']:g} W")
+        plan[row["card"]] = micro
+    return plan
+
+
+def apply_amd_power_cap(dry_run, state, args):
+    rows = amd_power_cap_rows(amd_gpu_inventory())
+    selected = select_amd_rows(rows, getattr(args, "amd_device", "all"))
+    if not selected and not dry_run:
+        raise SystemExit("error: no verifiable AMD power1_cap sysfs interface was detected")
+    plan = amd_power_cap_plan(getattr(args, "amd_power_cap", "90%"), selected or [])
+    originals = {}
+    for row in selected:
+        originals[str(row["power_cap_path"])] = round((row.get("power_cap") or 0) * 1_000_000)
+    remember(state, "amd_power_caps", originals)
+    for row in selected:
+        write_change(row["power_cap_path"], str(plan[row["card"]]) + "\n", dry_run)
+        print(f"note: {row['card']} AMD power cap target is {plan[row['card']] / 1_000_000:g} W")
+        if row.get("integrated_hint"):
+            print(f"note: {row['card']} appears integrated; power1_cap may constrain the APU/SoC rather than only the graphics engine")
+    print("note: AMD power cap is immediate and normally resets at reboot; measure prompt eval, generation, watts, temperature, and output stability before keeping it")
+
+
+def initramfs_regen_command():
+    if shutil.which("update-initramfs"):
+        return ["update-initramfs", "-u"]
+    if shutil.which("dracut"):
+        return ["dracut", "--force"]
+    if shutil.which("mkinitcpio"):
+        return ["mkinitcpio", "-P"]
+    return None
+
+
+def regenerate_initramfs_portable(state, path, dry_run):
+    command = initramfs_regen_command()
+    if not command:
+        print("warning: no supported initramfs regeneration tool was found; the TTM module option may not be active after reboot")
+        return
+    try:
+        run_change(command, dry_run, timeout=900)
+    except (OSError, RuntimeError):
+        print(f"warning: initramfs regeneration failed; restoring {path}")
+        restore_file_original(state.get("originals", {}), path, dry_run)
+        run_change(command, dry_run, check=False, timeout=900)
+        raise
+
+
+def parse_amd_memory_limit(value, total_mb, page_size=4096):
+    text = str(value or "65%").strip().lower()
+    total_gib = total_mb / 1024 if total_mb else 0
+    if text.endswith("%"):
+        try:
+            percent = float(text[:-1])
+        except ValueError:
+            raise SystemExit("error: --amd-memory-limit must be a percent such as 65% or a GiB value such as 96") from None
+        if not 50 <= percent <= 90:
+            raise SystemExit("error: --amd-memory-limit percent must be between 50% and 90%")
+        gib = total_gib * percent / 100
+    else:
+        match = re.fullmatch(r"([0-9]+(?:\.[0-9]+)?)(?:g|gb|gib)?", text)
+        if not match:
+            raise SystemExit("error: --amd-memory-limit must be a percent such as 65% or a GiB value such as 96")
+        gib = float(match.group(1))
+    if not total_gib:
+        raise SystemExit("error: could not read total memory; refusing to configure AMD TTM without safe headroom validation")
+    if gib < 1:
+        raise SystemExit("error: --amd-memory-limit must be at least 1 GiB")
+    if gib > total_gib * 0.9:
+        raise SystemExit("error: --amd-memory-limit must not exceed 90% of total memory")
+    headroom_mb = total_mb - gib * 1024
+    if headroom_mb < 4096:
+        raise SystemExit("error: --amd-memory-limit must leave at least 4 GiB for Linux and applications")
+    if headroom_mb < 8192:
+        print("warning: amdmem leaves under 8 GiB for Linux/applications; memory pressure or instability is possible")
+    return gib, int(gib * (1024**3) / page_size)
+
+
+def amd_ttm_conf_text(pages):
+    return (
+        "# Managed by sparktuner. Remove with: aituner undo amdmem\n"
+        f"options ttm pages_limit={pages}\n"
+    )
+
+
+def apply_amd_memory(dry_run, state, args):
+    rows = amd_gpu_inventory()
+    if not rows and not dry_run:
+        raise SystemExit("error: no AMD DRM GPU was detected")
+    if not AMD_TTM_PARAM_PATH.exists() and not dry_run:
+        raise SystemExit("error: /sys/module/ttm/parameters/pages_limit is unavailable; amdmem requires a kernel exposing the TTM page limit")
+    page_size = 4096
+    try:
+        page_size = int(os.sysconf("SC_PAGE_SIZE"))
+    except (ValueError, OSError, AttributeError):
+        pass
+    gib, pages = parse_amd_memory_limit(getattr(args, "amd_memory_limit", "65%"), meminfo_value("MemTotal") // 1024, page_size)
+    if not dry_run and AMD_TTM_CONF.exists():
+        existing = require_text_capture(capture_file_original(AMD_TTM_CONF)[0], AMD_TTM_CONF) or ""
+        if existing.strip() and "Managed by sparktuner" not in existing:
+            raise SystemExit(f"error: {AMD_TTM_CONF} already exists and is not managed by this utility; refusing to overwrite user TTM configuration")
+    if rows and not any(row.get("integrated_hint") for row in rows):
+        print("warning: no integrated/unified-memory AMD GPU was positively identified; TTM/GTT tuning is mainly useful on Ryzen APU unified-memory systems")
+    remember_file_original(state, AMD_TTM_CONF)
+    write_change(AMD_TTM_CONF, amd_ttm_conf_text(pages), dry_run)
+    regenerate_initramfs_portable(state, AMD_TTM_CONF, dry_run)
+    print(f"note: AMD TTM/GTT shared-memory ceiling set to about {gib:.2f} GiB ({pages} pages); reboot required")
+    print("note: benchmark model loading, llama-bench, memory pressure, and thermals before keeping this experimental setting")
 
 
 def apply_time(dry_run, state):
@@ -4355,7 +4675,7 @@ def apply_skips(targets, skips, keep_desktop=False):
 
 
 def experimental_target_names(targets, args=None):
-    names = {"thp", "oom", "driver", "cppc", "power", "macgpu", "macpower", "amdpower", "linuxpower"}
+    names = {"thp", "oom", "driver", "cppc", "power", "macgpu", "macpower", "amdpower", "amdpowercap", "amdmem", "linuxpower"}
     if planned_hardware_kind(args) == "nvidia-pcie":
         names.add("gpu")
     return [target for target in targets if target in names]
@@ -4388,6 +4708,10 @@ def confirm_plan(targets, args):
         print("warning: macpower changes charger power behaviour and can increase heat, fan noise, and power use")
     if "amdpower" in targets:
         print("warning: amdpower forces AMD GPU clocks/power higher and can increase heat, fan noise, and power use")
+    if "amdpowercap" in targets:
+        print("warning: amdpowercap changes AMD GPU power/performance immediately; too low can severely reduce inference throughput")
+    if "amdmem" in targets:
+        print("warning: amdmem writes TTM boot configuration, regenerates initramfs where supported, increases memory-pressure risk, and requires reboot")
     if "linuxpower" in targets:
         print("warning: linuxpower changes system-wide power/thermal/battery behaviour; prefer Omarchy/native desktop controls where they own policy")
     if "gpu" in targets and planned_hardware_kind(args) == "nvidia-pcie":
@@ -4741,6 +5065,7 @@ def experimental_choice_specs(args):
                 "risk": "System-wide power-policy change; rollback restores the recorded profile",
             }
         )
+    amd_rows = amd_gpu_inventory() if platform.system() == "Linux" else []
     if platform.system() == "Linux" and amd_power_states():
         chosen.append(
             {
@@ -4755,6 +5080,38 @@ def experimental_choice_specs(args):
                 "evidence": "Kernel-documented interface plus reproducible llama.cpp Strix Point measurements; hardware-specific",
                 "short_evidence": "measured, specific",
                 "risk": "Immediate GPU power/thermal change; normally resets at reboot",
+            }
+        )
+    if amd_power_cap_rows(amd_rows):
+        chosen.append(
+            {
+                "key": "amdpowercap",
+                "title": "AMD GPU Power Cap",
+                "benefit": "May improve tokens per watt, temperatures, and acoustics with only a small decode-throughput cost",
+                "tradeoff": "Can sharply reduce prompt-processing speed if set too low; optimum is card-, cooling-, model-, and phase-dependent",
+                "question": f"Cap AMD GPU power at {getattr(args, 'amd_power_cap', '90%')} until reboot?",
+                "value": str(getattr(args, "amd_power_cap", "90%")),
+                "default": False,
+                "experimental": True,
+                "evidence": "Kernel-documented power1_cap plus reproducible RX 7900 XTX measurement logs; one card/workload, not a universal preset",
+                "short_evidence": "measured, one card",
+                "risk": "Immediate GPU power/performance change; benchmark prompt processing and generation separately",
+            }
+        )
+    if amd_rows and AMD_TTM_PARAM_PATH.exists() and any(row.get("integrated_hint") for row in amd_rows):
+        chosen.append(
+            {
+                "key": "amdmem",
+                "title": "AMD Shared AI Memory",
+                "benefit": "Can expose much more unified memory to large models on RDNA3.5/Ryzen APU systems",
+                "tradeoff": "Raises memory-pressure risk, writes modprobe configuration, regenerates initramfs, and requires reboot",
+                "question": f"Raise the AMD TTM/GTT shared-memory ceiling to {getattr(args, 'amd_memory_limit', '65%')} after reboot?",
+                "value": str(getattr(args, "amd_memory_limit", "65%")),
+                "default": False,
+                "experimental": True,
+                "evidence": "AMD RDNA3.5 documentation recommends increasing shared TTM/GTT rather than large firmware carve-outs; kernel default is about half of RAM",
+                "short_evidence": "AMD-documented",
+                "risk": "Persistent boot configuration; rollback restores the prior config but needs another reboot",
             }
         )
     return chosen
@@ -4788,6 +5145,8 @@ def wizard_customise_value(args, key):
         "macgpu": (f"Apple GPU memory MiB/percent/default [{getattr(args, 'mac_gpu_limit', '80%')}]", str(getattr(args, "mac_gpu_limit", "80%"))),
         "macpower": (f"Mac charger power automatic/low/high [{getattr(args, 'mac_power', 'high')}]", str(getattr(args, "mac_power", "high"))),
         "amdpower": (f"AMD GPU power auto/low/high [{getattr(args, 'amd_power', 'high')}]", str(getattr(args, "amd_power", "high"))),
+        "amdpowercap": (f"AMD power cap watts/percent/default [{getattr(args, 'amd_power_cap', '90%')}]", str(getattr(args, "amd_power_cap", "90%"))),
+        "amdmem": (f"AMD shared memory percent/GiB [{getattr(args, 'amd_memory_limit', '65%')}]", str(getattr(args, "amd_memory_limit", "65%"))),
         "linuxpower": (f"Linux power performance/balanced/power-saver [{getattr(args, 'linux_power', 'performance')}]", str(getattr(args, "linux_power", "performance"))),
     }
     if key not in prompts:
@@ -4799,7 +5158,7 @@ def wizard_customise_value(args, key):
         raise SystemExit("aborted") from None
     if not entered or entered == current:
         return
-    old = (args.cpu, args.gpu, args.min_free_mb, args.watermark, getattr(args, "oom_policy", "backstop"), getattr(args, "oom_term_mib", None), getattr(args, "oom_kill_mib", None), args.display, args.services, getattr(args, "power_limit", "90%"), getattr(args, "mac_gpu_limit", "80%"), getattr(args, "mac_power", "high"), getattr(args, "amd_power", "high"), getattr(args, "linux_power", "performance"))
+    old = (args.cpu, args.gpu, args.min_free_mb, args.watermark, getattr(args, "oom_policy", "backstop"), getattr(args, "oom_term_mib", None), getattr(args, "oom_kill_mib", None), args.display, args.services, getattr(args, "power_limit", "90%"), getattr(args, "mac_gpu_limit", "80%"), getattr(args, "mac_power", "high"), getattr(args, "amd_power", "high"), getattr(args, "amd_power_cap", "90%"), getattr(args, "amd_memory_limit", "65%"), getattr(args, "linux_power", "performance"))
     try:
         if key in {"cpu", "gpu"}:
             value = entered.lower()
@@ -4846,11 +5205,18 @@ def wizard_customise_value(args, key):
         elif key == "amdpower":
             parse_amd_power(entered)
             args.amd_power = entered
+        elif key == "amdpowercap":
+            rows = amd_power_cap_rows(amd_gpu_inventory())
+            amd_power_cap_plan(entered, rows)
+            args.amd_power_cap = entered
+        elif key == "amdmem":
+            parse_amd_memory_limit(entered, meminfo_value("MemTotal") // 1024)
+            args.amd_memory_limit = entered
         elif key == "linuxpower":
             parse_linux_power(entered)
             args.linux_power = entered
     except (ValueError, SystemExit) as exc:
-        args.cpu, args.gpu, args.min_free_mb, args.watermark, args.oom_policy, args.oom_term_mib, args.oom_kill_mib, args.display, args.services, args.power_limit, args.mac_gpu_limit, args.mac_power, args.amd_power, args.linux_power = old
+        args.cpu, args.gpu, args.min_free_mb, args.watermark, args.oom_policy, args.oom_term_mib, args.oom_kill_mib, args.display, args.services, args.power_limit, args.mac_gpu_limit, args.mac_power, args.amd_power, args.amd_power_cap, args.amd_memory_limit, args.linux_power = old
         print(f"invalid value; keeping {current}" + (f" ({exc})" if isinstance(exc, ValueError) else ""))
 
 
@@ -5095,6 +5461,8 @@ def short_value(spec, args, width=None):
         "macgpu": str(getattr(args, "mac_gpu_limit", "80%")),
         "macpower": str(getattr(args, "mac_power", "high")).capitalize(),
         "amdpower": str(getattr(args, "amd_power", "high")),
+        "amdpowercap": str(getattr(args, "amd_power_cap", "90%")),
+        "amdmem": str(getattr(args, "amd_memory_limit", "65%")),
         "linuxpower": str(getattr(args, "linux_power", "performance")),
         "persistence": "Daemon on",
     }
@@ -5117,6 +5485,8 @@ TUI_ADJUST_STEPS = {
     "macgpu": ("mac_gpu_limit", ["70%", "75%", "80%", "85%", "90%", "default"]),
     "macpower": ("mac_power", ["automatic", "low", "high"]),
     "amdpower": ("amd_power", ["auto", "low", "high"]),
+    "amdpowercap": ("amd_power_cap", ["95%", "90%", "85%", "80%", "75%", "default"]),
+    "amdmem": ("amd_memory_limit", ["50%", "55%", "60%", "65%", "70%", "75%", "80%"]),
     "linuxpower": ("linux_power", ["performance", "balanced", "power-saver"]),
 }
 
@@ -6326,6 +6696,18 @@ def validate_experiment_values(targets, args):
         parse_amd_power(getattr(args, "amd_power", "high"))
         if not amd_power_states() and not args.dry_run:
             raise SystemExit("error: no AMD DRM GPU power_dpm_force_performance_level interface was detected")
+    if "amdpowercap" in targets:
+        rows = amd_power_cap_rows(amd_gpu_inventory())
+        selected = select_amd_rows(rows, getattr(args, "amd_device", "all"))
+        if not selected and not args.dry_run:
+            raise SystemExit("error: no verifiable AMD power1_cap sysfs interface was detected")
+        amd_power_cap_plan(getattr(args, "amd_power_cap", "90%"), selected or [])
+    if "amdmem" in targets:
+        parse_amd_memory_limit(getattr(args, "amd_memory_limit", "65%"), meminfo_value("MemTotal") // 1024)
+        if not amd_gpu_inventory() and not args.dry_run:
+            raise SystemExit("error: no AMD DRM GPU was detected")
+        if not AMD_TTM_PARAM_PATH.exists() and not args.dry_run:
+            raise SystemExit("error: /sys/module/ttm/parameters/pages_limit is unavailable")
     if "linuxpower" in targets:
         parse_linux_power(getattr(args, "linux_power", "performance"))
         if omarchy_detected() and not args.dry_run:
@@ -6399,6 +6781,10 @@ def _apply_targets_unlocked(targets, args):
                     apply_macpower(args.dry_run, state, args)
                 elif target == "amdpower":
                     apply_amd_power(args.dry_run, state, args)
+                elif target == "amdpowercap":
+                    apply_amd_power_cap(args.dry_run, state, args)
+                elif target == "amdmem":
+                    apply_amd_memory(args.dry_run, state, args)
                 elif target == "linuxpower":
                     apply_linux_power(args.dry_run, state, args)
                 elif target == "memory":
@@ -6849,6 +7235,18 @@ def print_preflight(targets, args=None):
         print("preflight note: direct/switchless-looking fabric; matching MTU and settings on the peer are important")
     elif classification == "switched-likely":
         print("preflight note: switched-looking fabric; verify end-to-end switch MTU and rail separation before changing hosts")
+    if any(target in {"amdpower", "amdpowercap", "amdmem"} for target in targets):
+        rows = amd_gpu_inventory()
+        for row in rows:
+            print("preflight amd gpu: " + amd_inventory_line(row))
+        if not rows:
+            print("preflight amd gpu: no AMD DRM GPU detected")
+        print("preflight rocm: " + rocm_installation_summary())
+        if "amdmem" in targets:
+            pages = sysfs_int(AMD_TTM_PARAM_PATH)
+            total_mb = meminfo_value("MemTotal") // 1024
+            current = f"{pages} pages" if pages else "unavailable"
+            print(f"preflight amd ttm: current={current}; total_memory={total_mb or 'unknown'} MiB; config={'present' if AMD_TTM_CONF.exists() else 'absent'}")
     if "display" in targets:
         print("preflight display: NvidiaDispFrm EFI variables " + ("detected" if display_supported() else "not detected"))
     if "headless" in targets:
@@ -6979,8 +7377,16 @@ def print_linux_generic_status():
     print("linux power: " + (", ".join(parts) if parts else "no power-profile information exposed"))
     if snapshot.get("omarchy"):
         print("omarchy: detected; use native powerprofiles commands rather than replacing power-profiles-daemon")
-    for name, mode in sorted(snapshot.get("amd_power", {}).items()):
-        print(f"amd gpu: {name}={mode}")
+    amd_rows = amd_gpu_inventory()
+    for row in amd_rows:
+        print("amd gpu: " + amd_inventory_line(row))
+    if AMD_TTM_PARAM_PATH.exists():
+        pages = sysfs_int(AMD_TTM_PARAM_PATH)
+        total_mb = meminfo_value("MemTotal") // 1024
+        if pages:
+            gib = pages * 4096 / (1024**3)
+            percent = f" ({gib / (total_mb / 1024) * 100:.0f}% of RAM)" if total_mb else ""
+            print(f"amd ttm: pages_limit={pages} pages, about {gib:.1f} GiB{percent}; config={'present' if AMD_TTM_CONF.exists() else 'absent'}")
     state = load_state()
     applied = ",".join(state.get("applied_targets", [])) or "none"
     print(f"applied targets: {applied}")
@@ -7213,6 +7619,28 @@ def print_linux_ai_guidance():
     print("  measurement: compare pp/tg tokens/s, TTFT/TPOT, CPU/GPU frequency, temperature, power, swap, and memory bandwidth before changing kernels, THP, zram, affinity, or runtime flags")
 
 
+def print_amd_ai_guidance():
+    rows = amd_gpu_inventory()
+    if not rows:
+        return
+    print("\namd radeon/rocm local AI guidance:")
+    for row in rows:
+        print("  inventory: " + amd_inventory_line(row))
+    print("  rocm: " + rocm_installation_summary())
+    print("  measurement: benchmark prompt processing and generation separately with llama-bench or the serving engine; record watts, clocks, temperature, VRAM/GTT use, and output stability")
+    print("  power cap: reproducible RX 7900 XTX measurements found about 2.2% less decode throughput for 9.9% less board power at 272 W versus the 303 W factory cap on one card/workload; treat this as a starting experiment, not a universal preset")
+    print("  power cap behaviour: memory-bound decode may sit below the cap while prompt processing reaches it, so compare actual draw rather than assuming the cap is active")
+    print("  amdpowercap: writes reversible runtime-only power1_cap values within driver/vBIOS limits and refuses to raise a card above its factory default; sweep one variable at a time")
+    print("  amdmem: AMD RDNA3.5 documentation recommends a small firmware VRAM carve-out plus a larger shared TTM/GTT limit on unified-memory Ryzen APUs; the kernel default is about half of RAM and changes require reboot")
+    print("  amdmem risk: a larger shared-memory ceiling can expose large models but also increases memory-pressure risk; validate model loading, llama-bench, swap, and OS responsiveness before keeping it")
+    print("  Ryzen AI Max/RDNA3.5 support is kernel-version dependent; verify AMD's support matrix before treating amdmem as validated on a new installation")
+    print("  On Ryzen APUs, power1_cap can represent APU/SoC power rather than GPU-only power")
+    print("  performance level: one reproducible Strix Point llama.cpp Vulkan result roughly doubled generation throughput with power_dpm_force_performance_level=high because auto kept fabric clocks low; hardware/workload-specific, not universal")
+    print("  application-owned choices: ROCm/HIP versus Vulkan/RADV, ROCR_VISIBLE_DEVICES, hipBLASLt, flash attention, mmap behaviour, KV-cache type, batching, MoE offload, and speculative decoding often dominate OS tuning and must be set per workload")
+    print("  measured runtime caveat: one RX 7900 XT study found MTP speculative decoding was the largest lever, while HIP graphs and the COMPUTE power profile did not help; do not copy runtime flags blindly")
+    print("  not automated: undervolting, pp_od_clk_voltage clock/clock-voltage control, ppfeaturemask/overdrive unlocking, fan-speed control, kernel boot flags, BIOS carve-out changes, global ROCm/HIP environment variables, driver upgrades, or universal clock/power presets")
+
+
 def print_apple_ai_guidance():
     total = mac_total_memory_mb()
     wired = mac_wired_limit_mb()
@@ -7296,6 +7724,7 @@ def doctor(args):
         print_apple_ai_guidance()
     if platform.system() == "Linux":
         print_linux_ai_guidance()
+        print_amd_ai_guidance()
     findings = []
     smi = shutil.which("nvidia-smi")
     memory_metrics = nvidia_memory_metrics(smi)
@@ -7488,6 +7917,10 @@ def clear_completed_undo_originals(state, target):
         exact.add("mac_power_mode_charger")
     elif target == "amdpower":
         exact.add("amd_power_levels")
+    elif target == "amdpowercap":
+        exact.add("amd_power_caps")
+    elif target == "amdmem":
+        exact.update(file_keys(AMD_TTM_CONF))
     elif target == "linuxpower":
         exact.add("linux_power_profile")
     elif target == "thp":
@@ -7698,6 +8131,28 @@ def _undo_unlocked(args):
                             failures.append(f"{path}: {exc}")
                 if failures:
                     raise RuntimeError("AMD GPU power undo incomplete: " + "; ".join(failures))
+            elif target == "amdpowercap":
+                caps = originals.get("amd_power_caps", {})
+                if not isinstance(caps, dict):
+                    raise RuntimeError("invalid recorded AMD GPU power caps")
+                failures = []
+                for name, micro in caps.items():
+                    path = Path(name)
+                    if not str(path).startswith("/sys/class/drm/card") or not isinstance(micro, int) or micro <= 0:
+                        failures.append(f"{path}: invalid recorded power cap")
+                        continue
+                    print(f"+ restore {path} to {micro} microW")
+                    if not args.dry_run:
+                        try:
+                            path.write_text(str(micro) + "\n")
+                        except OSError as exc:
+                            failures.append(f"{path}: {exc}")
+                if failures:
+                    raise RuntimeError("AMD GPU power-cap undo incomplete: " + "; ".join(failures))
+            elif target == "amdmem":
+                restore_file_original(originals, AMD_TTM_CONF, args.dry_run)
+                regenerate_initramfs_portable({"originals": originals}, AMD_TTM_CONF, args.dry_run)
+                print("note: AMD TTM/GTT shared-memory setting restored; reboot required")
             elif target == "linuxpower":
                 mode = originals.get("linux_power_profile", "balanced")
                 if mode not in {"performance", "balanced", "power-saver"}:
@@ -8010,6 +8465,9 @@ def add_tune_options(parser):
     parser.add_argument("--mac-gpu-limit", default="80%", help="Apple Silicon GPU wired-memory limit for apply macgpu: MiB, percent, or default (default: 80%%)")
     parser.add_argument("--mac-power", default="high", help="Apple Silicon charger power mode for apply macpower: automatic, low, or high (default: high)")
     parser.add_argument("--amd-power", default="high", help="AMD GPU performance level for apply amdpower: auto, low, or high (default: high)")
+    parser.add_argument("--amd-power-cap", default="90%", help="AMD GPU power cap for apply amdpowercap: watts, percent of factory default, or default (default: 90%%)")
+    parser.add_argument("--amd-device", default="all", help="comma-separated AMD DRM card names such as card0,card1 for apply amdpowercap (default: all)")
+    parser.add_argument("--amd-memory-limit", default="65%", help="AMD TTM/GTT shared-memory ceiling for apply amdmem: percent of RAM or GiB (default: 65%%)")
     parser.add_argument("--linux-power", default="performance", help="Linux power profile for apply linuxpower: performance, balanced, or power-saver (default: performance)")
     parser.add_argument("--gpu-index", default=None, help="comma-separated NVIDIA GPU indices for power/clock operations (default: all detected)")
     parser.add_argument("--cluster", action="store_true", help="apply the same explicit plan sequentially to discovered trusted GB10 SSH peers")
@@ -8023,7 +8481,7 @@ def add_tune_options(parser):
 
 
 def build_parser():
-    parser = argparse.ArgumentParser(description=f"{BRAND_NAME} {BRAND_BYLINE}: tune supported NVIDIA, AMD iGPU, Linux, and Apple Silicon local-AI systems with one simple command.")
+    parser = argparse.ArgumentParser(description=f"{BRAND_NAME} {BRAND_BYLINE}: tune supported NVIDIA, AMD Radeon/Ryzen, Linux, and Apple Silicon local-AI systems with one simple command.")
     parser.add_argument("--version", action="version", version=VERSION)
     sub = parser.add_subparsers(dest="command", required=True)
 
