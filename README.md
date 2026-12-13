@@ -110,7 +110,7 @@ sudo sparktuner setup --yes --skip headless,services     # customise noninteract
 
 `sparktweak` and `dgxgb10tweak` remain compatibility aliases; `sparktuner` is the primary command.
 
-Stable interactive builds open with a brief branded update check against the GitHub `main` commit. If the installed build differs, they ask before downloading, syntax-checking, and installing the update. Development builds such as `0.3-dev` skip that check because they intentionally differ from stable `main`. Noninteractive `--yes` and dry runs skip it; use `--no-update-check` or `SPARKTUNER_NO_UPDATE_CHECK=1` to opt out.
+Stable interactive builds open with a brief branded update check against the GitHub `main` commit. If the installed build differs, they ask before downloading the exact approved commit, syntax-checking it, and installing it transactionally. Update payloads are not cryptographically signed yet because no maintainer release-signing key exists; use a manual verified checkout if you require that stronger supply-chain guarantee. Development builds such as `0.3-dev` skip that check because they intentionally differ from stable `main`. Noninteractive `--yes` and dry runs skip it; use `--no-update-check` or `SPARKTUNER_NO_UPDATE_CHECK=1` to opt out.
 
 <a id="safety-first"></a>
 
