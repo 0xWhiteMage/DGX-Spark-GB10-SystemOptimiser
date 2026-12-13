@@ -2132,7 +2132,7 @@ yes
             seen["ssh_password"] = password
             seen["input_text"] = input_text
             return 0
-        with mock.patch.object(mod, "copy_remote_script", return_value="/tmp/sparktuner"), mock.patch.object(mod, "stream_ssh_lines", side_effect=stream), mock.patch.object(mod, "cleanup_remote_script"):
+        with mock.patch.object(mod, "copy_remote_script", return_value="/tmp/sparktuner"), mock.patch.object(mod, "validate_remote_plan"), mock.patch.object(mod, "stream_ssh_lines", side_effect=stream), mock.patch.object(mod, "cleanup_remote_script"):
             mod.remote_apply("user@spark", ["cpu"], args, line_callback=lambda line: None)
         self.assertIn("sudo -S", seen["command"])
         self.assertIsNone(seen["ssh_password"])
@@ -2142,7 +2142,7 @@ yes
     def test_remote_apply_runs_targets_separately_and_rolls_back_completed_targets(self):
         args = self.wizard_args(host="user@spark", dry_run=False)
         returns = iter([0, 0, 1])
-        with mock.patch.object(mod, "copy_remote_script", return_value="/tmp/sparktuner"), mock.patch.object(mod, "stream_ssh_lines", side_effect=lambda *args_, **kwargs: next(returns)) as stream, mock.patch.object(mod, "remote_undo") as undo, mock.patch.object(mod, "cleanup_remote_script"), self.assertRaisesRegex(RuntimeError, "memory"):
+        with mock.patch.object(mod, "copy_remote_script", return_value="/tmp/sparktuner"), mock.patch.object(mod, "validate_remote_plan"), mock.patch.object(mod, "stream_ssh_lines", side_effect=lambda *args_, **kwargs: next(returns)) as stream, mock.patch.object(mod, "remote_undo") as undo, mock.patch.object(mod, "cleanup_remote_script"), self.assertRaisesRegex(RuntimeError, "memory"):
             mod.remote_apply("user@spark", ["cpu", "gpu", "memory"], args, line_callback=lambda line: None)
         self.assertEqual(stream.call_count, 3)
         # remote_undo reverses apply-order targets itself; passing pre-reversed targets would double-reverse them.
@@ -2162,7 +2162,7 @@ yes
         def cancel_after_first(*args_, **kwargs):
             args.cancel_apply.set()
             return 0
-        with mock.patch.object(mod, "copy_remote_script", return_value="/tmp/sparktuner"), mock.patch.object(mod, "stream_ssh_lines", side_effect=cancel_after_first) as stream, mock.patch.object(mod, "remote_undo") as undo, mock.patch.object(mod, "cleanup_remote_script"), self.assertRaises(KeyboardInterrupt):
+        with mock.patch.object(mod, "copy_remote_script", return_value="/tmp/sparktuner"), mock.patch.object(mod, "validate_remote_plan"), mock.patch.object(mod, "stream_ssh_lines", side_effect=cancel_after_first) as stream, mock.patch.object(mod, "remote_undo") as undo, mock.patch.object(mod, "cleanup_remote_script"), self.assertRaises(KeyboardInterrupt):
             mod.remote_apply("user@spark", ["cpu", "gpu"], args, line_callback=lambda line: None)
         self.assertEqual(stream.call_count, 1)
         undo.assert_called_once_with("user@spark", ["cpu"], args)
@@ -2205,7 +2205,9 @@ yes
         self.assertIsInstance(mod.ssh_candidates(), list)
         command = mod.ssh_command("user@dgx", "uname -s")
         self.assertIn("BatchMode=yes", command)
-        self.assertIn("StrictHostKeyChecking=yes", command)
+        self.assertIn("StrictHostKeyChecking=accept-new", command)
+        strict_command = mod.ssh_command("user@dgx", "uname -s", strict_known=True)
+        self.assertIn("StrictHostKeyChecking=yes", strict_command)
         self.assertEqual(command[-3:], ["--", "user@dgx", "uname -s"])
 
 
@@ -2428,14 +2430,14 @@ yes
         with contextlib.redirect_stdout(io.StringIO()):
             mod.cluster_greenlight(infos, args, targets=["storage", "services"])
 
-    def test_ssh_discovery_remains_gb10_specific(self):
+    def test_ssh_discovery_includes_supported_rtx_peers(self):
         def probe(host, timeout, strict_known=False):
             if host == "spark":
                 return {"host": host, "linux": True, "detected": True, "gb10": True, "nvidia": True, "description": "GB10", "error": ""}
             return {"host": host, "linux": True, "detected": True, "gb10": False, "nvidia": True, "description": "RTX 4090", "error": ""}
         with mock.patch.object(mod.shutil, "which", return_value="/usr/bin/ssh"), mock.patch.object(mod, "ssh_candidates", return_value=["spark", "rtxbox"]), mock.patch.object(mod, "ssh_probe_host", side_effect=probe):
             found, errors = mod.discover_ssh_target_details_with_errors()
-        self.assertEqual([info["host"] for info in found], ["spark"])
+        self.assertEqual([info["host"] for info in found], ["spark", "rtxbox"])
         self.assertEqual(errors, [])
 
     def test_copy_remote_script_parses_temp_path(self):
@@ -3257,3 +3259,83 @@ yes
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class CoreHardeningRegressionTests(unittest.TestCase):
+    def test_state_lock_permission_error_fails_closed(self):
+        with mock.patch.object(Path, "mkdir", side_effect=PermissionError("denied")), self.assertRaisesRegex(RuntimeError, "state lock"), mod.state_lock(False):
+            pass
+
+    def test_gpu_locked_clocks_reject_unparseable_value(self):
+        result = subprocess.CompletedProcess([], 0, "0, N/A\n", "")
+        with mock.patch.object(mod, "probe", return_value=result), self.assertRaisesRegex(RuntimeError, "locked clock"):
+            mod.gpu_locked_clocks("/usr/bin/nvidia-smi")
+
+    def test_power_validation_requires_current_limit_for_rollback(self):
+        rows = [{"index": 0, "power_min": 100.0, "power_max": 400.0, "power_limit": None}]
+        with self.assertRaisesRegex(SystemExit, "rollback would be incomplete"):
+            mod.validate_power_rows(rows, [0], {0: 250.0})
+
+    def test_non_finite_numeric_option_values_are_rejected(self):
+        cases = [
+            (mod.parse_power_limit, ("nan",), "--power-limit"),
+            (mod.parse_power_limit, ("inf",), "--power-limit"),
+            (mod.parse_mac_gpu_limit, ("nan%", 65536), "--mac-gpu-limit"),
+            (mod.parse_amd_power_cap_value, ("nan%",), "--amd-power-cap"),
+            (mod.parse_amd_memory_limit, ("nan%", 65536, 4096), "--amd-memory-limit"),
+        ]
+        for function, args, option in cases:
+            with self.subTest(function=function.__name__), self.assertRaisesRegex(SystemExit, option):
+                function(*args)
+
+    def test_amd_inventory_line_surfaces_gtt_without_vram(self):
+        row = {"card": "card1", "name": "Radeon 890M", "vram_total_mib": None, "gtt_total_mib": 32768, "gtt_used_mib": 100}
+        self.assertIn("GTT 100/32768 MiB", mod.amd_inventory_line(row))
+        self.assertNotIn("VRAM", mod.amd_inventory_line(row))
+
+    def test_controller_payload_refuses_non_python_script(self):
+        with tempfile.TemporaryDirectory() as directory:
+            payload = Path(directory) / "payload"
+            payload.write_text("#!/bin/sh\necho no\n")
+            with mock.patch.object(mod, "__file__", str(payload)), self.assertRaisesRegex(RuntimeError, "refusing to copy"):
+                mod.controller_script_payload()
+
+    def test_remote_probe_validates_numeric_amd_cap_values(self):
+        self.assertIn('case "$cap"', mod.SSH_PROBE_SCRIPT)
+        self.assertIn('[!0-9]', mod.SSH_PROBE_SCRIPT)
+        self.assertIn('"$def" -gt 0', mod.SSH_PROBE_SCRIPT)
+
+    def test_remote_powerprofiles_probe_requires_exact_profile(self):
+        self.assertIn('performance|balanced|power-saver', mod.SSH_PROBE_SCRIPT)
+
+    def test_earlyoom_whitespace_in_existing_token_is_rejected(self):
+        with self.assertRaisesRegex(SystemExit, "unsafe shell expansion or quoting"):
+            mod.earlyoom_arg_parts(types.SimpleNamespace(), 'EARLYOOM_ARGS="--prefer \'token with space\'"\n')
+
+    def test_earlyoom_non_finite_refresh_is_rejected(self):
+        with self.assertRaisesRegex(SystemExit, "between 0.1 and 3600"):
+            mod.earlyoom_arg_parts(types.SimpleNamespace(), 'EARLYOOM_ARGS="-r nan"\n')
+
+    def test_cppc_runtime_enabled_still_persists_configuration(self):
+        with mock.patch.object(mod, "cppc_mode", return_value="Y"), mock.patch.object(mod.shutil, "which", return_value="/usr/sbin/update-initramfs"), mock.patch.object(mod, "write_change") as write, mock.patch.object(mod, "regenerate_initramfs") as regen:
+            mod.apply_cppc(True, None)
+        self.assertTrue(write.called)
+        self.assertTrue(regen.called)
+
+
+class RemotePlanValidationTests(unittest.TestCase):
+    def test_validation_failure_prevents_first_remote_mutation_cleanly(self):
+        args = self.wizard_args(host="user@spark", dry_run=False) if hasattr(self, "wizard_args") else types.SimpleNamespace(
+            dry_run=False, allow_non_gb10=True, force=False, keep_desktop=False, keep_dashboard=False,
+            gpu="uncapped", cpu="uncapped", governor="schedutil", power_limit="90%", mac_gpu_limit="80%",
+            mac_power="high", amd_power="high", amd_power_cap="90%", amd_device="all", amd_memory_limit="65%",
+            linux_power="performance", gpu_index=None, readahead=256, min_free_mb=2048, watermark=100,
+            display="128", services="balanced", oom_policy="backstop", oom_term_mib=None, oom_kill_mib=None,
+            oom_prefer_explicit=False, oom_avoid_explicit=False, oom_kill_group=False, memguard_soft_gib=8,
+            memguard_hard_gib=3, firmware_refresh_time="06:00", coherent_mode=None, disk=None, skip=None,
+            ssh_password_text=None, sudo_password_text=None,
+        )
+        with mock.patch.object(mod, "copy_remote_script", return_value="/tmp/sparktuner"), mock.patch.object(mod, "validate_remote_plan", side_effect=RuntimeError("bad plan")), mock.patch.object(mod, "stream_ssh_lines") as stream, mock.patch.object(mod, "remote_undo") as undo, mock.patch.object(mod, "cleanup_remote_script"), self.assertRaisesRegex(RuntimeError, "bad plan"):
+            mod.remote_apply("user@spark", ["cpu", "gpu"], args, line_callback=lambda line: None)
+        stream.assert_not_called()
+        undo.assert_not_called()
