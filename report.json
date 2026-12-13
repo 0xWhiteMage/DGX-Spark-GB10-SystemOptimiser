@@ -1,12 +1,12 @@
 {
   "version": "1.205.0",
   "verdict": "YELLOW",
-  "why": "No critical issues; 0 high, 4 medium, 6 low findings worth a look",
+  "why": "No critical issues; 0 high, 4 medium, 7 low findings worth a look",
   "counts": {
     "critical": 0,
     "high": 0,
     "medium": 4,
-    "low": 6,
+    "low": 7,
     "info": 4
   },
   "meta": {
@@ -17,18 +17,18 @@
     "mode": "docker (--network none, read-only)",
     "profile": "balanced",
     "files": 19,
-    "seconds": 10.6,
-    "scanned_at": "2026-12-13T10:25:52Z",
+    "seconds": 10.2,
+    "scanned_at": "2026-12-13T10:29:05Z",
     "tools": {
       "gitleaks": {
         "findings": 0,
-        "seconds": 0.6,
+        "seconds": 0.7,
         "ok": true,
         "version": "8.30.1"
       },
       "semgrep": {
         "findings": 0,
-        "seconds": 1.7,
+        "seconds": 1.9,
         "ok": true,
         "version": "1.188.0"
       },
@@ -40,13 +40,13 @@
       },
       "bandit": {
         "findings": 10,
-        "seconds": 0.5,
+        "seconds": 0.6,
         "ok": true,
         "version": "1.9.4"
       },
       "agent-checks": {
-        "findings": 13,
-        "seconds": 1.9,
+        "findings": 14,
+        "seconds": 2.3,
         "ok": true,
         "files": 19
       },
@@ -106,7 +106,7 @@
         "critical": 0,
         "high": 0,
         "medium": 4,
-        "low": 6,
+        "low": 7,
         "info": 4
       }
     },
@@ -137,7 +137,7 @@
           "value": "forums.developer.nvidia.com",
           "file": "README.md",
           "line": 529,
-          "count": 16,
+          "count": 18,
           "doc": true,
           "test": false,
           "verified": false,
@@ -296,7 +296,7 @@
         {
           "value": "chrystianschutz.com",
           "file": "docs/v0.4-local-ai-evidence.md",
-          "line": 124,
+          "line": 126,
           "count": 1,
           "doc": true,
           "test": false,
@@ -366,7 +366,7 @@
         {
           "value": "insiderllm.com",
           "file": "docs/v0.4-local-ai-evidence.md",
-          "line": 122,
+          "line": 124,
           "count": 1,
           "doc": true,
           "test": false,
@@ -376,7 +376,7 @@
         {
           "value": "jeanfbrito.github.io",
           "file": "docs/v0.4-local-ai-evidence.md",
-          "line": 121,
+          "line": 123,
           "count": 1,
           "doc": true,
           "test": false,
@@ -466,7 +466,7 @@
         {
           "value": "www.mauriziofonte.it",
           "file": "docs/v0.4-local-ai-evidence.md",
-          "line": 130,
+          "line": 132,
           "count": 1,
           "doc": true,
           "test": false,
@@ -486,7 +486,7 @@
         {
           "value": "www.phoronix.com",
           "file": "docs/v0.4-local-ai-evidence.md",
-          "line": 120,
+          "line": 122,
           "count": 1,
           "doc": true,
           "test": false,
@@ -513,9 +513,9 @@
     "coverage": {
       "files_total": 19,
       "files_scanned": 10,
-      "bytes_total": 968183,
-      "bytes_scanned": 285973,
-      "bytes_scanned_pct": 29.5,
+      "bytes_total": 968932,
+      "bytes_scanned": 286508,
+      "bytes_scanned_pct": 29.6,
       "skipped": {
         "archive": 0,
         "binary": 0,
@@ -547,7 +547,7 @@
     },
     "evidence": {
       "counts": {
-        "static": 14,
+        "static": 15,
         "manifest": 0,
         "dependency": 0,
         "api": 0,
@@ -558,6 +558,9 @@
       "sufficient": true
     },
     "privacy_summary": {
+      "pii": [
+        "log line with PII"
+      ],
       "network": [
         "kearugalabs.com",
         "x.com"
@@ -569,7 +572,7 @@
         "privacy policy present"
       ]
     },
-    "privacy_profile": "Privacy profile: 0 tracker vendor(s), 2 third-party host(s), 0 PII item(s)",
+    "privacy_profile": "Privacy profile: 0 tracker vendor(s), 2 third-party host(s), 1 PII item(s)",
     "checks": {
       "gha-curl-pipe-shell": {
         "evaluated": true,
@@ -674,11 +677,14 @@
     "image_ref": "ghcr.io/javierbits/repobeagle:v1.205.0",
     "image_digest": "ghcr.io/javierbits/repobeagle@sha256:3c8d2d88be8508a71d4c941e9fcf4b911150b5bd13423e9f95b361ec6f0528f2",
     "toolchain_ref": "04f272460f6c36b5debb90ce8a03b927800a9bae",
-    "run_url": "https://github.com/0xWhiteMage/DGX-Spark-GB10-SystemOptimiser/actions/runs/49098118057",
+    "run_url": "https://github.com/0xWhiteMage/DGX-Spark-GB10-SystemOptimiser/actions/runs/49098397852",
     "scanned_repo": "0xWhiteMage/DGX-Spark-GB10-SystemOptimiser",
-    "scanned_sha": "d5fbdb84c20650869b0e5b45a7434f949d5ace2e"
+    "scanned_sha": "af9d7faeb622ce8b035b34192599648ee7de4e04"
   },
   "privacy_summary": {
+    "pii": [
+      "log line with PII"
+    ],
     "network": [
       "kearugalabs.com",
       "x.com"
@@ -820,6 +826,19 @@
       "meaning": "Possible hardcoded password: 'different'",
       "evidence": "static",
       "remediation": "read the bandit rule documentation for the flagged call and fix the call site",
+      "owner": "unowned"
+    },
+    {
+      "tool": "privacy",
+      "severity": "low",
+      "rule": "pii-log",
+      "file": "sparktuner",
+      "line": 6598,
+      "title": "pii-log: log line with PII",
+      "snippet": "print(\" platform: mobile/workstation cards may reject `nvidia-smi -pl` depending on driver/VBIOS/platform design; use the vendor platform profile instead of for",
+      "meaning": "A log/print statement names personal data: it can end up in log files, log shippers and crash reports.",
+      "evidence": "static",
+      "remediation": "log an id instead of the object; truncate/hash the address before logging",
       "owner": "unowned"
     },
     {
@@ -1061,7 +1080,7 @@
       }
     }
   ],
-  "raw_findings_count": 23,
+  "raw_findings_count": 24,
   "notes": [
     "guarddog: no python/npm package manifest at repo root (skipped)",
     "suppressed 9 finding(s) via .repobeagleignore: data-retention, gha-write-permissions, pii-email, referrer-policy, upload-limit",
