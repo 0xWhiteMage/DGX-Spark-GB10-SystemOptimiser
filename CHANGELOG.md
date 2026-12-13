@@ -31,7 +31,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   - PCIe clock locking remains explicit experimental rather than a stable recommendation;
   - `--gpu-index` can select one or more GPUs;
   - per-GPU locked-clock originals are recorded and restored independently; driver-reported maximum clocks are validated where inventory exposes them.
-- **PCIe AI guidance in `doctor`**, covering persistence, measured/conflicting clock and power evidence, datatype capability, memory temperature/clock behaviour, NUMA/application placement, batching, KV-cache/flash-attention, speculative-decoding, multi-GPU topology, and MoE offload considerations, PCIe link degradation, unexpected power-cap/thermal symptoms, and techniques deliberately not automated.
+- **PCIe AI guidance in `doctor`**, covering persistence, measured/conflicting clock and power evidence, datatype capability, memory temperature/clock behaviour, NUMA/application placement, batching, KV-cache/flash-attention, speculative-decoding, multi-GPU topology, and MoE offload considerations, PCIe link degradation, platform-dependent power support, unexpected power-cap/thermal symptoms, and techniques deliberately not automated.
 - **PCIe link findings** in `doctor` when current width or generation is below the maximum reported by the driver, with model-load/offload context.
 - **Remote and multi-host RTX awareness**:
   - manual `--host`/`--hosts` targets can be PCIe NVIDIA machines as well as GB10 systems, with remote platform detection driving the default plan and TUI choices;
