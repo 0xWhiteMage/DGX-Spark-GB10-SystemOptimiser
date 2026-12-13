@@ -2582,13 +2582,20 @@ def parse_amd_power(value):
     return text
 
 
-def select_amd_power_states(states, selector="all"):
+def parse_amd_device_selector(selector="all"):
     text = str(selector or "all").strip().lower()
     if text in {"all", "*"}:
-        return dict(states)
+        return None
     wanted = [part.strip() for part in text.split(",") if part.strip()]
     if not wanted or any(not re.fullmatch(r"card[0-9]+", name) for name in wanted):
         raise SystemExit("error: --amd-device must be all or a comma-separated list such as card0,card1")
+    return wanted
+
+
+def select_amd_power_states(states, selector="all"):
+    wanted = parse_amd_device_selector(selector)
+    if wanted is None:
+        return dict(states)
     by_card = {}
     for name, mode in states.items():
         match = re.search(r"/sys/class/drm/(card[0-9]+)/device/power_dpm_force_performance_level$", name)
@@ -2607,18 +2614,17 @@ def apply_amd_power(dry_run, state, args):
     if not states and not dry_run:
         raise SystemExit("error: no AMD DRM GPU power_dpm_force_performance_level interface was detected")
     remember_original_mapping(state, "amd_power_levels", states)
-    for name in sorted(states or {"/sys/class/drm/card0/device/power_dpm_force_performance_level": "auto"}):
+    selected_cards = parse_amd_device_selector(getattr(args, "amd_device", "all"))
+    fallback_card = selected_cards[0] if selected_cards else "card0"
+    for name in sorted(states or {f"/sys/class/drm/{fallback_card}/device/power_dpm_force_performance_level": "auto"}):
         write_change(Path(name), mode + "\n", dry_run)
     print("note: AMD GPU performance level is immediate and normally resets at reboot; validate thermals and power draw")
 
 
 def select_amd_rows(rows, selector="all"):
-    text = str(selector or "all").strip().lower()
-    if text in {"all", "*"}:
+    names = parse_amd_device_selector(selector)
+    if names is None:
         return list(rows)
-    names = [part.strip() for part in text.split(",") if part.strip()]
-    if not names or any(not re.fullmatch(r"card[0-9]+", name) for name in names):
-        raise SystemExit("error: --amd-device must be all or a comma-separated list such as card0,card1")
     by_name = {row["card"]: row for row in rows}
     missing = [name for name in names if name not in by_name]
     if missing:
@@ -6874,7 +6880,8 @@ def validate_experiment_values(targets, args):
         parse_mac_power(getattr(args, "mac_power", "high"))
     if "amdpower" in targets:
         parse_amd_power(getattr(args, "amd_power", "high"))
-        selected = select_amd_power_states(amd_power_states(), getattr(args, "amd_device", "all"))
+        detected_states = amd_power_states()
+        selected = select_amd_power_states(detected_states, getattr(args, "amd_device", "all")) if detected_states else {}
         if not selected and not args.dry_run:
             raise SystemExit("error: no AMD DRM GPU power_dpm_force_performance_level interface was detected")
     if "amdpowercap" in targets:

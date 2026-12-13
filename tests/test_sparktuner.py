@@ -822,6 +822,8 @@ AC Power:
         )
         with self.assertRaisesRegex(SystemExit, "unknown AMD device"):
             mod.select_amd_power_states(states, "card2")
+        with self.assertRaisesRegex(SystemExit, "--amd-device"):
+            mod.parse_amd_device_selector("gpu0")
 
         state = {"originals": {}}
         args = types.SimpleNamespace(amd_power="high", amd_device="card1")
