@@ -74,12 +74,12 @@ Evidence, measurements, exclusions, and source links live in [docs/research.md](
 | Area | What changes in v0.4 | Why it helps |
 | --- | --- | --- |
 | 🧭 Generic local-AI positioning | The project becomes **Local AI System Optimiser**, with `aituner` as the primary installed command and `sparktuner` retained as a compatibility alias. | The utility is no longer conceptually limited to DGX Spark while remaining backwards-compatible for existing users. |
-| 🔍 NVIDIA hardware inventory | `status`, `doctor`, and preflight report GPU name, RTX/GB10 family, compute capability, driver/CUDA capability, power constraints, clocks, Resizable BAR state, and PCIe generation/width where the driver exposes them. | Recommendations are based on the installed GPU instead of a one-size-fits-all preset. |
+| 🔍 NVIDIA hardware inventory | `status`, `doctor`, and preflight report GPU name, RTX/GB10 family, compute capability, driver/CUDA capability, VRAM use, power constraints, clocks, memory clocks/temperature, Resizable BAR state, and PCIe generation/width where the driver exposes them. | Recommendations are based on the installed GPU instead of a one-size-fits-all preset. |
 | 🎮 RTX 20/30/40/50 awareness | Turing, Ampere, Ada, and consumer Blackwell receive datatype-capability guidance: FP16/INT8 on Turing, BF16 on Ampere, FP8 software dependencies on Ada/Blackwell, and CUDA 12.9+ caveats for FP8 block scaling. | Users see which AI runtime paths are plausible without the tool pretending model-format choice is a system tweak. |
 | ⚡ PCIe power experiments | New explicit `power` target validates user-selected watts or percentage against each GPU's reported VBIOS power range and refuses cards that do not report that range, applies per-GPU limits, persists them through systemd, and restores first-observed limits on rollback. | Performance-per-watt, thermal, acoustic, and sustained-throughput experiments become reversible without hard-coding a universal wattage. |
 | ⏱️ Multi-GPU clock control | Experimental PCIe clock locking can target all GPUs or selected `--gpu-index` values and records/restores per-GPU locked clocks. | Benchmark consistency and efficiency tests work on multi-GPU workstations rather than assuming one GB10 GPU. |
 | 🧷 RTX-safe default setup | PCIe NVIDIA systems use `storage`, `persistence`, `headless`, and `services`; GB10-only UMA memory, display, CPPC, coherent-driver, and timing tweaks are refused rather than misapplied. | Generic does not mean careless: platform-specific mutation stays platform-specific. |
-| 🩺 PCIe AI doctor | Read-only guidance covers persistence, evidence-labelled power/clock experiments, PCIe link degradation, datatype capability, NUMA placement, batching, and techniques deliberately not automated. | Users get practical next steps without unsafe firmware, driver, vBIOS, or kernel-module mutation. |
+| 🩺 PCIe AI doctor | Read-only guidance covers persistence, evidence-labelled power/clock experiments, PCIe link degradation, datatype capability, memory temperature/clock behaviour, NUMA placement, batching, KV-cache/flash-attention, speculative-decoding, multi-GPU topology, and MoE offload considerations, plus techniques deliberately not automated. | Users get practical next steps without unsafe firmware, driver, vBIOS, or kernel-module mutation. |
 | 🧪 Experimental UX retained | v0.3's separate default-off experimental menu, evidence/risk acknowledgement, final-review warnings, and rollback-first design remain intact. | Newer techniques are easy to try without being mistaken for stable defaults. |
 
 <a id="rtx-support"></a>
@@ -344,6 +344,8 @@ CLI safety bounds:
 | Display | `auto`, `0.5`, `1`, `2`, or `4` GB |
 
 The highest MHz entries are still caps. `uncapped` is the true stock clock-ceiling removal; firmware, power, and thermal limits still apply.
+
+For RTX power/clock experiments, benchmark one variable at a time. Start from the stock floating-clock baseline, use a representative model and context length, and compare tokens/s, TTFT/TPOT, watts, GPU/memory temperature, memory clock, and stability over a sustained run rather than a short burst. `nvidia-smi dmon -s pcu` is a useful vendor-documented monitoring loop. Measured RTX results are workload- and board-specific: batching and serving configuration often change energy per token far more than a power cap.
 
 <a id="restore-or-uncap"></a>
 

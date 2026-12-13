@@ -6,7 +6,7 @@ Use this file when a user gives you this repository and asks you to verify it be
 
 Before applying anything:
 
-1. Read the whole repository, especially `sparktuner`, `aituner`, `install.sh`, all alias wrappers, `README.md`, `docs/research.md`, tests, and CI workflow.
+1. Read the whole repository, especially `sparktuner`, `aituner`, `install.sh`, all alias wrappers, `README.md`, `docs/v0.4-local-ai-evidence.md`, `docs/research.md`, tests, and CI workflows.
 2. Inventory every state-changing command, file write, package installation, service change, sysctl/udev/systemd change, UEFI variable write, SSH operation, self-update write, and network operation.
 3. Confirm the code matches the documented behavior. Look for credential collection or exfiltration, hidden network endpoints, unexpected persistence, destructive filesystem operations, obfuscated payloads, unsafe shell interpolation, and changes outside the documented paths.
 4. Check the rollback claims against the actual state captured in `/var/lib/dgxgb10tweak/state.json`; call rollback best-effort, not complete.
@@ -40,6 +40,6 @@ Do not apply changes until the user explicitly approves that exact plan.
 - Do not bypass sudo, firmware, secure-boot, enterprise, or OEM safety controls.
 - Stop and report if the repository contents differ from this file, the README, or the behavior you audited.
 
-For PCIe RTX systems, treat datatype selection, batching/concurrency, NUMA affinity, allocator environment variables, driver upgrades, ReBAR/vBIOS changes, kernel-module unlocks, undervolt/overclock offsets, and IOMMU weakening as advisory-only or prohibited; the utility must not automate them.
+For PCIe RTX systems, treat datatype selection, batching/concurrency, speculative decoding, NUMA affinity, allocator environment variables, driver upgrades, ReBAR/vBIOS changes, kernel-module unlocks, undervolt/overclock offsets, memory overclocking, and IOMMU weakening as advisory-only or prohibited; the utility must not automate them.
 
 If the user only asked for verification, stop after the report. Do not install or apply anything.
