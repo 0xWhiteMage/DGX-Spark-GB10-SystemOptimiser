@@ -3178,6 +3178,14 @@ def wifi_powersave_text():
     return "# Managed by sparktuner. Remove with: sparktuner undo wifi\n[connection]\nwifi.powersave = 2\n"
 
 
+def reapply_wifi_interfaces(dry_run):
+    if not shutil.which("nmcli"):
+        return
+    run_change(["nmcli", "general", "reload"], dry_run, check=False)
+    for interface in wifi_interfaces():
+        run_change(["nmcli", "device", "reapply", interface], dry_run, check=False)
+
+
 def apply_wifi(dry_run, state):
     interfaces = wifi_interfaces()
     if not interfaces and not dry_run:
@@ -3185,9 +3193,8 @@ def apply_wifi(dry_run, state):
         return
     remember_file_original(state, WIFI_POWERSAVE_CONF)
     write_change(WIFI_POWERSAVE_CONF, wifi_powersave_text(), dry_run)
-    if shutil.which("nmcli"):
-        run_change(["nmcli", "general", "reload"], dry_run, check=False)
-    print("note: Wi-Fi power saving is disabled for new/reconnected NetworkManager connections; reconnect Wi-Fi or reboot if it does not apply immediately")
+    reapply_wifi_interfaces(dry_run)
+    print("note: Wi-Fi power saving is disabled and NetworkManager reapplication was attempted; reconnect Wi-Fi or reboot if it does not apply immediately")
 
 
 def apply_persistence(dry_run, state):
@@ -4399,6 +4406,8 @@ def tui_loop(stdscr, args, specs, ssh_targets, scan_status=None):
         tui_center(stdscr, height - 1, footer, muted)
         stdscr.refresh()
 
+        scan_needs_refresh = bool(scan_status and (not scan_status.get("done", True) or not scan_status.get("merged", True)))
+        stdscr.timeout(100 if scan_needs_refresh else -1)
         key = stdscr.getch()
         if key in (curses.KEY_UP, ord("k")):
             selected = (selected - 1) % len(specs)
@@ -5809,8 +5818,7 @@ def _undo_unlocked(args):
                         run_change(["systemctl", "try-restart", "docker"], args.dry_run)
             elif target == "wifi":
                 restore_file_original(originals, WIFI_POWERSAVE_CONF, args.dry_run)
-                if shutil.which("nmcli"):
-                    run_change(["nmcli", "general", "reload"], args.dry_run, check=False)
+                reapply_wifi_interfaces(args.dry_run)
             elif target == "persistence":
                 restore_services_or_raise([(PERSISTENCE_UNIT, originals.get(f"service.{PERSISTENCE_UNIT}", {}))], args.dry_run)
             elif target == "kdump":

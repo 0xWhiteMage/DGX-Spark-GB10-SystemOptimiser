@@ -394,6 +394,16 @@ class UtilityTests(unittest.TestCase):
         self.assertTrue(changed)
         self.assertNotIn("crashkernel", updated)
 
+
+    def test_wifi_reapply_reloads_and_reapplies_each_interface(self):
+        calls = []
+        def record(cmd, *args, **kwargs):
+            calls.append(cmd)
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+        with mock.patch.object(mod.shutil, "which", return_value="/usr/bin/nmcli"), mock.patch.object(mod, "wifi_interfaces", return_value=["wlan0", "wlan1"]), mock.patch.object(mod, "run_change", side_effect=record):
+            mod.reapply_wifi_interfaces(False)
+        self.assertEqual(calls, [["nmcli", "general", "reload"], ["nmcli", "device", "reapply", "wlan0"], ["nmcli", "device", "reapply", "wlan1"]])
+
     def test_wifi_powersave_config_disables_powersave(self):
         self.assertIn("wifi.powersave = 2", mod.wifi_powersave_text())
 
