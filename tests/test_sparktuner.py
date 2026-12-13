@@ -811,6 +811,54 @@ AC Power:
             mod.parse_amd_memory_limit("13", 16384)
         self.assertIn("options ttm pages_limit=123", mod.amd_ttm_conf_text(123))
 
+    def test_amd_power_device_selection(self):
+        states = {
+            "/sys/class/drm/card0/device/power_dpm_force_performance_level": "auto",
+            "/sys/class/drm/card1/device/power_dpm_force_performance_level": "low",
+        }
+        self.assertEqual(
+            mod.select_amd_power_states(states, "card1"),
+            {"/sys/class/drm/card1/device/power_dpm_force_performance_level": "low"},
+        )
+        with self.assertRaisesRegex(SystemExit, "unknown AMD device"):
+            mod.select_amd_power_states(states, "card2")
+
+        state = {"originals": {}}
+        args = types.SimpleNamespace(amd_power="high", amd_device="card1")
+        writes = []
+        with mock.patch.object(mod, "amd_power_states", return_value=states), mock.patch.object(mod, "write_change", side_effect=lambda path, text, dry: writes.append((str(path), text))), contextlib.redirect_stdout(io.StringIO()):
+            mod.apply_amd_power(False, state, args)
+        self.assertEqual(writes, [("/sys/class/drm/card1/device/power_dpm_force_performance_level", "high\n")])
+        self.assertEqual(state["originals"]["amd_power_levels"], {"/sys/class/drm/card1/device/power_dpm_force_performance_level": "low"})
+
+    def test_amd_power_cap_minimum_uses_driver_floor(self):
+        row = self.amd_cap_row()
+        self.assertEqual(mod.amd_power_cap_plan("minimum", [row]), {"card0": 272000000})
+        floorless = dict(row, power_cap_min=None)
+        with self.assertRaisesRegex(SystemExit, "driver minimum"):
+            mod.amd_power_cap_plan("minimum", [floorless])
+
+    def test_amd_rdna35_kernel_status_matrix(self):
+        self.assertEqual(mod.amd_rdna35_kernel_status("6.18.4-generic", "arch")[0], "supported")
+        self.assertEqual(mod.amd_rdna35_kernel_status("6.17.0-19-generic", "ubuntu")[0], "supported")
+        self.assertEqual(mod.amd_rdna35_kernel_status("6.14.0-1018-oem", "ubuntu")[0], "supported")
+        self.assertEqual(mod.amd_rdna35_kernel_status("6.17.0-18-generic", "ubuntu")[0], "check")
+        self.assertEqual(mod.kernel_version_info("7.4.0-rc2-custom"), (7, 4, 0, 0))
+
+    def test_amd_ttm_snapshot_converts_pages_and_reports_pool(self):
+        def fake_sysfs_int(path):
+            if path == mod.AMD_TTM_PARAM_PATH:
+                return 16777216
+            if path == mod.AMD_TTM_POOL_PARAM_PATH:
+                return 8388608
+            return None
+
+        with mock.patch.object(mod, "sysfs_int", side_effect=fake_sysfs_int), mock.patch.object(mod, "meminfo_value", return_value=128 * 1024 * 1024):
+            snapshot = mod.amd_ttm_snapshot()
+        self.assertAlmostEqual(snapshot["limit_gib"], 64.0)
+        self.assertAlmostEqual(snapshot["pool_gib"], 32.0)
+        self.assertAlmostEqual(snapshot["limit_percent"], 50.0)
+
     def test_amd_memory_apply_writes_managed_config_and_refuses_user_config(self):
         row = dict(self.amd_cap_row(), integrated_hint=True)
         args = types.SimpleNamespace(amd_memory_limit="65%")
@@ -843,6 +891,31 @@ AC Power:
                     stack.enter_context(patch)
                 with self.assertRaisesRegex(SystemExit, "not managed"):
                     mod.apply_amd_memory(False, {"originals": {}}, args)
+
+    def test_amd_memory_regenerates_initramfs_only_when_ttm_is_present(self):
+        row = dict(self.amd_cap_row(), integrated_hint=True)
+        args = types.SimpleNamespace(amd_memory_limit="65%")
+        for included, expected_calls in ((False, 0), (True, 1)):
+            with self.subTest(included=included), tempfile.TemporaryDirectory() as directory:
+                conf = Path(directory) / "ttm.conf"
+                param = Path(directory) / "pages_limit"
+                param.write_text("1000\n")
+                regenerate = mock.Mock()
+                patches = (
+                    mock.patch.object(mod, "AMD_TTM_CONF", conf),
+                    mock.patch.object(mod, "AMD_TTM_PARAM_PATH", param),
+                    mock.patch.object(mod, "amd_gpu_inventory", return_value=[row]),
+                    mock.patch.object(mod, "meminfo_value", return_value=131072 * 1024),
+                    mock.patch.object(mod, "write_change"),
+                    mock.patch.object(mod, "ttm_in_initramfs", return_value=included),
+                    mock.patch.object(mod, "regenerate_initramfs_portable", regenerate),
+                )
+                with contextlib.ExitStack() as stack:
+                    for patch in patches:
+                        stack.enter_context(patch)
+                    stack.enter_context(contextlib.redirect_stdout(io.StringIO()))
+                    mod.apply_amd_memory(False, {"originals": {}}, args)
+                self.assertEqual(regenerate.call_count, expected_calls)
 
     def test_amd_memory_initramfs_failure_restores_managed_config(self):
         state = {"originals": {}}
@@ -906,6 +979,38 @@ AC Power:
         self.assertEqual(mod.choice_specs(args), [])
         self.assertEqual([spec["key"] for spec in mod.experimental_choice_specs(args)], ["thp"])
         self.assertNotIn("dashboard", [spec["key"] for spec in mod.tui_choice_specs(args, set())])
+
+    def test_nvidia_power_fan_metrics_parse_optional_fields(self):
+        smi = "/usr/bin/nvidia-smi"
+        output = "0, 181.50, 72, 43\n1, 38.00, 0, 0\n"
+        with mock.patch.object(mod, "probe", return_value=types.SimpleNamespace(returncode=0, stdout=output)):
+            rows = mod.nvidia_power_fan_metrics(smi)
+        self.assertEqual(rows[0]["power_draw"], 181.5)
+        self.assertEqual(rows[0]["gpu_utilization"], 72.0)
+        self.assertEqual(rows[0]["fan_speed"], 43.0)
+        self.assertEqual(rows[1]["fan_speed"], 0.0)
+
+    def test_mac_low_power_and_swap_parsers(self):
+        pmset_out = "System-wide power settings:\n lowpowermode 1\n"
+        swap_out = "total = 2048.00M  used = 512.25M  free = 1535.75M\n"
+
+        def fake_probe(cmd, **kwargs):
+            if cmd[1:] == ["-g"]:
+                return types.SimpleNamespace(returncode=0, stdout=pmset_out)
+            return types.SimpleNamespace(returncode=0, stdout=swap_out)
+
+        with mock.patch.object(mod.shutil, "which", return_value="/usr/bin/pmset"), mock.patch.object(mod, "probe", side_effect=fake_probe):
+            self.assertTrue(mod.mac_low_power_mode())
+            self.assertEqual(mod.mac_swap_usage_mb(), 512.25)
+
+    def test_cppc_feedback_counter_math(self):
+        first = mod.cppc_feedback_parse("ref:1000 del:500")
+        second = mod.cppc_feedback_parse("ref:2000 del:1500")
+        perf = mod.cppc_delivered_perf(first, second, 400)
+        self.assertEqual(perf, 400.0)
+        self.assertEqual(mod.cppc_perf_to_mhz(perf, 400, 3000), 3000.0)
+        self.assertIsNone(mod.cppc_feedback_parse("unavailable"))
+        self.assertIsNone(mod.cppc_delivered_perf(first, first, 400))
 
     def test_apple_platform_accepts_only_mac_experimental_targets(self):
         args = types.SimpleNamespace(remote_hardware_kind="apple-silicon", mac_gpu_limit="80%", mac_power="high")
