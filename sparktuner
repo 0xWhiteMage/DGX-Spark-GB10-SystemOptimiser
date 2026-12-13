@@ -179,34 +179,51 @@ def run_change(cmd, dry_run=False, check=True, passthrough=False, timeout=120, e
         stdout_file = files.enter_context(tempfile.TemporaryFile()) if not passthrough else None
         stderr_file = files.enter_context(tempfile.TemporaryFile()) if not passthrough else None
         try:
-            process = subprocess.Popen(cmd, stdout=stdout_file, stderr=stderr_file, env=env)
+            process = subprocess.Popen(cmd, stdout=stdout_file, stderr=stderr_file, env=env, start_new_session=not passthrough)
         except OSError as exc:
             raise RuntimeError(f"could not start command: {q(cmd)}: {exc}") from exc
+
+        def terminate_process_group():
+            try:
+                os.killpg(process.pid, signal.SIGTERM)
+            except (ProcessLookupError, PermissionError, OSError):
+                try:
+                    process.terminate()
+                except ProcessLookupError:
+                    pass
+
+        def kill_process_group():
+            try:
+                os.killpg(process.pid, signal.SIGKILL)
+            except (ProcessLookupError, PermissionError, OSError):
+                try:
+                    process.kill()
+                except ProcessLookupError:
+                    pass
+
+        def stop_process_group():
+            terminate_process_group()
+            try:
+                process.wait(timeout=2)
+            except subprocess.TimeoutExpired:
+                kill_process_group()
+                process.wait(timeout=2)
+
         deadline = time.monotonic() + timeout
         cancel = ACTIVE_CANCEL_EVENT
         try:
             while process.poll() is None:
                 if cancel is not None and cancel.is_set():
-                    process.terminate()
-                    try:
-                        process.wait(timeout=2)
-                    except subprocess.TimeoutExpired:
-                        process.kill()
-                        process.wait(timeout=2)
+                    stop_process_group()
                     raise KeyboardInterrupt
                 if time.monotonic() >= deadline:
-                    process.kill()
+                    kill_process_group()
                     process.wait(timeout=2)
                     raise RuntimeError(f"command timed out after {timeout}s: {q(cmd)}")
                 time.sleep(0.05)
         except BaseException:
             if process.poll() is None:
-                process.terminate()
-                try:
-                    process.wait(timeout=2)
-                except subprocess.TimeoutExpired:
-                    process.kill()
-                    process.wait(timeout=2)
+                stop_process_group()
             raise
 
         def captured(handle):
@@ -287,7 +304,10 @@ def require_root(dry_run):
 def github_request(url, timeout=2):
     request = urllib.request.Request(url, headers={"Accept": "application/vnd.github+json", "User-Agent": f"aituner/{VERSION}"})
     with urllib.request.urlopen(request, timeout=timeout) as response:
-        return response.read(2_000_000)
+        payload = response.read(2_000_001)
+    if len(payload) > 2_000_000:
+        raise RuntimeError("GitHub response exceeded the 2 MiB update-check limit")
+    return payload
 
 
 def valid_revision(text):
@@ -4087,7 +4107,7 @@ def main():
     log(
         "started: kill="
         + ("on" if KILL_ENABLED else "dry-run")
-        + f" soft={SOFT_KIB // (1024 * 1024)} MiB hard={HARD_KIB // (1024 * 1024)} MiB"
+        + f" soft={SOFT_KIB // (1024 * 1024)} GiB hard={HARD_KIB // (1024 * 1024)} GiB"
     )
     last_compact = float("-inf")
     next_compact_check = 0.0
@@ -4308,6 +4328,8 @@ def validate_oom_regex(value, option):
         raise SystemExit(f"error: {option} must use POSIX ERE; Python-style backreferences and escapes are unsupported")
     if re.search(r"\[\[:|\[\[\.|\[\[=", text):
         raise SystemExit(f"error: {option} POSIX character classes such as [[:alpha:]] are unsupported because the memory guard uses Python regex semantics")
+    if re.search(r"(?:[*+?]|\{\d+(?:,\d*)?\})[?+]", text):
+        raise SystemExit(f"error: {option} lazy or possessive quantifiers are unsupported because earlyoom and the memory guard use different regex engines")
     try:
         re.compile(text)
     except re.error as exc:
@@ -5466,6 +5488,9 @@ def configure_interactive_target(args):
         except EOFError:
             raise SystemExit("aborted") from None
         entered = ssh_target_with_user(entered, user)
+    if not hostname:
+        print("invalid empty SSH target; target unchanged")
+        return
     if not bracketed_ssh_target_parts(entered) and ":" in hostname and not literal_ip(hostname):
         print("invalid SSH target; use [host]:port for a custom port; target unchanged")
         return

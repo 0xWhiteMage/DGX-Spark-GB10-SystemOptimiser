@@ -157,6 +157,11 @@ class UtilityTests(unittest.TestCase):
             self.assertEqual(mod.expand_targets([target], gb10), [target])
             self.assertNotIn(target, mod.expand_targets(["setup"], gb10))
 
+    def test_memory_watchdog_pressure_log_uses_gib_units(self):
+        text = mod.memory_watchdog_text()
+        self.assertIn('soft={SOFT_KIB // (1024 * 1024)} GiB', text)
+        self.assertNotIn('soft={SOFT_KIB // (1024 * 1024)} MiB', text)
+
     def test_memory_watchdog_uses_fragmentation_and_headroom_gates(self):
         script = mod.memory_watchdog_text()
         self.assertIn("MIN_ORDER10 = 4", script)
@@ -1881,6 +1886,13 @@ yes
         self.assertIsNone(args.remote_hardware_kind)
         self.assertEqual(args.remote_probe_info, {})
 
+    def test_fallback_hostless_ssh_target_is_rejected_without_changing_target(self):
+        args = types.SimpleNamespace(host="user@old", cluster=False, cluster_hosts=[], include_local=False, ssh_user=None, ssh_via=None, remote_hardware_kind=None, remote_probe_info={})
+        with mock.patch("builtins.input", return_value="user@"), contextlib.redirect_stdout(io.StringIO()) as output:
+            mod.configure_interactive_target(args)
+        self.assertEqual(args.host, "user@old")
+        self.assertIn("invalid empty SSH target", output.getvalue())
+
     def test_unprobed_remote_target_does_not_inherit_local_hardware_kind(self):
         args = types.SimpleNamespace(host="user@unknown.example", remote_hardware_kind=None)
         with mock.patch.object(mod, "hardware_kind", return_value="gb10"):
@@ -3309,6 +3321,41 @@ yes
             mod.write_change(path, "high\n", dry_run=False)
         write_text.assert_called_once_with(path, "high\n")
 
+    def test_github_request_rejects_oversized_response_instead_of_truncating(self):
+        oversized = io.BytesIO(b"x" * 2_000_001)
+        with mock.patch.object(mod.urllib.request, "urlopen", return_value=oversized), self.assertRaisesRegex(RuntimeError, "2 MiB"):
+            mod.github_request("https://example.invalid/x")
+        small = io.BytesIO(b"x" * 2_000_000)
+        with mock.patch.object(mod.urllib.request, "urlopen", return_value=small):
+            self.assertEqual(len(mod.github_request("https://example.invalid/x")), 2_000_000)
+
+    def test_run_change_cancel_terminates_spawned_process_group(self):
+        if not mod.shutil.which("sh"):
+            self.skipTest("sh unavailable")
+        with tempfile.TemporaryDirectory() as directory:
+            pid_path = Path(directory) / "child.pid"
+            cancel = mod.threading.Event()
+            previous = mod.ACTIVE_CANCEL_EVENT
+            mod.ACTIVE_CANCEL_EVENT = cancel
+            timer = mod.threading.Timer(0.2, cancel.set)
+            timer.start()
+            try:
+                with self.assertRaises(KeyboardInterrupt):
+                    mod.run_change(["sh", "-c", f"sleep 30 & echo $! > {pid_path}; wait"], timeout=10)
+            finally:
+                timer.cancel()
+                mod.ACTIVE_CANCEL_EVENT = previous
+            child_pid = int(pid_path.read_text().strip())
+            deadline = mod.time.monotonic() + 2
+            while mod.time.monotonic() < deadline:
+                try:
+                    os.kill(child_pid, 0)
+                except ProcessLookupError:
+                    break
+                mod.time.sleep(0.05)
+            else:
+                self.fail("spawned child survived cancellation")
+
     def test_run_change_consumes_large_piped_output_without_deadlock(self):
         script = "import sys; sys.stdout.write('x' * 1048576); sys.stderr.write('e' * 65536)"
         with contextlib.redirect_stdout(io.StringIO()):
@@ -3601,6 +3648,12 @@ class PlatformCorrectnessRegressionTests(unittest.TestCase):
         parts = mod.earlyoom_arg_parts(types.SimpleNamespace(), "EARLYOOM_ARGS=\"-r60 --prefer 'vllm'\"\n")
         self.assertEqual(parts.count("-r"), 1)
         self.assertEqual(parts[parts.index("-r") + 1], "60")
+
+    def test_oom_regex_rejects_engine_dependent_lazy_and_possessive_quantifiers(self):
+        for pattern in ("vllm+?", "python*+", "ollama{2,4}?"):
+            with self.subTest(pattern=pattern), self.assertRaises(SystemExit):
+                mod.validate_oom_regex(pattern, "--oom-prefer")
+        self.assertEqual(mod.validate_oom_regex("vllm|llama-server", "--oom-prefer"), "vllm|llama-server")
 
     def test_posix_oom_regex_accepts_glibc_word_boundary_but_rejects_backreference(self):
         self.assertEqual(mod.validate_oom_regex(r"\bfoo", "--oom-prefer"), r"\bfoo")
