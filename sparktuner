@@ -773,7 +773,7 @@ def nvidia_gpu_inventory(smi=None):
     if not smi:
         return []
     key_rows = [
-        ["index", "name", "compute_cap", "driver_version", "power.limit", "power.min_limit", "power.max_limit", "power.default_limit", "clocks.max.graphics", "pcie.link.gen.current", "pcie.link.width.current", "pcie.link.gen.max", "pcie.link.width.max"],
+        ["index", "name", "compute_cap", "driver_version", "power.limit", "power.min_limit", "power.max_limit", "power.default_limit", "clocks.max.graphics", "pcie.link.gen.current", "pcie.link.width.current", "pcie.link.gen.max", "pcie.link.width.max", "memory.total", "memory.used"],
         ["index", "name", "compute_cap", "driver_version", "power.limit"],
         ["index", "name", "compute_cap"],
         ["index", "name"],
@@ -799,6 +799,8 @@ def nvidia_gpu_inventory(smi=None):
         "pcie.link.width.current": "pcie_width",
         "pcie.link.gen.max": "pcie_gen_max",
         "pcie.link.width.max": "pcie_width_max",
+        "memory.total": "memory_total",
+        "memory.used": "memory_used",
     }
     for parts in csv.reader(output.splitlines()):
         if len(parts) < len(keys):
@@ -863,6 +865,56 @@ def nvidia_resizable_bar_states(smi):
     return states
 
 
+def nvidia_memory_metrics(smi):
+    if not smi:
+        return {}
+    output = ""
+    width = 0
+    for keys in (
+        ["index", "clocks.current.memory", "clocks.max.memory", "temperature.memory"],
+        ["index", "clocks.current.memory", "clocks.max.memory"],
+    ):
+        result = probe([smi, "--query-gpu=" + ",".join(keys), "--format=csv,noheader,nounits"], timeout=5)
+        if getattr(result, "returncode", 0) == 0 and result.stdout.strip():
+            output = result.stdout.strip()
+            width = len(keys)
+            break
+    metrics = {}
+    for parts in csv.reader(output.splitlines()):
+        if len(parts) < width:
+            continue
+        index = numeric_field(parts[0])
+        if index is not None:
+            metrics[int(index)] = {
+                "memory_clock": numeric_field(parts[1]),
+                "memory_clock_max": numeric_field(parts[2]),
+                "memory_temp": numeric_field(parts[3]) if len(parts) > 3 else None,
+            }
+    return metrics
+
+
+def nvidia_throttle_states(smi):
+    if not smi:
+        return {}
+    fields = "index,clocks_throttle_reasons.active,clocks_throttle_reasons.sw_power_cap,clocks_throttle_reasons.sw_thermal_slowdown,clocks_throttle_reasons.hw_slowdown,clocks_throttle_reasons.hw_thermal_slowdown,clocks_throttle_reasons.hw_power_brake_slowdown"
+    result = probe([smi, "--query-gpu=" + fields, "--format=csv,noheader"], timeout=5)
+    if getattr(result, "returncode", 0) or not result.stdout.strip():
+        return {}
+    states = {}
+    keys = ["active", "sw_power_cap", "sw_thermal", "hw_slowdown", "hw_thermal", "hw_power_brake"]
+    for parts in csv.reader(result.stdout.strip().splitlines()):
+        if len(parts) < 7:
+            continue
+        index = numeric_field(parts[0])
+        if index is not None:
+            states[int(index)] = {key: parts[pos + 1].strip() for pos, key in enumerate(keys)}
+    return states
+
+
+def throttle_active(value):
+    return str(value or "").strip().lower() in {"active", "yes", "true", "1"}
+
+
 def nvidia_cuda_version(smi):
     if not smi:
         return None
@@ -879,6 +931,11 @@ def gpu_inventory_line(row):
     ]
     if row.get("driver_version"):
         pieces.append(f"driver {row['driver_version']}")
+    if row.get("memory_total") is not None:
+        memory = f"VRAM {fmt_watts(row['memory_total'])} MiB"
+        if row.get("memory_used") is not None:
+            memory = f"VRAM {fmt_watts(row['memory_used'])}/{fmt_watts(row['memory_total'])} MiB"
+        pieces.append(memory)
     if row.get("power_limit") is not None:
         power = f"power {fmt_watts(row['power_limit'])} W"
         if row.get("power_min") is not None and row.get("power_max") is not None:
@@ -2169,6 +2226,15 @@ def validate_power_rows(rows, selected, watts_by_index):
         raise SystemExit("error: requested power limit is outside VBIOS constraints: " + "; ".join(errors))
 
 
+def gpu_power_unit_entries(text):
+    entries = {}
+    for line in str(text or "").splitlines():
+        match = re.fullmatch(r"ExecStart=\S+ -i (\d+) -pl ([0-9]+(?:\.[0-9]+)?)", line.strip())
+        if match:
+            entries[int(match.group(1))] = float(match.group(2))
+    return entries
+
+
 def gpu_power_unit_text(entries, smi_path="/usr/bin/nvidia-smi"):
     commands = "".join(f"ExecStart={smi_path} -i {index} -pl {fmt_watts(watts)}\n" for index, watts in entries)
     return f"""[Unit]
@@ -2203,10 +2269,18 @@ def apply_power(dry_run, state, args):
     if state is not None and not dry_run:
         remember_original_mapping(state, "gpu_power_limits", {str(row["index"]): row.get("power_limit") for row in rows if row["index"] in selected})
     remember_file_original(state, GPU_POWER_UNIT)
-    entries = sorted(watts_by_index.items())
-    for index, watts in entries:
+    entries = dict(sorted(watts_by_index.items()))
+    try:
+        existing_text = GPU_POWER_UNIT.read_text()
+    except OSError:
+        existing_text = ""
+    current_indices = {row["index"] for row in rows}
+    persisted = {index: watts for index, watts in gpu_power_unit_entries(existing_text).items() if index in current_indices and index not in entries}
+    persisted.update(entries)
+    unit_entries = sorted(persisted.items())
+    for index, watts in entries.items():
         run_change([smi or "/usr/bin/nvidia-smi", "-i", str(index), "-pl", fmt_watts(watts)], dry_run)
-    write_change(GPU_POWER_UNIT, gpu_power_unit_text(entries, smi or "/usr/bin/nvidia-smi"), dry_run)
+    write_change(GPU_POWER_UNIT, gpu_power_unit_text(unit_entries, smi or "/usr/bin/nvidia-smi"), dry_run)
     run_change(["systemctl", "daemon-reload"], dry_run)
     run_change(["systemctl", "enable", GPU_POWER_UNIT.name], dry_run)
     print("note: experimental GPU power limiting is workload- and board-specific; benchmark tokens/s, watts, temperature, and stability before keeping it")
@@ -6382,11 +6456,23 @@ def print_status():
     inventory = nvidia_gpu_inventory()
     cuda_version = nvidia_cuda_version(smi) if inventory else None
     rebar_states = nvidia_resizable_bar_states(smi) if inventory else {}
+    memory_metrics = nvidia_memory_metrics(smi) if inventory else {}
     for row in inventory:
         print("gpu inventory: " + gpu_inventory_line(row))
         print("gpu ai capability: " + gpu_ai_capability_text(row))
         if row["index"] in rebar_states:
             print(f"gpu rebar: gpu{row['index']} {rebar_states[row['index']]}")
+        metrics = memory_metrics.get(row["index"], {})
+        memory_bits = []
+        if metrics.get("memory_clock") is not None:
+            clock = f"memory clock {metrics['memory_clock']:g} MHz"
+            if metrics.get("memory_clock_max") is not None:
+                clock += f"/max {metrics['memory_clock_max']:g} MHz"
+            memory_bits.append(clock)
+        if metrics.get("memory_temp") is not None:
+            memory_bits.append(f"memory temperature {metrics['memory_temp']:g} C")
+        if memory_bits:
+            print(f"gpu memory: gpu{row['index']} " + "; ".join(memory_bits))
     if cuda_version:
         print("cuda driver api: " + cuda_version)
     policies = cpufreq_snapshot()
@@ -6504,8 +6590,17 @@ def print_pcie_ai_guidance(rows, cuda_version=None):
     if cuda_version:
         print("  cuda driver api: " + cuda_version)
     print("  stable: enable the NVIDIA persistence daemon when available; keep driver/CUDA capability visible before changing anything")
-    print("  experimental: use explicit GPU clock or power limits only with before/after tokens/s, watt, temperature, and stability measurements")
-    print("  advisory: batching/concurrency, model datatype, NUMA placement, and application allocator settings usually matter more than universal OS presets")
+    print("  baseline benchmark: use floating clocks, the board-default/maximum power limit, and `nvidia-smi dmon -s pcu` before comparing any cap or lock")
+    print("  experimental: sweep one clock/power variable at a time in small steps; keep it only when tokens/s per watt, TTFT/TPOT, temperature, and stability all remain acceptable")
+    print("  measurement: use before/after tokens/s plus `nvidia-smi dmon -s pcu` or equivalent power/clock/temperature logging; short burst benchmarks can hide sustained throttling")
+    print("  memory: decode is often VRAM-bandwidth-bound; monitor memory clock/temperature and do not assume lower memory clocks are an efficiency win")
+    print("  phase: power caps often cost much more prefill/prompt-processing speed than decode; benchmark both phases rather than copying a single wattage")
+    print("  mps: multiple small model processes can improve aggregate utilisation, but measured vLLM latency can worsen sharply; compare TTFT/TPOT, not only total throughput")
+    print("  pcie: resident decode may tolerate a narrow link, while model load, CPU offload, and MoE expert streaming can be directly PCIe-bandwidth-bound")
+    print("  advisory: batching/concurrency, model datatype, KV-cache format, flash-attention support, speculative decoding, NUMA placement, CPU thread count, and application allocator settings usually matter more than universal OS presets")
+    if len(rows) > 1:
+        print("  multi-gpu: check `nvidia-smi topo -m`, peer-to-peer support, per-card PCIe width, and per-card temperatures before tensor splitting; a chipset x4/no-P2P or hotter card can set the pace")
+        print("  multi-gpu power: tensor-parallel cards usually work in lock-step, so benchmark matched power/clock settings before asymmetric per-GPU experiments")
     nodes = numa_node_count()
     if nodes > 1:
         print(f"  numa: {nodes} CPU memory nodes detected; use nvidia-smi topo -m plus runtime affinity rather than a global system setting")
@@ -6532,12 +6627,24 @@ def doctor(args):
     if kind == "nvidia-pcie":
         print_pcie_ai_guidance(inventory, nvidia_cuda_version(shutil.which("nvidia-smi")))
     findings = []
-    for row in inventory:
-        if row.get("pcie_width") is not None and row.get("pcie_width_max") is not None and row["pcie_width"] < row["pcie_width_max"]:
-            findings.append(f"GPU {row['index']} PCIe link is x{row['pcie_width']:g} of x{row['pcie_width_max']:g}; model load/offload can be slower even when decode remains mostly VRAM-resident.")
-        if row.get("pcie_gen") is not None and row.get("pcie_gen_max") is not None and row["pcie_gen"] < row["pcie_gen_max"]:
-            findings.append(f"GPU {row['index']} PCIe link is gen{row['pcie_gen']:g} of gen{row['pcie_gen_max']:g}; idle downshift can be normal, so verify under load before treating slot, riser, power-saving, or motherboard configuration as degraded.")
     smi = shutil.which("nvidia-smi")
+    memory_metrics = nvidia_memory_metrics(smi)
+    throttle_states = nvidia_throttle_states(smi)
+    for row in inventory:
+        index = row.get("index")
+        if row.get("pcie_width") is not None and row.get("pcie_width_max") is not None and row["pcie_width"] < row["pcie_width_max"]:
+            findings.append(f"GPU {index} PCIe link is x{row['pcie_width']:g} of x{row['pcie_width_max']:g}; model load/offload can be slower even when decode remains mostly VRAM-resident.")
+        if row.get("pcie_gen") is not None and row.get("pcie_gen_max") is not None and row["pcie_gen"] < row["pcie_gen_max"]:
+            findings.append(f"GPU {index} PCIe link is gen{row['pcie_gen']:g} of gen{row['pcie_gen_max']:g}; idle downshift can be normal, so verify under load before treating slot, riser, power-saving, or motherboard configuration as degraded.")
+        memory_temp = memory_metrics.get(index, {}).get("memory_temp")
+        if memory_temp is not None and memory_temp >= 95:
+            findings.append(f"GPU {index} memory temperature is {memory_temp:g} C; sustained high memory temperature can throttle or age GDDR memory, so inspect cooling, airflow, power, and vendor limits before long inference runs.")
+        throttle = throttle_states.get(index, {})
+        thermal_or_hardware = any(throttle_active(throttle.get(key)) for key in ("sw_thermal", "hw_slowdown", "hw_thermal", "hw_power_brake"))
+        if thermal_or_hardware:
+            findings.append(f"GPU {index} reports active thermal/hardware slowdown reasons ({throttle.get('active', 'unknown')}); check cooling, power delivery, and vendor support data before tuning clocks.")
+        elif throttle_active(throttle.get("sw_power_cap")) and row.get("power_default") is not None and row.get("power_limit") is not None and row["power_limit"] >= row["power_default"] - 1:
+            findings.append(f"GPU {index} reports SW power-cap throttling while configured at its default power limit; verify power draw, cabling, driver health, and any false power-reading issue before assuming clocks are a tuning problem.")
     if smi and kind == "gb10":
         result = probe([smi, "--query-gpu=clocks.current.graphics,pstate,power.draw,temperature.gpu,clocks_throttle_reasons.active", "--format=csv,noheader"], timeout=5)
         fields = [part.strip() for part in result.stdout.strip().split(",")]

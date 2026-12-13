@@ -346,7 +346,7 @@ class UtilityTests(unittest.TestCase):
 
 
     def test_nvidia_inventory_parses_generation_power_and_pcie_fields(self):
-        output = '0, NVIDIA GeForce RTX 3090, 8.6, 580.1, 350.00, 100.00, 420.00, 350.00, 2100, 3, 16, 4, 16\n'
+        output = '0, NVIDIA GeForce RTX 3090, 8.6, 580.1, 350.00, 100.00, 420.00, 350.00, 2100, 3, 16, 4, 16, 24576, 1024\n'
         result = subprocess.CompletedProcess(["nvidia-smi"], 0, output, "")
         with mock.patch.object(mod.shutil, "which", return_value="/usr/bin/nvidia-smi"), mock.patch.object(mod, "probe", return_value=result):
             rows = mod.nvidia_gpu_inventory()
@@ -402,6 +402,45 @@ class UtilityTests(unittest.TestCase):
         result = subprocess.CompletedProcess(["nvidia-smi"], 0, banner, "")
         with mock.patch.object(mod, "probe", return_value=result):
             self.assertEqual(mod.nvidia_cuda_version("/usr/bin/nvidia-smi"), "13.0")
+
+    def test_nvidia_memory_metrics_parse_optional_query(self):
+        result = subprocess.CompletedProcess(["nvidia-smi"], 0, "0, 9501, 9501, 86\n", "")
+        with mock.patch.object(mod, "probe", return_value=result):
+            self.assertEqual(mod.nvidia_memory_metrics("/usr/bin/nvidia-smi"), {0: {"memory_clock": 9501.0, "memory_clock_max": 9501.0, "memory_temp": 86.0}})
+
+    def test_nvidia_memory_metrics_fall_back_without_temperature_support(self):
+        failed = subprocess.CompletedProcess(["nvidia-smi"], 1, "", "unsupported field")
+        clocks_only = subprocess.CompletedProcess(["nvidia-smi"], 0, "0, 9000, 9501\n", "")
+        with mock.patch.object(mod, "probe", side_effect=[failed, clocks_only]):
+            self.assertEqual(mod.nvidia_memory_metrics("/usr/bin/nvidia-smi")[0]["memory_clock_max"], 9501.0)
+
+    def test_doctor_reports_hot_pcie_memory(self):
+        row = {"index": 0, "name": "RTX 3090", "pcie_width": 16.0, "pcie_width_max": 16.0, "pcie_gen": 4.0, "pcie_gen_max": 4.0}
+        output = io.StringIO()
+        patches = [
+            mock.patch.object(mod, "print_status"),
+            mock.patch.object(mod, "nvidia_gpu_inventory", return_value=[row]),
+            mock.patch.object(mod, "hardware_kind", return_value="nvidia-pcie"),
+            mock.patch.object(mod, "print_pcie_ai_guidance"),
+            mock.patch.object(mod, "nvidia_cuda_version", return_value=None),
+            mock.patch.object(mod.shutil, "which", return_value="/usr/bin/nvidia-smi"),
+            mock.patch.object(mod, "nvidia_memory_metrics", return_value={0: {"memory_temp": 96.0}}),
+            mock.patch.object(mod, "nvidia_throttle_states", return_value={}),
+            mock.patch.object(mod, "unit_state", return_value={"active": "inactive"}),
+            mock.patch.object(mod, "meminfo_value", return_value=64 * 1024 * 1024),
+            mock.patch.object(mod, "network_topology", return_value={"classification": "unknown", "rows": []}),
+        ]
+        with contextlib.ExitStack() as stack:
+            for patcher in patches:
+                stack.enter_context(patcher)
+            with contextlib.redirect_stdout(output):
+                mod.doctor(types.SimpleNamespace())
+        self.assertIn("memory temperature is 96", output.getvalue())
+
+    def test_throttle_active_values(self):
+        self.assertTrue(mod.throttle_active("Active"))
+        self.assertFalse(mod.throttle_active("Not Active"))
+        self.assertFalse(mod.throttle_active("[N/A]"))
 
     def test_nvidia_resizable_bar_states_parse_optional_query(self):
         result = subprocess.CompletedProcess(["nvidia-smi"], 0, "0, Enabled\n1, Disabled\n", "")
@@ -550,6 +589,25 @@ class UtilityTests(unittest.TestCase):
         self.assertNotIn("gpu_locked_clock", state["originals"])
         self.assertNotIn("gpu_locked_clocks", state["originals"])
         self.assertEqual(state["originals"]["other"], 1)
+
+    def test_power_unit_entries_parse_managed_commands(self):
+        text = "ExecStart=/usr/bin/nvidia-smi -i 0 -pl 280\nExecStart=/usr/bin/nvidia-smi -i 2 -pl 297.5\n"
+        self.assertEqual(mod.gpu_power_unit_entries(text), {0: 280.0, 2: 297.5})
+
+    def test_apply_power_preserves_existing_persistent_entries_for_other_gpus(self):
+        with tempfile.TemporaryDirectory() as directory:
+            unit = Path(directory) / "power.service"
+            unit.write_text("ExecStart=/usr/bin/nvidia-smi -i 0 -pl 280\n")
+            rows = [
+                {"index": 0, "name": "RTX 3090", "power_min": 100.0, "power_max": 420.0, "power_default": 350.0, "power_limit": 350.0},
+                {"index": 1, "name": "RTX 3090", "power_min": 100.0, "power_max": 420.0, "power_default": 350.0, "power_limit": 350.0},
+            ]
+            args = types.SimpleNamespace(power_limit="300", gpu_index="1")
+            with mock.patch.object(mod, "GPU_POWER_UNIT", unit), mock.patch.object(mod.shutil, "which", return_value="/usr/bin/nvidia-smi"), mock.patch.object(mod, "nvidia_gpu_inventory", return_value=rows), mock.patch.object(mod, "run_change"), contextlib.redirect_stdout(io.StringIO()):
+                mod.apply_power(False, {}, args)
+            text = unit.read_text()
+            self.assertIn("-i 0 -pl 280", text)
+            self.assertIn("-i 1 -pl 300", text)
 
     def test_power_originals_merge_across_subset_applications(self):
         state = {"originals": {}}
