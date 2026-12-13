@@ -9343,11 +9343,9 @@ def _undo_unlocked(args):
     if active:
         if getattr(args, "interrupted_rollback", False):
             preexisting = set(active.get("preexisting_applied", []))
-            applied = state.get("applied_targets")
-            if isinstance(applied, list):
-                for target in completed_undo_targets:
-                    if target not in preexisting and target in applied:
-                        applied.remove(target)
+            for target in completed_undo_targets:
+                if target not in preexisting:
+                    clear_completed_undo_originals(state, target)
         remaining = [target for target in active.get("targets", []) if target not in completed_undo_targets]
         if remaining:
             active["targets"] = remaining

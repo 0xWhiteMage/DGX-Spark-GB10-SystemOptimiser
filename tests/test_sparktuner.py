@@ -2556,6 +2556,7 @@ yes
         self.assertIn("scaling_max_freq to 2", text)
         self.assertNotIn("scaling_max_freq to 8", text)
         self.assertNotIn("active_apply", state)
+        self.assertNotIn("cpu_policies", state["originals"])
 
     def test_interrupted_rollback_reports_and_calls_undo(self):
         args = types.SimpleNamespace(dry_run=False, apply_started=True, host=None, targets=[], interrupted_rollback=False)
