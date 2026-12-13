@@ -693,6 +693,15 @@ class UtilityTests(unittest.TestCase):
         self.assertEqual(remote.call_args.args[0], "user@spark-b")
         local_undo.assert_not_called()
 
+
+    def test_interrupted_cluster_apply_preserves_sudo_secret_for_rollback(self):
+        args = self.wizard_args(hosts="user@spark-b", host=None, yes=True, ssh_password_auth=False, dry_run=False)
+        args.sudo_password_text = "sudosecret"
+        infos = [{"host": "user@spark-b", "linux": True, "detected": True, "description": "DGX Spark", "sudo_nopasswd": True, "python": True, "error": "", "source": "manual"}]
+        with mock.patch.object(mod, "probe_cluster_candidates", return_value=infos), mock.patch.object(mod, "remote_apply", side_effect=KeyboardInterrupt), self.assertRaises(KeyboardInterrupt), contextlib.redirect_stdout(io.StringIO()):
+            mod.perform_cluster_apply(["cpu"], args)
+        self.assertEqual(args.sudo_password_text, "sudosecret")
+
     def test_noninteractive_cluster_apply_requires_passwordless_sudo_before_mutation(self):
         args = self.wizard_args(hosts="user@spark-b", host=None, yes=True, ssh_password_auth=False, dry_run=False)
         infos = [{"host": "user@spark-b", "linux": True, "detected": True, "description": "DGX Spark", "sudo_nopasswd": False, "python": True, "error": "", "source": "manual"}]
@@ -754,12 +763,22 @@ class UtilityTests(unittest.TestCase):
         for key in ("cpu", "gpu", "memory", "display", "services", "oom"):
             with mock.patch("builtins.input", side_effect=lambda prompt="", answers=answers: next(answers)):
                 mod.wizard_customise_value(args, key)
-        self.assertEqual(args.cpu, "2808")
+        self.assertEqual(args.cpu, 2808)
         self.assertEqual(args.gpu, "uncapped")
         self.assertEqual((args.min_free_mb, args.watermark), (768, 120))
         self.assertEqual(args.display, "0.5")
         self.assertEqual(args.services, "basic")
         self.assertEqual((args.oom_policy, args.oom_term_mib, args.oom_kill_mib), ("ram-only", 3072, 1536))
+
+
+    def test_plain_wizard_out_of_range_custom_value_reverts(self):
+        args = self.wizard_args()
+        with mock.patch("builtins.input", return_value="64,100"), contextlib.redirect_stdout(io.StringIO()):
+            mod.wizard_customise_value(args, "memory")
+        self.assertEqual((args.min_free_mb, args.watermark), (512, 100))
+        with mock.patch("builtins.input", return_value="1"), contextlib.redirect_stdout(io.StringIO()):
+            mod.wizard_customise_value(args, "gpu")
+        self.assertEqual(args.gpu, 2200)
 
     def test_plain_wizard_invalid_custom_value_reverts(self):
         args = self.wizard_args()
@@ -911,11 +930,12 @@ class UtilityTests(unittest.TestCase):
 
     def test_remote_apply_runs_targets_separately_and_rolls_back_completed_targets(self):
         args = self.wizard_args(host="user@spark", dry_run=False)
-        returns = iter([0, 1])
-        with mock.patch.object(mod, "copy_remote_script", return_value="/tmp/sparktuner"), mock.patch.object(mod, "stream_ssh_lines", side_effect=lambda *args_, **kwargs: next(returns)) as stream, mock.patch.object(mod, "remote_undo") as undo, mock.patch.object(mod, "cleanup_remote_script"), self.assertRaisesRegex(RuntimeError, "gpu"):
-            mod.remote_apply("user@spark", ["cpu", "gpu"], args, line_callback=lambda line: None)
-        self.assertEqual(stream.call_count, 2)
-        undo.assert_called_once_with("user@spark", ["cpu"], args)
+        returns = iter([0, 0, 1])
+        with mock.patch.object(mod, "copy_remote_script", return_value="/tmp/sparktuner"), mock.patch.object(mod, "stream_ssh_lines", side_effect=lambda *args_, **kwargs: next(returns)) as stream, mock.patch.object(mod, "remote_undo") as undo, mock.patch.object(mod, "cleanup_remote_script"), self.assertRaisesRegex(RuntimeError, "memory"):
+            mod.remote_apply("user@spark", ["cpu", "gpu", "memory"], args, line_callback=lambda line: None)
+        self.assertEqual(stream.call_count, 3)
+        # remote_undo reverses apply-order targets itself; passing pre-reversed targets would double-reverse them.
+        undo.assert_called_once_with("user@spark", ["cpu", "gpu"], args)
 
 
     def test_remote_dry_run_uses_one_payload_invocation(self):

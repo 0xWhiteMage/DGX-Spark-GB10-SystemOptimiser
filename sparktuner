@@ -1307,7 +1307,7 @@ def remote_apply(host, targets, args, line_callback=None):
         if completed_targets and not args.dry_run:
             print(f"warning: rolling back {len(completed_targets)} completed remote target(s) on {host}", file=sys.stderr, flush=True)
             try:
-                remote_undo(host, list(reversed(completed_targets)), args)
+                remote_undo(host, completed_targets, args)
             except (KeyboardInterrupt, RuntimeError, OSError, subprocess.CalledProcessError, SystemExit) as rollback_error:
                 print(f"warning: rollback of completed remote targets on {host} is incomplete: {exception_text(rollback_error)}", file=sys.stderr)
         raise
@@ -1574,7 +1574,7 @@ def perform_cluster_apply(targets, args, line_callback=None):
         raise RuntimeError(f"cluster apply stopped at {current}: {exc}; completed peers: {', '.join(completed) or 'none'}") from exc
     finally:
         args.host = None
-        clear_remote_passwords(args)
+        clear_remote_passwords(args, preserve_sudo=True)
     print("\nCluster sync complete for: " + ", ".join(completed))
     print("Run `sparktuner cluster` to inspect the topology again, or verify each peer with `sparktuner status --host <peer>`.")
 
@@ -3712,15 +3712,18 @@ def wizard_customise_value(args, key):
     try:
         if key in {"cpu", "gpu"}:
             value = entered.lower()
-            if value != "uncapped":
-                value = str(int(value))
-            setattr(args, key, value)
+            parsed = parse_cpu_value(value, getattr(args, "force", False)) if key == "cpu" else parse_gpu_value(value)
+            setattr(args, key, parsed)
         elif key == "memory":
             parts = [part.strip() for part in re.split(r"[,\s]+", entered) if part.strip()]
             if len(parts) != 2:
                 raise ValueError("expected memory MiB and watermark")
-            args.min_free_mb = int(parts[0])
-            args.watermark = int(parts[1])
+            min_free_mb = int(parts[0])
+            watermark = int(parts[1])
+            if not (128 <= min_free_mb <= 4096) or not (10 <= watermark <= 500):
+                raise ValueError("memory must be 128-4096 MiB and watermark 10-500")
+            args.min_free_mb = min_free_mb
+            args.watermark = watermark
         elif key == "oom":
             parts = [part.strip() for part in entered.split(",") if part.strip()]
             if parts[0] not in {"backstop", "ram-only"} or len(parts) not in {1, 3}:
