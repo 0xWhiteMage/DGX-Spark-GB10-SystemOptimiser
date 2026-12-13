@@ -521,6 +521,12 @@ def perform_update(result):
         raise RuntimeError(f"{target.parent} is not writable; rerun with sudo")
     payload = validated_update_payload(revision)
     try:
+        UPDATE_METADATA.parent.mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        raise RuntimeError(f"could not prepare update metadata directory {UPDATE_METADATA.parent}: {exc}") from exc
+    if not os.access(UPDATE_METADATA.parent, os.W_OK | os.X_OK):
+        raise RuntimeError(f"{UPDATE_METADATA.parent} is not writable; rerun with sudo")
+    try:
         target_backup = target.read_bytes()
     except FileNotFoundError:
         target_backup = None
@@ -630,16 +636,14 @@ def capture_file_original(path):
     stat_result = path.stat()
     meta = {"mode": stat_result.st_mode & 0o7777, "uid": stat_result.st_uid, "gid": stat_result.st_gid}
     try:
-        xattrs = {}
-        for name in os.listxattr(path, follow_symlinks=False):
-            try:
-                xattrs[name] = base64.b64encode(os.getxattr(path, name, follow_symlinks=False)).decode("ascii")
-            except OSError:
-                pass
-        if xattrs:
-            meta["xattrs"] = xattrs
+        xattr_names = os.listxattr(path, follow_symlinks=False)
     except (AttributeError, OSError):
-        pass
+        xattr_names = []
+    xattrs = {}
+    for name in xattr_names:
+        xattrs[name] = base64.b64encode(os.getxattr(path, name, follow_symlinks=False)).decode("ascii")
+    if xattrs:
+        meta["xattrs"] = xattrs
     try:
         return data.decode(), meta
     except UnicodeDecodeError:
@@ -811,12 +815,7 @@ def block_package_service_start(dry_run):
         yield
         return
     if policy.exists():
-        try:
-            if policy.read_bytes() == content:
-                policy.unlink()
-        except OSError:
-            pass
-    if policy.exists():
+        # shortcut: an existing policy may belong to the administrator or a concurrent install; use it rather than deleting it. Upgrade only with a coordinated lock/owner format.
         yield
         return
     atomic_write_bytes(policy, content, 0o755)
@@ -1386,8 +1385,8 @@ def ssh_service_open(target, timeout=1.5):
 def normalize_bare_ip_host(args):
     original = args.host.strip()
     user, hostname = split_ssh_target(original)
-    if not original or not hostname:
-        raise SystemExit("error: invalid empty SSH target")
+    if not original or not hostname or original.startswith("@") or any(char.isspace() for char in original):
+        raise SystemExit("error: invalid SSH target")
     requested_user = getattr(args, "ssh_user", None)
     if user is not None and requested_user and user != requested_user:
         raise SystemExit(f"error: --ssh-user {requested_user} conflicts with SSH target user {user}")
@@ -1623,7 +1622,10 @@ def validate_remote_target(args):
         if incompatible or not planned:
             raise SystemExit("error: remote supported hardware was not detected; only clearly compatible generic targets are allowed without --allow-non-gb10")
     if not info["detected"]:
-        print("warning: proceeding on unrecognized remote hardware because --allow-non-gb10 was supplied")
+        if getattr(args, "allow_non_gb10", False):
+            print("warning: proceeding on unrecognized remote hardware because --allow-non-gb10 was supplied")
+        elif not recovery_or_read_only:
+            print("note: remote supported hardware was not detected; continuing only because the selected targets are clearly generic")
 
 
 def ssh_config_hosts(config, seen, depth=0):
@@ -1736,6 +1738,10 @@ def controller_script_payload():
             first_line = payload.splitlines()[0] if payload.splitlines() else b""
     if b"python" not in first_line.lower():
         raise RuntimeError("controller payload does not look like a Python sparktuner executable; refusing to copy it to a remote host")
+    try:
+        compile(payload, str(path), "exec")
+    except SyntaxError as exc:
+        raise RuntimeError("controller payload is not valid Python; refusing to copy it to a remote host") from exc
     return payload
 
 def copy_remote_script(host, password=None, strict_known=False, jump=None):
@@ -2845,6 +2851,8 @@ def apply_linux_power(dry_run, state, args):
         raise SystemExit("error: could not read the current power profile; refusing to apply without rollback information")
     remember(state, "linux_power_profile", current or "balanced")
     run_change([powerprofilesctl or "powerprofilesctl", "set", mode], dry_run)
+    if not dry_run and linux_power_profile() != mode:
+        raise RuntimeError(f"power-profiles-daemon did not retain the requested {mode} profile; another system power policy may own this machine")
     print("note: linuxpower changes the current power-profiles-daemon profile; desktop, battery, or OS policy may later change it")
 
 
@@ -2911,7 +2919,15 @@ def select_amd_rows(rows, selector="all"):
 
 
 def amd_power_cap_rows(rows):
-    return [row for row in rows if row.get("power_cap_path") and (row.get("power_cap") or 0) > 0 and (row.get("power_cap_default") or 0) > 0]
+    return [
+        row
+        for row in rows
+        if row.get("power_cap_path")
+        and (row.get("power_cap") or 0) > 0
+        and (row.get("power_cap_default") or 0) > 0
+        and (row.get("power_cap_min") or 0) > 0
+        and (row.get("power_cap_max") or 0) > 0
+    ]
 
 
 def parse_amd_power_cap_value(value):
@@ -3153,9 +3169,11 @@ def apply_amd_memory(dry_run, state, args):
             raise SystemExit(f"error: {AMD_TTM_CONF} already exists and is not managed by this utility; refusing to overwrite user TTM configuration")
     if rows and not any(row.get("integrated_hint") for row in rows):
         print("warning: no integrated/unified-memory AMD GPU was positively identified; TTM/GTT tuning is mainly useful on Ryzen APU unified-memory systems")
+    included = ttm_in_initramfs()
+    if included is True and not initramfs_regen_command() and not dry_run:
+        raise RuntimeError("TTM is present in initramfs but no supported initramfs regeneration tool was found; refusing to write a boot option that may not take effect")
     remember_file_original(state, AMD_TTM_CONF)
     write_change(AMD_TTM_CONF, amd_ttm_conf_text(pages), dry_run)
-    included = ttm_in_initramfs()
     if included is True:
         regenerate_initramfs_portable(state, AMD_TTM_CONF, dry_run)
     elif included is False:
@@ -3299,7 +3317,20 @@ def remember_gpu_clock(state, smi, dry_run, selected=None):
             clocks = {index: clock for index, clock in clocks.items() if index in wanted}
     remember_original_mapping(state, "gpu_locked_clocks", clocks)
     if selected is not None:
-        remember(state, "gpu_locked_clock_indices", [index for index in selected if index is not None])
+        selected_indices = [index for index in selected if index is not None]
+        originals = state.setdefault("originals", {})
+        existing = originals.get("gpu_locked_clock_indices", [])
+        if isinstance(existing, list):
+            selected_indices = list(dict.fromkeys([index for index in existing if isinstance(index, int) and not isinstance(index, bool)] + selected_indices))
+        originals["gpu_locked_clock_indices"] = selected_indices
+        if "active_apply" in state:
+            active_originals = state["active_apply"].setdefault("originals", {})
+            active_existing = active_originals.get("gpu_locked_clock_indices", [])
+            if isinstance(active_existing, list):
+                active_originals["gpu_locked_clock_indices"] = list(dict.fromkeys([index for index in active_existing if isinstance(index, int) and not isinstance(index, bool)] + [index for index in selected if index is not None]))
+            else:
+                active_originals["gpu_locked_clock_indices"] = [index for index in selected if index is not None]
+            save_state(state)
     if not clocks:
         print("note: this driver cannot report locked GPU clocks; undo will reset the selected clocks to the driver default rather than restoring exact prior values")
     elif "0" in clocks:
@@ -4096,19 +4127,20 @@ def select_victim(gpu_processes, gpu_age):
             info = process_info(pid)
             if protected_process(info):
                 continue
-            score = gpu_bytes + info["rss"] // 4
-            if PREFER.search(process_match_text(info)):
-                score *= 2
+            footprint = gpu_bytes + info["rss"] // 4
+            if footprint < MIN_VICTIM_BYTES:
+                continue
+            score = footprint * 2 if PREFER.search(process_match_text(info)) else footprint
             candidates.append((score, pid, gpu_bytes, info, "nvml"))
     if not candidates:
         for pid, vmsize, info in scan_nvidia_fallback():
             if protected_process(info):
                 continue
-            score = max(vmsize // 4, info["rss"])
-            if PREFER.search(process_match_text(info)):
-                score *= 2
+            footprint = max(vmsize // 4, info["rss"])
+            if footprint < MIN_VICTIM_BYTES:
+                continue
+            score = footprint * 2 if PREFER.search(process_match_text(info)) else footprint
             candidates.append((score, pid, 0, info, "nvidia-fd/VmSize"))
-    candidates = [row for row in candidates if row[0] >= MIN_VICTIM_BYTES]
     if not candidates:
         return None
     return max(candidates, key=lambda row: row[0])
@@ -4573,7 +4605,7 @@ def systemd_environment_line(name, value):
 def memory_watchdog_guard_dropin_text(args=None):
     args = args or types.SimpleNamespace()
     _policy, _term, _kill, prefer, avoid = validate_oom_options(args)
-    protect = DEFAULT_GUARD_PROTECT if avoid == DEFAULT_OOM_AVOID else "|".join(part for part in (DEFAULT_GUARD_PROTECT, avoid) if part)
+    protect = DEFAULT_GUARD_PROTECT if avoid == DEFAULT_OOM_AVOID else f"({DEFAULT_GUARD_PROTECT})|({avoid})" if avoid else DEFAULT_GUARD_PROTECT
     lines = [
         "# Managed by sparktuner. Remove with: aituner undo oom",
         "[Service]",
@@ -4797,7 +4829,7 @@ def apply_display(mode_name, dry_run, state):
         raise SystemExit("error: --display must be auto, 0.5, 1, 2, or 4")
     if not display_supported():
         print("skip display: this firmware does not expose the NvidiaDispFrm* EFI variables")
-        return
+        return False
     code = DISPLAY_CODES[key]
     current_mode, current_size = display_status()
     if current_mode in DISPLAY_NAMES:
@@ -4928,7 +4960,7 @@ def apply_thp(dry_run, state):
             available.append((key, path, desired))
     if not available:
         print("skip THP experiment: transparent hugepage sysfs controls are unavailable")
-        return
+        return False
     if not dry_run:
         unreadable = []
         unknown = []
@@ -4978,7 +5010,7 @@ def apply_driver(mode, dry_run, state):
     if mode == "driver":
         if not COHERENT_CONF.exists() and not dry_run and file_original_key(COHERENT_CONF) not in (state or {}).get("originals", {}):
             print("coherent memory mode is already the driver default; no managed file to remove")
-            return
+            return False
         if not shutil.which("update-initramfs") and not dry_run:
             raise RuntimeError("update-initramfs was not found; cannot restore the driver default")
         remember_file_original(state, COHERENT_CONF)
@@ -5001,10 +5033,10 @@ def apply_cppc(dry_run, state):
     runtime_enabled = mode in {"Y", "1"}
     if mode is None:
         print("skip cppc: this kernel does not expose auto_sel_mode; update to DGX OS 7.6 or newer")
-        return
+        return False
     if mode not in {"N", "0", "Y", "1"}:
         print(f"skip cppc: unexpected auto_sel_mode value {mode!r}")
-        return
+        return False
     if module_builtin_in_kernel("cppc_cpufreq") and not dry_run:
         raise SystemExit("error: cppc_cpufreq is built into this kernel; modprobe.d options cannot apply to built-in modules")
     conflicts = conflicting_module_option_configs("cppc_cpufreq", "auto_sel_mode", CPPC_CONF)
@@ -5152,7 +5184,7 @@ def validate_docker_config_shape(config):
         if not isinstance(limit, dict):
             raise RuntimeError(f"existing {DOCKER_DAEMON_JSON} has invalid ulimit {name!r}; refusing to merge Docker defaults")  # noqa: TRY004 - configuration shape error, not a Python type error
         for field in ("Hard", "Soft"):
-            if field in limit and not isinstance(limit[field], int):
+            if field in limit and (not isinstance(limit[field], int) or isinstance(limit[field], bool)):
                 raise RuntimeError(f"existing {DOCKER_DAEMON_JSON} has invalid {field} value for ulimit {name!r}; refusing to merge Docker defaults")
 
 
@@ -5199,17 +5231,26 @@ def nvidia_container_runtime_available():
     return shutil.which("nvidia-container-runtime") is not None or os.access("/usr/bin/nvidia-container-runtime", os.X_OK)
 
 
+def docker_config_needs_nvidia_runtime(content):
+    try:
+        config = json.loads(content)
+    except json.JSONDecodeError:
+        return True
+    runtime = config.get("runtimes", {}).get("nvidia", {})
+    return not isinstance(runtime, dict) or runtime.get("path") == "nvidia-container-runtime"
+
+
 def apply_docker(dry_run, state):
     if not dry_run and not shutil.which("docker"):
         print("skip docker hardening: docker is not installed")
-        return
-    if not dry_run and not nvidia_container_runtime_available():
-        raise RuntimeError("nvidia-container-runtime was not found; install NVIDIA container toolkit before applying Docker GPU defaults")
+        return False
     docker_unit = unit_exists("docker.service")
     if docker_unit:
         remember(state, "service.docker.service", unit_state("docker.service"))
     original = require_text_capture(remember_file_original(state, DOCKER_DAEMON_JSON), DOCKER_DAEMON_JSON)
     content, changed, preserved = docker_config_text(original)
+    if not dry_run and docker_config_needs_nvidia_runtime(content) and not nvidia_container_runtime_available():
+        raise RuntimeError("nvidia-container-runtime was not found; install NVIDIA container toolkit before applying Docker GPU defaults")
     if changed:
         if not dry_run:
             validate_docker_config(content)
@@ -5254,7 +5295,7 @@ def apply_wifi(dry_run, state):
     interfaces = wifi_interfaces()
     if not interfaces and not dry_run:
         print("skip Wi-Fi power-save tuning: no NetworkManager Wi-Fi interface detected")
-        return
+        return False
     remember_file_original(state, WIFI_POWERSAVE_CONF)
     write_change(WIFI_POWERSAVE_CONF, wifi_powersave_text(), dry_run)
     reapply_wifi_interfaces(dry_run)
@@ -5264,7 +5305,7 @@ def apply_wifi(dry_run, state):
 def apply_persistence(dry_run, state):
     if not unit_exists(PERSISTENCE_UNIT):
         print(f"skip {PERSISTENCE_UNIT}: not installed")
-        return
+        return False
     remember(state, f"service.{PERSISTENCE_UNIT}", unit_state(PERSISTENCE_UNIT))
     run_change(["systemctl", "enable", "--now", PERSISTENCE_UNIT], dry_run)
     print("note: NVIDIA persistence mode reduces repeated GPU initialisation latency at a small idle cost")
@@ -5523,7 +5564,7 @@ def configure_interactive_target(args):
             raise SystemExit("aborted") from None
         entered = ssh_target_with_user(entered, user)
     if not hostname:
-        print("invalid empty SSH target; target unchanged")
+        print("invalid SSH target; target unchanged")
         return
     if not bracketed_ssh_target_parts(entered) and ":" in hostname and not literal_ip(hostname):
         print("invalid SSH target; use [host]:port for a custom port; target unchanged")
@@ -5813,8 +5854,8 @@ def experimental_choice_specs(args):
             "title": "GPU Clock Lock",
             "benefit": "May improve efficiency or benchmark consistency on memory-bandwidth-bound inference",
             "tradeoff": "Can reduce peak speed or increase idle power; optimum is board/workload-specific",
-            "question": f"Enable an experimental GPU clock lock at {args.gpu} MHz?",
-            "value": str(args.gpu),
+            "question": "Remove the GPU clock lock experimentally?" if str(args.gpu).lower() == "uncapped" else f"Enable an experimental GPU clock lock at {args.gpu} MHz?",
+            "value": "Uncapped" if str(args.gpu).lower() == "uncapped" else str(args.gpu),
             "default": False,
             "experimental": True,
             "evidence": "Vendor-supported mechanism; local-LLM benefit evidence is measured but conflicting",
@@ -7634,6 +7675,8 @@ def validate_experiment_values(targets, args):
         conflicts = conflicting_ttm_pages_limit_configs()
         if conflicts and (not args.dry_run or getattr(args, "strict_validation", False)):
             raise SystemExit("error: conflicting TTM pages_limit configuration exists in " + ", ".join(str(path) for path in conflicts))
+        if (not args.dry_run or getattr(args, "strict_validation", False)) and ttm_in_initramfs() is True and not initramfs_regen_command():
+            raise SystemExit("error: TTM is present in initramfs but no supported initramfs regeneration tool was found")
         if (not args.dry_run or getattr(args, "strict_validation", False)) and AMD_TTM_CONF.exists():
             existing = require_text_capture(capture_file_original(AMD_TTM_CONF)[0], AMD_TTM_CONF) or ""
             if existing.strip() and "Managed by sparktuner" not in existing:
@@ -7719,58 +7762,63 @@ def _apply_targets_unlocked(targets, args):
             journal.append(target)
             save_state(state, args.dry_run)
             try:
+                result = None
                 if target == "time":
-                    apply_time(args.dry_run, state)
+                    result = apply_time(args.dry_run, state)
                 elif target == "cpu":
-                    apply_cpu(args.cpu, args.governor, args.force, args.dry_run, state)
+                    result = apply_cpu(args.cpu, args.governor, args.force, args.dry_run, state)
                 elif target == "gpu":
-                    apply_gpu(args.gpu, args.dry_run, state, getattr(args, "gpu_index", None))
+                    result = apply_gpu(args.gpu, args.dry_run, state, getattr(args, "gpu_index", None))
                 elif target == "power":
-                    apply_power(args.dry_run, state, args)
+                    result = apply_power(args.dry_run, state, args)
                 elif target == "macgpu":
-                    apply_macgpu(args.dry_run, state, args)
+                    result = apply_macgpu(args.dry_run, state, args)
                 elif target == "macpower":
-                    apply_macpower(args.dry_run, state, args)
+                    result = apply_macpower(args.dry_run, state, args)
                 elif target == "amdpower":
-                    apply_amd_power(args.dry_run, state, args)
+                    result = apply_amd_power(args.dry_run, state, args)
                 elif target == "amdpowercap":
-                    apply_amd_power_cap(args.dry_run, state, args)
+                    result = apply_amd_power_cap(args.dry_run, state, args)
                 elif target == "amdmem":
-                    apply_amd_memory(args.dry_run, state, args)
+                    result = apply_amd_memory(args.dry_run, state, args)
                 elif target == "linuxpower":
-                    apply_linux_power(args.dry_run, state, args)
+                    result = apply_linux_power(args.dry_run, state, args)
                 elif target == "memory":
-                    apply_memory(args.min_free_mb, args.watermark, args.dry_run, state)
+                    result = apply_memory(args.min_free_mb, args.watermark, args.dry_run, state)
                     watchdog_planned = True
                 elif target == "thp":
-                    apply_thp(args.dry_run, state)
+                    result = apply_thp(args.dry_run, state)
                 elif target == "oom":
-                    apply_oom(args.dry_run, state, args, install_watchdog=not watchdog_planned)
+                    result = apply_oom(args.dry_run, state, args, install_watchdog=not watchdog_planned)
                 elif target == "storage":
-                    apply_storage(args.readahead, args.disk, args.dry_run, state, strict=getattr(args, "strict_validation", False))
+                    result = apply_storage(args.readahead, args.disk, args.dry_run, state, strict=getattr(args, "strict_validation", False))
                 elif target == "display":
-                    apply_display(args.display, args.dry_run, state)
+                    result = apply_display(args.display, args.dry_run, state)
                 elif target == "headless":
-                    apply_headless(args.dry_run, state, args.force)
+                    result = apply_headless(args.dry_run, state, args.force)
                 elif target == "services":
-                    apply_services(args.services, args.keep_dashboard, args.firmware_refresh_time, args.dry_run, state)
+                    result = apply_services(args.services, args.keep_dashboard, args.firmware_refresh_time, args.dry_run, state)
                 elif target == "docker":
-                    apply_docker(args.dry_run, state)
+                    result = apply_docker(args.dry_run, state)
                 elif target == "wifi":
-                    apply_wifi(args.dry_run, state)
+                    result = apply_wifi(args.dry_run, state)
                 elif target == "persistence":
-                    apply_persistence(args.dry_run, state)
+                    result = apply_persistence(args.dry_run, state)
                 elif target == "kdump":
-                    apply_kdump(args.dry_run, state)
+                    result = apply_kdump(args.dry_run, state)
                 elif target == "protect":
-                    apply_protect(args.dry_run, state)
+                    result = apply_protect(args.dry_run, state)
                 elif target == "driver":
-                    apply_driver(getattr(args, "coherent_mode", None), args.dry_run, state)
+                    result = apply_driver(getattr(args, "coherent_mode", None), args.dry_run, state)
                 elif target == "cppc":
-                    apply_cppc(args.dry_run, state)
+                    result = apply_cppc(args.dry_run, state)
                 elif target == "firmware":
-                    firmware_update(args.dry_run)
-                record_applied_target(state, target)
+                    result = firmware_update(args.dry_run)
+                if result is False:
+                    if journal and journal[-1] == target:
+                        journal.pop()
+                else:
+                    record_applied_target(state, target)
             finally:
                 save_state(state, args.dry_run)
         completed = True
@@ -8718,6 +8766,11 @@ def cuda_version_tuple(text):
         return ()
 
 
+def nvidia_driver_major(text):
+    match = re.match(r"\s*(\d+)", str(text or ""))
+    return int(match.group(1)) if match else None
+
+
 def print_pcie_ai_guidance(rows, cuda_version=None):
     if not rows:
         return
@@ -8759,8 +8812,8 @@ def print_pcie_ai_guidance(rows, cuda_version=None):
         for row in rows:
             if "RTX 50" not in gpu_family(row):
                 continue
-            driver = numeric_field(row.get("driver_version"))
-            if driver is not None and driver < 570:
+            driver_major = nvidia_driver_major(row.get("driver_version"))
+            if driver_major is not None and driver_major < 570:
                 print(f"  warning: GPU {row.get('index')} driver {row.get('driver_version')} is below NVIDIA's R570 Blackwell CUDA baseline; update the driver deliberately rather than tuning around it")
     print("  not automated: vBIOS/ReBAR changes, kernel-module unlocks, undervolt/overclock offsets, IOMMU weakening, universal wattage presets, persistent memory-clock locks, memory overclocking, ASPM/boot-flag changes, or GSP firmware changes")
 
@@ -9234,6 +9287,8 @@ def _undo_unlocked(args):
                 if not isinstance(limit, int) or isinstance(limit, bool) or limit < 0:
                     raise RuntimeError(f"invalid recorded macgpu wired limit {limit!r}")
                 run_change(["sysctl", "-w", f"iogpu.wired_limit_mb={limit}"], args.dry_run)
+                if not args.dry_run and mac_wired_limit_mb() != limit:
+                    raise RuntimeError(f"macOS did not restore the recorded GPU wired-memory limit {limit} MiB")
             elif target == "macpower":
                 if "mac_power_mode_charger" not in originals:
                     raise RuntimeError("no recorded macOS charger power mode; refusing to guess the rollback value")
@@ -9241,6 +9296,8 @@ def _undo_unlocked(args):
                 if mode not in {0, 1, 2}:
                     raise RuntimeError(f"invalid recorded macOS charger power mode {mode!r}")
                 run_change([shutil.which("pmset") or "pmset", "-c", "powermode", str(mode)], args.dry_run)
+                if not args.dry_run and mac_charger_power_mode() != mode:
+                    raise RuntimeError(f"macOS did not restore charger power mode {mode}")
             elif target == "amdpower":
                 levels = originals.get("amd_power_levels", {})
                 if not isinstance(levels, dict):
@@ -9464,11 +9521,17 @@ def _undo_unlocked(args):
                 run_change(["systemctl", "daemon-reload"], args.dry_run)
             elif target == "driver":
                 if restore_file_original(originals, COHERENT_CONF, args.dry_run):
-                    run_change(["update-initramfs", "-u"], args.dry_run, timeout=600)
+                    command = initramfs_regen_command()
+                    if not command and not args.dry_run:
+                        raise RuntimeError("no supported initramfs regeneration tool was found; coherent-memory rollback cannot be made boot-persistent")
+                    run_change(command or ["update-initramfs", "-u"], args.dry_run, timeout=600)
                     print("note: reboot required to restore the prior coherent-memory mode")
             elif target == "cppc":
                 if restore_file_original(originals, CPPC_CONF, args.dry_run):
-                    run_change(["update-initramfs", "-u"], args.dry_run, timeout=600)
+                    command = initramfs_regen_command()
+                    if not command and not args.dry_run:
+                        raise RuntimeError("no supported initramfs regeneration tool was found; CPPC rollback cannot be made boot-persistent")
+                    run_change(command or ["update-initramfs", "-u"], args.dry_run, timeout=600)
                     print("note: reboot required to restore the prior cppc setting")
             elif target == "docker":
                 restore_file_original(originals, DOCKER_DAEMON_JSON, args.dry_run)
