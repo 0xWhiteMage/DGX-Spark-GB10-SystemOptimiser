@@ -2,9 +2,9 @@
 set -eu
 
 root="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
-target=/usr/local/sbin/sparktuner
+target=/usr/local/sbin/aituner
 if ! command -v python3 >/dev/null 2>&1; then
-  echo "error: python3 is required before installing sparktuner" >&2
+  echo "error: python3 is required before installing aituner" >&2
   exit 1
 fi
 if [ ! -w /usr/local/sbin ]; then
@@ -30,10 +30,10 @@ with open(sys.argv[1], "rb") as handle:
 FSYNC_EOF
 mv -f "$temporary" "$target"
 trap - EXIT HUP INT TERM
-for alias_name in sparktweak dgxgb10tweak; do
+for alias_name in sparktuner sparktweak dgxgb10tweak; do
   if alias_tmp="$(mktemp /usr/local/sbin/.sparktuner-alias.XXXXXX)"; then
     rm -f "$alias_tmp"
-    if ! ln -s sparktuner "$alias_tmp" || ! mv -T "$alias_tmp" "/usr/local/sbin/$alias_name"; then
+    if ! ln -s aituner "$alias_tmp" || ! mv -T "$alias_tmp" "/usr/local/sbin/$alias_name"; then
       rm -f "$alias_tmp"
       echo "warning: could not install optional compatibility alias $alias_name" >&2
     fi
@@ -76,6 +76,6 @@ else
   rm -f /var/lib/dgxgb10tweak/install.json
   echo "warning: clean git provenance was unavailable; future update checks may fall back to file comparison" >&2
 fi
-echo "installed DGX Spark / GB10 System Optimiser as /usr/local/sbin/sparktuner"
-echo "compatibility aliases: /usr/local/sbin/sparktweak and /usr/local/sbin/dgxgb10tweak"
-echo "run: sudo sparktuner setup"
+echo "installed Local AI System Optimiser as /usr/local/sbin/aituner"
+echo "compatibility aliases: /usr/local/sbin/sparktuner, /usr/local/sbin/sparktweak, and /usr/local/sbin/dgxgb10tweak"
+echo "run: sudo aituner setup"

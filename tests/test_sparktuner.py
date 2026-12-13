@@ -6,6 +6,7 @@ import json
 import os
 import struct
 import subprocess
+import sys
 import tempfile
 import threading
 import types
@@ -343,13 +344,238 @@ class UtilityTests(unittest.TestCase):
             self.assertEqual(enabled.read_text(), "madvise")
             self.assertEqual(defrag.read_text(), "defer+madvise")
 
+
+    def test_nvidia_inventory_parses_generation_power_and_pcie_fields(self):
+        output = '0, NVIDIA GeForce RTX 3090, 8.6, 580.1, 350.00, 100.00, 420.00, 350.00, 2100, 3, 16, 4, 16\n'
+        result = subprocess.CompletedProcess(["nvidia-smi"], 0, output, "")
+        with mock.patch.object(mod.shutil, "which", return_value="/usr/bin/nvidia-smi"), mock.patch.object(mod, "probe", return_value=result):
+            rows = mod.nvidia_gpu_inventory()
+        self.assertEqual(len(rows), 1)
+        row = rows[0]
+        self.assertEqual(mod.gpu_family(row), "RTX 30 / Ampere")
+        self.assertEqual(row["power_default"], 350.0)
+        self.assertEqual((row["pcie_gen"], row["pcie_width"], row["pcie_gen_max"]), (3.0, 16.0, 4.0))
+        self.assertIn("no FP8", mod.gpu_ai_capability_text(row))
+
+
+    def test_apply_help_formats_percent_default(self):
+        output = io.StringIO()
+        with mock.patch.object(sys, "argv", ["aituner", "apply", "--help"]), contextlib.redirect_stdout(output), self.assertRaises(SystemExit) as raised:
+            mod.parse_cli_args()
+        self.assertEqual(raised.exception.code, 0)
+        self.assertIn("--power-limit", output.getvalue())
+
+
+    def test_remote_argv_forwards_power_and_gpu_index(self):
+        args = self.wizard_args()
+        args.power_limit = "85%"
+        args.gpu_index = "1,2"
+        argv = mod.remote_argv(REMOTE_TEST_PATH, ["power", "gpu"], args)
+        self.assertIn("--power-limit", argv)
+        self.assertIn("85%", argv)
+        self.assertIn("--gpu-index", argv)
+        self.assertIn("1,2", argv)
+
+
+    def test_nvidia_inventory_falls_back_when_extended_fields_are_unsupported(self):
+        calls = []
+
+        def fake_probe(command, **kwargs):
+            calls.append(command)
+            if "power.min_limit" in command[1]:
+                return subprocess.CompletedProcess(command, 1, "", "unsupported")
+            return subprocess.CompletedProcess(command, 0, "0, NVIDIA GeForce RTX 4090, 8.9, 580.1, 450.00\n", "")
+
+        with mock.patch.object(mod.shutil, "which", return_value="/usr/bin/nvidia-smi"), mock.patch.object(mod, "probe", side_effect=fake_probe):
+            rows = mod.nvidia_gpu_inventory()
+        self.assertEqual(len(calls), 2)
+        self.assertIn("nounits", calls[0][2])
+        self.assertEqual(rows[0]["power_limit"], 450.0)
+        self.assertEqual(rows[0]["driver_version"], "580.1")
+        self.assertNotIn("power_max", rows[0])
+
+
+
+
+    def test_nvidia_cuda_version_parses_driver_banner(self):
+        banner = "+---------------------------------------------------------------------------------------+\n| NVIDIA-SMI 580.1 Driver Version: 580.1 CUDA Version: 13.0 |\n"
+        result = subprocess.CompletedProcess(["nvidia-smi"], 0, banner, "")
+        with mock.patch.object(mod, "probe", return_value=result):
+            self.assertEqual(mod.nvidia_cuda_version("/usr/bin/nvidia-smi"), "13.0")
+
+    def test_nvidia_resizable_bar_states_parse_optional_query(self):
+        result = subprocess.CompletedProcess(["nvidia-smi"], 0, "0, Enabled\n1, Disabled\n", "")
+        with mock.patch.object(mod, "probe", return_value=result):
+            self.assertEqual(mod.nvidia_resizable_bar_states("/usr/bin/nvidia-smi"), {0: "Enabled", 1: "Disabled"})
+
+    def test_gpu_family_classification_covers_rtx_generations(self):
+        cases = [
+            ({"name": "NVIDIA GeForce RTX 2080 Ti", "compute_cap": 7.5}, "RTX 20 / Turing"),
+            ({"name": "NVIDIA GeForce RTX 3090", "compute_cap": 8.6}, "RTX 30 / Ampere"),
+            ({"name": "NVIDIA GeForce RTX 4090", "compute_cap": 8.9}, "RTX 40 / Ada"),
+            ({"name": "NVIDIA GeForce RTX 5090", "compute_cap": 12.0}, "RTX 50 / Blackwell"),
+            ({"name": "NVIDIA GB10", "compute_cap": 12.1}, "GB10 / Blackwell UMA"),
+        ]
+        for row, expected in cases:
+            with self.subTest(expected=expected):
+                self.assertEqual(mod.gpu_family(row), expected)
+
+    def test_pcie_ai_guidance_is_generation_specific(self):
+        rows = [
+            {"index": 0, "name": "NVIDIA GeForce RTX 2080 Ti", "compute_cap": 7.5},
+            {"index": 1, "name": "NVIDIA GeForce RTX 5090", "compute_cap": 12.0},
+        ]
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            mod.print_pcie_ai_guidance(rows)
+        text = output.getvalue()
+        self.assertIn("RTX 20/Turing: prefer FP16/INT8", text)
+        self.assertIn("RTX 50/Blackwell: FP8 block scaling needs CUDA 12.9+", text)
+        self.assertIn("not automated", text)
+
+    def test_validate_remote_target_records_pcie_platform_kind(self):
+        args = self.wizard_args(host="user@rtx", ssh_via=None, hosts=None, cluster_hosts=None, cluster=False, include_local=False)
+        info = {"host": "user@rtx", "linux": True, "detected": True, "gb10": False, "nvidia": True, "description": "RTX 4090", "sudo_nopasswd": True, "python": True, "error": ""}
+        with mock.patch.object(mod, "prepare_ssh_connection", return_value=None), mock.patch.object(mod, "ssh_probe_host", return_value=info), contextlib.redirect_stdout(io.StringIO()):
+            mod.validate_remote_target(args)
+        self.assertEqual(args.remote_hardware_kind, "nvidia-pcie")
+
+    def test_remote_pcie_probe_drives_platform_plan(self):
+        args = self.wizard_args(remote_hardware_kind="nvidia-pcie")
+        self.assertEqual(mod.default_setup_targets(args), mod.PCIE_SETUP)
+        self.assertEqual(mod.expand_targets(["setup"], args), mod.PCIE_SETUP)
+        keys = [spec["key"] for spec in mod.choice_specs(args)]
+        self.assertIn("persistence", keys)
+        self.assertNotIn("memory", keys)
+
+    def test_remote_pcie_plan_accepts_pcie_gpu_clock_bounds(self):
+        args = self.wizard_args(remote_hardware_kind="nvidia-pcie", gpu="1400")
+        mod.validate_tune_options(args)
+        self.assertEqual(args.gpu, 1400)
+
+    def test_pcie_gpu_clock_is_reviewed_as_experimental(self):
+        args = types.SimpleNamespace(remote_hardware_kind="nvidia-pcie")
+        self.assertEqual(mod.experimental_target_names(["gpu", "storage"], args), ["gpu"])
+        gb10_args = types.SimpleNamespace(remote_hardware_kind="gb10")
+        self.assertEqual(mod.experimental_target_names(["gpu", "storage"], gb10_args), [])
+
+    def test_pcie_default_undo_covers_pcie_setup_targets(self):
+        args = types.SimpleNamespace(remote_hardware_kind="nvidia-pcie")
+        self.assertEqual(set(mod.undo_expand_targets([], args)), {"services", "headless", "persistence", "storage"})
+
+    def test_pcie_platform_plan_hides_gb10_only_stable_targets(self):
+        args = self.wizard_args()
+        with mock.patch.object(mod, "hardware_kind", return_value="nvidia-pcie"):
+            self.assertEqual(mod.default_setup_targets(), mod.PCIE_SETUP)
+            self.assertEqual([spec["key"] for spec in mod.choice_specs(args)], ["persistence", "headless", "services"])
+            experimental = {spec["key"] for spec in mod.experimental_choice_specs(args)}
+            self.assertEqual(experimental, {"gpu", "thp", "power"})
+            with self.assertRaisesRegex(SystemExit, "GB10/UMA-specific"):
+                mod.validate_targets_for_platform(["cpu", "firmware", "storage"])
+
+    def test_power_percent_resolution_and_vbios_validation(self):
+        row = {"index": 0, "power_default": 350.0, "power_limit": 350.0, "power_min": 100.0, "power_max": 420.0}
+        watts = mod.resolve_power_limit(mod.parse_power_limit("80%"), row)
+        self.assertEqual(watts, 280.0)
+        mod.validate_power_rows([row], [0], {0: watts})
+        with self.assertRaisesRegex(SystemExit, "outside VBIOS constraints"):
+            mod.validate_power_rows([row], [0], {0: 90.0})
+
+    def test_pcie_ai_guidance_flags_old_cuda_for_rtx50_fp8(self):
+        rows = [{"index": 0, "name": "RTX 5090", "compute_cap": 12.0}]
+        with contextlib.redirect_stdout(io.StringIO()) as output:
+            mod.print_pcie_ai_guidance(rows, "12.8")
+        self.assertIn("below that FP8 block-scaling baseline", output.getvalue())
+
+    def test_clock_validation_refuses_driver_reported_maximum(self):
+        rows = [{"index": 0, "name": "RTX 4090", "max_graphics_clock": 2520.0}]
+        with self.assertRaises(SystemExit):
+            mod.validate_clock_rows(rows, [0], 3000)
+        mod.validate_clock_rows(rows, [0], 2400)
+
+    def test_power_validation_refuses_missing_vbios_constraints(self):
+        row = {"index": 0, "power_default": 350.0, "power_limit": 350.0, "power_min": None, "power_max": 420.0}
+        with self.assertRaises(SystemExit):
+            mod.validate_power_rows([row], [0], {0: 315.0})
+        with self.assertRaises(RuntimeError):
+            mod.resolve_power_limit(mod.parse_power_limit("90%"), {"index": 0, "power_default": None, "power_limit": 350.0})
+
+    def test_apply_power_captures_state_and_persists_unit(self):
+        with tempfile.TemporaryDirectory() as directory:
+            unit = Path(directory) / "power.service"
+            row = {"index": 0, "power_default": 350.0, "power_limit": 350.0, "power_min": 100.0, "power_max": 420.0}
+            args = types.SimpleNamespace(power_limit="80%", gpu_index=None)
+            state = {}
+            commands = []
+            with mock.patch.object(mod, "GPU_POWER_UNIT", unit), mock.patch.object(mod.shutil, "which", return_value="/usr/bin/nvidia-smi"), mock.patch.object(mod, "nvidia_gpu_inventory", return_value=[row]), mock.patch.object(mod, "run_change", side_effect=lambda cmd, dry, **kwargs: commands.append(cmd)), contextlib.redirect_stdout(io.StringIO()):
+                mod.apply_power(False, state, args)
+            self.assertEqual(state["originals"]["gpu_power_limits"], {"0": 350.0})
+            self.assertIn("ExecStart=/usr/bin/nvidia-smi -i 0 -pl 280", unit.read_text())
+            self.assertIn(["/usr/bin/nvidia-smi", "-i", "0", "-pl", "280"], commands)
+
+
+
+    def test_apply_gpu_can_target_one_pcie_gpu_and_capture_its_clock(self):
+        with tempfile.TemporaryDirectory() as directory:
+            unit = Path(directory) / "gpu.service"
+            rows = [
+                {"index": 0, "name": "RTX 3090"},
+                {"index": 1, "name": "RTX 4090"},
+            ]
+            state = {}
+            commands = []
+            with mock.patch.object(mod, "GPU_UNIT", unit), mock.patch.object(mod.shutil, "which", return_value="/usr/bin/nvidia-smi"), mock.patch.object(mod, "nvidia_gpu_inventory", return_value=rows), mock.patch.object(mod, "gpu_locked_clocks", return_value={"0": 0, "1": 2100}), mock.patch.object(mod, "run_change", side_effect=lambda cmd, dry, **kwargs: commands.append(cmd)), contextlib.redirect_stdout(io.StringIO()):
+                mod.apply_gpu(1800, False, state, gpu_index="1")
+            self.assertEqual(state["originals"]["gpu_locked_clocks"], {"1": 2100})
+            self.assertIn(["/usr/bin/nvidia-smi", "-i", "1", "-lgc", "0,1800"], commands)
+            self.assertNotIn(["/usr/bin/nvidia-smi", "-i", "0", "-lgc", "0,1800"], commands)
+            self.assertIn("ExecStart=/usr/bin/nvidia-smi -i 1 -lgc 0,1800", unit.read_text())
+
+    def test_gpu_undo_restores_each_recorded_gpu_clock(self):
+        with tempfile.TemporaryDirectory() as directory:
+            unit = Path(directory) / "gpu.service"
+            unit.write_text("[Unit]\n")
+            state = {"originals": {mod.file_original_key(unit): None, "gpu_locked_clocks": {"0": 0, "1": 2100}}, "applied_targets": ["gpu"]}
+            args = types.SimpleNamespace(host=None, dry_run=False, targets=["gpu"], interrupted_rollback=False)
+            commands = []
+            with mock.patch.object(mod, "GPU_UNIT", unit), mock.patch.object(mod, "LEGACY_GPU_UNIT", Path(directory) / "legacy.service"), mock.patch.object(mod.shutil, "which", return_value="/usr/bin/nvidia-smi"), mock.patch.object(mod, "run_change", side_effect=lambda cmd, dry, **kwargs: commands.append(cmd)), mock.patch.object(mod, "require_root"), mock.patch.object(mod, "load_state", return_value=state), mock.patch.object(mod, "save_state"), contextlib.redirect_stdout(io.StringIO()):
+                mod._undo_unlocked(args)
+            self.assertIn(["/usr/bin/nvidia-smi", "-i", "0", "-rgc"], commands)
+            self.assertIn(["/usr/bin/nvidia-smi", "-i", "1", "-lgc", "0,2100"], commands)
+
+
+    def test_gpu_undo_cleanup_clears_per_gpu_clock_originals(self):
+        state = {"originals": {"gpu_locked_clock": 0, "gpu_locked_clocks": {"0": 0}, "other": 1}, "applied_targets": ["gpu"]}
+        mod.clear_completed_undo_originals(state, "gpu")
+        self.assertNotIn("gpu_locked_clock", state["originals"])
+        self.assertNotIn("gpu_locked_clocks", state["originals"])
+        self.assertEqual(state["originals"]["other"], 1)
+
+    def test_power_originals_merge_across_subset_applications(self):
+        state = {"originals": {}}
+        mod.remember_original_mapping(state, "gpu_power_limits", {"0": 350.0})
+        mod.remember_original_mapping(state, "gpu_power_limits", {"0": 300.0, "1": 250.0})
+        self.assertEqual(state["originals"]["gpu_power_limits"], {"0": 350.0, "1": 250.0})
+
+    def test_power_undo_restores_recorded_limits(self):
+        with tempfile.TemporaryDirectory() as directory:
+            unit = Path(directory) / "power.service"
+            unit.write_text("[Unit]\n")
+            state = {"originals": {mod.file_original_key(unit): None, "gpu_power_limits": {"0": 350.0}}, "applied_targets": ["power"]}
+            args = types.SimpleNamespace(host=None, dry_run=False, targets=["power"], interrupted_rollback=False)
+            commands = []
+            with mock.patch.object(mod, "GPU_POWER_UNIT", unit), mock.patch.object(mod.shutil, "which", return_value="/usr/bin/nvidia-smi"), mock.patch.object(mod, "run_change", side_effect=lambda cmd, dry, **kwargs: commands.append(cmd)), mock.patch.object(mod, "require_root"), mock.patch.object(mod, "load_state", return_value=state), mock.patch.object(mod, "save_state"), contextlib.redirect_stdout(io.StringIO()):
+                mod._undo_unlocked(args)
+            self.assertFalse(unit.exists())
+            self.assertIn(["/usr/bin/nvidia-smi", "-i", "0", "-pl", "350"], commands)
+
     def test_experimental_specs_are_separate_and_target_order_is_stable(self):
         args = self.wizard_args()
         tui_specs = {spec["key"]: spec for spec in mod.tui_choice_specs(args, set())}
         self.assertIn("experimental", tui_specs)
         self.assertNotIn("oom", tui_specs)
         experimental = {spec["key"]: spec for spec in mod.experimental_choice_specs(args)}
-        self.assertEqual(set(experimental), {"thp", "oom", "driver", "cppc"})
+        self.assertEqual(set(experimental), {"thp", "oom", "driver", "cppc", "power"})
         self.assertTrue(all(spec["experimental"] for spec in experimental.values()))
         enabled = {"cpu": True, "memory": True, "display": True, "headless": True, "services": True, "thp": True, "oom": True, "driver": True, "cppc": True, "experimental": False}
         self.assertEqual(mod.targets_from_tui_enabled(args, enabled), ["time", "cpu", "memory", "thp", "oom", "storage", "display", "headless", "services", "driver", "cppc"])
@@ -1295,6 +1521,35 @@ class UtilityTests(unittest.TestCase):
         self.assertTrue(info["python"])
         self.assertNotIn("yes", info["description"])
 
+    def test_ssh_probe_parses_pcie_rtx_as_supported_not_gb10(self):
+        result = types.SimpleNamespace(returncode=0, stdout="__SPARKTUNER_UNAME__Linux\n--HARDWARE--\nNVIDIA GeForce RTX 4090\n--SUDO--\nyes\n--PYTHON--\nyes\n", stderr="")
+        with mock.patch.object(mod.subprocess, "run", return_value=result):
+            info = mod.ssh_probe_host("user@rtx")
+        self.assertTrue(info["detected"])
+        self.assertTrue(info["nvidia"])
+        self.assertFalse(info["gb10"])
+
+    def test_cluster_greenlight_refuses_platform_specific_mixed_plan(self):
+        args = types.SimpleNamespace(allow_non_gb10=False, dry_run=True)
+        infos = [
+            {"host": "spark", "linux": True, "detected": True, "gb10": True, "nvidia": True, "python": True, "sudo_nopasswd": True, "description": "GB10", "error": "", "source": "manual"},
+            {"host": "rtx", "linux": True, "detected": True, "gb10": False, "nvidia": True, "python": True, "sudo_nopasswd": True, "description": "RTX 4090", "error": "", "source": "manual"},
+        ]
+        with contextlib.redirect_stdout(io.StringIO()), self.assertRaises(SystemExit):
+            mod.cluster_greenlight(infos, args, targets=["gpu", "storage"])
+        with contextlib.redirect_stdout(io.StringIO()):
+            mod.cluster_greenlight(infos, args, targets=["storage", "services"])
+
+    def test_ssh_discovery_remains_gb10_specific(self):
+        def probe(host, timeout, strict_known=False):
+            if host == "spark":
+                return {"host": host, "linux": True, "detected": True, "gb10": True, "nvidia": True, "description": "GB10", "error": ""}
+            return {"host": host, "linux": True, "detected": True, "gb10": False, "nvidia": True, "description": "RTX 4090", "error": ""}
+        with mock.patch.object(mod.shutil, "which", return_value="/usr/bin/ssh"), mock.patch.object(mod, "ssh_candidates", return_value=["spark", "rtxbox"]), mock.patch.object(mod, "ssh_probe_host", side_effect=probe):
+            found, errors = mod.discover_ssh_target_details_with_errors()
+        self.assertEqual([info["host"] for info in found], ["spark"])
+        self.assertEqual(errors, [])
+
     def test_copy_remote_script_parses_temp_path(self):
         remote_path = str(Path(tempfile.gettempdir()) / "sparktuner.abc123")
         stdout = f"__SPARKTUNER_TMP__{remote_path}\n".encode()
@@ -2022,11 +2277,11 @@ class UtilityTests(unittest.TestCase):
             self.assertEqual(second.read_text(), "two")
 
     def test_branding_links_are_present(self):
-        self.assertEqual(mod.BRAND_NAME, "DGX Spark / GB10 System Optimiser")
+        self.assertEqual(mod.BRAND_NAME, "Local AI System Optimiser")
         self.assertEqual(mod.X_URL, "https://x.com/0xWhiteMage")
         self.assertEqual(mod.COMPANY_URL, "https://kearugalabs.com")
         self.assertEqual(mod.CONTACT_EMAIL, "mage@kearugalabs.com")
-        self.assertEqual(mod.VERSION, "0.3-dev")
+        self.assertEqual(mod.VERSION, "0.4-dev")
         for art in (mod.WHITEMAGE_ART_MINI, mod.WHITEMAGE_ART_MEDIUM):
             self.assertGreaterEqual(len(art), 10)
             self.assertTrue(any(color is not None for row in art for _, color in row))

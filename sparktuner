@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
-"""Safety-conscious system tuning for NVIDIA DGX Spark and other GB10 machines."""
+"""Safety-conscious local-AI system tuning for NVIDIA GB10 and RTX systems."""
 
 import argparse
 import base64
 import contextlib
 import copy
+import csv
 import ctypes
 import fcntl
 import getpass
@@ -30,8 +31,8 @@ import urllib.request
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 
-VERSION = "0.3-dev"
-BRAND_NAME = "DGX Spark / GB10 System Optimiser"
+VERSION = "0.4-dev"
+BRAND_NAME = "Local AI System Optimiser"
 BRAND_BYLINE = "by thewhitemage"
 X_URL = "https://x.com/0xWhiteMage"
 COMPANY_URL = "https://kearugalabs.com"
@@ -45,6 +46,7 @@ CHRONY_CONF = Path("/etc/chrony/chrony.conf")
 CHRONY_CONF_D = Path("/etc/chrony/conf.d")
 EARLYOOM_DEFAULT = Path("/etc/default/earlyoom")
 GPU_UNIT = Path("/etc/systemd/system/dgxgb10-gpu.service")
+GPU_POWER_UNIT = Path("/etc/systemd/system/aituner-gpu-power.service")
 LEGACY_GPU_UNIT = Path("/etc/systemd/system/dgxgb10-gpu-clock-cap.service")
 CPU_HELPER = Path("/usr/local/libexec/dgxgb10-cpu-cap")
 CPU_UNIT = Path("/etc/systemd/system/dgxgb10-cpu.service")
@@ -84,6 +86,7 @@ MANAGED_FILES = {
     "time": (CHRONY_CONF,),
     "cpu": (CPU_HELPER, CPU_UNIT),
     "gpu": (GPU_UNIT, LEGACY_GPU_UNIT),
+    "power": (GPU_POWER_UNIT,),
     "memory": (MEMORY_SYSCTL, MEMORY_WATCHDOG, MEMORY_WATCHDOG_UNIT),
     "thp": (THP_CONF,),
     "oom": (EARLYOOM_DEFAULT, MEMORY_WATCHDOG, MEMORY_WATCHDOG_UNIT, MEMORY_WATCHDOG_GUARD_DROPIN, *OOM_PROTECT_DROPINS.values()),
@@ -99,6 +102,7 @@ MANAGED_FILES = {
 MANAGED_UNITS = {
     "cpu": (CPU_UNIT.name,),
     "gpu": (GPU_UNIT.name, LEGACY_GPU_UNIT.name),
+    "power": (GPU_POWER_UNIT.name,),
     "memory": (MEMORY_WATCHDOG_UNIT.name,),
     "oom": (MEMORY_WATCHDOG_UNIT.name, "earlyoom.service"),
     "persistence": (PERSISTENCE_UNIT,),
@@ -106,10 +110,10 @@ MANAGED_UNITS = {
 
 SETUP = ["time", "cpu", "gpu", "memory", "storage", "display", "headless", "services"]
 INTERACTIVE_SETUP = ["time", "cpu", "gpu", "memory", "oom", "storage", "display", "headless", "services"]
-EXPERIMENTAL_TARGETS = ["thp", "driver", "cppc"]
-TUI_TARGET_ORDER = ["time", "cpu", "gpu", "memory", "thp", "oom", "storage", "display", "headless", "services", "driver", "cppc"]
+EXPERIMENTAL_TARGETS = ["thp", "driver", "cppc", "power"]
+TUI_TARGET_ORDER = ["time", "cpu", "gpu", "memory", "thp", "oom", "storage", "display", "headless", "services", "persistence", "driver", "cppc", "power"]
 CORE = ["time", "cpu", "gpu", "memory", "storage", "display"]
-SIMPLE_TWEAKS = {"time", "cpu", "gpu", "memory", "thp", "oom", "storage", "display", "headless", "services", "firmware", "docker", "wifi", "persistence", "kdump", "protect", "driver", "cppc"}
+SIMPLE_TWEAKS = {"time", "cpu", "gpu", "memory", "thp", "oom", "storage", "display", "headless", "services", "firmware", "docker", "wifi", "persistence", "kdump", "protect", "driver", "cppc", "power"}
 ALIASES = {
     "time-sync": "time",
     "gpu-clock-cap": "gpu",
@@ -257,7 +261,7 @@ def require_root(dry_run):
 
 
 def github_request(url, timeout=2):
-    request = urllib.request.Request(url, headers={"Accept": "application/vnd.github+json", "User-Agent": f"sparktuner/{VERSION}"})
+    request = urllib.request.Request(url, headers={"Accept": "application/vnd.github+json", "User-Agent": f"aituner/{VERSION}"})
     with urllib.request.urlopen(request, timeout=timeout) as response:
         return response.read(2_000_000)
 
@@ -754,13 +758,204 @@ def detect_hardware():
     return text or "unknown", gpu, detected
 
 
+def numeric_field(value):
+    text = str(value).strip()
+    if not text or text.upper() in {"N/A", "[N/A]", "NA"}:
+        return None
+    try:
+        return float(text)
+    except ValueError:
+        return None
+
+
+def nvidia_gpu_inventory(smi=None):
+    smi = smi or shutil.which("nvidia-smi")
+    if not smi:
+        return []
+    key_rows = [
+        ["index", "name", "compute_cap", "driver_version", "power.limit", "power.min_limit", "power.max_limit", "power.default_limit", "clocks.max.graphics", "pcie.link.gen.current", "pcie.link.width.current", "pcie.link.gen.max", "pcie.link.width.max"],
+        ["index", "name", "compute_cap", "driver_version", "power.limit"],
+        ["index", "name", "compute_cap"],
+        ["index", "name"],
+    ]
+    output = ""
+    keys = []
+    for query_keys in key_rows:
+        result = probe([smi, "--query-gpu=" + ",".join(query_keys), "--format=csv,noheader,nounits"], timeout=8)
+        if result.returncode == 0 and result.stdout.strip():
+            keys = query_keys
+            output = result.stdout.strip()
+            break
+    if not output:
+        return []
+    rows = []
+    canonical = {
+        "power.limit": "power_limit",
+        "power.min_limit": "power_min",
+        "power.max_limit": "power_max",
+        "power.default_limit": "power_default",
+        "clocks.max.graphics": "max_graphics_clock",
+        "pcie.link.gen.current": "pcie_gen",
+        "pcie.link.width.current": "pcie_width",
+        "pcie.link.gen.max": "pcie_gen_max",
+        "pcie.link.width.max": "pcie_width_max",
+    }
+    for parts in csv.reader(output.splitlines()):
+        if len(parts) < len(keys):
+            continue
+        row = {}
+        for key, part in zip(keys, parts):
+            row[canonical.get(key, key)] = part.strip()
+        row["index"] = int(numeric_field(row.get("index")) or 0)
+        for key in list(row):
+            if key not in {"index", "name", "driver_version"}:
+                row[key] = numeric_field(row[key])
+        rows.append(row)
+    return rows
+
+
+def gpu_family(row):
+    capability = row.get("compute_cap")
+    name = str(row.get("name", ""))
+    if capability == 7.5 or re.search(r"\bRTX\s*20\d\d", name, re.IGNORECASE):
+        return "RTX 20 / Turing"
+    if capability == 8.6 or re.search(r"\bRTX\s*30\d\d", name, re.IGNORECASE):
+        return "RTX 30 / Ampere"
+    if capability == 8.9 or re.search(r"\bRTX\s*40\d\d", name, re.IGNORECASE):
+        return "RTX 40 / Ada"
+    if capability == 12.0 or re.search(r"\bRTX\s*50\d\d", name, re.IGNORECASE):
+        return "RTX 50 / Blackwell"
+    if capability == 12.1 or "GB10" in name.upper():
+        return "GB10 / Blackwell UMA"
+    if capability is not None:
+        return f"NVIDIA compute capability {capability:g}"
+    return "NVIDIA GPU"
+
+
+def gpu_ai_capability_text(row):
+    capability = row.get("compute_cap")
+    if capability == 7.5:
+        return "FP16/INT8 tensor generation; no BF16"
+    if capability == 8.6:
+        return "BF16 capable; no FP8 in NVIDIA Transformer Engine support"
+    if capability == 8.9:
+        return "BF16 and per-tensor FP8 capable with a sufficiently new CUDA/cuBLASLt stack"
+    if capability == 12.0:
+        return "BF16/FP8 capable; FP8 block scaling needs CUDA 12.9+ and NVFP4 support is partial on 12.x"
+    if capability == 12.1:
+        return "GB10 Blackwell-class AI capability with unified-memory system behaviour"
+    return "capability depends on the installed CUDA/runtime stack"
+
+
+def nvidia_resizable_bar_states(smi):
+    if not smi:
+        return {}
+    result = probe([smi, "--query-gpu=index,resizable_bar", "--format=csv,noheader,nounits"], timeout=5)
+    if getattr(result, "returncode", 0) or not result.stdout.strip():
+        return {}
+    states = {}
+    for parts in csv.reader(result.stdout.strip().splitlines()):
+        if len(parts) < 2:
+            continue
+        index = numeric_field(parts[0])
+        if index is not None:
+            states[int(index)] = parts[1].strip()
+    return states
+
+
+def nvidia_cuda_version(smi):
+    if not smi:
+        return None
+    result = probe([smi], timeout=5)
+    match = re.search(r"CUDA Version:\s*([0-9]+(?:\.[0-9]+)?)", result.stdout)
+    return match.group(1) if match else None
+
+
+def gpu_inventory_line(row):
+    pieces = [
+        f"gpu{row['index']} {row.get('name', 'NVIDIA GPU')}",
+        gpu_family(row),
+        f"cc {row.get('compute_cap') or 'unknown'}",
+    ]
+    if row.get("driver_version"):
+        pieces.append(f"driver {row['driver_version']}")
+    if row.get("power_limit") is not None:
+        power = f"power {fmt_watts(row['power_limit'])} W"
+        if row.get("power_min") is not None and row.get("power_max") is not None:
+            power += f" (VBIOS {fmt_watts(row['power_min'])}-{fmt_watts(row['power_max'])} W)"
+        pieces.append(power)
+    if row.get("pcie_gen") is not None and row.get("pcie_width") is not None:
+        link = f"PCIe gen{row['pcie_gen']:g} x{row['pcie_width']:g}"
+        if row.get("pcie_gen_max") is not None and row.get("pcie_width_max") is not None:
+            link += f"/max gen{row['pcie_gen_max']:g} x{row['pcie_width_max']:g}"
+        pieces.append(link)
+    return "; ".join(pieces)
+
+
+_HARDWARE_KIND_CACHE = None
+
+
+def hardware_kind(refresh=False):
+    global _HARDWARE_KIND_CACHE
+    if _HARDWARE_KIND_CACHE is not None and not refresh:
+        return _HARDWARE_KIND_CACHE
+    _description, _gpu, gb10_detected = detect_hardware()
+    if gb10_detected:
+        kind = "gb10"
+    elif nvidia_gpu_inventory():
+        kind = "nvidia-pcie"
+    else:
+        kind = "unknown"
+    _HARDWARE_KIND_CACHE = kind
+    return kind
+
+
+GB10_ONLY_TARGETS = {"time", "cpu", "memory", "oom", "display", "driver", "cppc", "firmware"}
+PCIE_SETUP = ["storage", "persistence", "headless", "services"]
+
+
+def planned_hardware_kind(args=None):
+    return getattr(args, "remote_hardware_kind", None) or hardware_kind()
+
+
+def default_setup_targets(args=None):
+    if planned_hardware_kind(args) == "nvidia-pcie":
+        return list(PCIE_SETUP)
+    return list(SETUP)
+
+
+def validate_targets_for_platform(targets):
+    kind = hardware_kind()
+    if kind == "gb10" and "power" in targets:
+        raise SystemExit("error: power is currently validated only for PCIe NVIDIA GPUs; use GB10 gpu clock tuning instead")
+    if kind != "nvidia-pcie":
+        return
+    blocked = [target for target in targets if target in GB10_ONLY_TARGETS]
+    if blocked:
+        raise SystemExit(
+            "error: these targets are GB10/UMA-specific and are refused on PCIe NVIDIA systems: "
+            + ", ".join(blocked)
+            + "; use storage, headless, services, persistence, gpu, power, or other generic targets explicitly"
+        )
+
+
+def baseline_choice_keys(args=None):
+    if planned_hardware_kind(args) == "nvidia-pcie":
+        return {"storage"}
+    return {"time", "storage"}
+
+
 def check_platform(args):
     description, _, detected = detect_hardware()
     print(f"platform: {description}")
-    if not detected and not args.allow_non_gb10:
-        raise SystemExit("error: GB10/DGX Spark was not detected; rerun with --allow-non-gb10 if you are certain")
-    if not detected:
-        print("warning: proceeding on unrecognized hardware because --allow-non-gb10 was supplied")
+    if detected:
+        return
+    if nvidia_gpu_inventory():
+        print("platform class: NVIDIA PCIe GPU system")
+        return
+    if not args.allow_non_gb10:
+        raise SystemExit("error: no supported NVIDIA GB10/RTX GPU was detected; rerun with --allow-non-gb10 if you are certain")
+    print("warning: proceeding on unrecognized hardware because --allow-non-gb10 was supplied")
 
 
 def uses_password_auth(password):
@@ -997,10 +1192,10 @@ def ssh_probe_host(host, connect_timeout=4, password=None, strict_known=False, j
     try:
         result = subprocess.run(cmd, text=True, capture_output=True, timeout=connect_timeout + 4, check=False, **ssh_kwargs(password))
     except (OSError, subprocess.TimeoutExpired) as exc:
-        return {"host": host, "linux": False, "detected": False, "description": "", "sudo_nopasswd": False, "python": False, "error": str(exc)}
+        return {"host": host, "linux": False, "detected": False, "gb10": False, "nvidia": False, "description": "", "sudo_nopasswd": False, "python": False, "error": str(exc)}
     if result.returncode:
         error = (result.stderr or result.stdout).strip().splitlines()
-        return {"host": host, "linux": False, "detected": False, "description": "", "sudo_nopasswd": False, "python": False, "error": error[-1] if error else "ssh failed"}
+        return {"host": host, "linux": False, "detected": False, "gb10": False, "nvidia": False, "description": "", "sudo_nopasswd": False, "python": False, "error": error[-1] if error else "ssh failed"}
     lines = result.stdout.splitlines()
     uname_line = next((line for line in lines if line.startswith("__SPARKTUNER_UNAME__")), "")
     system = uname_line.removeprefix("__SPARKTUNER_UNAME__").strip()
@@ -1018,10 +1213,14 @@ def ssh_probe_host(host, connect_timeout=4, password=None, strict_known=False, j
         python_available = any(line.strip() == "yes" for line in lines[marker + 1:])
     hardware = " ".join(line.strip() for line in hardware_lines if line.strip() and line.strip() != "--HARDWARE--")
     lower = hardware.lower()
+    gb10 = any(token in lower for token in GB10_TOKENS)
+    nvidia = gb10 or bool(re.search(r"\b(?:rtx|geforce|quadro|nvidia)\b", lower))
     return {
         "host": host,
         "linux": system == "Linux",
-        "detected": any(token in lower for token in GB10_TOKENS),
+        "detected": nvidia,
+        "gb10": gb10,
+        "nvidia": nvidia,
         "description": hardware or "unknown",
         "sudo_nopasswd": sudo_nopasswd,
         "python": python_available,
@@ -1061,12 +1260,14 @@ def validate_remote_target(args):
     if info["error"]:
         raise SystemExit(f"error: cannot reach {host} with SSH {auth_note} authentication: {info['error']}")
     if not info["linux"]:
-        raise SystemExit(f"error: remote target {host} is not Linux; sparktuner targets Linux DGX Spark/GB10 systems")
+        raise SystemExit(f"error: remote target {host} is not Linux; aituner targets supported Linux NVIDIA GB10/RTX systems")
     if not info.get("python", False):
         raise SystemExit(f"error: remote target {host} does not have python3; install python3 before remote tuning")
     print(f"remote platform: {info['description']}", flush=True)
+    args.remote_hardware_kind = "gb10" if info.get("gb10") else "nvidia-pcie" if info.get("nvidia") else "unknown"
+    print(f"remote platform class: {args.remote_hardware_kind}", flush=True)
     if not info["detected"] and not args.allow_non_gb10:
-        raise SystemExit("error: remote GB10/DGX Spark was not detected; rerun with --allow-non-gb10 if you are certain")
+        raise SystemExit("error: remote supported NVIDIA GB10/RTX GPU was not detected; rerun with --allow-non-gb10 if you are certain")
     if not info["detected"]:
         print("warning: proceeding on unrecognized remote hardware because --allow-non-gb10 was supplied")
 
@@ -1145,7 +1346,7 @@ def discover_ssh_target_details_with_errors():
         futures = {pool.submit(ssh_probe_host, host, 2, strict_known=True): host for host in candidates}
         for future in as_completed(futures):
             info = future.result()
-            if info["linux"] and info["detected"]:
+            if info["linux"] and info.get("gb10", info.get("detected")):
                 found.append(info)
             elif info.get("error"):
                 errors.append(f"{info['host']}: {info['error']}")
@@ -1201,6 +1402,9 @@ def remote_argv(remote_path, targets, args, streaming=False, sudo_password=False
     if args.keep_dashboard:
         argv.append("--keep-dashboard")
     argv.extend(["--gpu", str(args.gpu), "--cpu", str(args.cpu), "--governor", args.governor])
+    argv.extend(["--power-limit", str(getattr(args, "power_limit", "90%"))])
+    if getattr(args, "gpu_index", None):
+        argv.extend(["--gpu-index", str(args.gpu_index)])
     argv.extend(["--readahead", str(args.readahead), "--min-free-mb", str(args.min_free_mb), "--watermark", str(args.watermark)])
     argv.extend(["--display", args.display, "--services", args.services])
     argv.extend(["--oom-policy", args.oom_policy])
@@ -1467,7 +1671,15 @@ def ssh_probe_sudo_with_password(host, sudo_secret, strict_known=False, jump=Non
     return result.returncode == 0
 
 
-def cluster_greenlight(infos, args, require_sudo_nopasswd=False):
+def ssh_info_kind(info):
+    if info.get("gb10"):
+        return "gb10"
+    if info.get("nvidia"):
+        return "nvidia-pcie"
+    return "unknown"
+
+
+def cluster_greenlight(infos, args, require_sudo_nopasswd=False, targets=None):
     print("cluster preflight:")
     failures = []
     sudo_secret = sudo_password_value(args)
@@ -1482,8 +1694,8 @@ def cluster_greenlight(infos, args, require_sudo_nopasswd=False):
             failures.append(f"{host}: not Linux")
             print(f"  ✗ {host} ({source}): not Linux")
         elif not info.get("detected") and not getattr(args, "allow_non_gb10", False):
-            failures.append(f"{host}: GB10/DGX Spark not detected")
-            print(f"  ✗ {host} ({source}): GB10/DGX Spark not detected")
+            failures.append(f"{host}: supported NVIDIA GPU not detected")
+            print(f"  ✗ {host} ({source}): supported NVIDIA GPU not detected")
         elif not info.get("python", False):
             failures.append(f"{host}: python3 unavailable")
             print(f"  ✗ {host} ({source}): python3 unavailable")
@@ -1495,18 +1707,26 @@ def cluster_greenlight(infos, args, require_sudo_nopasswd=False):
                 failures.append(f"{host}: passwordless sudo unavailable")
                 print(f"  ✗ {host} ({source}): passwordless sudo unavailable for noninteractive apply")
                 continue
-            note = info.get("description") or "unknown hardware"
+            note = (info.get("description") or "unknown hardware") + f" [{ssh_info_kind(info)}]"
             if not info.get("detected"):
                 note += " (allowed by --allow-non-gb10)"
             note += "; sudo password verified"
             print(f"  ✓ {host} ({source}): {note}")
         else:
-            note = info.get("description") or "unknown hardware"
+            note = (info.get("description") or "unknown hardware") + f" [{ssh_info_kind(info)}]"
             if not info.get("detected"):
                 note += " (allowed by --allow-non-gb10)"
             if not args.dry_run and not info.get("sudo_nopasswd", False):
                 note += "; sudo may prompt"
             print(f"  ✓ {host} ({source}): {note}")
+    kinds = {ssh_info_kind(info) for info in infos if info.get("detected") and not info.get("error")}
+    mixed = len({"gb10" if kind == "gb10" else "nvidia-pcie" for kind in kinds if kind in {"gb10", "nvidia-pcie"}}) > 1
+    if mixed:
+        generic_safe = {"storage", "headless", "services", "persistence"}
+        incompatible = [target for target in (targets or []) if target not in generic_safe]
+        if incompatible or not targets:
+            failures.append("mixed GB10/PCIe RTX hosts cannot share this platform-specific plan; run them separately or use only storage/headless/services/persistence")
+            print("  ✗ mixed platform classes: GB10 and PCIe RTX hosts need separate platform-specific plans")
     if failures:
         raise SystemExit("error: cluster preflight failed; no hosts were changed: " + "; ".join(failures))
     print("cluster preflight: all hosts green-lit")
@@ -1514,10 +1734,13 @@ def cluster_greenlight(infos, args, require_sudo_nopasswd=False):
 
 def local_cluster_info(args):
     description, _, detected = detect_hardware()
+    kind = hardware_kind()
     return {
         "host": "local",
         "linux": platform.system() == "Linux",
-        "detected": detected,
+        "detected": detected or kind == "nvidia-pcie",
+        "gb10": kind == "gb10",
+        "nvidia": kind in {"gb10", "nvidia-pcie"},
         "description": description,
         "sudo_nopasswd": hasattr(os, "geteuid") and os.geteuid() == 0,
         "python": True,
@@ -1528,7 +1751,7 @@ def local_cluster_info(args):
 
 def confirm_cluster_apply(hosts, args, tui=False):
     print("cluster peers: " + ", ".join(hosts))
-    print("note: each peer receives a temporary sparktuner payload over SSH; nothing is installed permanently on the peer")
+    print("note: each peer receives a temporary aituner payload over SSH; nothing is installed permanently on the peer")
     if args.dry_run or args.yes or tui:
         return
     if not sys.stdin.isatty():
@@ -1555,7 +1778,7 @@ def perform_cluster_apply(targets, args, line_callback=None):
     if getattr(args, "include_local", False):
         infos.append(local_cluster_info(args))
     infos.extend(probe_cluster_candidates(entries, args))
-    cluster_greenlight(infos, args, require_sudo_nopasswd=line_callback is not None or not sys.stdin.isatty())
+    cluster_greenlight(infos, args, require_sudo_nopasswd=line_callback is not None or not sys.stdin.isatty(), targets=targets)
     hosts = [info["host"] for info in infos]
     confirm_cluster_apply(hosts, args, tui=line_callback is not None)
     completed = []
@@ -1582,7 +1805,7 @@ def perform_cluster_apply(targets, args, line_callback=None):
         args.host = None
         clear_remote_passwords(args, preserve_sudo=True)
     print("\nCluster sync complete for: " + ", ".join(completed))
-    print("Run `sparktuner cluster` to inspect the topology again, or verify each peer with `sparktuner status --host <peer>`.")
+    print("Run `aituner cluster` to inspect the topology again, or verify each peer with `aituner status --host <peer>`.")
 
 
 def cluster(args):
@@ -1592,14 +1815,14 @@ def cluster(args):
     print("\ntrusted GB10 SSH peers:")
     if not infos:
         print("  none discovered")
-        print("  add peers to SSH config/known_hosts with key-based access, then rerun `sparktuner cluster`")
+        print("  add peers to SSH config/known_hosts with key-based access, then rerun `aituner cluster`")
     else:
         for info in infos:
             print(f"  {info['host']}: {info.get('description') or 'unknown'}")
     print("\nTo sync an explicit plan without installing sparktuner on peers:")
-    print("  sparktuner apply cpu gpu memory storage --cluster --yes")
-    print("  sudo sparktuner apply cpu gpu memory storage --include-local --hosts 192.168.100.11,192.168.100.12 --yes")
-    print("  sparktuner apply cpu gpu memory storage --hosts spark2,spark3 --ssh-via user@relay-spark --yes")
+    print("  aituner apply cpu gpu memory storage --cluster --yes")
+    print("  sudo aituner apply cpu gpu memory storage --include-local --hosts 192.168.100.11,192.168.100.12 --yes")
+    print("  aituner apply cpu gpu memory storage --hosts spark2,spark3 --ssh-via user@relay-spark --yes")
     print("Use --dry-run first. Every host is probed before any mutation; peers are then processed one at a time and the first failure stops the sync.")
 
 def parse_cpu_value(value, force=False):
@@ -1613,15 +1836,18 @@ def parse_cpu_value(value, force=False):
     return mhz
 
 
-def parse_gpu_value(value):
+def parse_gpu_value(value, pcie=None):
     if str(value).lower() == "uncapped":
         return "uncapped"
     try:
         mhz = int(value)
     except (TypeError, ValueError):
         raise SystemExit("error: --gpu must be uncapped or a MHz value") from None
-    if not (1800 <= mhz <= 3003):
-        raise SystemExit("error: --gpu must be uncapped or between 1800 and 3003 MHz")
+    if pcie is None:
+        pcie = hardware_kind() == "nvidia-pcie"
+    minimum, maximum = (300, 4000) if pcie else (1800, 3003)
+    if not (minimum <= mhz <= maximum):
+        raise SystemExit(f"error: --gpu must be uncapped or between {minimum} and {maximum} MHz")
     return mhz
 
 def parse_firmware_refresh_time(value):
@@ -1635,7 +1861,7 @@ def parse_firmware_refresh_time(value):
 
 def validate_tune_options(args):
     args.cpu = parse_cpu_value(args.cpu, args.force)
-    args.gpu = parse_gpu_value(args.gpu)
+    args.gpu = parse_gpu_value(args.gpu, planned_hardware_kind(args) == "nvidia-pcie" or cluster_batch_requested(args))
     args.display_explicit = args.display is not None
     if args.display is None:
         args.display = "auto" if args.keep_desktop else "0.5"
@@ -1664,10 +1890,12 @@ def validate_tune_options(args):
 
 def prepare_target(args):
     if args.host:
-        validate_remote_target(args)
+        if not getattr(args, "target_prepared", False):
+            validate_remote_target(args)
+            args.target_prepared = True
         return
     if platform.system() != "Linux":
-        raise SystemExit("error: local tuning is Linux-only; use --host user@machine to control a Linux DGX Spark/GB10 over SSH")
+        raise SystemExit("error: local tuning is Linux-only; use --host user@machine to control a supported Linux NVIDIA system over SSH")
     require_root(args.dry_run)
     check_platform(args)
     args.target_prepared = True
@@ -1730,18 +1958,22 @@ def apply_time(dry_run, state):
     print("note: an already-latched EC is not cleared by software; shut down, remove AC power for 1-5 minutes, then boot")
 
 
-def gpu_unit_text(mhz):
-    smi = "/usr/bin/nvidia-smi"
+def gpu_unit_text(mhz, indices=None, smi_path="/usr/bin/nvidia-smi"):
+    indices = indices or [None]
+    starts = ""
+    stops = ""
+    for index in indices:
+        selector = f" -i {index}" if index is not None else ""
+        starts += f"ExecStart={smi_path}{selector} -lgc 0,{mhz}\n"
+        stops += f"ExecStop=-{smi_path}{selector} -rgc\n"
     return f"""[Unit]
-Description=DGX GB10 GPU clock ceiling ({mhz} MHz)
+Description=Local AI GPU clock ceiling ({mhz} MHz)
 After=nvidia-persistenced.service
 StartLimitIntervalSec=0
 
 [Service]
 Type=oneshot
-ExecStart={smi} -lgc 0,{mhz}
-ExecStop=-{smi} -rgc
-RemainAfterExit=yes
+{starts}{stops}RemainAfterExit=yes
 TimeoutStartSec=60
 TimeoutStopSec=30
 
@@ -1761,18 +1993,60 @@ def gpu_locked_clock_mhz(smi):
         raise RuntimeError("could not parse the current locked GPU clock; rollback would be incomplete") from exc
 
 
-def remember_gpu_clock(state, smi, dry_run):
-    if state is not None and smi and not dry_run:
-        remember(state, "gpu_locked_clock", gpu_locked_clock_mhz(smi))
+def gpu_locked_clocks(smi):
+    result = probe([smi, "--query-gpu=index,clocks.locked.graphics", "--format=csv,noheader,nounits"])
+    if getattr(result, "returncode", 0) or not result.stdout.strip():
+        first = gpu_locked_clock_mhz(smi)
+        return {"0": first}
+    values = {}
+    for parts in csv.reader(result.stdout.strip().splitlines()):
+        if len(parts) < 2:
+            continue
+        index = numeric_field(parts[0])
+        if index is None:
+            continue
+        clock = numeric_field(parts[1])
+        values[str(int(index))] = int(clock or 0)
+    if not values:
+        raise RuntimeError("could not parse current locked GPU clocks; rollback would be incomplete")
+    return values
 
 
-def apply_gpu_uncapped(dry_run, state=None):
+def remember_gpu_clock(state, smi, dry_run, selected=None):
+    if state is None or not smi or dry_run:
+        return
+    clocks = gpu_locked_clocks(smi)
+    if selected is not None:
+        wanted = {str(index) for index in selected if index is not None}
+        if wanted:
+            clocks = {index: clock for index, clock in clocks.items() if index in wanted}
+    remember_original_mapping(state, "gpu_locked_clocks", clocks)
+    if "0" in clocks:
+        remember(state, "gpu_locked_clock", clocks["0"])
+
+
+def selected_gpu_indices(smi, gpu_index, dry_run):
+    rows = nvidia_gpu_inventory(smi) if smi else []
+    if rows:
+        return parse_gpu_indices(gpu_index, rows)
+    if not dry_run and gpu_index not in {None, "", "all"}:
+        raise RuntimeError("NVIDIA GPU inventory is unavailable; cannot validate --gpu-index")
+    return [None]
+
+
+def apply_gpu_uncapped(dry_run, state=None, gpu_index=None):
     smi = shutil.which("nvidia-smi")
     if not smi and not dry_run:
         raise RuntimeError("nvidia-smi was not found")
-    remember_gpu_clock(state, smi, dry_run)
-    if smi or dry_run:
-        run_change([smi or "/usr/bin/nvidia-smi", "-rgc"], dry_run)
+    indices = selected_gpu_indices(smi, gpu_index, dry_run)
+    remember_gpu_clock(state, smi, dry_run, indices)
+    for index in indices:
+        command = [smi or "/usr/bin/nvidia-smi"]
+        if index is not None:
+            command += ["-i", str(index)]
+        command.append("-rgc")
+        if smi or dry_run:
+            run_change(command, dry_run)
     for unit in (GPU_UNIT, LEGACY_GPU_UNIT):
         run_change(["systemctl", "disable", "--now", unit.name], dry_run, check=False)
         remove_path(unit, dry_run)
@@ -1780,20 +2054,162 @@ def apply_gpu_uncapped(dry_run, state=None):
     print("GPU clock cap removed; firmware, power, and thermal limits still apply")
 
 
-def apply_gpu(mhz, dry_run, state=None):
+def validate_clock_rows(rows, selected, mhz):
+    errors = []
+    for row in rows:
+        maximum = row.get("max_graphics_clock")
+        if row.get("index") in selected and maximum is not None and mhz > maximum:
+            errors.append(f"GPU {row['index']} maximum is {fmt_watts(maximum)} MHz")
+    if errors:
+        raise SystemExit("error: requested GPU clock exceeds driver-reported capability: " + "; ".join(errors))
+
+
+def apply_gpu(mhz, dry_run, state=None, gpu_index=None):
     mhz = parse_gpu_value(mhz)
     if mhz == "uncapped":
-        apply_gpu_uncapped(dry_run, state)
+        if gpu_index not in {None, "", "all"}:
+            raise SystemExit("error: --gpu-index cannot be combined with --gpu uncapped because uncapped removes the persistent all-GPU clock unit; reset the GPU target or apply a clock value instead")
+        apply_gpu_uncapped(dry_run, state, gpu_index)
         return
     smi = shutil.which("nvidia-smi")
     if not smi and not dry_run:
         raise RuntimeError("nvidia-smi was not found")
-    remember_gpu_clock(state, smi, dry_run)
-    if smi or dry_run:
-        run_change([smi or "/usr/bin/nvidia-smi", "-lgc", f"0,{mhz}"], dry_run)
-    write_change(GPU_UNIT, gpu_unit_text(mhz), dry_run)
+    indices = selected_gpu_indices(smi, gpu_index, dry_run)
+    rows = nvidia_gpu_inventory(smi) if smi else []
+    validate_clock_rows(rows, indices, mhz)
+    remember_gpu_clock(state, smi, dry_run, indices)
+    for index in indices:
+        command = [smi or "/usr/bin/nvidia-smi"]
+        if index is not None:
+            command += ["-i", str(index)]
+        command += ["-lgc", f"0,{mhz}"]
+        if smi or dry_run:
+            run_change(command, dry_run)
+    write_change(GPU_UNIT, gpu_unit_text(mhz, indices, smi or "/usr/bin/nvidia-smi"), dry_run)
     run_change(["systemctl", "daemon-reload"], dry_run)
     run_change(["systemctl", "enable", "--now", GPU_UNIT.name], dry_run)
+
+
+def remember_original_mapping(state, key, values):
+    if state is None:
+        return
+    originals = state.setdefault("originals", {})
+    current = originals.get(key)
+    if not isinstance(current, dict):
+        originals[key] = dict(values)
+        return
+    for item_key, value in values.items():
+        current.setdefault(item_key, value)
+
+
+def parse_gpu_indices(value, rows):
+    available = [row["index"] for row in rows]
+    if value in {None, "", "all"}:
+        return available
+    try:
+        selected = [int(part.strip()) for part in str(value).split(",") if part.strip()]
+    except ValueError:
+        raise SystemExit("error: --gpu-index must be a comma-separated list of GPU indices") from None
+    unknown = [index for index in selected if index not in available]
+    if not selected or unknown:
+        raise SystemExit("error: unknown --gpu-index value(s): " + ", ".join(map(str, unknown or selected)))
+    return list(dict.fromkeys(selected))
+
+
+def parse_power_limit(value):
+    text = str(value or "").strip().lower()
+    if text.endswith("%"):
+        try:
+            percent = float(text[:-1])
+        except ValueError:
+            raise SystemExit("error: --power-limit must be watts or a percentage such as 85%") from None
+        if not (1 <= percent <= 200):
+            raise SystemExit("error: --power-limit percentage must be between 1% and 200%")
+        return ("percent", percent)
+    try:
+        watts = float(text)
+    except ValueError:
+        raise SystemExit("error: --power-limit must be watts or a percentage such as 85%") from None
+    if watts <= 0:
+        raise SystemExit("error: --power-limit must be positive")
+    return ("watts", watts)
+
+
+def fmt_watts(value):
+    value = float(value)
+    return f"{value:.0f}" if value.is_integer() else f"{value:.1f}".rstrip("0").rstrip(".")
+
+
+def resolve_power_limit(spec, row):
+    kind, value = spec
+    if kind == "watts":
+        return value
+    base = row.get("power_default")
+    if base is None:
+        raise RuntimeError(f"GPU {row['index']} does not report a default power limit; use an absolute --power-limit in watts")
+    return round(base * value / 100, 1)
+
+
+def validate_power_rows(rows, selected, watts_by_index):
+    errors = []
+    for row in rows:
+        if row["index"] not in selected:
+            continue
+        watts = watts_by_index[row["index"]]
+        minimum = row.get("power_min")
+        maximum = row.get("power_max")
+        if minimum is None or maximum is None:
+            errors.append(f"GPU {row['index']} does not report VBIOS power constraints")
+            continue
+        if watts < minimum:
+            errors.append(f"GPU {row['index']} minimum is {fmt_watts(minimum)} W")
+        if watts > maximum:
+            errors.append(f"GPU {row['index']} maximum is {fmt_watts(maximum)} W")
+    if errors:
+        raise SystemExit("error: requested power limit is outside VBIOS constraints: " + "; ".join(errors))
+
+
+def gpu_power_unit_text(entries, smi_path="/usr/bin/nvidia-smi"):
+    commands = "".join(f"ExecStart={smi_path} -i {index} -pl {fmt_watts(watts)}\n" for index, watts in entries)
+    return f"""[Unit]
+Description=Local AI GPU power limit
+After=nvidia-persistenced.service
+StartLimitIntervalSec=0
+
+[Service]
+Type=oneshot
+{commands}RemainAfterExit=yes
+TimeoutStartSec=60
+
+[Install]
+WantedBy=multi-user.target
+"""
+
+
+def apply_power(dry_run, state, args):
+    spec = parse_power_limit(getattr(args, "power_limit", None))
+    smi = shutil.which("nvidia-smi")
+    rows = nvidia_gpu_inventory(smi) if smi else []
+    if not rows:
+        if not dry_run:
+            raise RuntimeError("nvidia-smi was not found or no NVIDIA GPU inventory was available")
+        rows = [{"index": 0, "name": "dry-run NVIDIA GPU", "power_min": 100.0, "power_max": 450.0, "power_default": 350.0, "power_limit": 350.0}]
+    selected = parse_gpu_indices(getattr(args, "gpu_index", None), rows)
+    watts_by_index = {}
+    for row in rows:
+        if row["index"] in selected:
+            watts_by_index[row["index"]] = resolve_power_limit(spec, row)
+    validate_power_rows(rows, selected, watts_by_index)
+    if state is not None and not dry_run:
+        remember_original_mapping(state, "gpu_power_limits", {str(row["index"]): row.get("power_limit") for row in rows if row["index"] in selected})
+    remember_file_original(state, GPU_POWER_UNIT)
+    entries = sorted(watts_by_index.items())
+    for index, watts in entries:
+        run_change([smi or "/usr/bin/nvidia-smi", "-i", str(index), "-pl", fmt_watts(watts)], dry_run)
+    write_change(GPU_POWER_UNIT, gpu_power_unit_text(entries, smi or "/usr/bin/nvidia-smi"), dry_run)
+    run_change(["systemctl", "daemon-reload"], dry_run)
+    run_change(["systemctl", "enable", GPU_POWER_UNIT.name], dry_run)
+    print("note: experimental GPU power limiting is workload- and board-specific; benchmark tokens/s, watts, temperature, and stability before keeping it")
 
 
 def cpu_helper_text():
@@ -2767,7 +3183,7 @@ def oom_protection_dropin_text(unit):
         "earlyoom.service": "16M",
     }.get(unit, "64M")
     return (
-        "# Managed by sparktuner. Remove with: sparktuner undo oom\n"
+        "# Managed by sparktuner. Remove with: aituner undo oom\n"
         "[Service]\n"
         "OOMScoreAdjust=-1000\n"
         f"MemoryMin={memory_min}\n"
@@ -2786,7 +3202,7 @@ def memory_watchdog_guard_dropin_text(args=None):
     _policy, _term, _kill, prefer, avoid = validate_oom_options(args)
     protect = DEFAULT_GUARD_PROTECT if avoid == DEFAULT_OOM_AVOID else "|".join(part for part in (DEFAULT_GUARD_PROTECT, avoid) if part)
     lines = [
-        "# Managed by sparktuner. Remove with: sparktuner undo oom",
+        "# Managed by sparktuner. Remove with: aituner undo oom",
         "[Service]",
         systemd_environment_line("SPARKTUNER_MEMGUARD_KILL", "1"),
         systemd_environment_line("SPARKTUNER_MEMGUARD_SOFT_GIB", args.memguard_soft_gib),
@@ -2901,7 +3317,7 @@ def apply_storage(kb, device, dry_run, state):
         sysfs.write_text(str(kb))
     print(f"+ set {sysfs} to {kb} KiB")
     content = (
-        "# Managed by sparktuner. Remove with: sparktuner undo storage\n"
+        "# Managed by sparktuner. Remove with: aituner undo storage\n"
         f'ACTION=="add|change", SUBSYSTEM=="block", KERNEL=="{name}", ATTR{{queue/read_ahead_kb}}="{kb}"\n'
     )
     remember_file_original(state, READAHEAD_RULE)
@@ -3031,7 +3447,7 @@ def apply_headless(dry_run, state, force=False):
 
 def protect_service_content(memory_min="256M"):
     return (
-        "# Managed by sparktuner. Remove with: sparktuner undo protect\n"
+        "# Managed by sparktuner. Remove with: aituner undo protect\n"
         "[Service]\n"
         f"MemoryMin={memory_min}\n"
         "CPUWeight=1000\n"
@@ -3041,7 +3457,7 @@ def protect_service_content(memory_min="256M"):
 
 def protect_user_slice_content():
     return (
-        "# Managed by sparktuner. Remove with: sparktuner undo protect\n"
+        "# Managed by sparktuner. Remove with: aituner undo protect\n"
         "[Slice]\n"
         "MemoryLow=1G\n"
     )
@@ -3069,7 +3485,7 @@ def apply_protect(dry_run, state):
 
 def coherent_conf_content():
     return (
-        "# Managed by sparktuner. Remove with: sparktuner undo driver\n"
+        "# Managed by sparktuner. Remove with: aituner undo driver\n"
         "options nvidia NVreg_CoherentGPUMemoryMode=numa\n"
     )
 
@@ -3094,7 +3510,7 @@ def thp_mode_from_sysfs(text):
 
 def thp_conf_content():
     return (
-        "# Managed by sparktuner. Remove with: sparktuner undo thp\n"
+        "# Managed by sparktuner. Remove with: aituner undo thp\n"
         "# Experimental: THP never can reduce fragmentation but may reduce large-copy bandwidth.\n"
         "w /sys/kernel/mm/transparent_hugepage/enabled - - - - never\n"
         "w /sys/kernel/mm/transparent_hugepage/defrag - - - - never\n"
@@ -3177,7 +3593,7 @@ def apply_cppc(dry_run, state):
         raise RuntimeError("update-initramfs was not found; cannot persist a cppc module option")
     remember_file_original(state, CPPC_CONF)
     content = (
-        "# Managed by sparktuner. Remove with: sparktuner undo cppc\n"
+        "# Managed by sparktuner. Remove with: aituner undo cppc\n"
         "options cppc_cpufreq auto_sel_mode=1\n"
     )
     write_change(CPPC_CONF, content, dry_run)
@@ -3196,7 +3612,7 @@ def selected_services(mode, keep_dashboard):
 
 def firmware_refresh_dropin_content(refresh_time):
     return (
-        "# Managed by sparktuner. Remove with: sparktuner undo services\n"
+        "# Managed by sparktuner. Remove with: aituner undo services\n"
         "[Timer]\n"
         "OnCalendar=\n"
         f"OnCalendar=*-*-* {refresh_time}:00\n"
@@ -3390,7 +3806,7 @@ def wifi_interfaces():
 
 
 def wifi_powersave_text():
-    return "# Managed by sparktuner. Remove with: sparktuner undo wifi\n[connection]\nwifi.powersave = 2\n"
+    return "# Managed by sparktuner. Remove with: aituner undo wifi\n[connection]\nwifi.powersave = 2\n"
 
 
 def reapply_wifi_interfaces(dry_run):
@@ -3477,18 +3893,19 @@ def canonical_name(name):
     return ALIASES.get(name, name)
 
 
-def expand_targets(targets):
+def expand_targets(targets, args=None):
+    setup_targets = default_setup_targets(args)
     if not targets:
-        return list(SETUP)
+        return list(setup_targets)
     expanded = []
     for raw in targets:
         name = canonical_name(raw)
         if name == "all":
             raise SystemExit("error: `all` is ambiguous because optional targets have incompatible safety/parameter requirements; use `setup` or list targets explicitly")
         if name in {"setup", "recommended"}:
-            expanded.extend(SETUP)
+            expanded.extend(setup_targets)
         elif name == "core":
-            expanded.extend(CORE)
+            expanded.extend(setup_targets if planned_hardware_kind(args) == "nvidia-pcie" else CORE)
         elif name in SIMPLE_TWEAKS:
             expanded.append(name)
         else:
@@ -3516,6 +3933,13 @@ def apply_skips(targets, skips, keep_desktop=False):
     return [target for target in targets if target not in skipped]
 
 
+def experimental_target_names(targets, args=None):
+    names = {"thp", "oom", "driver", "cppc", "power"}
+    if planned_hardware_kind(args) == "nvidia-pcie":
+        names.add("gpu")
+    return [target for target in targets if target in names]
+
+
 def confirm_plan(targets, args):
     if not targets:
         raise SystemExit("error: nothing selected")
@@ -3530,11 +3954,15 @@ def confirm_plan(targets, args):
         print("warning: docker hardening may restart Docker and interrupt running containers")
     if "kdump" in targets:
         print("warning: disabling kdump reduces crash diagnostics and reclaims memory only after reboot")
-    experimental = [target for target in targets if target in {"thp", "oom", "driver", "cppc"}]
+    experimental = experimental_target_names(targets, args)
     if experimental:
         print("warning: experimental selections are evidence-emerging and hardware-validation-limited: " + ", ".join(experimental))
     if "thp" in targets:
         print("warning: THP never mode can reduce fragmentation but may reduce large-copy bandwidth or regress some AI workloads")
+    if "power" in targets:
+        print("warning: GPU power-limit tuning is board/workload-specific; too low can severely reduce inference throughput")
+    if "gpu" in targets and planned_hardware_kind(args) == "nvidia-pcie":
+        print("warning: PCIe GPU clock locking is board/workload-specific and may reduce boost performance or increase idle power")
     if "driver" in targets or "cppc" in targets:
         print("warning: driver/cppc module options regenerate initramfs and require reboot; verify the exact hardware/kernel guidance first")
     if args.dry_run or args.yes:
@@ -3680,7 +4108,7 @@ def wizard_choice(key, title, benefit, tradeoff, question, skipped, default=True
 
 
 def choice_specs(args):
-    return [
+    specs = [
         {
             "key": "cpu",
             "title": "CPU P-Core Cap",
@@ -3730,10 +4158,24 @@ def choice_specs(args):
             "value": args.services,
         },
     ]
+    if planned_hardware_kind(args) == "nvidia-pcie":
+        pcie_specs = [
+            {
+                "key": "persistence",
+                "title": "NVIDIA Persistence",
+                "benefit": "Keeps driver state resident between inference jobs",
+                "tradeoff": "Small idle cost; requires the driver daemon",
+                "question": "Enable the NVIDIA persistence daemon?",
+                "value": "Daemon on",
+            },
+        ]
+        pcie_specs.extend(spec for spec in specs if spec["key"] in {"headless", "services"})
+        return pcie_specs
+    return specs
 
 
 def experimental_choice_specs(args):
-    return [
+    specs = [
         {
             "key": "thp",
             "title": "THP Never Mode",
@@ -3786,7 +4228,39 @@ def experimental_choice_specs(args):
             "short_evidence": "hardware-specific",
             "risk": "Reboot required; unsupported kernels are skipped rather than forced",
         },
+        {
+            "key": "power",
+            "title": "GPU Power Limit",
+            "benefit": "May improve performance-per-watt, thermals, acoustics, or sustained throughput",
+            "tradeoff": "Too low can severely reduce inference speed; optimum is board- and workload-specific",
+            "question": "Enable an experimental GPU power limit?",
+            "value": str(getattr(args, "power_limit", "90%")),
+            "default": False,
+            "experimental": True,
+            "evidence": "Vendor-supported mechanism; measured LLM evidence is real but conflicting across RTX boards/workloads",
+            "short_evidence": "measured, conflicting",
+            "risk": "Immediate GPU power/performance change; benchmark before keeping it",
+        },
     ]
+    kind = planned_hardware_kind(args)
+    if kind == "nvidia-pcie":
+        gpu_clock = {
+            "key": "gpu",
+            "title": "GPU Clock Lock",
+            "benefit": "May improve efficiency or benchmark consistency on memory-bandwidth-bound inference",
+            "tradeoff": "Can reduce peak speed or increase idle power; optimum is board/workload-specific",
+            "question": f"Enable an experimental GPU clock lock at {args.gpu} MHz?",
+            "value": str(args.gpu),
+            "default": False,
+            "experimental": True,
+            "evidence": "Vendor-supported mechanism; local-LLM benefit evidence is measured but conflicting",
+            "short_evidence": "measured, conflicting",
+            "risk": "Immediate GPU clock/performance change; benchmark before keeping it",
+        }
+        return [gpu_clock] + [spec for spec in specs if spec["key"] in {"thp", "power"}]
+    if kind == "gb10":
+        return [spec for spec in specs if spec["key"] != "power"]
+    return specs
 
 
 def local_apply_needs_root(args):
@@ -3813,6 +4287,7 @@ def wizard_customise_value(args, key):
         "oom": (f"OOM policy[,term MiB,kill MiB] [{getattr(args, 'oom_policy', 'backstop')}]", getattr(args, "oom_policy", "backstop")),
         "display": (f"display memory auto/0.5/1/2/4 [{args.display}]", str(args.display)),
         "services": (f"service level basic/standard/extended [{args.services}]", args.services),
+        "power": (f"GPU power watts or percent [{getattr(args, 'power_limit', '90%')}]", str(getattr(args, "power_limit", "90%"))),
     }
     if key not in prompts:
         return
@@ -3823,11 +4298,11 @@ def wizard_customise_value(args, key):
         raise SystemExit("aborted") from None
     if not entered or entered == current:
         return
-    old = (args.cpu, args.gpu, args.min_free_mb, args.watermark, getattr(args, "oom_policy", "backstop"), getattr(args, "oom_term_mib", None), getattr(args, "oom_kill_mib", None), args.display, args.services)
+    old = (args.cpu, args.gpu, args.min_free_mb, args.watermark, getattr(args, "oom_policy", "backstop"), getattr(args, "oom_term_mib", None), getattr(args, "oom_kill_mib", None), args.display, args.services, getattr(args, "power_limit", "90%"))
     try:
         if key in {"cpu", "gpu"}:
             value = entered.lower()
-            parsed = parse_cpu_value(value, getattr(args, "force", False)) if key == "cpu" else parse_gpu_value(value)
+            parsed = parse_cpu_value(value, getattr(args, "force", False)) if key == "cpu" else parse_gpu_value(value, planned_hardware_kind(args) == "nvidia-pcie")
             setattr(args, key, parsed)
         elif key == "memory":
             parts = [part.strip() for part in re.split(r"[,\s]+", entered) if part.strip()]
@@ -3858,8 +4333,11 @@ def wizard_customise_value(args, key):
             if entered not in {"basic", "standard", "extended"}:
                 raise ValueError("unsupported service level")
             args.services = entered
+        elif key == "power":
+            parse_power_limit(entered)
+            args.power_limit = entered
     except (ValueError, SystemExit) as exc:
-        args.cpu, args.gpu, args.min_free_mb, args.watermark, args.oom_policy, args.oom_term_mib, args.oom_kill_mib, args.display, args.services = old
+        args.cpu, args.gpu, args.min_free_mb, args.watermark, args.oom_policy, args.oom_term_mib, args.oom_kill_mib, args.display, args.services, args.power_limit = old
         print(f"invalid value; keeping {current}" + (f" ({exc})" if isinstance(exc, ValueError) else ""))
 
 
@@ -3873,13 +4351,13 @@ def interactive_setup(args):
     root_error = local_root_error(args)
     if root_error:
         raise SystemExit(root_error)
-    chosen = {"time", "storage"} - skipped
+    chosen = baseline_choice_keys(args) - skipped
 
     for spec in choice_specs(args):
         if wizard_choice(spec["key"], spec["title"], spec["benefit"], spec["tradeoff"], spec["question"], skipped, spec.get("default", True)):
             chosen.add(spec["key"])
             wizard_customise_value(args, spec["key"])
-            if spec["key"] == "services" and args.services in {"standard", "extended"} and not args.keep_dashboard:
+            if spec["key"] == "services" and args.services in {"standard", "extended"} and not args.keep_dashboard and planned_hardware_kind(args) != "nvidia-pcie":
                 disable_dashboard = wizard_choice(
                     "dashboard",
                     "DGX Dashboard",
@@ -3918,11 +4396,13 @@ def interactive_setup(args):
     print(styled("Selected Setup", "1"))
     print("  Target: " + target_review_text(args))
     print("  Steps:  " + ", ".join(targets))
-    experimental = [target for target in targets if target in {"thp", "oom", "driver", "cppc"}]
+    experimental = experimental_target_names(targets, args)
     if experimental:
         print("  Experimental: " + ", ".join(experimental) + " — evidence emerging, validation limited")
     if "thp" in targets:
         print("  THP never can reduce fragmentation but may regress memory-bandwidth-sensitive workloads")
+    if "gpu" in targets and planned_hardware_kind(args) == "nvidia-pcie":
+        print("  PCIe GPU clock locking can reduce boost performance or increase idle power")
     if "driver" in targets or "cppc" in targets:
         print("  Driver/CPPC experiments regenerate initramfs and require reboot")
     if not targets:
@@ -3939,18 +4419,19 @@ def tui_choice_specs(args, skipped):
         spec["enabled"] = spec["key"] not in skipped and spec.get("default", True)
         spec["disabled"] = spec["key"] in skipped or (spec["key"] == "headless" and args.keep_desktop)
         specs.append(spec)
-    specs.append(
-        {
-            "key": "dashboard",
-            "title": "Disable DGX Dashboard",
-            "benefit": "Frees memory; update checks stop",
-            "tradeoff": "NVIDIA update path becomes manual",
-            "question": "Disable DGX Dashboard?",
-            "value": "Requires Services",
-            "enabled": not args.keep_dashboard,
-            "disabled": args.keep_dashboard,
-        }
-    )
+    if planned_hardware_kind(args) != "nvidia-pcie":
+        specs.append(
+            {
+                "key": "dashboard",
+                "title": "Disable DGX Dashboard",
+                "benefit": "Frees memory; update checks stop",
+                "tradeoff": "NVIDIA update path becomes manual",
+                "question": "Disable DGX Dashboard?",
+                "value": "Requires Services",
+                "enabled": not args.keep_dashboard,
+                "disabled": args.keep_dashboard,
+            }
+        )
     specs.append(
         {
             "key": "experimental",
@@ -4096,6 +4577,8 @@ def short_value(spec, args, width=None):
         "headless": "Multi-user",
         "services": args.services.capitalize() if getattr(args, "firmware_refresh_time", "06:00") == "vendor" else f"{args.services.capitalize()} · {args.firmware_refresh_time}",
         "dashboard": "Off",
+        "power": str(getattr(args, "power_limit", "90%")),
+        "persistence": "Daemon on",
     }
     value = values.get(spec["key"], spec["value"])
     compact = {"oom": str(args.oom_policy).capitalize(), "services": args.services.capitalize()}
@@ -4112,6 +4595,7 @@ TUI_ADJUST_STEPS = {
     "oom": ("oom_policy", ["backstop", "ram-only"]),
     "display": ("display", ["auto", "0.5", "1", "2", "4"]),
     "services": ("services", ["basic", "standard", "extended"]),
+    "power": ("power_limit", ["95%", "90%", "85%", "80%", "75%", "70%"]),
 }
 
 
@@ -4119,6 +4603,8 @@ def adjust_setting(args, key, direction):
     if key not in TUI_ADJUST_STEPS:
         return False
     attr, values = TUI_ADJUST_STEPS[key]
+    if key == "gpu" and planned_hardware_kind(args) == "nvidia-pcie":
+        values = [1200, 1400, 1600, 1800, 2000, 2200, 2400, 2800, 3000, "uncapped"]
     current = getattr(args, attr)
     if key == "display":
         current = display_value(current)
@@ -4307,10 +4793,13 @@ def dynamic_spec_copy(spec, args):
     if key in {"cpu", "gpu"} and str(getattr(args, key)).lower() == "uncapped":
         copy["benefit"] = "Maximum speed; more heat"
         copy["tradeoff"] = "Higher power and thermals"
-    elif key == "gpu":
+    elif key == "gpu" and planned_hardware_kind(args) == "gb10":
         clock = int(args.gpu)
         copy["benefit"] = "2200 MHz balanced; less heat" if clock == 2200 else ("1800 MHz efficient; slower prefill" if clock == 1800 else f"{clock} MHz; more compute")
         copy["tradeoff"] = "Prefill slows more; decode similar" if clock == 1800 else ("Small prefill cost; decode similar" if clock <= 2200 else "More heat and power")
+    elif key == "gpu":
+        copy["benefit"] = f"{args.gpu} MHz clock lock; may improve efficiency or benchmark consistency"
+        copy["tradeoff"] = "Board/workload-specific; can reduce peak speed or increase idle power"
     elif key == "memory":
         copy["benefit"] = f"{args.min_free_mb} MiB floor plus fragmentation watchdog"
     elif key == "display":
@@ -4423,7 +4912,7 @@ def tui_update_gate(stdscr, args, attrs):
         stdscr.timeout(-1)
         stdscr.getch()
         return None
-    draw_update_screen(stdscr, attrs, art_colors, frame, "Update installed", ("restart sparktuner to use the new build",), "press any key to close", spinning=False)
+    draw_update_screen(stdscr, attrs, art_colors, frame, "Update installed", ("restart aituner to use the new build",), "press any key to close", spinning=False)
     stdscr.timeout(-1)
     stdscr.getch()
     return "updated"
@@ -4449,7 +4938,7 @@ def plain_update_gate(args):
     except Exception as exc:  # noqa: BLE001 - best-effort user-facing update
         print(f"update failed: {exc}; continuing with the installed version")
         return None
-    print("update installed; restart sparktuner to use the new build")
+    print("update installed; restart aituner to use the new build")
     return "updated"
 
 
@@ -4491,7 +4980,7 @@ def tui_cluster_hosts(args, ssh_targets):
 
 def targets_from_tui_enabled(args, enabled):
     skipped = set(split_names(args.skip))
-    chosen = (({"time", "storage"} | {key for key, value in enabled.items() if value and key not in {"dashboard", "experimental"}}) - skipped)
+    chosen = ((baseline_choice_keys(args) | {key for key, value in enabled.items() if value and key not in {"dashboard", "experimental"}}) - skipped)
     return [target for target in TUI_TARGET_ORDER if target in chosen]
 
 
@@ -4557,11 +5046,15 @@ def tui_confirm_apply(stdscr, args, targets, ssh_targets, scan_status=None):
             warnings.append("Dry run only: no system changes will be written")
         if getattr(args, "include_local", False) and not args.dry_run and hasattr(os, "geteuid") and os.geteuid() != 0:
             warnings.append("Including this machine requires root before apply")
-        experimental = [target for target in targets if target in {"thp", "oom", "driver", "cppc"}]
+        experimental = experimental_target_names(targets, args)
         if experimental:
             warnings.append("Experimental: " + ", ".join(experimental) + " — evidence emerging, validation limited")
         if "thp" in targets:
             warnings.append("THP never mode may regress memory-bandwidth-sensitive workloads")
+        if "power" in targets:
+            warnings.append("GPU power limits are board/workload-specific; benchmark before keeping them")
+        if "gpu" in targets and planned_hardware_kind(args) == "nvidia-pcie":
+            warnings.append("PCIe GPU clock locking may reduce boost performance or increase idle power")
         if "driver" in targets or "cppc" in targets:
             warnings.append("Driver/CPPC experiments regenerate initramfs and need reboot")
         if "oom" in targets:
@@ -4579,7 +5072,7 @@ def tui_confirm_apply(stdscr, args, targets, ssh_targets, scan_status=None):
             tui_write(stdscr, row, x, "Before you continue", attrs["warn"] | attrs["bold"])
             row += 1
             for warning in warnings:
-                for line in clipped_wrap("• " + warning, content_width - 4, 1):
+                for line in clipped_wrap("• " + warning, content_width - 4, 2):
                     tui_write(stdscr, row, x + 2, line, attrs["warn"])
                     row += 1
 
@@ -4604,7 +5097,7 @@ def tui_help_screen(stdscr):
     y = max(1, height // 2 - 10)
     rows = [
         ("↑ / ↓", "move through recommendations"),
-        ("← / →", "adjust CPU, GPU, memory, OOM, display, or services"),
+        ("← / →", "adjust CPU, GPU, memory, OOM, display, services, or power"),
         ("Space", "toggle the highlighted recommendation or open Experimental"),
         ("X", "open evidence-labelled experimental optimisations"),
         ("I", "enter one host, a comma-separated host list, or local"),
@@ -4633,11 +5126,11 @@ def tui_help_screen(stdscr):
     stdscr.timeout(100)
 
 
-def experimental_selection_count(enabled):
-    return sum(1 for key in EXPERIMENTAL_TARGETS + ["oom"] if enabled.get(key, False))
+def experimental_selection_count(args, enabled):
+    return sum(1 for spec in experimental_choice_specs(args) if enabled.get(spec["key"], False))
 
 
-def tui_confirm_experimental(stdscr, spec, attrs):
+def tui_confirm_experimental(stdscr, spec, attrs, value=None):
     while True:
         stdscr.erase()
         height, width = stdscr.getmaxyx()
@@ -4649,6 +5142,7 @@ def tui_confirm_experimental(stdscr, spec, attrs):
         row = y + 3
         tui_write(stdscr, row, x, spec["title"], attrs["primary"] | attrs["bold"])
         row += 2
+        row += write_labeled(stdscr, row, x, "Value", str(value if value is not None else spec.get("value", "")), content_width, attrs["primary"] | attrs["bold"])
         row += write_labeled(stdscr, row, x, "Benefit", spec["benefit"], content_width, attrs["good"] | attrs["bold"])
         row += write_labeled(stdscr, row, x, "Evidence", spec.get("evidence", "Limited evidence"), content_width, attrs["accent"] | attrs["bold"])
         row += write_labeled(stdscr, row, x, "Risk", spec.get("risk", spec["tradeoff"]), content_width, attrs["warn"] | attrs["bold"])
@@ -4685,6 +5179,7 @@ def tui_experimental_menu(stdscr, args, enabled, confirmed):
         tui_center(stdscr, y + 2, "off by default · review required · rollback best-effort", attrs["muted"])
         row = y + 4
         tui_write(stdscr, row, x, "Use  Experiment", attrs["muted"])
+        tui_write(stdscr, row, x + content_width - 27, "Value", attrs["muted"])
         tui_write(stdscr, row, x + content_width - 15, "Evidence", attrs["muted"])
         row += 1
         for index, spec in enumerate(specs):
@@ -4693,11 +5188,13 @@ def tui_experimental_menu(stdscr, args, enabled, confirmed):
             marker = "›" if index == selected else " "
             attr = attrs["inverse"] if index == selected else attrs["muted"] if key in skipped else attrs["primary"]
             evidence = spec.get("short_evidence", "emerging")
-            line = f"{marker} [{state}] {spec['title']:<28} {evidence:>22}"
+            value = ellipsize(short_value(spec, args, 10), 10)
+            line = f"{marker} [{state}] {spec['title']:<28} {value:>10} {evidence:>15}"
             tui_write(stdscr, row, x, line, attr)
             row += 1
         row += 1
         spec = dynamic_spec_copy(specs[selected], args)
+        row += write_labeled(stdscr, row, x, "Value", short_value(spec, args), content_width, attrs["primary"] | attrs["bold"])
         row += write_labeled(stdscr, row, x, "Benefit", spec["benefit"], content_width, attrs["good"] | attrs["bold"])
         row += write_labeled(stdscr, row, x, "Evidence", spec.get("evidence", "Limited evidence"), content_width, attrs["accent"] | attrs["bold"])
         row += write_labeled(stdscr, row, x, "Risk", spec.get("risk", spec["tradeoff"]), content_width, attrs["warn"] | attrs["bold"])
@@ -4720,7 +5217,7 @@ def tui_experimental_menu(stdscr, args, enabled, confirmed):
             if enabled.get(key_name, False):
                 enabled[key_name] = False
             else:
-                if key_name not in confirmed and not tui_confirm_experimental(stdscr, specs[selected], attrs):
+                if key_name not in confirmed and not tui_confirm_experimental(stdscr, dynamic_spec_copy(specs[selected], args), attrs, short_value(specs[selected], args)):
                     continue
                 confirmed.add(key_name)
                 enabled[key_name] = True
@@ -4749,11 +5246,22 @@ def tui_loop(stdscr, args, specs, ssh_targets, scan_status=None):
     args.host = target_options[target_index]
     tui_manual_hosts = manual_cluster_hosts(args) or ([args.host] if args.host else [])
     notice = {"text": "", "error": False, "until": 0.0}
+    probed_host_kinds = {args.host: args.remote_hardware_kind} if args.host and getattr(args, "remote_hardware_kind", None) else {}
 
     def set_notice(text, error=False, seconds=3.0):
         notice["text"] = text
         notice["error"] = error
         notice["until"] = time.monotonic() + seconds
+
+    def rebuild_platform_choices():
+        nonlocal specs, enabled, selected
+        skipped_names = set(split_names(args.skip))
+        specs = tui_choice_specs(args, skipped_names)
+        enabled = {spec["key"]: spec["enabled"] for spec in specs}
+        for spec in experimental_choice_specs(args):
+            enabled.setdefault(spec["key"], False)
+        selected = min(selected, len(specs) - 1)
+        confirmed_experimental.clear()
 
     art_colors = ansi_color_attrs(curses, (WHITEMAGE_ART_MINI, WHITEMAGE_ART_MEDIUM))
 
@@ -4863,14 +5371,14 @@ def tui_loop(stdscr, args, specs, ssh_targets, scan_status=None):
                 attr |= curses.A_DIM
             title = spec["title"][:title_width]
             if key == "experimental":
-                value = f"{experimental_selection_count(enabled)}/{len(experimental_choice_specs(args))} on"
+                value = f"{experimental_selection_count(args, enabled)}/{len(experimental_choice_specs(args))} on"
                 state = "›› "
             else:
                 value = ellipsize(short_value(spec, args, value_width), value_width)
             line = f"{marker} [{state}] {title:<{title_width}} {value:>{value_width}}"
             tui_write(stdscr, row, right_x, line, attr)
 
-        baseline = [name for name in ("time", "storage") if name not in set(split_names(args.skip))]
+        baseline = [name for name in ("time", "storage") if name in baseline_choice_keys(args) and name not in set(split_names(args.skip))]
         baseline_text = "Baseline: " + " · ".join(baseline) if baseline else "Baseline skipped"
         tui_write(stdscr, body_y + 10, right_x, baseline_text, muted)
         tui_write(stdscr, body_y + 11, right_x, "─" * min(right_width, 46), muted)
@@ -4920,6 +5428,14 @@ def tui_loop(stdscr, args, specs, ssh_targets, scan_status=None):
                 args.cluster = False
                 args.cluster_hosts = []
                 clear_remote_passwords(args)
+                args.target_prepared = False
+                if args.host is None:
+                    args.remote_hardware_kind = None
+                elif args.host in ssh_targets:
+                    args.remote_hardware_kind = "gb10"
+                else:
+                    args.remote_hardware_kind = probed_host_kinds.get(args.host)
+                rebuild_platform_choices()
                 set_notice("Target: " + (args.host or "local"))
             elif scanning_targets:
                 set_notice("still scanning trusted SSH peers", seconds=2.0)
@@ -4970,6 +5486,9 @@ def tui_loop(stdscr, args, specs, ssh_targets, scan_status=None):
                 args.cluster_hosts = []
                 tui_manual_hosts = []
                 clear_remote_passwords(args)
+                args.target_prepared = False
+                args.remote_hardware_kind = None
+                rebuild_platform_choices()
                 set_notice("target reset to local")
             elif entered and "," in entered:
                 default_user = getattr(args, "ssh_user", None) or getpass.getuser()
@@ -5005,7 +5524,18 @@ def tui_loop(stdscr, args, specs, ssh_targets, scan_status=None):
                     target_options.append(entered)
                 target_index = target_options.index(entered)
                 args.host = entered
-                set_notice("target set to " + entered)
+                args.target_prepared = False
+                tui_center(stdscr, max(1, stdscr.getmaxyx()[0] // 2), "probing remote GPU platform…", attrs["accent"] | attrs["bold"])
+                stdscr.refresh()
+                info = ssh_probe_host(entered, password=password or None, jump=effective_ssh_jump(args, entered))
+                if not info.get("error") and info.get("linux"):
+                    args.remote_hardware_kind = "gb10" if info.get("gb10") else "nvidia-pcie" if info.get("nvidia") else "unknown"
+                    probed_host_kinds[entered] = args.remote_hardware_kind
+                    set_notice("target set to " + entered + f" [{args.remote_hardware_kind}]")
+                else:
+                    args.remote_hardware_kind = None
+                    set_notice("target set; platform probe failed and will be retried before apply", error=True)
+                rebuild_platform_choices()
         elif key in (ord("p"), ord("P")):
             password = tui_text_input(stdscr, "Remote sudo password (blank clears; SSH password reused if unset)", echo=False)
             args.sudo_password_text = password or None
@@ -5263,13 +5793,14 @@ def target_was_applied(state, target):
 
 
 def _apply_targets_unlocked(targets, args):
+    validate_targets_for_platform(targets)
     print_preflight(targets, args)
     state = load_state()
     journal = []
     if not args.dry_run:
         existing_active = state.get("active_apply") or {}
         if existing_active.get("targets"):
-            raise SystemExit("error: an interrupted apply journal already exists; run `sudo sparktuner reset --interrupted-rollback` to inspect/rollback before applying again")
+            raise SystemExit("error: an interrupted apply journal already exists; run `sudo aituner reset --interrupted-rollback` to inspect/rollback before applying again")
         state["active_apply"] = {"targets": journal, "preexisting_applied": list(state.get("applied_targets", []))}
         save_state(state)
         args.apply_started = True
@@ -5293,7 +5824,9 @@ def _apply_targets_unlocked(targets, args):
                 elif target == "cpu":
                     apply_cpu(args.cpu, args.governor, args.force, args.dry_run, state)
                 elif target == "gpu":
-                    apply_gpu(args.gpu, args.dry_run, state)
+                    apply_gpu(args.gpu, args.dry_run, state, getattr(args, "gpu_index", None))
+                elif target == "power":
+                    apply_power(args.dry_run, state, args)
                 elif target == "memory":
                     apply_memory(args.min_free_mb, args.watermark, args.dry_run, state)
                     watchdog_planned = True
@@ -5376,7 +5909,7 @@ def rollback_failed_apply(args, original_error):
         undo(rollback_args)
     except (KeyboardInterrupt, RuntimeError, OSError, subprocess.CalledProcessError, SystemExit) as rollback_error:
         print(f"automatic rollback incomplete: {exception_text(rollback_error)}", file=sys.stderr)
-        print("run `sudo sparktuner reset --interrupted-rollback` after checking the machine state", file=sys.stderr)
+        print("run `sudo aituner reset --interrupted-rollback` after checking the machine state", file=sys.stderr)
     else:
         print("automatic rollback finished", file=sys.stderr)
 
@@ -5398,25 +5931,26 @@ def perform_apply(targets, args, line_callback=None, validated_host=None):
         if args.host != validated_host:
             validate_remote_target(args)
         remote_apply(args.host, targets, args, line_callback=line_callback)
-        print(f"\nDone. Run `sparktuner status --host {args.host}` to verify; reboot the remote machine for display-memory and headless changes.")
+        print(f"\nDone. Run `aituner status --host {args.host}` to verify; reboot the remote machine for display-memory and headless changes.")
         return
     if platform.system() != "Linux":
-        raise SystemExit("error: local tuning is Linux-only; use --host user@machine to control a Linux DGX Spark/GB10 over SSH")
+        raise SystemExit("error: local tuning is Linux-only; use --host user@machine to control a supported Linux NVIDIA system over SSH")
     if not getattr(args, "target_prepared", False):
         require_root(args.dry_run)
         check_platform(args)
     apply_targets(targets, args)
     if not getattr(args, "remote_payload", False):
-        print("\nDone. Run `sparktuner status` to verify; reboot for display-memory and headless changes.")
+        print("\nDone. Run `aituner status` to verify; reboot for display-memory and headless changes.")
 
 
 def setup(args):
-    validate_tune_options(args)
     initial_host = args.host
     validated_host = None
     if initial_host:
         validate_remote_target(args)
         validated_host = initial_host
+        args.target_prepared = True
+    validate_tune_options(args)
     args.validated_host = validated_host
     use_tui = sys.stdin.isatty() and sys.stdout.isatty() and not args.yes and not getattr(args, "no_tui", False)
     if use_tui:
@@ -5428,16 +5962,19 @@ def setup(args):
             raise SystemExit(0)
         targets = interactive_setup(args)
     else:
-        targets = apply_skips(SETUP, args.skip, args.keep_desktop)
+        targets = apply_skips(default_setup_targets(args), args.skip, args.keep_desktop)
         confirm_plan(targets, args)
     perform_apply(targets, args, validated_host=validated_host if args.host == initial_host else None)
 
 
 def apply(args):
+    if args.host and not cluster_batch_requested(args):
+        validate_remote_target(args)
+        args.target_prepared = True
     validate_tune_options(args)
-    targets = apply_skips(expand_targets(args.targets), args.skip, args.keep_desktop)
     if not cluster_batch_requested(args):
         prepare_target(args)
+    targets = apply_skips(expand_targets(args.targets, args), args.skip, args.keep_desktop)
     confirm_plan(targets, args)
     perform_apply(targets, args, validated_host=args.host if args.host else None)
 
@@ -5708,6 +6245,13 @@ def network_topology_text(topology):
 
 def print_preflight(targets, args=None):
     print("preflight: " + system_version_summary(include_firmware=True))
+    if any(target in {"gpu", "power", "persistence"} for target in targets):
+        rows = nvidia_gpu_inventory()
+        if rows:
+            for row in rows:
+                print("preflight gpu: " + gpu_inventory_line(row))
+        else:
+            print("preflight gpu: NVIDIA inventory unavailable")
     topology = network_topology()
     print("preflight network: " + network_topology_text(topology))
     classification = topology.get("classification")
@@ -5822,7 +6366,8 @@ def applied_protect_names():
 
 def print_status():
     description, gpu, detected = detect_hardware()
-    print(f"platform: {description} ({'GB10-like' if detected else 'not recognized as GB10'})")
+    kind = "gb10" if detected else "nvidia-pcie" if nvidia_gpu_inventory() else "unknown"
+    print(f"platform: {description} ({kind})")
     sta_unsync, raw = rtc_status()
     rtc_note = "unknown"
     if sta_unsync is not None:
@@ -5834,6 +6379,16 @@ def print_status():
         print("gpu: " + (out or gpu or "present, query unavailable"))
     else:
         print("gpu: nvidia-smi not found")
+    inventory = nvidia_gpu_inventory()
+    cuda_version = nvidia_cuda_version(smi) if inventory else None
+    rebar_states = nvidia_resizable_bar_states(smi) if inventory else {}
+    for row in inventory:
+        print("gpu inventory: " + gpu_inventory_line(row))
+        print("gpu ai capability: " + gpu_ai_capability_text(row))
+        if row["index"] in rebar_states:
+            print(f"gpu rebar: gpu{row['index']} {rebar_states[row['index']]}")
+    if cuda_version:
+        print("cuda driver api: " + cuda_version)
     policies = cpufreq_snapshot()
     if policies:
         p_rows = {name: row for name, row in policies.items() if row["hardware_max"] > 3000000}
@@ -5841,18 +6396,21 @@ def print_status():
         print("cpu: " + (caps or "no P-core policies detected"))
     else:
         print("cpu: cpufreq not available")
-    print("cppc: auto_sel_mode=" + (cppc_mode() or "unavailable"))
-    for key in ("vm.min_free_kbytes", "vm.watermark_scale_factor", "vm.watermark_boost_factor"):
-        print(f"{key}: {probe(['sysctl', '-n', key]).stdout.strip() or 'unknown'}")
-    print("oom: earlyoom=" + (probe(["systemctl", "is-active", "earlyoom"]).stdout.strip() or "unknown") + "; args=" + running_earlyoom_args())
-    print("memory watchdog: " + (probe(["systemctl", "is-active", MEMORY_WATCHDOG_UNIT.name]).stdout.strip() or "unknown") + f"; mode={memory_watchdog_mode_text()}")
-    print("systemd-oomd: " + (probe(["systemctl", "is-active", "systemd-oomd"]).stdout.strip() or "unknown"))
+    if kind == "gb10":
+        print("cppc: auto_sel_mode=" + (cppc_mode() or "unavailable"))
+    if kind == "gb10":
+        for key in ("vm.min_free_kbytes", "vm.watermark_scale_factor", "vm.watermark_boost_factor"):
+            print(f"{key}: {probe(['sysctl', '-n', key]).stdout.strip() or 'unknown'}")
+        print("oom: earlyoom=" + (probe(["systemctl", "is-active", "earlyoom"]).stdout.strip() or "unknown") + "; args=" + running_earlyoom_args())
+        print("memory watchdog: " + (probe(["systemctl", "is-active", MEMORY_WATCHDOG_UNIT.name]).stdout.strip() or "unknown") + f"; mode={memory_watchdog_mode_text()}")
+        print("systemd-oomd: " + (probe(["systemctl", "is-active", "systemd-oomd"]).stdout.strip() or "unknown"))
     try:
         thp_enabled = thp_mode_from_sysfs(THP_ENABLED_PATH.read_text()) if THP_ENABLED_PATH.exists() else "unavailable"
     except OSError:
         thp_enabled = "unreadable"
     print(f"thp: enabled={thp_enabled or 'unknown'}; config={'present' if THP_CONF.exists() else 'absent'}")
-    print("driver: coherent-memory=" + coherent_mode())
+    if kind == "gb10":
+        print("driver: coherent-memory=" + coherent_mode())
     print("nvidia persistence: " + (probe(["systemctl", "is-active", PERSISTENCE_UNIT]).stdout.strip() or "unknown"))
     protect_files = applied_protect_names()
     print("protect: " + (", ".join(protect_files) if protect_files else "off"))
@@ -5866,13 +6424,14 @@ def print_status():
         print(f"storage: {device} readahead={Path(f'/sys/block/{device}/queue/read_ahead_kb').read_text().strip()} KiB")
     except (SystemExit, OSError):
         print("storage: readahead device unknown")
-    mode, size = display_status()
-    if mode in DISPLAY_NAMES:
-        print(f"display: {DISPLAY_NAMES[mode]}, reserved {size} MiB")
-    elif not display_supported():
-        print("display: unsupported by this firmware (no NvidiaDispFrm* EFI variables)")
-    else:
-        print("display: reservation status unavailable")
+    if kind == "gb10":
+        mode, size = display_status()
+        if mode in DISPLAY_NAMES:
+            print(f"display: {DISPLAY_NAMES[mode]}, reserved {size} MiB")
+        elif not display_supported():
+            print("display: unsupported by this firmware (no NvidiaDispFrm* EFI variables)")
+        else:
+            print("display: reservation status unavailable")
     print("headless: default target=" + (probe(["systemctl", "get-default"]).stdout.strip() or "unknown"))
     rows = []
     for unit in [*selected_services("extended", False), FWUPD_REFRESH_TIMER]:
@@ -5889,15 +6448,16 @@ def print_status():
     versions = firmware_versions()
     if versions:
         print("firmware: " + ", ".join(f"{key}={value}" for key, value in sorted(versions.items())))
-    module, fan_units, fan_active = fan_control_state()
-    rpms = fan_rpms()
-    hottest = hottest_thermal_c()
-    fan_bits = [f"module={'loaded' if module else 'absent'}", f"daemon={'active' if fan_active else 'inactive' if fan_units else 'absent'}"]
-    if rpms:
-        fan_bits.append("rpm=" + ",".join(str(value) for value in rpms))
-    if hottest is not None:
-        fan_bits.append(f"hottest={hottest:.0f}C")
-    print("fan: " + "; ".join(fan_bits))
+    if kind == "gb10":
+        module, fan_units, fan_active = fan_control_state()
+        rpms = fan_rpms()
+        hottest = hottest_thermal_c()
+        fan_bits = [f"module={'loaded' if module else 'absent'}", f"daemon={'active' if fan_active else 'inactive' if fan_units else 'absent'}"]
+        if rpms:
+            fan_bits.append("rpm=" + ",".join(str(value) for value in rpms))
+        if hottest is not None:
+            fan_bits.append(f"hottest={hottest:.0f}C")
+        print("fan: " + "; ".join(fan_bits))
     topology = network_topology()
     print("network topology: " + network_topology_text(topology))
     network_rows = mlx5_network_rows()
@@ -5923,11 +6483,62 @@ def print_status():
     print("\nchecks: chronyc tracking | grep 'Leap status'; nvidia-smi")
 
 
+def numa_node_count():
+    try:
+        return len([path for path in Path("/sys/devices/system/node").glob("node[0-9]*") if path.name[4:].isdigit()])
+    except OSError:
+        return 0
+
+
+def cuda_version_tuple(text):
+    try:
+        return tuple(int(part) for part in str(text or "").split(".")[:2])
+    except ValueError:
+        return ()
+
+
+def print_pcie_ai_guidance(rows, cuda_version=None):
+    if not rows:
+        return
+    print("\nlocal AI guidance:")
+    if cuda_version:
+        print("  cuda driver api: " + cuda_version)
+    print("  stable: enable the NVIDIA persistence daemon when available; keep driver/CUDA capability visible before changing anything")
+    print("  experimental: use explicit GPU clock or power limits only with before/after tokens/s, watt, temperature, and stability measurements")
+    print("  advisory: batching/concurrency, model datatype, NUMA placement, and application allocator settings usually matter more than universal OS presets")
+    nodes = numa_node_count()
+    if nodes > 1:
+        print(f"  numa: {nodes} CPU memory nodes detected; use nvidia-smi topo -m plus runtime affinity rather than a global system setting")
+    families = {gpu_family(row) for row in rows}
+    if any("RTX 20" in family for family in families):
+        print("  RTX 20/Turing: prefer FP16/INT8 paths; BF16 is unavailable")
+    if any("RTX 30" in family for family in families):
+        print("  RTX 30/Ampere: BF16 is available; FP8 is not a Transformer Engine datatype on CC 8.6")
+    if any("RTX 40" in family for family in families):
+        print("  RTX 40/Ada: per-tensor FP8 depends on a sufficiently new CUDA/cuBLASLt/runtime stack")
+    if any("RTX 50" in family for family in families):
+        note = "  RTX 50/Blackwell: FP8 block scaling needs CUDA 12.9+; NVFP4 support is partial on consumer 12.x GPUs"
+        version = cuda_version_tuple(cuda_version)
+        if version and version < (12, 9):
+            note += f" — current CUDA driver API {cuda_version} is below that FP8 block-scaling baseline"
+        print(note)
+    print("  not automated: vBIOS/ReBAR changes, kernel-module unlocks, undervolt/overclock offsets, IOMMU weakening, or universal wattage presets")
+
+
 def doctor(args):
     print_status()
+    inventory = nvidia_gpu_inventory()
+    kind = hardware_kind()
+    if kind == "nvidia-pcie":
+        print_pcie_ai_guidance(inventory, nvidia_cuda_version(shutil.which("nvidia-smi")))
     findings = []
+    for row in inventory:
+        if row.get("pcie_width") is not None and row.get("pcie_width_max") is not None and row["pcie_width"] < row["pcie_width_max"]:
+            findings.append(f"GPU {row['index']} PCIe link is x{row['pcie_width']:g} of x{row['pcie_width_max']:g}; model load/offload can be slower even when decode remains mostly VRAM-resident.")
+        if row.get("pcie_gen") is not None and row.get("pcie_gen_max") is not None and row["pcie_gen"] < row["pcie_gen_max"]:
+            findings.append(f"GPU {row['index']} PCIe link is gen{row['pcie_gen']:g} of gen{row['pcie_gen_max']:g}; idle downshift can be normal, so verify under load before treating slot, riser, power-saving, or motherboard configuration as degraded.")
     smi = shutil.which("nvidia-smi")
-    if smi:
+    if smi and kind == "gb10":
         result = probe([smi, "--query-gpu=clocks.current.graphics,pstate,power.draw,temperature.gpu,clocks_throttle_reasons.active", "--format=csv,noheader"], timeout=5)
         fields = [part.strip() for part in result.stdout.strip().split(",")]
         if result.returncode == 0 and len(fields) >= 5:
@@ -5942,14 +6553,14 @@ def doctor(args):
                     )
             except (ValueError, IndexError):
                 pass
-    mode = cppc_mode()
+    mode = cppc_mode() if kind == "gb10" else None
     if mode in {"N", "0"}:
         findings.append("cppc auto_sel_mode is disabled; P-core clocks may sit at their floor on affected DGX OS 7.5 kernels.")
-    module, _fan_units, fan_active = fan_control_state()
+    module, _fan_units, fan_active = fan_control_state() if kind == "gb10" else (False, [], False)
     if module and not fan_active:
         findings.append("dgx_ec_fan_control is loaded without an active fan daemon; reboot or restore the fan daemon.")
-    rpms = fan_rpms()
-    hottest = hottest_thermal_c()
+    rpms = fan_rpms() if kind == "gb10" else []
+    hottest = hottest_thermal_c() if kind == "gb10" else None
     if rpms and max(rpms) == 0 and hottest is not None and hottest >= 70:
         findings.append(f"fan tachometer reads 0 RPM at {hottest:.0f} C; check cooling before running a load.")
     oomd = unit_state("systemd-oomd.service")
@@ -5970,9 +6581,10 @@ def doctor(args):
     else:
         print("  no obvious issues detected")
     print("  network topology heuristic: " + network_topology_text(topology))
-    if not display_supported():
+    if kind == "gb10" and not display_supported():
         print("  note: display EFI variables are absent; the display-memory tweak is unsupported on this firmware.")
-    print("  for a load-based GPU throttle test, use: https://github.com/parallelArchitect/spark-gpu-throttle-check")
+    if kind == "gb10":
+        print("  for a load-based GPU throttle test, use: https://github.com/parallelArchitect/spark-gpu-throttle-check")
 
 
 def clean(args):
@@ -6036,8 +6648,13 @@ def restore_services_or_raise(services, dry_run):
         raise RuntimeError("service restoration incomplete: " + "; ".join(failures))
 
 
-def undo_expand_targets(targets):
-    expanded = expand_targets(targets) if targets else list(INTERACTIVE_SETUP)
+def undo_expand_targets(targets, args=None):
+    if targets:
+        expanded = expand_targets(targets, args)
+    elif planned_hardware_kind(args) == "nvidia-pcie":
+        expanded = list(PCIE_SETUP)
+    else:
+        expanded = list(INTERACTIVE_SETUP)
     return list(reversed(expanded))
 
 
@@ -6064,8 +6681,11 @@ def clear_completed_undo_originals(state, target):
         exact.add("cpu_policies")
         exact.update(file_keys(CPU_HELPER, CPU_UNIT))
     elif target == "gpu":
-        exact.add("gpu_locked_clock")
+        exact.update({"gpu_locked_clock", "gpu_locked_clocks"})
         exact.update(file_keys(GPU_UNIT, LEGACY_GPU_UNIT))
+    elif target == "power":
+        exact.add("gpu_power_limits")
+        exact.update(file_keys(GPU_POWER_UNIT))
     elif target == "thp":
         exact.update({"thp_enabled", "thp_defrag"})
         exact.update(file_keys(THP_CONF))
@@ -6120,7 +6740,7 @@ def clear_completed_undo_originals(state, target):
 def _undo_unlocked(args):
     if args.host:
         validate_remote_target(args)
-        targets = undo_expand_targets(args.targets)
+        targets = undo_expand_targets(args.targets, args)
         remote_undo(args.host, targets, args)
         return
     require_root(args.dry_run)
@@ -6136,7 +6756,7 @@ def _undo_unlocked(args):
             return
         originals = active_apply.get("originals", {})
     else:
-        targets = undo_expand_targets(args.targets)
+        targets = undo_expand_targets(args.targets, args)
     completed_undo_targets = []
     for target in targets:
         print(f"\n== undo {target} ==")
@@ -6193,7 +6813,7 @@ def _undo_unlocked(args):
                             path.write_text(str(row[field]))
                 run_change(["systemctl", "daemon-reload"], args.dry_run)
             elif target == "gpu":
-                gpu_recorded = "gpu_locked_clock" in originals or any(file_original_key(unit) in originals for unit in (GPU_UNIT, LEGACY_GPU_UNIT))
+                gpu_recorded = "gpu_locked_clock" in originals or "gpu_locked_clocks" in originals or any(file_original_key(unit) in originals for unit in (GPU_UNIT, LEGACY_GPU_UNIT))
                 for unit in (GPU_UNIT, LEGACY_GPU_UNIT):
                     run_change(["systemctl", "disable", "--now", unit.name], args.dry_run, check=False)
                     if not restore_file_original(originals, unit, args.dry_run):
@@ -6203,11 +6823,49 @@ def _undo_unlocked(args):
                             print(f"no recorded gpu apply for {unit}; leaving current file unchanged")
                 run_change(["systemctl", "daemon-reload"], args.dry_run)
                 smi = shutil.which("nvidia-smi")
-                if smi:
+                if (originals.get("gpu_locked_clock") is not None or originals.get("gpu_locked_clocks")) and not smi and not args.dry_run:
+                    print("warning: nvidia-smi is unavailable; persistent clock rollback completed but current runtime clocks could not be restored", file=sys.stderr)
+                clock_map = originals.get("gpu_locked_clocks", {})
+                if isinstance(clock_map, dict) and clock_map:
+                    for index, clock in clock_map.items():
+                        if not re.fullmatch(r"\d+", str(index)) or numeric_field(clock) is None:
+                            print(f"warning: invalid recorded GPU clock for GPU {index}; leaving it unchanged", file=sys.stderr)
+                            continue
+                        command = [smi or "/usr/bin/nvidia-smi", "-i", str(index)]
+                        if int(clock):
+                            command += ["-lgc", f"0,{int(clock)}"]
+                        else:
+                            command.append("-rgc")
+                        if smi or args.dry_run:
+                            run_change(command, args.dry_run)
+                elif smi or args.dry_run:
+                    command = [smi or "/usr/bin/nvidia-smi"]
                     if originals.get("gpu_locked_clock"):
-                        run_change([smi, "-lgc", f"0,{originals['gpu_locked_clock']}"], args.dry_run)
+                        command += ["-lgc", f"0,{originals['gpu_locked_clock']}"]
                     else:
-                        run_change([smi, "-rgc"], args.dry_run)
+                        command.append("-rgc")
+                    run_change(command, args.dry_run)
+            elif target == "power":
+                run_change(["systemctl", "disable", "--now", GPU_POWER_UNIT.name], args.dry_run, check=False)
+                if not restore_file_original(originals, GPU_POWER_UNIT, args.dry_run):
+                    remove_path(GPU_POWER_UNIT, args.dry_run)
+                run_change(["systemctl", "daemon-reload"], args.dry_run)
+                smi = shutil.which("nvidia-smi")
+                power_originals = originals.get("gpu_power_limits", {})
+                if power_originals and not smi and not args.dry_run:
+                    print("warning: nvidia-smi is unavailable; persistent power rollback completed but current runtime limits could not be restored", file=sys.stderr)
+                power_failures = []
+                for index, watts in power_originals.items():
+                    if watts is None:
+                        print(f"warning: GPU {index} had no recorded power limit; leaving current limit unchanged", file=sys.stderr)
+                        continue
+                    if not re.fullmatch(r"\d+", str(index)) or numeric_field(watts) is None:
+                        power_failures.append(f"GPU {index}: invalid recorded power limit {watts!r}")
+                        continue
+                    if smi or args.dry_run:
+                        run_change([smi or "/usr/bin/nvidia-smi", "-i", str(index), "-pl", fmt_watts(float(watts))], args.dry_run)
+                if power_failures:
+                    raise RuntimeError("GPU power undo incomplete: " + "; ".join(power_failures))
             elif target == "thp":
                 restore_file_original(originals, THP_CONF, args.dry_run)
                 thp_failures = []
@@ -6439,7 +7097,7 @@ def wait_for_interrupted_worker(worker):
             worker.join(timeout=1)
     except KeyboardInterrupt:
         print("interrupted again; automatic rollback skipped to avoid concurrent changes", file=sys.stderr)
-        print("after the current step exits, run `sudo sparktuner reset` if you want to roll back", file=sys.stderr)
+        print("after the current step exits, run `sudo aituner reset` if you want to roll back", file=sys.stderr)
         return False
     return True
 
@@ -6464,7 +7122,7 @@ def rollback_interrupted_apply(args):
             undo(rollback_args)
     except (KeyboardInterrupt, RuntimeError, OSError, subprocess.CalledProcessError, SystemExit) as exc:
         print(f"rollback incomplete: {exception_text(exc)}", file=sys.stderr)
-        print("run `sudo sparktuner reset --interrupted-rollback` after checking the machine state", file=sys.stderr)
+        print("run `sudo aituner reset --interrupted-rollback` after checking the machine state", file=sys.stderr)
         return "failed"
     print("rollback finished; exiting cleanly", file=sys.stderr)
     return "done"
@@ -6511,6 +7169,8 @@ def add_tune_options(parser):
     parser.add_argument("--services", default="standard", help="basic, standard, or extended (default: standard)")
     parser.add_argument("--firmware-refresh-time", default="06:00", help="fwupd metadata refresh time: HH:MM or vendor (default: 06:00)")
     parser.add_argument("--coherent-mode", choices=["numa", "driver"], default=None, help="coherent-memory mode for apply driver: numa, or driver to return to the stock driver default")
+    parser.add_argument("--power-limit", default="90%", help="GPU power limit for apply power: watts or percent of the board default (default: 90%%)")
+    parser.add_argument("--gpu-index", default=None, help="comma-separated NVIDIA GPU indices for power/clock operations (default: all detected)")
     parser.add_argument("--cluster", action="store_true", help="apply the same explicit plan sequentially to discovered trusted GB10 SSH peers")
     parser.add_argument("--hosts", help="comma-separated SSH targets or IPs to include in a multi-host apply; bare IPs use --ssh-user or the current user")
     parser.add_argument("--include-local", action="store_true", help="include this machine as the first target in a cluster/multi-host apply")
@@ -6522,7 +7182,7 @@ def add_tune_options(parser):
 
 
 def build_parser():
-    parser = argparse.ArgumentParser(description=f"{BRAND_NAME} {BRAND_BYLINE}: tune GB10 systems with one simple command.")
+    parser = argparse.ArgumentParser(description=f"{BRAND_NAME} {BRAND_BYLINE}: tune supported NVIDIA local-AI systems with one simple command.")
     parser.add_argument("--version", action="version", version=VERSION)
     sub = parser.add_subparsers(dest="command", required=True)
 
@@ -6537,7 +7197,7 @@ def build_parser():
     setup_p.set_defaults(func=setup)
 
     apply_p = sub.add_parser("apply", help="apply selected tweaks (default: same as setup)")
-    apply_p.add_argument("targets", nargs="*", help="tweak names: time cpu gpu memory oom storage display headless services firmware docker wifi persistence kdump protect driver cppc; aliases: setup recommended core")
+    apply_p.add_argument("targets", nargs="*", help="tweak names: time cpu gpu memory thp oom storage display headless services firmware docker wifi persistence power kdump protect driver cppc; aliases: setup recommended core")
     add_tune_options(apply_p)
     apply_p.add_argument("--remote-payload", action="store_true", help=argparse.SUPPRESS)
     apply_p.set_defaults(func=apply)
@@ -6557,7 +7217,7 @@ def build_parser():
     firmware_p = sub.add_parser("firmware", help="refresh and apply LVFS firmware updates")
     firmware_p.add_argument("--dry-run", action="store_true")
     firmware_p.add_argument("--allow-non-gb10", action="store_true")
-    firmware_p.set_defaults(func=lambda args: (require_root(args.dry_run), check_platform(args), firmware_update(args.dry_run)))
+    firmware_p.set_defaults(func=lambda args: (require_root(args.dry_run), check_platform(args), validate_targets_for_platform(["firmware"]), firmware_update(args.dry_run)))
 
     for name in ("undo", "revert", "reset"):
         undo_p = sub.add_parser(name, help="best-effort rollback of managed changes")
@@ -6583,7 +7243,7 @@ def main():
     args = parse_cli_args()
     install_remote_termination_handlers()
     if platform.system() != "Linux" and not getattr(args, "host", None) and not cluster_batch_requested(args):
-        raise SystemExit("error: local tuning is Linux-only; use --host user@machine or --hosts for Linux DGX Spark/GB10 targets over SSH")
+        raise SystemExit("error: local tuning is Linux-only; use --host user@machine or --hosts for supported Linux NVIDIA targets over SSH")
     try:
         if args.command == "status":
             if args.host:

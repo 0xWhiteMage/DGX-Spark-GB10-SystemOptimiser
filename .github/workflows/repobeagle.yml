@@ -3,7 +3,7 @@ name: repobeagle
 
 on:
   push:
-    branches: [main, v0.3]
+    branches: [main, v0.3, v0.4]
     tags: ["v*"]
   pull_request:
   workflow_dispatch:
