@@ -1860,10 +1860,13 @@ def remote_undo_argv(remote_path, targets, args, interrupted=False, sudo_passwor
         argv.append("--interrupted-rollback")
     if args.dry_run:
         argv.append("--dry-run")
-    elif sudo_password:
-        argv = ["sudo", "-S", "-p", ""] + argv
-    else:
-        argv.insert(0, "sudo")
+    if getattr(args, "allow_non_gb10", False):
+        argv.append("--allow-non-gb10")
+    if not args.dry_run:
+        if sudo_password:
+            argv = ["sudo", "-S", "-p", ""] + argv
+        else:
+            argv.insert(0, "sudo")
     return argv
 
 
@@ -3511,12 +3514,17 @@ def cpufreq_snapshot():
         return rows
     for policy in sorted(root.glob("policy*")):
         try:
-            rows[policy.name] = {
+            row = {
                 "hardware_max": int((policy / "cpuinfo_max_freq").read_text().strip()),
                 "scaling_min": int((policy / "scaling_min_freq").read_text().strip()),
                 "scaling_max": int((policy / "scaling_max_freq").read_text().strip()),
                 "governor": (policy / "scaling_governor").read_text().strip(),
             }
+            try:
+                row["energy_performance_preference"] = (policy / "energy_performance_preference").read_text().strip()
+            except OSError:
+                pass
+            rows[policy.name] = row
         except (OSError, ValueError) as exc:
             print(f"warning: skipping incomplete cpufreq policy {policy.name}: {exc}")
             continue
@@ -8194,7 +8202,11 @@ def print_linux_generic_status():
         pages = sysfs_int(AMD_TTM_PARAM_PATH)
         total_mb = meminfo_value("MemTotal") // 1024
         if pages:
-            gib = pages * 4096 / (1024**3)
+            try:
+                page_size = os.sysconf("SC_PAGESIZE")
+            except (AttributeError, OSError, ValueError):
+                page_size = 4096
+            gib = pages * page_size / (1024**3)
             percent = f" ({gib / (total_mb / 1024) * 100:.0f}% of RAM)" if total_mb else ""
             print(f"amd ttm: pages_limit={pages} pages, about {gib:.1f} GiB{percent}; config={'present' if AMD_TTM_CONF.exists() else 'absent'}")
     print(f"applied targets: {applied_targets_status_text()}")
@@ -8373,7 +8385,7 @@ def omarchy_detected():
         except KeyError:
             pass
     paths.extend(Path(path) for path in glob.glob("/home/*/.local/share/omarchy"))
-    return any((path / "bin" / "omarchy").exists() or (path / "omarchy").exists() for path in paths)
+    return any(os.access(path / "bin" / "omarchy", os.X_OK) or os.access(path / "omarchy", os.X_OK) for path in paths)
 
 
 def linux_power_snapshot():
@@ -8851,7 +8863,9 @@ def _undo_unlocked(args):
         active = active_apply.get("targets", [])
         targets = list(reversed(active))
         if not targets:
-            print("no interrupted apply was recorded; nothing to roll back")
+            print("no interrupted apply targets were recorded; clearing the empty journal")
+            state.pop("active_apply", None)
+            save_state(state, args.dry_run)
             return
         originals = active_apply.get("originals", {})
     else:
@@ -9239,11 +9253,23 @@ def _undo_unlocked(args):
             failures.append(f"{target}: {exception_text(exc)}")
             print(f"warning: undo {target} incomplete: {exception_text(exc)}", file=sys.stderr)
     if getattr(args, "interrupted_rollback", False):
+        failures = getattr(args, "_undo_failures", None)
+        if failures is None:
+            failures = []
+            args._undo_failures = failures
         files = active_apply.get("files", {})
-        restore_managed_files(files, args.dry_run)
-        if files:
-            run_change(["systemctl", "daemon-reload"], args.dry_run, check=False)
-        restore_services_or_raise([(key.split(".", 1)[1], prior) for key, prior in originals.items() if key.startswith("service.")], args.dry_run)
+        try:
+            restore_managed_files(files, args.dry_run)
+            if files:
+                run_change(["systemctl", "daemon-reload"], args.dry_run, check=False)
+        except (RuntimeError, OSError, subprocess.CalledProcessError, SystemExit) as exc:
+            failures.append("managed files: " + exception_text(exc))
+            print(f"warning: managed file rollback incomplete: {exception_text(exc)}", file=sys.stderr)
+        try:
+            restore_services_or_raise([(key.split(".", 1)[1], prior) for key, prior in originals.items() if key.startswith("service.")], args.dry_run)
+        except (RuntimeError, OSError, subprocess.CalledProcessError, SystemExit) as exc:
+            failures.append("services: " + exception_text(exc))
+            print(f"warning: service rollback incomplete: {exception_text(exc)}", file=sys.stderr)
     active = state.get("active_apply")
     if active:
         if getattr(args, "interrupted_rollback", False):

@@ -1329,7 +1329,9 @@ yes
             home = Path(tmp)
             install = home / ".local/share/omarchy/bin"
             install.mkdir(parents=True)
-            (install / "omarchy").write_text("#!/bin/sh\\n")
+            binary = install / "omarchy"
+            binary.write_text("#!/bin/sh\n")
+            binary.chmod(0o755)
             with mock.patch.object(mod.shutil, "which", return_value=None), mock.patch.object(mod.Path, "home", return_value=home), mock.patch.object(mod.glob, "glob", return_value=[]):
                 self.assertTrue(mod.omarchy_detected())
 
@@ -2344,10 +2346,10 @@ yes
     def test_remote_undo_argv_uses_sudo_only_for_real_undo(self):
         args = self.wizard_args(dry_run=True)
         argv = mod.remote_undo_argv(REMOTE_TEST_PATH, ["cpu"], args)
-        self.assertEqual(argv, ["python3", REMOTE_TEST_PATH, "undo", "cpu", "--dry-run"])
+        self.assertEqual(argv, ["python3", REMOTE_TEST_PATH, "undo", "cpu", "--dry-run", "--allow-non-gb10"])
         args.dry_run = False
         argv = mod.remote_undo_argv(REMOTE_TEST_PATH, ["gpu"], args)
-        self.assertEqual(argv, ["sudo", "python3", REMOTE_TEST_PATH, "undo", "gpu"])
+        self.assertEqual(argv, ["sudo", "python3", REMOTE_TEST_PATH, "undo", "gpu", "--allow-non-gb10"])
 
     def test_cpu_tui_copy_tracks_the_selected_clock(self):
         args = self.wizard_args(cpu=2808)
@@ -3522,6 +3524,30 @@ class PlatformCorrectnessRegressionTests(unittest.TestCase):
         linux = mod.TUI_ADJUST_STEPS["linuxpower"][1]
         self.assertLess(linux.index("power-saver"), linux.index("performance"))
 
+
+    def test_empty_interrupted_journal_is_cleared(self):
+        args = types.SimpleNamespace(host=None, dry_run=False, interrupted_rollback=True, targets=[])
+        state = {"active_apply": {"targets": [], "preexisting_applied": []}, "originals": {}}
+        with mock.patch.object(mod, "require_root"), mock.patch.object(mod, "load_state", return_value=state), mock.patch.object(mod, "save_state") as save:
+            mod._undo_unlocked(args)
+        self.assertNotIn("active_apply", state)
+        save.assert_called_once_with(state, False)
+
+    def test_interrupted_rollback_restores_services_after_file_failure(self):
+        args = types.SimpleNamespace(host=None, dry_run=False, interrupted_rollback=True, targets=[])
+        state = {
+            "active_apply": {
+                "targets": ["firmware"],
+                "preexisting_applied": [],
+                "files": {"/tmp/example": {"unexpected": True}},
+                "originals": {"service.example.service": {"enabled": "enabled", "active": "active"}},
+            },
+            "originals": {},
+            "applied_targets": [],
+        }
+        with mock.patch.object(mod, "require_root"), mock.patch.object(mod, "load_state", return_value=state), mock.patch.object(mod, "save_state"), mock.patch.object(mod, "restore_managed_files", side_effect=RuntimeError("bad file")), mock.patch.object(mod, "restore_services_or_raise") as restore_services, self.assertRaisesRegex(RuntimeError, "managed files"):
+            mod._undo_unlocked(args)
+        restore_services.assert_called_once_with([("example.service", {"enabled": "enabled", "active": "active"})], False)
 
     def test_interrupted_cluster_rolls_back_completed_peers_in_reverse_order(self):
         args = types.SimpleNamespace(hosts="user@one,user@two", cluster=False, include_local=False, host=None, yes=True, ssh_password_auth=False, dry_run=False, targets=["storage"], apply_started=True)
