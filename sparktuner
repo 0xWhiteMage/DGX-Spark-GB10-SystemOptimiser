@@ -1375,7 +1375,8 @@ def validate_password_auth(password):
 def ssh_hostname_key(value):
     bracketed = bracketed_ssh_target_parts(value or "")
     if bracketed:
-        return f"{bracketed[1].lower()}:{bracketed[2]}"
+        hostname, port = bracketed[1].lower(), bracketed[2]
+        return hostname if port == 22 else f"{hostname}:{port}"
     return split_ssh_target(value or "")[1].strip("[]").lower()
 
 
@@ -1418,6 +1419,8 @@ def ssh_probe_host(host, connect_timeout=4, password=None, strict_known=False, j
         return {"host": host, "system": "", "linux": False, "detected": False, "gb10": False, "nvidia": False, "description": "", "sudo_nopasswd": False, "python": False, "error": error[-1] if error else "ssh failed"}
     lines = result.stdout.splitlines()
     uname_line = next((line for line in lines if line.startswith("__SPARKTUNER_UNAME__")), "")
+    if not uname_line:
+        return {"host": host, "system": "", "linux": False, "detected": False, "gb10": False, "nvidia": False, "description": "", "sudo_nopasswd": False, "python": False, "error": "remote probe output did not contain the expected marker"}
     system = uname_line.removeprefix("__SPARKTUNER_UNAME__").strip()
     sudo_nopasswd = False
     python_available = False
@@ -1798,9 +1801,10 @@ def validate_remote_plan(host, remote_path, targets, args, password, strict_know
         raise RuntimeError(f"remote plan validation failed on {host} before any tuning changes: {detail}")
 
 
-def remote_apply(host, targets, args, line_callback=None):
+def remote_apply(host, targets, args, line_callback=None, strict_known=None):
     password = password_value(args)
-    strict_known = bool(getattr(args, "cluster", False))
+    if strict_known is None:
+        strict_known = bool(getattr(args, "cluster", False))
     jump = effective_ssh_jump(args, host)
     remote_path = copy_remote_script(host, password, strict_known=strict_known, jump=jump)
     try:
@@ -1839,7 +1843,7 @@ def remote_apply(host, targets, args, line_callback=None):
         if completed_targets and not args.dry_run:
             print(f"warning: rolling back {len(completed_targets)} completed remote target(s) on {host}", file=sys.stderr, flush=True)
             try:
-                remote_undo(host, completed_targets, args)
+                remote_undo(host, list(reversed(completed_targets)), args, strict_known=strict_known)
             except (KeyboardInterrupt, RuntimeError, OSError, subprocess.CalledProcessError, SystemExit) as rollback_error:
                 print(f"warning: rollback of completed remote targets on {host} is incomplete: {exception_text(rollback_error)}", file=sys.stderr)
         raise
@@ -1861,9 +1865,10 @@ def remote_undo_argv(remote_path, targets, args, interrupted=False, sudo_passwor
     return argv
 
 
-def remote_undo(host, targets, args, interrupted=False):
+def remote_undo(host, targets, args, interrupted=False, strict_known=None):
     password = password_value(args)
-    strict_known = bool(getattr(args, "cluster", False))
+    if strict_known is None:
+        strict_known = bool(getattr(args, "cluster", False))
     jump = effective_ssh_jump(args, host)
     remote_path = copy_remote_script(host, password, strict_known=strict_known, jump=jump)
     try:
@@ -2181,8 +2186,8 @@ def perform_cluster_apply(targets, args, line_callback=None):
         raise SystemExit("error: --include-local requires root for the local apply; use peer-only mode as a normal user, or rerun with root while preserving SSH key/agent trust")
     if getattr(args, "ssh_via", None):
         relay = ssh_probe_host(args.ssh_via, 3)
-        if relay["error"] or not relay["linux"]:
-            raise SystemExit(f"error: SSH relay {args.ssh_via} is not reachable/trusted: {relay['error'] or 'not Linux'}; no hosts were changed")
+        if relay["error"] or not relay.get("system"):
+            raise SystemExit(f"error: SSH relay {args.ssh_via} is not reachable/trusted: {relay['error'] or 'no remote system response'}; no hosts were changed")
         print(f"cluster relay: ✓ {args.ssh_via} ({relay.get('description') or 'unknown'})")
     infos = []
     if getattr(args, "include_local", False):
@@ -2203,7 +2208,7 @@ def perform_cluster_apply(targets, args, line_callback=None):
             else:
                 args.host = current
                 clear_remote_passwords(args, preserve_sudo=True)
-                remote_apply(current, targets, args, line_callback=line_callback)
+                remote_apply(current, targets, args, line_callback=line_callback, strict_known=info.get("source") == "discovered")
             completed.append(current)
     except KeyboardInterrupt:
         if current and current != "local":
@@ -2615,7 +2620,7 @@ def amd_inventory_line(row):
                 power += f", default {row['power_cap_default']:g} W"
             power += ")"
         pieces.append(power)
-    draw = row.get("power_average") or row.get("power_input")
+    draw = row.get("power_average") if row.get("power_average") is not None else row.get("power_input")
     if draw is not None:
         pieces.append(f"draw {draw:g} W")
     if row.get("temp_c") is not None:
@@ -2964,7 +2969,7 @@ def module_builtin_in_kernel(name):
     try:
         modules = Path("/proc/modules").read_text(errors="ignore").splitlines()
     except OSError:
-        return False
+        return True
     return not any(line.split(None, 1)[0] == name for line in modules if line.strip())
 
 
@@ -4040,7 +4045,7 @@ def main():
             soft_pressure = available <= SOFT_KIB and psi_full >= PSI_SOFT_FULL
             conservative_pressure = conservative <= HARD_KIB and psi_full >= PSI_SOFT_FULL
             pressure_hint = available <= SOFT_KIB or psi_full >= PSI_SOFT_FULL or projected
-            if pressure_hint and memfree < MEMFREE_RECLAIM_KIB and cache > RECLAIM_BYTES // 2 and now - last_reclaim >= 5.0:
+            if pressure_hint and memfree < MEMFREE_RECLAIM_KIB and cache * 1024 > RECLAIM_BYTES // 2 and now - last_reclaim >= 5.0:
                 if reclaimer.request(RECLAIM_BYTES):
                     last_reclaim = now
 
@@ -4081,23 +4086,22 @@ def main():
                 else:
                     score, pid, gpu_bytes, info, source = victim
                     start_time = process_start_time(pid)
-                    if start_time is None:
-                        continue
-                    text = (
-                        f"pid {pid} ({info['comm']}) source={source} gpu={gpu_bytes // (1024 * 1024)} MiB "
-                        f"rss={info['rss'] // (1024 * 1024)} MiB score={score // (1024 * 1024)} MiB; "
-                        f"avail={available // 1024} MiB free={memfree // 1024} MiB conservative={max(conservative, 0) // 1024} MiB "
-                        f"rate={rate // 1024} MiB/s psi_full={psi_full:.1f}%"
-                    )
-                    if not KILL_ENABLED:
-                        if now - last_note >= 2.0:
-                            log("dry-run: would SIGTERM " + text)
-                            last_note = now
-                    elif signal_process(pid, signal.SIGTERM):
-                        log("sent SIGTERM to " + text)
-                        terminated[pid] = (now, start_time)
-                        last_kill = now
-                        kill_times.append(now)
+                    if start_time is not None:
+                        text = (
+                            f"pid {pid} ({info['comm']}) source={source} gpu={gpu_bytes // (1024 * 1024)} MiB "
+                            f"rss={info['rss'] // (1024 * 1024)} MiB score={score // (1024 * 1024)} MiB; "
+                            f"avail={available // 1024} MiB free={memfree // 1024} MiB conservative={max(conservative, 0) // 1024} MiB "
+                            f"rate={rate // 1024} MiB/s psi_full={psi_full:.1f}%"
+                        )
+                        if not KILL_ENABLED:
+                            if now - last_note >= 2.0:
+                                log("dry-run: would SIGTERM " + text)
+                                last_note = now
+                        elif signal_process(pid, signal.SIGTERM):
+                            log("sent SIGTERM to " + text)
+                            terminated[pid] = (now, start_time)
+                            last_kill = now
+                            kill_times.append(now)
             time.sleep(INTERVAL_SECONDS)
     finally:
         sampler.stop()
@@ -4199,6 +4203,8 @@ def validate_oom_regex(value, option):
         raise SystemExit(f"error: {option} must be a single-line regex without whitespace, quotes, or percent signs")
     if re.search(r"\(\?", text):
         raise SystemExit(f"error: {option} must use POSIX ERE; Python/Perl-style constructs such as (?=...) are unsupported")
+    if re.search(r"\\(?:[1-9]|[AZzsdDwW])", text):
+        raise SystemExit(f"error: {option} must use POSIX ERE; Python-style backreferences and escapes are unsupported")
     try:
         re.compile(text)
     except re.error as exc:
@@ -4292,17 +4298,22 @@ def earlyoom_arg_parts(args=None, original=""):
         if len(token) > 2 and token[:2] in {"-m", "-M", "-s"}:
             index += 1
             continue
-        if token == "-r":
-            if index + 1 >= len(existing):
-                raise SystemExit("error: existing earlyoom -r is missing its value")
+        if token == "-r" or (token.startswith("-r") and len(token) > 2):
+            if token == "-r":
+                if index + 1 >= len(existing):
+                    raise SystemExit("error: existing earlyoom -r is missing its value")
+                raw_refresh = existing[index + 1]
+                index += 2
+            else:
+                raw_refresh = token[2:]
+                index += 1
             try:
-                refresh_value = float(existing[index + 1])
+                refresh_value = float(raw_refresh)
             except ValueError as exc:
                 raise SystemExit("error: existing earlyoom -r value is not numeric") from exc
             if not math.isfinite(refresh_value) or not 0.1 <= refresh_value <= 3600:
                 raise SystemExit("error: existing earlyoom -r value must be between 0.1 and 3600 seconds")
             refresh = str(refresh_value).rstrip("0").rstrip(".")
-            index += 2
             continue
         if token == "-g":
             existing_group = True
@@ -4596,6 +4607,27 @@ def write_display_request(payload, dry_run):
     if relock_error:
         raise relock_error
 
+def remove_display_request(dry_run):
+    print(f"+ remove {DISPLAY_REQUEST}")
+    if dry_run or not DISPLAY_REQUEST.exists():
+        return
+    immutable = display_request_immutable()
+    if immutable is None:
+        raise RuntimeError(f"could not inspect immutable flag on {DISPLAY_REQUEST}; refusing an unsafe EFI delete")
+    unlock = bool(immutable)
+    if unlock:
+        result = run_change(["chattr", "-i", str(DISPLAY_REQUEST)], dry_run, check=False)
+        if result.returncode:
+            raise RuntimeError(f"could not clear immutable flag on {DISPLAY_REQUEST}")
+    try:
+        DISPLAY_REQUEST.unlink()
+    except OSError as exc:
+        raise RuntimeError(f"could not remove {DISPLAY_REQUEST}: {exc}") from exc
+    finally:
+        if unlock and DISPLAY_REQUEST.exists():
+            run_change(["chattr", "+i", str(DISPLAY_REQUEST)], dry_run, check=False)
+
+
 def display_supported():
     return DISPLAY_REQUEST.exists() or DISPLAY_STATUS.exists()
 
@@ -4617,8 +4649,9 @@ def apply_display(mode_name, dry_run, state):
     payload = b"\x07\x00\x00\x00" + bytes([code])
     try:
         current_payload = DISPLAY_REQUEST.read_bytes() if DISPLAY_REQUEST.exists() else None
-    except OSError:
-        current_payload = None
+    except OSError as exc:
+        raise RuntimeError(f"could not read the existing EFI display request; rollback would be incomplete: {exc}") from exc
+    remember(state, "display_request_payload", base64.b64encode(current_payload).decode("ascii") if current_payload is not None else None)
     if current_payload == payload:
         print(f"display request already matches {DISPLAY_NAMES[code]}; leaving the EFI variable unchanged")
     else:
@@ -4772,7 +4805,7 @@ def apply_driver(mode, dry_run, state):
     if conflicts and not dry_run:
         raise SystemExit("error: conflicting NVIDIA coherent-memory configuration exists in " + ", ".join(str(path) for path in conflicts))
     if mode == "driver":
-        if not COHERENT_CONF.exists() and not dry_run:
+        if not COHERENT_CONF.exists() and not dry_run and file_original_key(COHERENT_CONF) not in (state or {}).get("originals", {}):
             print("coherent memory mode is already the driver default; no managed file to remove")
             return
         if not shutil.which("update-initramfs") and not dry_run:
@@ -5130,7 +5163,7 @@ def expand_targets(targets, args=None):
         if name in {"setup", "recommended"}:
             expanded.extend(setup_targets)
         elif name == "core":
-            expanded.extend(setup_targets if planned_hardware_kind(args) == "nvidia-pcie" else CORE)
+            expanded.extend(CORE if planned_hardware_kind(args) == "gb10" else setup_targets)
         elif name in SIMPLE_TWEAKS:
             expanded.append(name)
         else:
@@ -5278,7 +5311,7 @@ def configure_interactive_target(args):
         clear_remote_probe(args)
         args.target_prepared = False
         args.include_local = ask_yes_no("Include this machine as the first cluster target?", detect_hardware()[2])
-        print("cluster mode: trusted SSH-config/known-host GB10 peers will be discovered; key/agent auth is required")
+        print("cluster mode: trusted SSH-config/known-host peers will be discovered; key/agent auth is required")
         return
     if "," in entered:
         default_user = args.ssh_user or getpass.getuser()
@@ -5382,7 +5415,7 @@ def choice_specs(args):
         {
             "key": "cpu",
             "title": "CPU P-Core Cap",
-            "benefit": "Maximum speed; more heat" if str(args.cpu).lower() == "uncapped" else "3000 MHz recommended; less heat",
+            "benefit": "Maximum speed; more heat" if str(args.cpu).lower() == "uncapped" else f"{args.cpu} MHz selected; less heat",
             "tradeoff": "Higher power and thermals" if str(args.cpu).lower() == "uncapped" else "Below 2808 MHz, threads use E-cores",
             "question": "Remove the CPU P-core cap?" if str(args.cpu).lower() == "uncapped" else f"Cap Cortex-X925 P-cores at {args.cpu} MHz with {args.governor}?",
             "value": "Uncapped" if str(args.cpu).lower() == "uncapped" else f"{args.cpu} MHz / {args.governor}",
@@ -5390,7 +5423,7 @@ def choice_specs(args):
         {
             "key": "gpu",
             "title": "GPU Clock Cap",
-            "benefit": "Maximum speed; more heat" if str(args.gpu).lower() == "uncapped" else "2200 MHz balanced; less heat",
+            "benefit": "Maximum speed; more heat" if str(args.gpu).lower() == "uncapped" else f"{args.gpu} MHz selected; less heat",
             "tradeoff": "Higher power and thermals" if str(args.gpu).lower() == "uncapped" else "Small prefill cost; decode similar",
             "question": "Remove the GPU clock cap?" if str(args.gpu).lower() == "uncapped" else f"Cap the GPU at {args.gpu} MHz?",
             "value": "Uncapped" if str(args.gpu).lower() == "uncapped" else f"{args.gpu} MHz",
@@ -6959,7 +6992,7 @@ def tui_loop(stdscr, args, specs, ssh_targets, scan_status=None):
                 if args.host is None:
                     args.remote_hardware_kind = None
                 elif args.host in ssh_targets:
-                    args.remote_hardware_kind = probed_host_kinds.get(args.host, "gb10")
+                    args.remote_hardware_kind = probed_host_kinds.get(args.host)
                 else:
                     args.remote_hardware_kind = probed_host_kinds.get(args.host)
                 args.remote_probe_info = probed_host_infos.get(args.host, {})
@@ -7215,8 +7248,20 @@ def tui_apply_screen(stdscr, args, targets):
     statuses = {target: "pending" for target in targets}
     log_lines = []
 
+    def publish(item):
+        try:
+            events.put_nowait(item)
+        except queue.Full:
+            if item[0] == "line":
+                return
+            try:
+                events.get_nowait()
+            except queue.Empty:
+                pass
+            events.put_nowait(item)
+
     def emit(line):
-        events.put(("line", line))
+        publish(("line", line))
 
     def work():
         writer = LineWriter(emit)
@@ -7224,10 +7269,10 @@ def tui_apply_screen(stdscr, args, targets):
             with contextlib.redirect_stdout(writer), contextlib.redirect_stderr(writer):
                 perform_apply(targets, args, line_callback=emit, validated_host=getattr(args, "validated_host", None))
             writer.flush()
-            events.put(("done", ""))
+            publish(("done", ""))
         except BaseException as exc:  # noqa: BLE001 - worker must report SystemExit and runtime failures
             writer.flush()
-            events.put(("error", str(exc) or exc.__class__.__name__))
+            publish(("error", str(exc) or exc.__class__.__name__))
 
     worker = threading.Thread(target=work, daemon=True)
     args.cancel_apply = threading.Event()
@@ -9065,7 +9110,21 @@ def _undo_unlocked(args):
                 if storage_failures:
                     raise RuntimeError("storage undo incomplete: " + "; ".join(storage_failures))
             elif target == "display":
-                if "display_mode" not in originals:
+                if "display_request_payload" in originals:
+                    encoded = originals["display_request_payload"]
+                    if encoded is None:
+                        remove_display_request(args.dry_run)
+                        print("note: removed the EFI display request because no request existed before apply; reboot required")
+                    else:
+                        try:
+                            payload = base64.b64decode(str(encoded), validate=True)
+                        except (ValueError, TypeError) as exc:
+                            raise RuntimeError("recorded EFI display request rollback data is invalid") from exc
+                        if len(payload) < 5:
+                            raise RuntimeError("recorded EFI display request rollback data is truncated")
+                        write_display_request(payload, args.dry_run)
+                        print("note: restored the prior pending EFI display request; reboot required")
+                elif "display_mode" not in originals:
                     print("no recorded display apply; leaving the EFI display request unchanged")
                 else:
                     mode = originals["display_mode"]

@@ -1873,7 +1873,7 @@ yes
         args = self.wizard_args(hosts="user@spark-b", include_local=True, host=None, yes=True, ssh_password_auth=False)
         remote_info = {"host": "user@spark-b", "linux": True, "detected": True, "description": "DGX Spark", "python": True, "error": "", "source": "manual"}
         order = []
-        with mock.patch.object(mod, "detect_hardware", return_value=("DGX Spark", "GB10", True)), mock.patch.object(mod, "probe_cluster_candidates", return_value=[remote_info]), mock.patch.object(mod, "apply_targets", side_effect=lambda targets, args: order.append("local")), mock.patch.object(mod, "remote_apply", side_effect=lambda host, targets, args, line_callback=None: order.append(host)):
+        with mock.patch.object(mod, "detect_hardware", return_value=("DGX Spark", "GB10", True)), mock.patch.object(mod, "probe_cluster_candidates", return_value=[remote_info]), mock.patch.object(mod, "apply_targets", side_effect=lambda targets, args: order.append("local")), mock.patch.object(mod, "remote_apply", side_effect=lambda host, targets, args, line_callback=None, **kwargs: order.append(host)):
             mod.perform_cluster_apply(["cpu"], args)
         self.assertEqual(order, ["local", "user@spark-b"])
 
@@ -2145,8 +2145,7 @@ yes
         with mock.patch.object(mod, "copy_remote_script", return_value="/tmp/sparktuner"), mock.patch.object(mod, "validate_remote_plan"), mock.patch.object(mod, "stream_ssh_lines", side_effect=lambda *args_, **kwargs: next(returns)) as stream, mock.patch.object(mod, "remote_undo") as undo, mock.patch.object(mod, "cleanup_remote_script"), self.assertRaisesRegex(RuntimeError, "memory"):
             mod.remote_apply("user@spark", ["cpu", "gpu", "memory"], args, line_callback=lambda line: None)
         self.assertEqual(stream.call_count, 3)
-        # remote_undo reverses apply-order targets itself; passing pre-reversed targets would double-reverse them.
-        undo.assert_called_once_with("user@spark", ["cpu", "gpu"], args)
+        undo.assert_called_once_with("user@spark", ["gpu", "cpu"], args, strict_known=False)
 
 
     def test_remote_dry_run_uses_one_payload_invocation(self):
@@ -2165,7 +2164,7 @@ yes
         with mock.patch.object(mod, "copy_remote_script", return_value="/tmp/sparktuner"), mock.patch.object(mod, "validate_remote_plan"), mock.patch.object(mod, "stream_ssh_lines", side_effect=cancel_after_first) as stream, mock.patch.object(mod, "remote_undo") as undo, mock.patch.object(mod, "cleanup_remote_script"), self.assertRaises(KeyboardInterrupt):
             mod.remote_apply("user@spark", ["cpu", "gpu"], args, line_callback=lambda line: None)
         self.assertEqual(stream.call_count, 1)
-        undo.assert_called_once_with("user@spark", ["cpu"], args)
+        undo.assert_called_once_with("user@spark", ["cpu"], args, strict_known=False)
 
     def test_sudo_password_falls_back_to_ssh_password(self):
         args = self.wizard_args()
@@ -3414,3 +3413,66 @@ class PlatformCorrectnessRegressionTests(unittest.TestCase):
         with mock.patch.object(mod, "validate_remote_target"), mock.patch.object(mod, "remote_undo") as undo_mock:
             mod._undo_unlocked(args)
         self.assertTrue(undo_mock.call_args.kwargs["interrupted"])
+
+
+    def test_probe_without_marker_fails_closed(self):
+        result = subprocess.CompletedProcess([], 0, "profile noise\nLinux\n", "")
+        with mock.patch.object(mod.subprocess, "run", return_value=result):
+            info = mod.ssh_probe_host("user@spark")
+        self.assertFalse(info["linux"])
+        self.assertIn("marker", info["error"])
+
+    def test_ssh_hostname_key_normalises_explicit_default_port(self):
+        self.assertEqual(mod.ssh_hostname_key("user@[spark]:22"), mod.ssh_hostname_key("user@spark"))
+        self.assertNotEqual(mod.ssh_hostname_key("user@[spark]:2222"), mod.ssh_hostname_key("user@spark"))
+
+    def test_earlyoom_combined_refresh_flag_is_rewritten_once(self):
+        parts = mod.earlyoom_arg_parts(types.SimpleNamespace(), "EARLYOOM_ARGS=\"-r60 --prefer 'vllm'\"\n")
+        self.assertEqual(parts.count("-r"), 1)
+        self.assertEqual(parts[parts.index("-r") + 1], "60")
+
+    def test_posix_oom_regex_accepts_glibc_word_boundary_but_rejects_backreference(self):
+        self.assertEqual(mod.validate_oom_regex(r"\bfoo", "--oom-prefer"), r"\bfoo")
+        with self.assertRaisesRegex(SystemExit, "backreferences"):
+            mod.validate_oom_regex(r"foo\1", "--oom-prefer")
+
+    def test_amd_zero_power_average_is_not_replaced_by_input_power(self):
+        line = mod.amd_inventory_line({"card": "card0", "driver": "amdgpu", "name": "Radeon", "power_average": 0.0, "power_input": 50.0})
+        self.assertIn("draw 0 W", line)
+        self.assertNotIn("50", line)
+
+    def test_core_expansion_is_adaptive_on_generic_linux(self):
+        args = types.SimpleNamespace(host="user@host", remote_hardware_kind="linux-generic")
+        self.assertEqual(mod.expand_targets(["core"], args), ["storage"])
+
+    def test_display_apply_records_prior_pending_efi_payload(self):
+        original = b"\x07\x00\x00\x00\x01"
+        with tempfile.TemporaryDirectory() as directory:
+            request = Path(directory) / "NvidiaDispFrmReq-8be4df61-93ca-11d2-aa0d-00e098032b8c"
+            status = Path(directory) / "NvidiaDispFrm-8be4df61-93ca-11d2-aa0d-00e098032b8c"
+            request.write_bytes(original)
+            state = {"originals": {}}
+            with mock.patch.object(mod, "DISPLAY_REQUEST", request), mock.patch.object(mod, "DISPLAY_STATUS", status), mock.patch.object(mod, "display_status", return_value=(0, 2048)), mock.patch.object(mod, "write_display_request") as write:
+                mod.apply_display("4", False, state)
+        encoded = state["originals"]["display_request_payload"]
+        self.assertEqual(__import__("base64").b64decode(encoded), original)
+        self.assertTrue(write.called)
+
+    def test_driver_default_regenerates_initramfs_when_prior_managed_file_is_missing(self):
+        with tempfile.TemporaryDirectory() as directory:
+            conf = Path(directory) / "missing.conf"
+            state = {"originals": {mod.file_original_key(conf): "options nvidia NVreg_CoherentGPUMemoryMode=numa\n"}}
+            with mock.patch.object(mod, "COHERENT_CONF", conf), mock.patch.object(mod, "conflicting_module_option_configs", return_value=[]), mock.patch.object(mod.shutil, "which", return_value="/usr/sbin/update-initramfs"), mock.patch.object(mod, "regenerate_initramfs") as regen:
+                mod.apply_driver("driver", False, state)
+        self.assertTrue(regen.called)
+
+    def test_cluster_strict_host_key_mode_depends_on_host_source(self):
+        args = types.SimpleNamespace(hosts="user@manual", cluster=True, include_local=False, host=None, yes=True, ssh_password_auth=False, dry_run=True, targets=["cpu"])
+        infos = [
+            {"host": "user@manual", "linux": True, "detected": True, "description": "DGX Spark", "python": True, "error": "", "source": "manual"},
+            {"host": "user@discovered", "linux": True, "detected": True, "description": "DGX Spark", "python": True, "error": "", "source": "discovered"},
+        ]
+        with mock.patch.object(mod, "probe_cluster_candidates", return_value=infos), mock.patch.object(mod, "remote_apply") as remote:
+            mod.perform_cluster_apply(["cpu"], args)
+        modes = [call.kwargs.get("strict_known") for call in remote.call_args_list]
+        self.assertEqual(modes, [False, True])
