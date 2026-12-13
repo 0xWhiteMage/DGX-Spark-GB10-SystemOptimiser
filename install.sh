@@ -15,6 +15,10 @@ if ! command -v python3 >/dev/null 2>&1; then
   echo "error: python3 is required before installing aituner" >&2
   exit 1
 fi
+if ! python3 -c 'import sys; raise SystemExit(sys.version_info < (3, 9))' 2>/dev/null; then
+  echo "error: Python 3.9 or newer is required before installing aituner" >&2
+  exit 1
+fi
 if [ ! -d "$bindir" ]; then
   mkdir -p "$bindir" 2>/dev/null || true
 fi
@@ -40,6 +44,16 @@ with open(sys.argv[1], "rb") as handle:
     os.fsync(handle.fileno())
 FSYNC_EOF
 mv -f "$temporary" "$target"
+python3 - "$bindir" <<'FSYNC_DIR_EOF'
+import os
+import sys
+
+fd = os.open(sys.argv[1], os.O_RDONLY)
+try:
+    os.fsync(fd)
+finally:
+    os.close(fd)
+FSYNC_DIR_EOF
 trap - EXIT HUP INT TERM
 for alias_name in sparktuner sparktweak dgxgb10tweak; do
   if alias_tmp="$(mktemp "$bindir/.sparktuner-alias.XXXXXX")"; then
@@ -87,6 +101,16 @@ with open(sys.argv[3], "w", encoding="utf-8") as handle:
 PY
   chmod 0600 "$metadata_tmp"
   mv "$metadata_tmp" "$state_dir/install.json"
+  python3 - "$state_dir" <<'FSYNC_STATE_EOF'
+import os
+import sys
+
+fd = os.open(sys.argv[1], os.O_RDONLY)
+try:
+    os.fsync(fd)
+finally:
+    os.close(fd)
+FSYNC_STATE_EOF
   trap - EXIT HUP INT TERM
 else
   rm -f "$state_dir/install.json"

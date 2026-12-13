@@ -1576,7 +1576,7 @@ def ssh_config_hosts(config, seen, depth=0):
             expanded = str(config.parent.parent / pattern[2:]) if config.parent.name == ".ssh" else str(controller_ssh_home() / pattern[2:])
         else:
             expanded = os.path.expanduser(pattern)
-        include_pattern = Path(expanded) if os.path.isabs(expanded) else config.parent / expanded
+        include_pattern = Path(expanded) if os.path.isabs(expanded) else controller_ssh_home() / ".ssh" / expanded
         for included in sorted(glob.glob(str(include_pattern))):
             hosts.extend(ssh_config_hosts(Path(included), seen, depth + 1))
     return hosts
@@ -1908,9 +1908,13 @@ def split_cluster_hosts(value):
 
 def normalize_cluster_host(value, args):
     value = value.strip()
-    if not value or any(char.isspace() for char in value):
+    if not value or any(char.isspace() for char in value) or value.startswith("@"):
         raise SystemExit(f"error: invalid SSH target in --hosts: {value!r}")
     user, hostname = split_ssh_target(value)
+    if not hostname:
+        raise SystemExit(f"error: invalid SSH target in --hosts: {value!r}")
+    if not bracketed_ssh_target_parts(value) and ":" in hostname and not literal_ip(hostname):
+        raise SystemExit(f"error: invalid SSH target in --hosts: {value!r}; use [host]:port for a custom port")
     if user is None and literal_ip(hostname):
         user = getattr(args, "ssh_user", None) or getpass.getuser()
         return ssh_target_with_user(value, user)
@@ -1921,7 +1925,12 @@ def manual_cluster_hosts(args):
     raw = getattr(args, "cluster_hosts", None)
     if raw is None:
         raw = getattr(args, "hosts", None)
-    return [normalize_cluster_host(value, args) for value in split_cluster_hosts(raw)]
+    hosts = []
+    for value in split_cluster_hosts(raw):
+        host = normalize_cluster_host(value, args)
+        if host not in hosts:
+            hosts.append(host)
+    return hosts
 
 
 def cluster_batch_requested(args):
@@ -1955,8 +1964,9 @@ def cluster_candidates(args):
     unique = []
     seen = set()
     for entry in entries:
-        if entry["host"] not in seen:
-            seen.add(entry["host"])
+        key = ssh_hostname_key(entry["host"])
+        if key not in seen:
+            seen.add(key)
             unique.append(entry)
     return unique
 
@@ -1966,8 +1976,11 @@ def probe_cluster_candidates(entries, args=None):
         return []
 
     def probe_entry(entry):
-        jump = effective_ssh_jump(args, entry["host"]) if args is not None else None
-        info = ssh_probe_host(entry["host"], 3, strict_known=entry.get("strict_known", False), jump=jump)
+        try:
+            jump = effective_ssh_jump(args, entry["host"]) if args is not None else None
+            info = ssh_probe_host(entry["host"], 3, strict_known=entry.get("strict_known", False), jump=jump)
+        except Exception as exc:  # noqa: BLE001 - annotate this host instead of losing the whole preflight
+            info = {"host": entry["host"], "system": "", "linux": False, "detected": False, "gb10": False, "nvidia": False, "description": "", "sudo_nopasswd": False, "python": False, "error": str(exc)}
         info["source"] = entry["source"]
         return info
 
@@ -2160,7 +2173,7 @@ def perform_cluster_apply(targets, args, line_callback=None):
     validate_ssh_via(args)
     entries = cluster_candidates(args)
     if not entries:
-        raise SystemExit("error: no trusted GB10 SSH peers were discovered; add them to SSH config/known_hosts, use --hosts, or use --host")
+        raise SystemExit("error: no trusted SSH peers were discovered; add them to SSH config/known_hosts, use --hosts, or use --host")
     if getattr(args, "include_local", False) and not args.dry_run and hasattr(os, "geteuid") and os.geteuid() != 0:
         raise SystemExit("error: --include-local requires root for the local apply; use peer-only mode as a normal user, or rerun with root while preserving SSH key/agent trust")
     if getattr(args, "ssh_via", None):
@@ -2206,7 +2219,7 @@ def cluster(args):
     topology = network_topology()
     print("local network topology: " + network_topology_text(topology))
     infos = discover_ssh_target_details()
-    print("\ntrusted GB10 SSH peers:")
+    print("\ntrusted SSH peers:")
     if not infos:
         print("  none discovered")
         print("  add peers to SSH config/known_hosts with key-based access, then rerun `aituner cluster`")
@@ -6410,6 +6423,7 @@ def plain_update_gate(args):
         return None
     print("update installed; restart aituner to use the new build")
     return "updated"
+    return "updated"
 
 
 def start_tui_target_scan(args):
@@ -6439,12 +6453,17 @@ def start_tui_target_scan(args):
 
 def tui_cluster_hosts(args, ssh_targets):
     hosts = []
+    keys = set()
     for host in manual_cluster_hosts(args):
-        if host not in hosts:
+        key = ssh_hostname_key(host)
+        if key not in keys:
+            keys.add(key)
             hosts.append(host)
     if getattr(args, "cluster", False):
         for host in ssh_targets:
-            if host not in hosts:
+            key = ssh_hostname_key(host)
+            if key not in keys:
+                keys.add(key)
                 hosts.append(host)
     return hosts
 

@@ -3374,3 +3374,25 @@ class PlatformCorrectnessRegressionTests(unittest.TestCase):
     def test_gpu_clock_unit_description_includes_distinct_values_once(self):
         unit = mod.gpu_clock_unit_text([(0, 2200), (1, 1800), (2, 2200)])
         self.assertIn("Description=Local AI GPU clock ceiling (1800/2200 MHz)", unit)
+
+    def test_plain_update_gate_returns_updated_after_successful_update(self):
+        args = types.SimpleNamespace(dry_run=False, yes=False, no_update_check=False, remote_payload=False)
+        result = {"status": "update", "remote": "a" * 40, "local": {"revision": "b" * 40}}
+        with mock.patch.object(mod, "should_check_updates", return_value=True), \
+                mock.patch.object(mod.sys.stdin, "isatty", return_value=True), \
+                mock.patch.object(mod, "check_for_update", return_value=result), \
+                mock.patch("builtins.input", return_value="y"), \
+                mock.patch.object(mod, "perform_update", return_value="installed"):
+            self.assertEqual(mod.plain_update_gate(args), "updated")
+
+    def test_manual_cluster_hosts_reject_empty_and_unbracketed_port_shapes(self):
+        args = types.SimpleNamespace(cluster_hosts=["user@"], hosts=None, ssh_user=None)
+        with self.assertRaisesRegex(SystemExit, "invalid SSH target"):
+            mod.manual_cluster_hosts(args)
+        args.cluster_hosts = ["host:2222"]
+        with self.assertRaisesRegex(SystemExit, "\\[host\\]:port"):
+            mod.manual_cluster_hosts(args)
+
+    def test_manual_cluster_hosts_deduplicate_after_bare_ip_normalisation(self):
+        args = types.SimpleNamespace(cluster_hosts=["127.0.0.1", "worker@127.0.0.1"], hosts=None, ssh_user="worker")
+        self.assertEqual(mod.manual_cluster_hosts(args), ["worker@127.0.0.1"])
