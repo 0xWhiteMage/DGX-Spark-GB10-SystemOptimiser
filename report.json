@@ -1,12 +1,12 @@
 {
   "version": "1.205.0",
   "verdict": "YELLOW",
-  "why": "No critical issues; 0 high, 3 medium, 5 low findings worth a look",
+  "why": "No critical issues; 0 high, 4 medium, 6 low findings worth a look",
   "counts": {
     "critical": 0,
     "high": 0,
-    "medium": 3,
-    "low": 5,
+    "medium": 4,
+    "low": 6,
     "info": 4
   },
   "meta": {
@@ -17,8 +17,8 @@
     "mode": "docker (--network none, read-only)",
     "profile": "balanced",
     "files": 18,
-    "seconds": 9.9,
-    "scanned_at": "2026-12-13T07:12:48Z",
+    "seconds": 7.7,
+    "scanned_at": "2026-12-13T07:32:40Z",
     "tools": {
       "gitleaks": {
         "findings": 0,
@@ -28,7 +28,7 @@
       },
       "semgrep": {
         "findings": 0,
-        "seconds": 2.1,
+        "seconds": 2.5,
         "ok": true,
         "version": "1.188.0"
       },
@@ -39,14 +39,14 @@
         "version": "3.2.0"
       },
       "bandit": {
-        "findings": 8,
-        "seconds": 0.5,
+        "findings": 10,
+        "seconds": 0.9,
         "ok": true,
         "version": "1.9.4"
       },
       "agent-checks": {
         "findings": 13,
-        "seconds": 2.1,
+        "seconds": 2.6,
         "ok": true,
         "files": 18
       },
@@ -105,8 +105,8 @@
       "unowned": {
         "critical": 0,
         "high": 0,
-        "medium": 3,
-        "low": 5,
+        "medium": 4,
+        "low": 6,
         "info": 4
       }
     },
@@ -126,7 +126,7 @@
         {
           "value": "forums.developer.nvidia.com",
           "file": "README.md",
-          "line": 461,
+          "line": 463,
           "count": 12,
           "doc": true,
           "test": false,
@@ -146,7 +146,7 @@
         {
           "value": "docs.nvidia.com",
           "file": "README.md",
-          "line": 475,
+          "line": 477,
           "count": 9,
           "doc": true,
           "test": false,
@@ -166,7 +166,7 @@
         {
           "value": "al-engr.com",
           "file": "README.md",
-          "line": 464,
+          "line": 466,
           "count": 4,
           "doc": true,
           "test": false,
@@ -176,7 +176,7 @@
         {
           "value": "technotim.com",
           "file": "README.md",
-          "line": 471,
+          "line": 473,
           "count": 4,
           "doc": true,
           "test": false,
@@ -186,7 +186,7 @@
         {
           "value": "adithya-rajendran.com",
           "file": "README.md",
-          "line": 464,
+          "line": 466,
           "count": 2,
           "doc": true,
           "test": false,
@@ -196,7 +196,7 @@
         {
           "value": "geetachauhan.substack.com",
           "file": "README.md",
-          "line": 467,
+          "line": 469,
           "count": 2,
           "doc": true,
           "test": false,
@@ -206,7 +206,7 @@
         {
           "value": "kearugalabs.com",
           "file": "README.md",
-          "line": 509,
+          "line": 511,
           "count": 2,
           "doc": true,
           "test": false,
@@ -226,7 +226,7 @@
         {
           "value": "kernelsparks.com",
           "file": "README.md",
-          "line": 474,
+          "line": 476,
           "count": 2,
           "doc": true,
           "test": false,
@@ -236,7 +236,7 @@
         {
           "value": "sparkrun.dev",
           "file": "README.md",
-          "line": 474,
+          "line": 476,
           "count": 2,
           "doc": true,
           "test": false,
@@ -246,7 +246,7 @@
         {
           "value": "www.junczys.net",
           "file": "README.md",
-          "line": 473,
+          "line": 475,
           "count": 2,
           "doc": true,
           "test": false,
@@ -369,7 +369,7 @@
         {
           "value": "exec(",
           "file": "tests/test_sparktuner.py",
-          "line": 1813,
+          "line": 1850,
           "count": 1,
           "doc": false,
           "test": true,
@@ -383,9 +383,9 @@
     "coverage": {
       "files_total": 18,
       "files_scanned": 9,
-      "bytes_total": 847340,
-      "bytes_scanned": 218751,
-      "bytes_scanned_pct": 25.8,
+      "bytes_total": 851176,
+      "bytes_scanned": 221745,
+      "bytes_scanned_pct": 26.1,
       "skipped": {
         "archive": 0,
         "binary": 0,
@@ -417,7 +417,7 @@
     },
     "evidence": {
       "counts": {
-        "static": 12,
+        "static": 14,
         "manifest": 0,
         "dependency": 0,
         "api": 0,
@@ -544,9 +544,9 @@
     "image_ref": "ghcr.io/javierbits/repobeagle:v1.205.0",
     "image_digest": "ghcr.io/javierbits/repobeagle@sha256:3c8d2d88be8508a71d4c941e9fcf4b911150b5bd13423e9f95b361ec6f0528f2",
     "toolchain_ref": "04f272460f6c36b5debb90ce8a03b927800a9bae",
-    "run_url": "https://github.com/0xWhiteMage/DGX-Spark-GB10-SystemOptimiser/actions/runs/49080568750",
+    "run_url": "https://github.com/0xWhiteMage/DGX-Spark-GB10-SystemOptimiser/actions/runs/49082299524",
     "scanned_repo": "0xWhiteMage/DGX-Spark-GB10-SystemOptimiser",
-    "scanned_sha": "c462125afe0acaaccd84da208f0f0b623fbef13b"
+    "scanned_sha": "036ad699ecb57699ee25530dbc21faede1f21700"
   },
   "privacy_summary": {
     "network": [
@@ -567,9 +567,9 @@
       "severity": "medium",
       "rule": "Bandit B108",
       "file": "tests/test_sparktuner.py",
-      "line": 905,
+      "line": 924,
       "title": "Bandit B108: hardcoded_tmp_directory",
-      "snippet": "904 return 0 905 with mock.patch.object(mod, \"copy_remote_script\", return_value=\"/tmp/sparktuner\"), mock.patch.object(mod, \"stream_ssh_lines\", side_effect=strea",
+      "snippet": "923 return 0 924 with mock.patch.object(mod, \"copy_remote_script\", return_value=\"/tmp/sparktuner\"), mock.patch.object(mod, \"stream_ssh_lines\", side_effect=strea",
       "meaning": "Probable insecure usage of temp file/directory.",
       "evidence": "static",
       "remediation": "read the bandit rule documentation for the flagged call and fix the call site",
@@ -580,9 +580,9 @@
       "severity": "medium",
       "rule": "Bandit B108",
       "file": "tests/test_sparktuner.py",
-      "line": 915,
+      "line": 934,
       "title": "Bandit B108: hardcoded_tmp_directory",
-      "snippet": "914 returns = iter([0, 1]) 915 with mock.patch.object(mod, \"copy_remote_script\", return_value=\"/tmp/sparktuner\"), mock.patch.object(mod, \"stream_ssh_lines\", sid",
+      "snippet": "933 returns = iter([0, 0, 1]) 934 with mock.patch.object(mod, \"copy_remote_script\", return_value=\"/tmp/sparktuner\"), mock.patch.object(mod, \"stream_ssh_lines\",",
       "meaning": "Probable insecure usage of temp file/directory.",
       "evidence": "static",
       "remediation": "read the bandit rule documentation for the flagged call and fix the call site",
@@ -593,9 +593,22 @@
       "severity": "medium",
       "rule": "Bandit B108",
       "file": "tests/test_sparktuner.py",
-      "line": 926,
+      "line": 943,
       "title": "Bandit B108: hardcoded_tmp_directory",
-      "snippet": "925 return 0 926 with mock.patch.object(mod, \"copy_remote_script\", return_value=\"/tmp/sparktuner\"), mock.patch.object(mod, \"stream_ssh_lines\", side_effect=cance",
+      "snippet": "942 args = self.wizard_args(host=\"user@spark\", dry_run=True) 943 with mock.patch.object(mod, \"copy_remote_script\", return_value=\"/tmp/sparktuner\"), mock.patch.o",
+      "meaning": "Probable insecure usage of temp file/directory.",
+      "evidence": "static",
+      "remediation": "read the bandit rule documentation for the flagged call and fix the call site",
+      "owner": "unowned"
+    },
+    {
+      "tool": "bandit",
+      "severity": "medium",
+      "rule": "Bandit B108",
+      "file": "tests/test_sparktuner.py",
+      "line": 954,
+      "title": "Bandit B108: hardcoded_tmp_directory",
+      "snippet": "953 return 0 954 with mock.patch.object(mod, \"copy_remote_script\", return_value=\"/tmp/sparktuner\"), mock.patch.object(mod, \"stream_ssh_lines\", side_effect=cance",
       "meaning": "Probable insecure usage of temp file/directory.",
       "evidence": "static",
       "remediation": "read the bandit rule documentation for the flagged call and fix the call site",
@@ -619,9 +632,9 @@
       "severity": "low",
       "rule": "Bandit B105",
       "file": "tests/test_sparktuner.py",
-      "line": 706,
+      "line": 699,
       "title": "Bandit B105: hardcoded_password_string",
-      "snippet": "705 args = self.wizard_args(dry_run=False) 706 args.sudo_password_text = \"sudosecret\" 707 infos = [{\"host\": \"user@spark-b\", \"linux\": True, \"detected\": True, \"de",
+      "snippet": "698 args = self.wizard_args(hosts=\"user@spark-b\", host=None, yes=True, ssh_password_auth=False, dry_run=False) 699 args.sudo_password_text = \"sudosecret\" 700 in",
       "meaning": "Possible hardcoded password: 'sudosecret'",
       "evidence": "static",
       "remediation": "read the bandit rule documentation for the flagged call and fix the call site",
@@ -632,9 +645,9 @@
       "severity": "low",
       "rule": "Bandit B105",
       "file": "tests/test_sparktuner.py",
-      "line": 898,
+      "line": 715,
       "title": "Bandit B105: hardcoded_password_string",
-      "snippet": "897 args = self.wizard_args(host=\"user@spark\", dry_run=False) 898 args.sudo_password_text = \"sudosecret\" 899 seen = {}",
+      "snippet": "714 args = self.wizard_args(dry_run=False) 715 args.sudo_password_text = \"sudosecret\" 716 infos = [{\"host\": \"user@spark-b\", \"linux\": True, \"detected\": True, \"de",
       "meaning": "Possible hardcoded password: 'sudosecret'",
       "evidence": "static",
       "remediation": "read the bandit rule documentation for the flagged call and fix the call site",
@@ -645,9 +658,22 @@
       "severity": "low",
       "rule": "Bandit B105",
       "file": "tests/test_sparktuner.py",
-      "line": 933,
+      "line": 917,
       "title": "Bandit B105: hardcoded_password_string",
-      "snippet": "932 args = self.wizard_args() 933 args.ssh_password_text = \"samepassword\" 934 args.ssh_password_auth = True",
+      "snippet": "916 args = self.wizard_args(host=\"user@spark\", dry_run=False) 917 args.sudo_password_text = \"sudosecret\" 918 seen = {}",
+      "meaning": "Possible hardcoded password: 'sudosecret'",
+      "evidence": "static",
+      "remediation": "read the bandit rule documentation for the flagged call and fix the call site",
+      "owner": "unowned"
+    },
+    {
+      "tool": "bandit",
+      "severity": "low",
+      "rule": "Bandit B105",
+      "file": "tests/test_sparktuner.py",
+      "line": 961,
+      "title": "Bandit B105: hardcoded_password_string",
+      "snippet": "960 args = self.wizard_args() 961 args.ssh_password_text = \"samepassword\" 962 args.ssh_password_auth = True",
       "meaning": "Possible hardcoded password: 'samepassword'",
       "evidence": "static",
       "remediation": "read the bandit rule documentation for the flagged call and fix the call site",
@@ -658,9 +684,9 @@
       "severity": "low",
       "rule": "Bandit B105",
       "file": "tests/test_sparktuner.py",
-      "line": 936,
+      "line": 964,
       "title": "Bandit B105: hardcoded_password_string",
-      "snippet": "935 self.assertEqual(mod.sudo_password_value(args), \"samepassword\") 936 args.sudo_password_text = \"different\" 937 self.assertEqual(mod.sudo_password_value(args)",
+      "snippet": "963 self.assertEqual(mod.sudo_password_value(args), \"samepassword\") 964 args.sudo_password_text = \"different\" 965 self.assertEqual(mod.sudo_password_value(args)",
       "meaning": "Possible hardcoded password: 'different'",
       "evidence": "static",
       "remediation": "read the bandit rule documentation for the flagged call and fix the call site",
@@ -684,7 +710,7 @@
       "severity": "info",
       "rule": "external-endpoint",
       "file": "tests/test_sparktuner.py",
-      "line": 1873,
+      "line": 1910,
       "title": "external-endpoint: kearugalabs.com",
       "snippet": "self.assertEqual(mod.COMPANY_URL, \"https://kearugalabs.com\")",
       "meaning": "Unknown third-party host kearugalabs.com: test fixture URL.",
@@ -696,7 +722,7 @@
       "severity": "info",
       "rule": "external-endpoint",
       "file": "tests/test_sparktuner.py",
-      "line": 1872,
+      "line": 1909,
       "title": "external-endpoint: x.com",
       "snippet": "self.assertEqual(mod.X_URL, \"https://x.com/0xWhiteMage\")",
       "meaning": "Network destination x.com (known platform/infrastructure).",
@@ -905,7 +931,7 @@
       }
     }
   ],
-  "raw_findings_count": 21,
+  "raw_findings_count": 23,
   "notes": [
     "guarddog: no python/npm package manifest at repo root (skipped)",
     "suppressed 9 finding(s) via .repobeagleignore: data-retention, gha-write-permissions, pii-email, referrer-policy, upload-limit",
