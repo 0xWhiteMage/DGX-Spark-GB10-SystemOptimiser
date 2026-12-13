@@ -17,18 +17,18 @@
     "mode": "docker (--network none, read-only)",
     "profile": "balanced",
     "files": 18,
-    "seconds": 7.7,
-    "scanned_at": "2026-12-13T07:10:50Z",
+    "seconds": 9.9,
+    "scanned_at": "2026-12-13T07:12:48Z",
     "tools": {
       "gitleaks": {
         "findings": 0,
-        "seconds": 0.9,
+        "seconds": 0.6,
         "ok": true,
         "version": "8.30.1"
       },
       "semgrep": {
         "findings": 0,
-        "seconds": 2.2,
+        "seconds": 2.1,
         "ok": true,
         "version": "1.188.0"
       },
@@ -40,13 +40,13 @@
       },
       "bandit": {
         "findings": 8,
-        "seconds": 0.8,
+        "seconds": 0.5,
         "ok": true,
         "version": "1.9.4"
       },
       "agent-checks": {
         "findings": 13,
-        "seconds": 2.6,
+        "seconds": 2.1,
         "ok": true,
         "files": 18
       },
@@ -369,7 +369,7 @@
         {
           "value": "exec(",
           "file": "tests/test_sparktuner.py",
-          "line": 1811,
+          "line": 1813,
           "count": 1,
           "doc": false,
           "test": true,
@@ -383,8 +383,8 @@
     "coverage": {
       "files_total": 18,
       "files_scanned": 9,
-      "bytes_total": 846835,
-      "bytes_scanned": 218463,
+      "bytes_total": 847340,
+      "bytes_scanned": 218751,
       "bytes_scanned_pct": 25.8,
       "skipped": {
         "archive": 0,
@@ -544,9 +544,9 @@
     "image_ref": "ghcr.io/javierbits/repobeagle:v1.205.0",
     "image_digest": "ghcr.io/javierbits/repobeagle@sha256:3c8d2d88be8508a71d4c941e9fcf4b911150b5bd13423e9f95b361ec6f0528f2",
     "toolchain_ref": "04f272460f6c36b5debb90ce8a03b927800a9bae",
-    "run_url": "https://github.com/0xWhiteMage/DGX-Spark-GB10-SystemOptimiser/actions/runs/49080402338",
+    "run_url": "https://github.com/0xWhiteMage/DGX-Spark-GB10-SystemOptimiser/actions/runs/49080568750",
     "scanned_repo": "0xWhiteMage/DGX-Spark-GB10-SystemOptimiser",
-    "scanned_sha": "6b7d2bf4aeee4c2cd8c9fcc726c0d8890a4bc64f"
+    "scanned_sha": "c462125afe0acaaccd84da208f0f0b623fbef13b"
   },
   "privacy_summary": {
     "network": [
@@ -684,7 +684,7 @@
       "severity": "info",
       "rule": "external-endpoint",
       "file": "tests/test_sparktuner.py",
-      "line": 1871,
+      "line": 1873,
       "title": "external-endpoint: kearugalabs.com",
       "snippet": "self.assertEqual(mod.COMPANY_URL, \"https://kearugalabs.com\")",
       "meaning": "Unknown third-party host kearugalabs.com: test fixture URL.",
@@ -696,7 +696,7 @@
       "severity": "info",
       "rule": "external-endpoint",
       "file": "tests/test_sparktuner.py",
-      "line": 1870,
+      "line": 1872,
       "title": "external-endpoint: x.com",
       "snippet": "self.assertEqual(mod.X_URL, \"https://x.com/0xWhiteMage\")",
       "meaning": "Network destination x.com (known platform/infrastructure).",
