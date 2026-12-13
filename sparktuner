@@ -4891,7 +4891,7 @@ def confirm_plan(targets, args):
     if "amdpowercap" in targets:
         print("warning: amdpowercap changes AMD GPU power/performance immediately; too low can severely reduce inference throughput")
     if "amdmem" in targets:
-        print("warning: amdmem writes TTM boot configuration, regenerates initramfs where supported, increases memory-pressure risk, and requires reboot")
+        print("warning: amdmem writes TTM boot configuration, may regenerate initramfs when required, increases memory-pressure risk, and requires reboot")
     if "linuxpower" in targets:
         print("warning: linuxpower changes system-wide power/thermal/battery behaviour; prefer Omarchy/native desktop controls where they own policy")
     if "gpu" in targets and planned_hardware_kind(args) == "nvidia-pcie":
