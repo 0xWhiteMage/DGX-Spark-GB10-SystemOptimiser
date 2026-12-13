@@ -57,7 +57,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   - explicit experimental `amdmem` writes managed `/etc/modprobe.d/ttm.conf` TTM/GTT shared-memory configuration for unified-memory Ryzen/RDNA3.5 systems, validates RAM headroom and percentage bounds, refuses user-owned TTM configuration, regenerates initramfs only when TTM is present or conservatively when unknown, and rolls back the prior configuration with reboot required;
   - AMD guidance now separates reproducible RX 7900 XTX power-cap evidence, AMD RDNA3.5 shared-memory documentation, Strix Point performance-level evidence, runtime-owned ROCm/HIP/Vulkan/speculative-decoding choices, and explicitly non-automated undervolt/OverDrive/fan/unlock/BIOS mechanisms;
   - explicit experimental `linuxpower` sets power-profiles-daemon on non-Omarchy Linux, records/restores the first profile, and is refused on Omarchy so native per-source ownership is preserved;
-  - remote SSH probes report Apple Silicon, AMD GPU/power-level/power-cap/TTM capability, wired-memory-sysctl, pmset, Omarchy, and power-profiles-daemon capability so mixed manual host batches are green-lit per target before any mutation.
+  - remote SSH probes report Apple Silicon, AMD GPU/power-level/power-cap/TTM/unified-memory topology, NVIDIA power/clock mutation capability, wired-memory-sysctl, pmset, Omarchy, and power-profiles-daemon capability so mixed manual host batches are green-lit per target before any mutation.
 
 - **Adaptive preflight detection** before local and remote apply:
   - OS, kernel, DGX release where present, NVIDIA driver, and firmware versions where exposed through fwupd;
@@ -85,8 +85,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   - bare `aituner` opens the same guided setup as `aituner setup`;
   - trusted SSH peer discovery runs in the background instead of blocking menu startup;
   - invalid/empty target and discovery states produce visible notices;
-  - Enter opens a final review of exact target(s), selected steps, and safety warnings instead of applying immediately;
+  - Enter opens a final review of exact target(s), tuned values, device selectors, selected steps, and safety warnings instead of applying immediately;
   - the apply screen identifies the current cluster host and explains Ctrl+C stop/rollback behaviour;
+  - platform-specific baselines are honest when only automatic storage or no stable step exists, and narrow-terminal branding/rules adapt instead of wrapping awkwardly;
   - `?` opens in-TUI key help;
   - fallback prompts and the final plain-text review show exact manual cluster hosts;
   - local root requirements are detected before users spend time answering the full fallback questionnaire.
@@ -141,6 +142,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Fixed
 
+- Remote target menus no longer inherit the controller's hardware when a probe is absent or unsuccessful; unprobed targets are treated as unknown until validation.
+- Fallback single-host entry now probes the remote platform before showing recommendations, and returning to local/cluster mode clears stale remote detection.
+- AMD detection handles multi-digit card names, avoids connector-shaped false positives, does not treat unknown VRAM reporting as proof of integrated memory, and refuses explicit `amdmem` use on discrete-only topology.
+- NVIDIA inventory skips malformed rows instead of silently treating them as GPU 0; remote power-capability detection requires min/max constraint fields and handles multi-line GPU output.
+- Experimental menus hide unsupported remote options, preserve full asynchronous probe details for trusted peers, cache capability detection instead of repeatedly probing during TUI redraws, and no longer trap users when no experimental option exists.
+- Final review now shows exact tuned values and device/GPU selectors across the TUI, fallback wizard, and noninteractive confirmation.
 - Apply help no longer crashes when formatting the `%` power-limit default.
 - Power rollback now merges first-observed limits across separate per-GPU applications instead of forgetting later GPUs.
 - GPU rollback recognises systems where only the newer per-GPU clock map exists.
