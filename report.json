@@ -17,18 +17,18 @@
     "mode": "docker (--network none, read-only)",
     "profile": "balanced",
     "files": 19,
-    "seconds": 10.6,
-    "scanned_at": "2026-12-13T11:01:02Z",
+    "seconds": 9.8,
+    "scanned_at": "2026-12-13T11:04:38Z",
     "tools": {
       "gitleaks": {
         "findings": 0,
-        "seconds": 0.5,
+        "seconds": 0.7,
         "ok": true,
         "version": "8.30.1"
       },
       "semgrep": {
         "findings": 0,
-        "seconds": 1.9,
+        "seconds": 2.6,
         "ok": true,
         "version": "1.188.0"
       },
@@ -40,13 +40,13 @@
       },
       "bandit": {
         "findings": 10,
-        "seconds": 0.6,
+        "seconds": 0.9,
         "ok": true,
         "version": "1.9.4"
       },
       "agent-checks": {
         "findings": 14,
-        "seconds": 1.8,
+        "seconds": 3.3,
         "ok": true,
         "files": 19
       },
@@ -126,7 +126,7 @@
         {
           "value": "forums.developer.nvidia.com",
           "file": "README.md",
-          "line": 531,
+          "line": 532,
           "count": 24,
           "doc": true,
           "test": false,
@@ -166,7 +166,7 @@
         {
           "value": "al-engr.com",
           "file": "README.md",
-          "line": 534,
+          "line": 535,
           "count": 4,
           "doc": true,
           "test": false,
@@ -176,7 +176,7 @@
         {
           "value": "technotim.com",
           "file": "README.md",
-          "line": 541,
+          "line": 542,
           "count": 4,
           "doc": true,
           "test": false,
@@ -196,7 +196,7 @@
         {
           "value": "adithya-rajendran.com",
           "file": "README.md",
-          "line": 534,
+          "line": 535,
           "count": 2,
           "doc": true,
           "test": false,
@@ -216,7 +216,7 @@
         {
           "value": "geetachauhan.substack.com",
           "file": "README.md",
-          "line": 537,
+          "line": 538,
           "count": 2,
           "doc": true,
           "test": false,
@@ -236,7 +236,7 @@
         {
           "value": "kearugalabs.com",
           "file": "README.md",
-          "line": 581,
+          "line": 582,
           "count": 2,
           "doc": true,
           "test": false,
@@ -256,7 +256,7 @@
         {
           "value": "kernelsparks.com",
           "file": "README.md",
-          "line": 544,
+          "line": 545,
           "count": 2,
           "doc": true,
           "test": false,
@@ -266,7 +266,7 @@
         {
           "value": "sparkrun.dev",
           "file": "README.md",
-          "line": 544,
+          "line": 545,
           "count": 2,
           "doc": true,
           "test": false,
@@ -553,8 +553,8 @@
     "coverage": {
       "files_total": 19,
       "files_scanned": 10,
-      "bytes_total": 984636,
-      "bytes_scanned": 298630,
+      "bytes_total": 985107,
+      "bytes_scanned": 298855,
       "bytes_scanned_pct": 30.3,
       "skipped": {
         "archive": 0,
@@ -717,9 +717,9 @@
     "image_ref": "ghcr.io/javierbits/repobeagle:v1.205.0",
     "image_digest": "ghcr.io/javierbits/repobeagle@sha256:3c8d2d88be8508a71d4c941e9fcf4b911150b5bd13423e9f95b361ec6f0528f2",
     "toolchain_ref": "04f272460f6c36b5debb90ce8a03b927800a9bae",
-    "run_url": "https://github.com/0xWhiteMage/DGX-Spark-GB10-SystemOptimiser/actions/runs/49101317418",
+    "run_url": "https://github.com/0xWhiteMage/DGX-Spark-GB10-SystemOptimiser/actions/runs/49101659743",
     "scanned_repo": "0xWhiteMage/DGX-Spark-GB10-SystemOptimiser",
-    "scanned_sha": "825f44b7ea8582749df042f90ef0c250b5dc69f1"
+    "scanned_sha": "aebcad2228e0fa0a70c4ac6b915c2162ce1eaae2"
   },
   "privacy_summary": {
     "pii": [
@@ -873,7 +873,7 @@
       "severity": "low",
       "rule": "pii-log",
       "file": "sparktuner",
-      "line": 6643,
+      "line": 6644,
       "title": "pii-log: log line with PII",
       "snippet": "print(\" platform: mobile/workstation cards may reject `nvidia-smi -pl` depending on driver/VBIOS/platform design; use the vendor platform profile instead of for",
       "meaning": "A log/print statement names personal data: it can end up in log files, log shippers and crash reports.",
