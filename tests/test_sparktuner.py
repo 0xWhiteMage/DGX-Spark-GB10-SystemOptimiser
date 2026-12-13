@@ -1547,6 +1547,8 @@ class UtilityTests(unittest.TestCase):
             mod.choose_storage_device(None)
         with mock.patch.object(mod, "root_block_device", return_value=None), mock.patch.object(mod, "all_nvme_devices", return_value=["nvme0n1"]):
             self.assertEqual(mod.choose_storage_device(None), "nvme0n1")
+        with mock.patch.object(mod, "root_block_device", return_value=None), mock.patch.object(mod, "all_nvme_devices", return_value=["nvme0n1", "nvme1n1"]), contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(mod.choose_storage_device(None, dry_run=True), "nvme0n1")
 
     def test_root_block_device_stops_when_name_cannot_shorten(self):
         def fake_probe(cmd):

@@ -2846,7 +2846,7 @@ def all_nvme_devices():
     return sorted(p.name for p in root.iterdir() if re.fullmatch(r"nvme\d+n\d+", p.name))
 
 
-def choose_storage_device(requested):
+def choose_storage_device(requested, dry_run=False):
     if requested:
         if not valid_block_name(requested):
             raise SystemExit("error: invalid --disk name")
@@ -2858,6 +2858,9 @@ def choose_storage_device(requested):
     if len(nvme) == 1:
         return nvme[0]
     if len(nvme) > 1:
+        if dry_run:
+            print(f"note: multiple NVMe devices found and root is ambiguous; illustrating with {nvme[0]} only because this is a dry run")
+            return nvme[0]
         raise SystemExit("error: multiple NVMe devices found and the root block device is ambiguous; pass --disk explicitly")
     raise SystemExit("error: could not detect a whole block device; pass --disk explicitly")
 
@@ -2865,7 +2868,7 @@ def choose_storage_device(requested):
 def apply_storage(kb, device, dry_run, state):
     if not (128 <= kb <= 32768):
         raise SystemExit("error: --readahead must be between 128 and 32768 KiB")
-    name = choose_storage_device(device)
+    name = choose_storage_device(device, dry_run=dry_run)
     sysfs = Path(f"/sys/block/{name}/queue/read_ahead_kb")
     try:
         current = int(sysfs.read_text().strip())
