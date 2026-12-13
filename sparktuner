@@ -726,6 +726,8 @@ def restore_managed_files(files, dry_run):
             if snapshot is None:
                 remove_path(path, dry_run)
                 continue
+            if not isinstance(snapshot, dict):
+                raise RuntimeError(f"malformed managed-file snapshot for {path}")  # noqa: TRY004 - rollback state shape error, not a Python argument type error
             print(f"+ restore {path}")
             if "content" in snapshot:
                 write_captured_content(path, snapshot["content"], dry_run, snapshot.get("meta", {}))
@@ -2118,8 +2120,11 @@ def cluster_greenlight(infos, args, require_sudo_nopasswd=False, targets=None):
     kinds = {ssh_info_kind(info) for info in infos if (info.get("detected") or info.get("linux")) and not info.get("error")}
     mixed = len(kinds) > 1
     if mixed:
+        linux_kinds = {"gb10", "nvidia-pcie", "linux-generic"}
         linux_pair = kinds == {"gb10", "nvidia-pcie"}
-        generic_safe = {"storage", "headless", "services", "persistence"} if linux_pair else {"storage"}
+        generic_safe = {"storage", "headless", "services"} if kinds <= linux_kinds else {"storage"}
+        if linux_pair:
+            generic_safe.add("persistence")
         incompatible = [target for target in (targets or []) if target not in generic_safe]
         if incompatible or not targets:
             detail = "mixed GB10/PCIe RTX hosts cannot share this platform-specific plan" if linux_pair else "mixed platform classes cannot share this plan"
@@ -2213,6 +2218,20 @@ def perform_cluster_apply(targets, args, line_callback=None):
     except KeyboardInterrupt:
         if current and current != "local":
             args.cluster_interrupted_host = current
+        for completed_host in reversed(completed):
+            print(f"warning: rolling back completed cluster peer {completed_host}", file=sys.stderr, flush=True)
+            try:
+                if completed_host == "local":
+                    rollback_args = copy.copy(args)
+                    rollback_args.host = None
+                    rollback_args.targets = list(targets)
+                    rollback_args.dry_run = False
+                    undo(rollback_args)
+                else:
+                    completed_info = next((info for info in infos if info.get("host") == completed_host), {})
+                    remote_undo(completed_host, list(reversed(targets)), args, strict_known=completed_info.get("source") == "discovered")
+            except (KeyboardInterrupt, RuntimeError, OSError, subprocess.CalledProcessError, SystemExit) as rollback_error:
+                print(f"warning: rollback of completed cluster peer {completed_host} is incomplete: {exception_text(rollback_error)}", file=sys.stderr)
         raise
     except (RuntimeError, OSError, subprocess.CalledProcessError, SystemExit) as exc:
         raise RuntimeError(f"cluster apply stopped at {current}: {exception_text(exc)}; completed peers: {', '.join(completed) or 'none'}") from exc
@@ -4097,7 +4116,7 @@ def main():
                             if now - last_note >= 2.0:
                                 log("dry-run: would SIGTERM " + text)
                                 last_note = now
-                        elif signal_process(pid, signal.SIGTERM):
+                        elif process_start_time(pid) == start_time and signal_process(pid, signal.SIGTERM):
                             log("sent SIGTERM to " + text)
                             terminated[pid] = (now, start_time)
                             last_kill = now
@@ -5310,7 +5329,7 @@ def configure_interactive_target(args):
         clear_remote_passwords(args)
         clear_remote_probe(args)
         args.target_prepared = False
-        args.include_local = ask_yes_no("Include this machine as the first cluster target?", detect_hardware()[2])
+        args.include_local = ask_yes_no("Include this machine as the first cluster target?", hardware_kind() in {"gb10", "nvidia-pcie", "linux-generic", "apple-silicon"})
         print("cluster mode: trusted SSH-config/known-host peers will be discovered; key/agent auth is required")
         return
     if "," in entered:
@@ -5439,7 +5458,7 @@ def choice_specs(args):
         {
             "key": "display",
             "title": "Display Memory",
-            "benefit": "Auto recommended; saves ~1.5 GiB",
+            "benefit": ("Auto adapts; best with monitor" if display_value(args.display) == "auto" else f"{args.display} GB selected; frees unified memory"),
             "tradeoff": "Next boot; old firmware may ignore",
             "question": f"Set display memory to {args.display}?",
             "value": args.display,
@@ -5455,7 +5474,7 @@ def choice_specs(args):
         {
             "key": "services",
             "title": "Idle Service Reduction",
-            "benefit": "Standard recommended; firmware checks stay",
+            "benefit": {"basic": "Lowest risk; least savings", "standard": "Balanced debloat; firmware checks stay", "extended": "Maximum debloat; more breakage"}.get(args.services, "Balanced debloat; firmware checks stay"),
             "tradeoff": "Bluetooth, printing, snaps stop",
             "question": "Disable idle services?",
             "value": args.services,
@@ -5872,7 +5891,8 @@ def interactive_setup(args):
     )
     if review_experiments:
         for spec in experimental_choice_specs(args):
-            if wizard_choice(spec["key"], spec["title"], spec["benefit"], spec["tradeoff"] + "; " + spec["risk"], spec["question"], skipped, False):
+            detail = spec["tradeoff"] + "; " + spec["risk"] + "; evidence: " + spec.get("evidence", "limited")
+            if wizard_choice(spec["key"], spec["title"], spec["benefit"], detail, spec["question"], skipped, False):
                 chosen.add(spec["key"])
                 wizard_customise_value(args, spec["key"])
 
@@ -6094,13 +6114,13 @@ TUI_ADJUST_STEPS = {
     "oom": ("oom_policy", ["backstop", "ram-only"]),
     "display": ("display", ["auto", "0.5", "1", "2", "4"]),
     "services": ("services", ["basic", "standard", "extended"]),
-    "power": ("power_limit", ["95%", "90%", "85%", "80%", "75%", "70%", "65%", "60%"]),
+    "power": ("power_limit", ["60%", "65%", "70%", "75%", "80%", "85%", "90%", "95%"]),
     "macgpu": ("mac_gpu_limit", ["70%", "75%", "80%", "85%", "90%", "default"]),
     "macpower": ("mac_power", ["automatic", "low", "high"]),
     "amdpower": ("amd_power", ["auto", "low", "high"]),
-    "amdpowercap": ("amd_power_cap", ["95%", "90%", "85%", "80%", "75%", "minimum", "default"]),
+    "amdpowercap": ("amd_power_cap", ["minimum", "75%", "80%", "85%", "90%", "95%", "default"]),
     "amdmem": ("amd_memory_limit", ["50%", "55%", "60%", "65%", "70%", "75%", "80%"]),
-    "linuxpower": ("linux_power", ["performance", "balanced", "power-saver"]),
+    "linuxpower": ("linux_power", ["power-saver", "balanced", "performance"]),
 }
 
 
@@ -6459,7 +6479,6 @@ def plain_update_gate(args):
         return None
     print("update installed; restart aituner to use the new build")
     return "updated"
-    return "updated"
 
 
 def start_tui_target_scan(args):
@@ -6650,7 +6669,7 @@ def tui_help_screen(stdscr):
         ("X", "open evidence-labelled experimental optimisations"),
         ("I", "enter one host, a comma-separated host list, or local"),
         ("T", "cycle local and trusted discovered SSH targets"),
-        ("C", "toggle multi-Spark cluster mode"),
+        ("C", "toggle multi-host cluster mode"),
         ("L", "include or exclude this machine in cluster mode"),
         ("V", "set an optional SSH relay/bastion host"),
         ("P", "set or clear a remote sudo password for key-authenticated SSH"),
@@ -6802,11 +6821,12 @@ def tui_loop(stdscr, args, specs, ssh_targets, scan_status=None):
 
     def rebuild_platform_choices():
         nonlocal specs, enabled, selected
+        previous = dict(enabled)
         skipped_names = set(split_names(args.skip))
         specs = tui_choice_specs(args, skipped_names)
-        enabled = {spec["key"]: spec["enabled"] for spec in specs}
+        enabled = {spec["key"]: previous.get(spec["key"], spec["enabled"]) if spec["key"] in previous else spec["enabled"] for spec in specs}
         for spec in experimental_choice_specs(args):
-            enabled.setdefault(spec["key"], False)
+            enabled.setdefault(spec["key"], previous.get(spec["key"], False))
         selected = min(selected, len(specs) - 1)
         confirmed_experimental.clear()
 
@@ -7033,7 +7053,7 @@ def tui_loop(stdscr, args, specs, ssh_targets, scan_status=None):
                 if candidates or scanning_targets:
                     args.cluster_hosts = list(tui_manual_hosts)
                     args.cluster = bool(ssh_targets) or scanning_targets
-                    args.include_local = detect_hardware()[2] or getattr(args, "allow_non_gb10", False)
+                    args.include_local = hardware_kind() in {"gb10", "nvidia-pcie", "linux-generic", "apple-silicon"} or getattr(args, "allow_non_gb10", False)
                     args.host = None
                     args.target_prepared = False
                     clear_remote_passwords(args)
@@ -7076,7 +7096,7 @@ def tui_loop(stdscr, args, specs, ssh_targets, scan_status=None):
                     continue
                 args.cluster_hosts = list(tui_manual_hosts)
                 args.cluster = False
-                args.include_local = detect_hardware()[2] or getattr(args, "allow_non_gb10", False)
+                args.include_local = hardware_kind() in {"gb10", "nvidia-pcie", "linux-generic", "apple-silicon"} or getattr(args, "allow_non_gb10", False)
                 args.host = None
                 clear_remote_passwords(args)
                 clear_remote_probe(args)
@@ -7397,6 +7417,10 @@ def validate_experiment_values(targets, args):
         parse_mac_gpu_limit(getattr(args, "mac_gpu_limit", "80%"), mac_total_memory_mb())
     if "macpower" in targets:
         parse_mac_power(getattr(args, "mac_power", "high"))
+        if not args.dry_run and not shutil.which("pmset"):
+            raise SystemExit("error: pmset is unavailable; macpower requires macOS power management support")
+        if not args.dry_run and mac_charger_power_mode() is None:
+            raise SystemExit("error: could not read the current charger power mode; refusing to apply without rollback information")
     if "amdpower" in targets:
         parse_amd_power(getattr(args, "amd_power", "high"))
         detected_states = amd_power_states()
@@ -7421,8 +7445,11 @@ def validate_experiment_values(targets, args):
         amd_power_cap_plan(getattr(args, "amd_power_cap", "90%"), selected or [])
     if "amdmem" in targets:
         parse_amd_memory_limit(getattr(args, "amd_memory_limit", "65%"), meminfo_value("MemTotal") // 1024)
-        if not amd_gpu_inventory() and not args.dry_run:
+        amd_rows = amd_gpu_inventory()
+        if not amd_rows and not args.dry_run:
             raise SystemExit("error: no AMD DRM GPU was detected")
+        if amd_rows and not any(row.get("integrated_hint") for row in amd_rows) and not args.dry_run:
+            raise SystemExit("error: no AMD unified-memory iGPU topology was detected")
         if not AMD_TTM_PARAM_PATH.exists() and not args.dry_run:
             raise SystemExit("error: /sys/module/ttm/parameters/pages_limit is unavailable")
         if ttm_builtin_in_kernel() and not args.dry_run:
@@ -8127,6 +8154,14 @@ def applied_protect_names():
     return [path.parent.name.removesuffix(".d") for path in MANAGED_FILES["protect"] if path.exists()]
 
 
+def applied_targets_status_text():
+    try:
+        state = load_state()
+    except RuntimeError as exc:
+        return "unreadable rollback state (" + exception_text(exc) + ")"
+    return ",".join(state.get("applied_targets", [])) or "none"
+
+
 def print_linux_generic_status():
     available = meminfo_value("MemAvailable")
     if available:
@@ -8162,9 +8197,7 @@ def print_linux_generic_status():
             gib = pages * 4096 / (1024**3)
             percent = f" ({gib / (total_mb / 1024) * 100:.0f}% of RAM)" if total_mb else ""
             print(f"amd ttm: pages_limit={pages} pages, about {gib:.1f} GiB{percent}; config={'present' if AMD_TTM_CONF.exists() else 'absent'}")
-    state = load_state()
-    applied = ",".join(state.get("applied_targets", [])) or "none"
-    print(f"applied targets: {applied}")
+    print(f"applied targets: {applied_targets_status_text()}")
 
 
 def print_status():
@@ -8183,9 +8216,7 @@ def print_status():
         print("gpu wired limit: " + ("unavailable" if wired is None else (f"{wired} MiB" if wired else "automatic macOS default")))
         print("charger power mode: " + ("unavailable" if mode is None else {0: "automatic", 1: "low", 2: "high"}.get(mode, str(mode))))
         print("mac persistence: macgpu is runtime-only until reboot; macpower is a persistent macOS power preference")
-        state = load_state()
-        applied = ",".join(state.get("applied_targets", [])) or "none"
-        print(f"applied targets: {applied}")
+        print(f"applied targets: {applied_targets_status_text()}")
         return
     sta_unsync, raw = rtc_status()
     rtc_note = "unknown"
@@ -8332,7 +8363,7 @@ def os_release_field(name):
 
 
 def omarchy_detected():
-    if shutil.which("omarchy") or Path("/usr/bin/omarchy").exists() or Path("/usr/local/bin/omarchy").exists():
+    if shutil.which("omarchy") or os.access("/usr/bin/omarchy", os.X_OK) or os.access("/usr/local/bin/omarchy", os.X_OK):
         return True
     paths = [Path.home() / ".local/share/omarchy"]
     sudo_user = os.environ.get("SUDO_USER")
@@ -8410,7 +8441,7 @@ def print_amd_ai_guidance():
     if ttm.get("pages_limit") is not None:
         percent = f" ({ttm['limit_percent']:.1f}% of RAM)" if ttm.get("limit_percent") is not None else ""
         print(f"  ttm shared-memory ceiling: {ttm['limit_gib']:.2f} GiB{percent}; sysfs value is {ttm['pages_limit']} pages, not bytes")
-    if (ttm.get("pool_pages") or 0) > 0:
+    if (ttm.get("page_pool_pages") or 0) > 0:
         print(f"  warning: ttm page_pool_size reserves about {ttm.get('pool_gib', 0):.2f} GiB away from Linux even when the GPU is idle; keep it only on a dedicated AI appliance")
     gttsize = sysfs_int(AMD_GTT_SIZE_PARAM_PATH)
     if gttsize is not None and gttsize >= 0:
@@ -8628,6 +8659,8 @@ def doctor(args):
 
 
 def clean(args):
+    if platform.system() != "Linux":
+        raise SystemExit("error: clean/maintain requires Linux /proc memory controls")
     require_root(args.dry_run)
     run_change(["sync"], args.dry_run)
     failures = []
@@ -8762,13 +8795,16 @@ def clear_completed_undo_originals(state, target):
             exact.update(file_keys(MEMORY_WATCHDOG, MEMORY_WATCHDOG_UNIT))
     elif target == "oom":
         exact.update({"earlyoom_default", "earlyoom_default_meta", "service.earlyoom.service", f"service.{MEMORY_WATCHDOG_UNIT.name}"})
-        exact.update(file_keys(EARLYOOM_DEFAULT, MEMORY_WATCHDOG, MEMORY_WATCHDOG_UNIT, MEMORY_WATCHDOG_GUARD_DROPIN))
+        exact.update(file_keys(EARLYOOM_DEFAULT, MEMORY_WATCHDOG_GUARD_DROPIN))
         exact.update(file_keys(*OOM_PROTECT_DROPINS.values()))
+        if "memory" not in (applied or []):
+            exact.add(f"service.{MEMORY_WATCHDOG_UNIT.name}")
+            exact.update(file_keys(MEMORY_WATCHDOG, MEMORY_WATCHDOG_UNIT))
     elif target == "storage":
         exact.update(file_keys(READAHEAD_RULE))
         prefixes.add("readahead_kb.")
     elif target == "display":
-        exact.add("display_mode")
+        exact.update({"display_mode", "display_request_payload"})
     elif target == "headless":
         exact.add("default_target")
     elif target == "services":
@@ -8799,7 +8835,10 @@ def clear_completed_undo_originals(state, target):
 
 def _undo_unlocked(args):
     if args.host:
-        validate_remote_target(args)
+        if getattr(args, "interrupted_rollback", False):
+            prepare_ssh_connection(args)
+        else:
+            validate_remote_target(args)
         targets = undo_expand_targets(args.targets, args)
         remote_undo(args.host, targets, args, interrupted=getattr(args, "interrupted_rollback", False))
         return
@@ -9139,6 +9178,8 @@ def _undo_unlocked(args):
                 if not target_name:
                     print("no recorded headless apply; leaving the systemd default target unchanged")
                 else:
+                    if not re.fullmatch(r"[A-Za-z0-9_.@\-]+\.target", str(target_name)):
+                        raise RuntimeError(f"invalid recorded systemd default target {target_name!r}")
                     run_change(["systemctl", "set-default", target_name], args.dry_run)
             elif target == "services":
                 restore_services_or_raise([(unit, originals.get(f"service.{unit}", {})) for unit in reversed(selected_services("extended", False))], args.dry_run)
@@ -9150,10 +9191,7 @@ def _undo_unlocked(args):
                         write_captured_content(FWUPD_REFRESH_DROPIN, original_dropin, args.dry_run, originals.get("fwupd_refresh_dropin_meta", {}))
                     run_change(["systemctl", "daemon-reload"], args.dry_run)
                 fwupd_prior = originals.get(f"service.{FWUPD_REFRESH_TIMER}", {})
-                if fwupd_prior.get("enabled") in {"disabled", "indirect", "generated", "transient"}:
-                    run_change(["systemctl", "disable", "--now", FWUPD_REFRESH_TIMER], args.dry_run, check=False)
-                else:
-                    restore_services_or_raise([(FWUPD_REFRESH_TIMER, fwupd_prior)], args.dry_run)
+                restore_services_or_raise([(FWUPD_REFRESH_TIMER, fwupd_prior)], args.dry_run)
             elif target == "protect":
                 for path in MANAGED_FILES["protect"]:
                     restore_file_original(originals, path, args.dry_run)
@@ -9327,7 +9365,7 @@ def add_tune_options(parser):
     parser.add_argument("--amd-memory-limit", default="65%", help="AMD TTM/GTT shared-memory ceiling for apply amdmem: percent of RAM or GiB (default: 65%%)")
     parser.add_argument("--linux-power", default="performance", help="Linux power profile for apply linuxpower: performance, balanced, or power-saver (default: performance)")
     parser.add_argument("--gpu-index", default=None, help="comma-separated NVIDIA GPU indices for power/clock operations (default: all detected)")
-    parser.add_argument("--cluster", action="store_true", help="apply the same explicit plan sequentially to discovered trusted GB10 SSH peers")
+    parser.add_argument("--cluster", action="store_true", help="apply the same explicit plan sequentially to discovered trusted SSH peers")
     parser.add_argument("--hosts", help="comma-separated SSH targets or IPs to include in a multi-host apply; bare IPs use --ssh-user or the current user")
     parser.add_argument("--include-local", action="store_true", help="include this machine as the first target in a cluster/multi-host apply")
     parser.add_argument("--host", help="SSH target, user@host or a bare IP; uses ssh config, keys, agent, or password auth")
@@ -9362,7 +9400,7 @@ def build_parser():
     doctor_p.add_argument("--allow-non-gb10", action="store_true")
     doctor_p.set_defaults(func=doctor)
 
-    cluster_p = sub.add_parser("cluster", help="detect local fabric topology and trusted GB10 SSH peers")
+    cluster_p = sub.add_parser("cluster", help="detect local fabric topology and trusted SSH peers")
     cluster_p.set_defaults(func=cluster)
 
     for name in ("clean", "maintain"):

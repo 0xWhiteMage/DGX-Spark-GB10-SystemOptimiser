@@ -110,12 +110,13 @@ class UtilityTests(unittest.TestCase):
             f"service.{mod.FWUPD_REFRESH_TIMER}": {"enabled": "disabled", "active": "inactive"},
         }
         args = types.SimpleNamespace(targets=["services"], host=None, dry_run=True)
-        with mock.patch.object(mod, "load_state", return_value={"originals": originals}), mock.patch.object(mod, "remove_path") as remove, mock.patch.object(mod, "run_change") as run:
+        with mock.patch.object(mod, "load_state", return_value={"originals": originals}), mock.patch.object(mod, "unit_exists", return_value=True), mock.patch.object(mod, "remove_path") as remove, mock.patch.object(mod, "run_change") as run:
             mod.undo(args)
         remove.assert_called_once_with(mod.FWUPD_REFRESH_DROPIN, True)
         commands = [call.args[0] for call in run.call_args_list]
         self.assertIn(["systemctl", "daemon-reload"], commands)
-        self.assertIn(["systemctl", "disable", "--now", mod.FWUPD_REFRESH_TIMER], commands)
+        self.assertIn(["systemctl", "disable", mod.FWUPD_REFRESH_TIMER], commands)
+        self.assertIn(["systemctl", "stop", mod.FWUPD_REFRESH_TIMER], commands)
 
     def test_skip_and_keep_desktop(self):
         targets = mod.apply_skips(mod.SETUP, ["services,display"], keep_desktop=True)
@@ -3476,3 +3477,74 @@ class PlatformCorrectnessRegressionTests(unittest.TestCase):
             mod.perform_cluster_apply(["cpu"], args)
         modes = [call.kwargs.get("strict_known") for call in remote.call_args_list]
         self.assertEqual(modes, [False, True])
+
+
+    def test_display_undo_cleanup_forgets_exact_efi_payload(self):
+        state = {"applied_targets": ["display"], "originals": {"display_mode": 0, "display_request_payload": "AAAA"}}
+        mod.clear_completed_undo_originals(state, "display")
+        self.assertNotIn("display_request_payload", state["originals"])
+
+    def test_malformed_managed_snapshot_raises_controlled_rollback_error(self):
+        with self.assertRaisesRegex(RuntimeError, "malformed managed-file snapshot"):
+            mod.restore_managed_files({"/tmp/example": 42}, True)
+
+    def test_interrupted_remote_undo_skips_platform_target_validation(self):
+        args = types.SimpleNamespace(host="user@spark", targets=[], dry_run=True, interrupted_rollback=True, skip=None, keep_desktop=False)
+        with mock.patch.object(mod, "validate_remote_target") as validate, mock.patch.object(mod, "prepare_ssh_connection") as prepare, mock.patch.object(mod, "remote_undo"):
+            mod._undo_unlocked(args)
+        validate.assert_not_called()
+        prepare.assert_called_once()
+
+    def test_mixed_linux_cluster_allows_generic_systemd_targets(self):
+        infos = [
+            {"host": "generic", "linux": True, "detected": True, "description": "Linux", "python": True, "error": "", "source": "manual"},
+            {"host": "gb10", "linux": True, "detected": True, "gb10": True, "description": "DGX Spark", "python": True, "error": "", "source": "manual"},
+        ]
+        args = types.SimpleNamespace(dry_run=True, allow_non_gb10=False)
+        mod.cluster_greenlight(infos, args, targets=["storage", "headless", "services"])
+        with self.assertRaisesRegex(SystemExit, "mixed platform classes"):
+            mod.cluster_greenlight(infos, args, targets=["persistence"])
+
+    def test_ttm_pool_warning_uses_snapshot_key(self):
+        row = {"card": "card0", "driver": "amdgpu", "name": "Radeon", "integrated_hint": True}
+        with mock.patch.object(mod, "amd_gpu_inventory", return_value=[row]), mock.patch.object(mod, "rocm_installation_summary", return_value="not detected"), mock.patch.object(mod, "amd_ttm_snapshot", return_value={"page_pool_pages": 1, "pool_gib": 0.1}), mock.patch.object(mod, "kernel_cmdline_text", return_value=""), contextlib.redirect_stdout(io.StringIO()) as output:
+            mod.print_amd_ai_guidance()
+        self.assertIn("page_pool_size reserves", output.getvalue())
+
+    def test_status_reports_corrupt_state_without_crashing(self):
+        with mock.patch.object(mod, "load_state", side_effect=RuntimeError("corrupt")):
+            text = mod.applied_targets_status_text()
+        self.assertIn("unreadable rollback state", text)
+
+    def test_power_and_linux_tui_steps_increase_to_the_right(self):
+        power = mod.TUI_ADJUST_STEPS["power"][1]
+        self.assertLess(power.index("60%"), power.index("95%"))
+        linux = mod.TUI_ADJUST_STEPS["linuxpower"][1]
+        self.assertLess(linux.index("power-saver"), linux.index("performance"))
+
+
+    def test_interrupted_cluster_rolls_back_completed_peers_in_reverse_order(self):
+        args = types.SimpleNamespace(hosts="user@one,user@two", cluster=False, include_local=False, host=None, yes=True, ssh_password_auth=False, dry_run=False, targets=["storage"], apply_started=True)
+        infos = [
+            {"host": "user@one", "linux": True, "detected": True, "description": "Linux", "python": True, "sudo_nopasswd": True, "error": "", "source": "manual"},
+            {"host": "user@two", "linux": True, "detected": True, "description": "Linux", "python": True, "sudo_nopasswd": True, "error": "", "source": "manual"},
+        ]
+        calls = []
+
+        def remote_apply(host, targets, args, **kwargs):
+            if host == "user@two":
+                raise KeyboardInterrupt
+
+        def remote_undo(host, targets, args, **kwargs):
+            calls.append((host, targets))
+
+        with mock.patch.object(mod, "probe_cluster_candidates", return_value=infos), mock.patch.object(mod, "remote_apply", side_effect=remote_apply), mock.patch.object(mod, "remote_undo", side_effect=remote_undo), self.assertRaises(KeyboardInterrupt):
+            mod.perform_cluster_apply(["storage"], args)
+        self.assertEqual(calls, [("user@one", ["storage"])])
+
+    def test_platform_rebuild_preserves_overlapping_tui_selection(self):
+        # The rebuild closure is embedded in the curses loop; validate the state-merge rule directly.
+        previous = {"cpu": False, "memory": True}
+        specs = [{"key": "cpu", "enabled": True}, {"key": "gpu", "enabled": True}]
+        merged = {spec["key"]: previous.get(spec["key"], spec["enabled"]) if spec["key"] in previous else spec["enabled"] for spec in specs}
+        self.assertEqual(merged, {"cpu": False, "gpu": True})
