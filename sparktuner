@@ -2045,7 +2045,7 @@ def incompatible_targets_for_kind(targets, kind):
     if kind == "nvidia-pcie":
         return [target for target in selected if target in APPLE_ONLY_TARGETS | GB10_ONLY_TARGETS]
     if kind in {"linux-generic", "unknown"}:
-        return [target for target in selected if target in APPLE_ONLY_TARGETS | GB10_ONLY_TARGETS | {"gpu", "power"}]
+        return [target for target in selected if target in APPLE_ONLY_TARGETS | GB10_ONLY_TARGETS | {"gpu", "power", "persistence"}]
     return selected
 
 
@@ -2106,7 +2106,7 @@ def cluster_greenlight(infos, args, require_sudo_nopasswd=False, targets=None):
         elif not info.get("python", False):
             failures.append(f"{host}: python3 unavailable")
             print(f"  ✗ {host} ({source}): python3 unavailable")
-        elif not args.dry_run and require_sudo_nopasswd and not info.get("sudo_nopasswd", False):
+        elif not args.dry_run and not info.get("sudo_nopasswd", False) and (require_sudo_nopasswd or sudo_secret):
             if sudo_secret:
                 jump = effective_ssh_jump(args, host)
                 sudo_verified[host] = ssh_probe_sudo_with_password(host, sudo_secret, strict_known=info.get("source") == "discovered", jump=jump)
@@ -2208,6 +2208,18 @@ def perform_cluster_apply(targets, args, line_callback=None):
         infos.append(local_cluster_info(args))
     infos.extend(probe_cluster_candidates(entries, args))
     cluster_greenlight(infos, args, require_sudo_nopasswd=line_callback is not None or not sys.stdin.isatty(), targets=targets)
+    if not args.dry_run:
+        for info in infos:
+            if info["host"] == "local":
+                continue
+            password = password_value(args)
+            strict_known = info.get("source") == "discovered"
+            jump = effective_ssh_jump(args, info["host"])
+            remote_path = copy_remote_script(info["host"], password, strict_known=strict_known, jump=jump)
+            try:
+                validate_remote_plan(info["host"], remote_path, targets, args, password, strict_known=strict_known, jump=jump)
+            finally:
+                cleanup_remote_script(info["host"], remote_path, password, strict_known=strict_known, jump=jump)
     hosts = [info["host"] for info in infos]
     confirm_cluster_apply(hosts, args, tui=line_callback is not None)
     completed = []
@@ -2304,7 +2316,7 @@ def parse_firmware_refresh_time(value):
 
 def validate_tune_options(args):
     args.cpu = parse_cpu_value(args.cpu, args.force)
-    args.gpu = parse_gpu_value(args.gpu, planned_hardware_kind(args) == "nvidia-pcie" or cluster_batch_requested(args))
+    args.gpu = parse_gpu_value(args.gpu, planned_hardware_kind(args) == "nvidia-pcie" and not cluster_batch_requested(args))
     args.display_explicit = args.display is not None
     if args.display is None:
         args.display = "auto" if args.keep_desktop else "0.5"
@@ -4250,8 +4262,10 @@ def validate_oom_options(args):
     if policy not in {"backstop", "ram-only"}:
         raise SystemExit("error: --oom-policy must be backstop or ram-only")
     default_term = 4096 if policy == "ram-only" else 3072
-    term = getattr(args, "oom_term_mib", None) or default_term
-    kill = getattr(args, "oom_kill_mib", None) or term // 2
+    raw_term = getattr(args, "oom_term_mib", None)
+    raw_kill = getattr(args, "oom_kill_mib", None)
+    term = default_term if raw_term is None else raw_term
+    kill = term // 2 if raw_kill is None else raw_kill
     if not (512 <= term <= 32768):
         raise SystemExit("error: --oom-term-mib must be between 512 and 32768")
     if not (256 <= kill < term):
@@ -5361,7 +5375,7 @@ def configure_interactive_target(args):
         clear_remote_passwords(args)
         clear_remote_probe(args)
         args.target_prepared = False
-        args.include_local = ask_yes_no("Include this machine as the first target?", detect_hardware()[2])
+        args.include_local = ask_yes_no("Include this machine as the first target?", hardware_kind() in {"gb10", "nvidia-pcie", "linux-generic", "apple-silicon"})
         print("multi-host mode: key/agent SSH auth is required; every host is green-lit before any mutation")
         return
     user, hostname = split_ssh_target(entered)
@@ -5795,7 +5809,7 @@ def wizard_customise_value(args, key):
     try:
         if key in {"cpu", "gpu"}:
             value = entered.lower()
-            parsed = parse_cpu_value(value, getattr(args, "force", False)) if key == "cpu" else parse_gpu_value(value, planned_hardware_kind(args) == "nvidia-pcie")
+            parsed = parse_cpu_value(value, getattr(args, "force", False)) if key == "cpu" else parse_gpu_value(value, planned_hardware_kind(args) == "nvidia-pcie" and not cluster_batch_requested(args))
             setattr(args, key, parsed)
         elif key == "memory":
             parts = [part.strip() for part in re.split(r"[,\s]+", entered) if part.strip()]
@@ -7471,6 +7485,32 @@ def validate_experiment_values(targets, args):
         conflicts = conflicting_ttm_pages_limit_configs()
         if conflicts and not args.dry_run:
             raise SystemExit("error: conflicting TTM pages_limit configuration exists in " + ", ".join(str(path) for path in conflicts))
+        if not args.dry_run and AMD_TTM_CONF.exists():
+            existing = require_text_capture(capture_file_original(AMD_TTM_CONF)[0], AMD_TTM_CONF) or ""
+            if existing.strip() and "Managed by sparktuner" not in existing:
+                raise SystemExit(f"error: {AMD_TTM_CONF} already exists and is not managed by this utility; refusing to overwrite user TTM configuration")
+    if "driver" in targets:
+        mode = getattr(args, "coherent_mode", None)
+        if mode not in {"numa", "driver"}:
+            raise SystemExit("error: apply driver requires --coherent-mode numa or driver")
+        conflicts = conflicting_module_option_configs("nvidia", "NVreg_CoherentGPUMemoryMode", COHERENT_CONF)
+        if conflicts and not args.dry_run:
+            raise SystemExit("error: conflicting NVIDIA coherent-memory configuration exists in " + ", ".join(str(path) for path in conflicts))
+        if not shutil.which("update-initramfs") and not args.dry_run:
+            raise SystemExit("error: update-initramfs was not found; cannot persist a driver module option")
+    if "cppc" in targets:
+        mode = cppc_mode()
+        if mode is None:
+            raise SystemExit("error: cppc auto_sel_mode is unavailable on this kernel")
+        if mode not in {"N", "0", "Y", "1"}:
+            raise SystemExit(f"error: unexpected cppc auto_sel_mode value {mode!r}")
+        if module_builtin_in_kernel("cppc_cpufreq") and not args.dry_run:
+            raise SystemExit("error: cppc_cpufreq is built into this kernel; modprobe.d options cannot apply to built-in modules")
+        conflicts = conflicting_module_option_configs("cppc_cpufreq", "auto_sel_mode", CPPC_CONF)
+        if conflicts and not args.dry_run:
+            raise SystemExit("error: conflicting cppc_cpufreq auto_sel_mode configuration exists in " + ", ".join(str(path) for path in conflicts))
+        if not shutil.which("update-initramfs") and not args.dry_run:
+            raise SystemExit("error: update-initramfs was not found; cannot persist a cppc module option")
     if "linuxpower" in targets:
         parse_linux_power(getattr(args, "linux_power", "performance"))
         if omarchy_detected() and not args.dry_run:

@@ -1893,7 +1893,7 @@ yes
         args = self.wizard_args(hosts="user@spark-b", host=None, yes=True, ssh_password_auth=False, dry_run=False)
         args.sudo_password_text = "sudosecret"
         infos = [{"host": "user@spark-b", "linux": True, "detected": True, "description": "DGX Spark", "sudo_nopasswd": True, "python": True, "error": "", "source": "manual"}]
-        with mock.patch.object(mod, "probe_cluster_candidates", return_value=infos), mock.patch.object(mod, "remote_apply", side_effect=KeyboardInterrupt), self.assertRaises(KeyboardInterrupt), contextlib.redirect_stdout(io.StringIO()):
+        with mock.patch.object(mod, "probe_cluster_candidates", return_value=infos), mock.patch.object(mod, "copy_remote_script", return_value="/tmp/remote"), mock.patch.object(mod, "validate_remote_plan"), mock.patch.object(mod, "cleanup_remote_script"), mock.patch.object(mod, "remote_apply", side_effect=KeyboardInterrupt), self.assertRaises(KeyboardInterrupt), contextlib.redirect_stdout(io.StringIO()):
             mod.perform_cluster_apply(["cpu"], args)
         self.assertEqual(args.sudo_password_text, "sudosecret")
 
@@ -1913,6 +1913,21 @@ yes
             mod.cluster_greenlight(infos, args, require_sudo_nopasswd=True)
         probe.assert_called_once()
         self.assertIn("sudo password verified", output.getvalue())
+
+    def test_cluster_validates_every_remote_plan_before_apply(self):
+        args = self.wizard_args(hosts="user@one,user@two", host=None, yes=True, ssh_password_auth=False, dry_run=False)
+        infos = [
+            {"host": "user@one", "linux": True, "detected": True, "description": "Linux", "sudo_nopasswd": True, "python": True, "error": "", "source": "manual"},
+            {"host": "user@two", "linux": True, "detected": True, "description": "Linux", "sudo_nopasswd": True, "python": True, "error": "", "source": "manual"},
+        ]
+        events = []
+        def validate(host, *args, **kwargs):
+            events.append("validate:" + host)
+        def apply(host, *args, **kwargs):
+            events.append("apply:" + host)
+        with mock.patch.object(mod, "probe_cluster_candidates", return_value=infos), mock.patch.object(mod, "copy_remote_script", return_value="/tmp/remote"), mock.patch.object(mod, "validate_remote_plan", side_effect=validate), mock.patch.object(mod, "cleanup_remote_script"), mock.patch.object(mod, "remote_apply", side_effect=apply), contextlib.redirect_stdout(io.StringIO()):
+            mod.perform_cluster_apply(["storage"], args)
+        self.assertEqual(events, ["validate:user@one", "validate:user@two", "apply:user@one", "apply:user@two"])
 
     def test_cluster_preflight_failure_happens_before_any_remote_apply(self):
         args = self.wizard_args(hosts="bad-host", host=None, yes=True, ssh_password_auth=False, allow_non_gb10=False)
@@ -3542,6 +3557,16 @@ class PlatformCorrectnessRegressionTests(unittest.TestCase):
         self.assertEqual(mod.parse_mac_gpu_limit("default", 32768), 0)
 
 
+    def test_zero_oom_thresholds_are_rejected_not_replaced_by_defaults(self):
+        args = types.SimpleNamespace(oom_policy="backstop", oom_term_mib=0, oom_kill_mib=None, oom_prefer=None, oom_avoid=None, memguard_soft_gib=8, memguard_hard_gib=3)
+        with self.assertRaises(SystemExit):
+            mod.validate_oom_options(args)
+        args.oom_term_mib = None
+        args.oom_kill_mib = 0
+        with self.assertRaises(SystemExit):
+            mod.validate_oom_options(args)
+
+
     def test_oom_cleanup_preserves_watchdog_state_while_memory_is_applied(self):
         watchdog_service = f"service.{mod.MEMORY_WATCHDOG_UNIT.name}"
         state = {
@@ -3605,7 +3630,7 @@ class PlatformCorrectnessRegressionTests(unittest.TestCase):
         def remote_undo(host, targets, args, **kwargs):
             calls.append((host, targets))
 
-        with mock.patch.object(mod, "probe_cluster_candidates", return_value=infos), mock.patch.object(mod, "remote_apply", side_effect=remote_apply), mock.patch.object(mod, "remote_undo", side_effect=remote_undo), self.assertRaises(KeyboardInterrupt):
+        with mock.patch.object(mod, "probe_cluster_candidates", return_value=infos), mock.patch.object(mod, "copy_remote_script", return_value="/tmp/remote"), mock.patch.object(mod, "validate_remote_plan"), mock.patch.object(mod, "cleanup_remote_script"), mock.patch.object(mod, "remote_apply", side_effect=remote_apply), mock.patch.object(mod, "remote_undo", side_effect=remote_undo), self.assertRaises(KeyboardInterrupt):
             mod.perform_cluster_apply(["storage"], args)
         self.assertEqual(calls, [("user@one", ["storage"])])
 
