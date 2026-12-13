@@ -31,17 +31,18 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   - PCIe clock locking remains explicit experimental rather than a stable recommendation;
   - `--gpu-index` can select one or more GPUs;
   - per-GPU locked-clock originals are recorded and restored independently; driver-reported maximum clocks are validated where inventory exposes them.
-- **PCIe AI guidance in `doctor`**, covering persistence, measured/conflicting clock and power evidence, datatype capability, memory temperature/clock behaviour, NUMA/application placement, batching, KV-cache/flash-attention, speculative-decoding, multi-GPU topology/split mode, memory-clock/P-state diagnosis, kernel-stability warnings, and MoE offload considerations, PCIe link degradation, platform-dependent power support, unexpected power-cap/thermal symptoms, and techniques deliberately not automated.
+- **PCIe AI guidance in `doctor`**, covering persistence, measured/conflicting clock and power evidence, datatype capability, memory temperature/clock behaviour, NUMA/application placement, batching, KV-cache/flash-attention, speculative-decoding, multi-GPU topology/split mode, memory-clock/P-state diagnosis, kernel-stability warnings, and MoE offload considerations, PCIe link degradation, platform-dependent power support, unexpected power-cap/thermal symptoms, live power-draw-versus-cap engagement, zero-fan/high-power suspicion, and techniques deliberately not automated.
 - **PCIe link findings** in `doctor` when current width or generation is below the maximum reported by the driver, with model-load/offload context.
 - **Remote and multi-host RTX awareness**:
   - manual `--host`/`--hosts` targets can be PCIe NVIDIA machines as well as GB10 systems, with remote platform detection driving the default plan and TUI choices;
   - automatic discovery remains deliberately GB10-specific for trusted Spark sync;
   - mixed GB10/PCIe batches are refused for platform-specific plans and limited to clearly generic targets.
+- **GB10 CPPC feedback diagnostics** using kernel-documented `acpi_cppc` reference/delivered counters, with an explicit warning that idle samples are low and users should run `doctor` during inference.
 - **Evidence matrix** at `docs/v0.4-local-ai-evidence.md`, separating vendor-documented mechanisms, measured community evidence, weak evidence, advisory-only decisions, and techniques that must not be automated.
 - **Apple Silicon macOS support**:
   - ARM64 macOS platform detection through local hardware inventory and remote SSH probing;
   - macOS-aware install/state paths (`/usr/local/bin` and `/var/db/aituner` on macOS);
-  - read-only unified-memory, wired-limit, and charger-power status/doctor/preflight reporting;
+  - read-only unified-memory, wired-limit, charger-power, Low Power Mode, and swap-pressure status/doctor/preflight reporting;
   - explicit experimental `macgpu` applying `iogpu.wired_limit_mb` immediately with headroom validation, first-value rollback, and no persistence hack because macOS resets it at reboot;
   - explicit experimental `macpower` applying charger-only `pmset -c powermode` with battery policy unchanged and first-value rollback;
   - Apple-only target gating so Linux/GB10/NVIDIA mutations cannot be applied to macOS.
@@ -50,9 +51,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   - generic Linux receives only `storage` as a stable default, with inappropriate GB10/NVIDIA targets refused;
   - `doctor` reports distribution, CPU governors/energy preferences, power-profiles-daemon, ACPI platform profile, ROCm presence, AMD DRM inventory, VRAM/GTT use, power draw/cap, temperature, PCIe link state, TTM shared-memory state, and measurement guidance;
   - Omarchy is detected and users are directed to native `omarchy powerprofiles set ac performance` rather than having the optimiser fight power-profiles-daemon ownership;
-  - explicit experimental `amdpower` writes AMD `power_dpm_force_performance_level` only when the sysfs interface exists, records original per-device values, and rolls them back;
-  - explicit experimental `amdpowercap` writes AMD `power1_cap` within driver/vBIOS-reported bounds, accepts watts/percent/default, refuses cards without verifiable factory/current caps, refuses increases above factory default, supports `--amd-device` selection, records exact microWatt originals, and rolls them back;
-  - explicit experimental `amdmem` writes managed `/etc/modprobe.d/ttm.conf` TTM/GTT shared-memory configuration for unified-memory Ryzen/RDNA3.5 systems, validates RAM headroom and percentage bounds, refuses user-owned TTM configuration, regenerates initramfs through the available distro tool where possible, and rolls back the prior configuration with reboot required;
+  - read-only RDNA3.5 kernel-support, Linux 7.4 PerfOpt, IOMMU boot-mode, deprecated `amdgpu.gttsize`, TTM `pages_limit`, and permanently reserved `ttm.page_pool_size` diagnostics;
+  - explicit experimental `amdpower` writes AMD `power_dpm_force_performance_level` only when the sysfs interface exists, supports `--amd-device` selection, records original per-device values, and rolls them back;
+  - explicit experimental `amdpowercap` writes AMD `power1_cap` within driver/vBIOS-reported bounds, accepts watts/percent/minimum/default, refuses cards without verifiable factory/current caps, refuses increases above factory default, supports `--amd-device` selection, records exact microWatt originals, and rolls them back;
+  - explicit experimental `amdmem` writes managed `/etc/modprobe.d/ttm.conf` TTM/GTT shared-memory configuration for unified-memory Ryzen/RDNA3.5 systems, validates RAM headroom and percentage bounds, refuses user-owned TTM configuration, regenerates initramfs only when TTM is present or conservatively when unknown, and rolls back the prior configuration with reboot required;
   - AMD guidance now separates reproducible RX 7900 XTX power-cap evidence, AMD RDNA3.5 shared-memory documentation, Strix Point performance-level evidence, runtime-owned ROCm/HIP/Vulkan/speculative-decoding choices, and explicitly non-automated undervolt/OverDrive/fan/unlock/BIOS mechanisms;
   - explicit experimental `linuxpower` sets power-profiles-daemon on non-Omarchy Linux, records/restores the first profile, and is refused on Omarchy so native per-source ownership is preserved;
   - remote SSH probes report Apple Silicon, AMD GPU/power-level/power-cap/TTM capability, wired-memory-sysctl, pmset, Omarchy, and power-profiles-daemon capability so mixed manual host batches are green-lit per target before any mutation.

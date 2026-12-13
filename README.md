@@ -108,8 +108,8 @@ The detailed evidence labels, measurements, conflicting results, and excluded te
 
 | Platform | What v0.4 detects | What it can change | Evidence posture |
 | --- | --- | --- | --- |
-| Apple Silicon macOS | macOS version, ARM64 model/CPU, unified-memory size, `iogpu.wired_limit_mb`, and charger power mode | Explicit experimental `macgpu` and `macpower` only; no invisible stable baseline | Apple documents High Power Mode and MLX documents the wired-limit sysctl, but the sysctl is still implementation-detail-like and resets at reboot. |
-| AMD Radeon/Ryzen Linux | AMD DRM devices, PCI identity, VRAM/GTT use, `power_dpm_force_performance_level`, `power1_cap` limits/default, power/temperature, PCIe link, ROCm tools, and TTM `pages_limit` | Explicit experimental `amdpower`, `amdpowercap`, and `amdmem`; no automatic power, clock, voltage, fan, runtime, or driver mutation | Kernel/AMD documentation plus reproducible RDNA3/RDNA3.5 measurements; power, thermal, memory-pressure, and hardware-specific risks are explicit. |
+| Apple Silicon macOS | macOS version, ARM64 model/CPU, unified-memory size, `iogpu.wired_limit_mb`, charger power mode, Low Power Mode, and swap pressure | Explicit experimental `macgpu` and `macpower` only; no invisible stable baseline | Apple documents High Power Mode and MLX documents the wired-limit sysctl, but the sysctl is still implementation-detail-like and resets at reboot. |
+| AMD Radeon/Ryzen Linux | AMD DRM devices, PCI identity, VRAM/GTT use, `power_dpm_force_performance_level`, `power1_cap` limits/default, power/temperature, PCIe link, ROCm tools, RDNA3.5 kernel compatibility, IOMMU/PerfOpt state, deprecated `gttsize`, TTM `pages_limit`, and TTM `page_pool_size` | Explicit experimental `amdpower`, `amdpowercap`, and `amdmem`; no automatic power, clock, voltage, fan, runtime, or driver mutation | Kernel/AMD documentation plus reproducible RDNA3/RDNA3.5 measurements; power, thermal, memory-pressure, and hardware-specific risks are explicit. |
 | Generic Linux | Distribution, CPU governor/energy preference, power-profiles-daemon, ACPI platform profile, block-device read-ahead, memory pressure | Stable `storage`; explicit experimental `linuxpower` where power-profiles-daemon is available; experimental `thp` where appropriate; no GB10/NVIDIA mutation | Safe baseline only. Platform-specific controls are refused when the hardware is absent. |
 | Omarchy/Arch | Omarchy command presence plus power-profiles-daemon state | No power-profile takeover; `linuxpower` is refused and `doctor` advises native `omarchy powerprofiles set ac performance` | Omarchy owns per-source power-profile state. The optimiser must not fight that user/desktop policy. |
 
@@ -126,7 +126,7 @@ sudo aituner apply macgpu macpower --yes
 sudo aituner reset macgpu macpower --yes
 ```
 
-`macgpu` accepts MiB, a percentage such as `--mac-gpu-limit 80%`, or `default`. It must leave at least 2 GiB for macOS/applications and warns below 4 GiB of headroom. It resets at reboot. `macpower` changes only the charger power mode (`automatic`, `low`, or `high`); battery policy is unchanged, and unsupported Macs are refused when the power mode cannot be read.
+`macgpu` accepts MiB, a percentage such as `--mac-gpu-limit 80%`, or `default`. It must leave at least 2 GiB for macOS/applications, warns below 4 GiB, and now also warns below the independent-guidance 8–16 GiB headroom band. `doctor` explains that it is a capacity unlock rather than a speed tweak and reports Low Power Mode plus active swap use. It resets at reboot. `macpower` changes only the charger power mode (`automatic`, `low`, or `high`); battery policy is unchanged, and unsupported Macs are refused when the power mode cannot be read.
 
 AMD/Linux examples:
 
@@ -140,7 +140,7 @@ sudo aituner apply amdpower --amd-power high --yes
 sudo aituner reset amdpower --yes
 ```
 
-`amdpower` writes only the AMD sysfs performance level, records the original value, and normally resets at reboot. It can substantially increase power, heat, fan noise, and battery drain; benchmark tokens/sec, temperature, power, and memory-bandwidth behaviour before keeping it.
+`amdpower` writes only the AMD sysfs performance level, records the original value, supports the same `--amd-device card0,card1` selection as `amdpowercap`, and normally resets at reboot. It can substantially increase power, heat, fan noise, and battery drain; benchmark tokens/sec, temperature, power, and memory-bandwidth behaviour before keeping it.
 
 Broader AMD RDNA/RDNA3.5 experiments are explicit and reversible:
 
@@ -156,9 +156,9 @@ sudo aituner apply amdmem --amd-memory-limit 96 --yes
 sudo aituner reset amdmem --yes
 ```
 
-`amdpowercap` writes `power1_cap` within the driver/vBIOS-reported range, refuses cards that do not expose the factory-default and current cap needed for safety/rollback, refuses to raise a card above its factory default, accepts watts, percent, or `default`, and can target cards with `--amd-device card0,card1`. It is immediate and normally resets at reboot. The 90% starting point is only an experiment: one RX 7900 XTX measurement log found about 2.2% less decode throughput for 9.9% less board power at 272 W versus 303 W, but another card, cooler, model, engine, or prompt/decode mix can behave differently.
+`amdpowercap` writes `power1_cap` within the driver/vBIOS-reported range, refuses cards that do not expose the factory-default and current cap needed for safety/rollback, refuses to raise a card above its factory default, accepts watts, percent, `minimum`, or `default`, and can target cards with `--amd-device card0,card1`. `minimum` means the positive driver-reported `power1_cap_min`, never a guessed hard-coded wattage. It is immediate and normally resets at reboot. The 90% starting point is only an experiment: one RX 7900 XTX measurement log found about 2.2% less decode throughput for 9.9% less board power at 272 W versus 303 W, but another card, cooler, model, engine, or prompt/decode mix can behave differently.
 
-`amdmem` is for unified-memory Ryzen/RDNA3.5 systems. It writes a managed `/etc/modprobe.d/ttm.conf` TTM `pages_limit`, regenerates initramfs where a supported tool exists, and requires reboot. AMD documents this shared GTT/TTM approach as preferable to large permanent firmware carve-outs, but it raises memory-pressure risk. The parser refuses values above 90% of RAM or values leaving under 4 GiB for Linux/applications, warns under 8 GiB, and refuses to overwrite a user-owned TTM configuration.
+`amdmem` is for unified-memory Ryzen/RDNA3.5 systems. It writes a managed `/etc/modprobe.d/ttm.conf` TTM `pages_limit`, regenerates initramfs only when TTM is detected inside the current image (or conservatively when that cannot be determined), and requires reboot. AMD documents this shared GTT/TTM approach as preferable to large permanent firmware carve-outs, but it raises memory-pressure risk. The parser refuses values above 90% of RAM or values leaving under 4 GiB for Linux/applications, warns under 8 GiB, and refuses to overwrite a user-owned TTM configuration.
 
 On non-Omarchy Linux with power-profiles-daemon, `linuxpower` is an explicit experiment:
 
@@ -169,6 +169,8 @@ sudo aituner reset linuxpower --yes
 ```
 
 It changes the current daemon profile and records the original profile for rollback, but the desktop/OS may later retake power policy. On Omarchy it is deliberately refused; use `omarchy powerprofiles set ac performance` so Omarchy remembers the per-source choice correctly.
+
+`doctor` now adds the evidence-safe diagnostics that are useful before any mutation: AMD RDNA3.5 kernel-support checks, Linux 7.4 PerfOpt expectations, unsafe `amd_iommu=off`/explicit PerfOpt-disable warnings, deprecated `amdgpu.gttsize`, permanently reserved `ttm.page_pool_size`, TTM ceiling as a percentage of RAM, NVIDIA power draw versus configured cap, zero-fan/high-power suspicion, Apple Low Power Mode/swap pressure, and GB10 CPPC feedback-counter delivered-frequency samples. These are read-only detections, not proof that a tuning change will help.
 
 <a id="quick-start"></a>
 
