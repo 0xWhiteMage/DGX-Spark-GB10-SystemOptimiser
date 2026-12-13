@@ -907,6 +907,26 @@ class UtilityTests(unittest.TestCase):
         self.assertIsNone(seen["ssh_password"])
         self.assertEqual(seen["input_text"], "sudosecret\n")
 
+
+    def test_remote_apply_runs_targets_separately_and_rolls_back_completed_targets(self):
+        args = self.wizard_args(host="user@spark", dry_run=False)
+        returns = iter([0, 1])
+        with mock.patch.object(mod, "copy_remote_script", return_value="/tmp/sparktuner"), mock.patch.object(mod, "stream_ssh_lines", side_effect=lambda *args_, **kwargs: next(returns)) as stream, mock.patch.object(mod, "remote_undo") as undo, mock.patch.object(mod, "cleanup_remote_script"), self.assertRaisesRegex(RuntimeError, "gpu"):
+            mod.remote_apply("user@spark", ["cpu", "gpu"], args, line_callback=lambda line: None)
+        self.assertEqual(stream.call_count, 2)
+        undo.assert_called_once_with("user@spark", ["cpu"], args)
+
+    def test_remote_apply_cancellation_stops_before_next_target(self):
+        args = self.wizard_args(host="user@spark", dry_run=False)
+        args.cancel_apply = threading.Event()
+        def cancel_after_first(*args_, **kwargs):
+            args.cancel_apply.set()
+            return 0
+        with mock.patch.object(mod, "copy_remote_script", return_value="/tmp/sparktuner"), mock.patch.object(mod, "stream_ssh_lines", side_effect=cancel_after_first) as stream, mock.patch.object(mod, "remote_undo") as undo, mock.patch.object(mod, "cleanup_remote_script"), self.assertRaises(KeyboardInterrupt):
+            mod.remote_apply("user@spark", ["cpu", "gpu"], args, line_callback=lambda line: None)
+        self.assertEqual(stream.call_count, 1)
+        undo.assert_called_once_with("user@spark", ["cpu"], args)
+
     def test_sudo_password_falls_back_to_ssh_password(self):
         args = self.wizard_args()
         args.ssh_password_text = "samepassword"

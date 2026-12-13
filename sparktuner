@@ -1266,23 +1266,39 @@ def remote_apply(host, targets, args, line_callback=None):
         streaming = line_callback is not None
         sudo_secret = sudo_password_value(args)
         sudo_password = bool(sudo_secret) and not args.dry_run
-        argv = remote_argv(remote_path, targets, args, streaming=streaming, sudo_password=sudo_password)
-        remote_command = " ".join(shlex.quote(str(part)) for part in argv)
         if not args.dry_run:
             args.apply_started = True
-        if streaming:
-            line_callback(f"+ ssh {host} {remote_command}")
-            input_text = sudo_secret + "\n" if sudo_password else None
-            returncode = stream_ssh_lines(host, remote_command, password, line_callback, input_text, strict_known=strict_known, jump=jump)
-        else:
-            tty = not sudo_password and not args.dry_run and sys.stdin.isatty()
-            print(f"+ ssh {host} {remote_command}", flush=True)
-            input_data = (sudo_secret + "\n").encode() if sudo_password else None
-            result = subprocess.run(ssh_command(host, remote_command, tty=tty, password=password, strict_known=strict_known, jump=jump), input=input_data, check=False, **ssh_kwargs(password))
-            returncode = result.returncode
-        if returncode:
-            raise RuntimeError(f"remote apply failed on {host} ({returncode})")
+        cancel = getattr(args, "cancel_apply", None)
+        completed_targets = []
+        for index, target in enumerate(targets):
+            if cancel is not None and cancel.is_set():
+                raise KeyboardInterrupt
+            argv = remote_argv(remote_path, [target], args, streaming=streaming, sudo_password=sudo_password)
+            remote_command = " ".join(shlex.quote(str(part)) for part in argv)
+            if streaming:
+                if index == 0:
+                    line_callback(f"+ ssh {host}: apply {', '.join(targets)} one target at a time")
+                input_text = sudo_secret + "\n" if sudo_password else None
+                returncode = stream_ssh_lines(host, remote_command, password, line_callback, input_text, strict_known=strict_known, jump=jump)
+            else:
+                tty = not sudo_password and not args.dry_run and sys.stdin.isatty()
+                if index == 0:
+                    print(f"+ ssh {host}: apply {', '.join(targets)} one target at a time", flush=True)
+                input_data = (sudo_secret + "\n").encode() if sudo_password else None
+                result = subprocess.run(ssh_command(host, remote_command, tty=tty, password=password, strict_known=strict_known, jump=jump), input=input_data, check=False, **ssh_kwargs(password))
+                returncode = result.returncode
+            if returncode:
+                raise RuntimeError(f"remote apply failed on {host} while applying {target} ({returncode})")
+            completed_targets.append(target)
         args.apply_started = False
+    except BaseException:
+        if completed_targets and not args.dry_run:
+            print(f"warning: rolling back {len(completed_targets)} completed remote target(s) on {host}", file=sys.stderr, flush=True)
+            try:
+                remote_undo(host, list(reversed(completed_targets)), args)
+            except (KeyboardInterrupt, RuntimeError, OSError, subprocess.CalledProcessError, SystemExit) as rollback_error:
+                print(f"warning: rollback of completed remote targets on {host} is incomplete: {exception_text(rollback_error)}", file=sys.stderr)
+        raise
     finally:
         cleanup_remote_script(host, remote_path, password, strict_known=strict_known, jump=jump)
 
