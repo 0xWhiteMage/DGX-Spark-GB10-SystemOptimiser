@@ -74,6 +74,16 @@ for alias_name in sparktuner sparktweak dgxgb10tweak; do
     echo "warning: could not install optional compatibility alias $alias_name" >&2
   fi
 done
+python3 - "$bindir" <<'FSYNC_ALIAS_DIR_EOF'
+import os
+import sys
+
+fd = os.open(sys.argv[1], os.O_RDONLY)
+try:
+    os.fsync(fd)
+finally:
+    os.close(fd)
+FSYNC_ALIAS_DIR_EOF
 if command -v git >/dev/null 2>&1; then
   revision="$(git -c safe.directory="$root" -C "$root" rev-parse HEAD 2>/dev/null || true)"
   branch="$(git -c safe.directory="$root" -C "$root" branch --show-current 2>/dev/null || true)"
