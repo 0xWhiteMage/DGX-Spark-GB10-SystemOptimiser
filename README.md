@@ -364,7 +364,7 @@ Higher-risk research leads are still **not automated**: alternative 64 KiB kerne
 
 ## 🎛️ Tuning reference
 
-Platform gating is deliberate: `time`, `cpu`, `memory`, `oom`, `display`, `driver`, and `cppc` are GB10/UMA-specific and are refused elsewhere. PCIe RTX systems use `storage`, `persistence`, `headless`, and `services` as the stable plan; `gpu` clock locking and `power` remain explicit experiments there. Generic Linux receives only `storage` as a stable default plus clearly generic experiments/capabilities such as `linuxpower` when supported. Apple Silicon accepts only explicit `macgpu`/`macpower`; AMD systems expose `amdpower`, `amdpowercap`, and `amdmem` only when the relevant AMD sysfs capabilities exist.
+Platform gating is deliberate: `time`, `cpu`, `memory`, `oom`, `display`, `driver`, and `cppc` are GB10/UMA-specific and are refused elsewhere. PCIe RTX systems use `storage`, `persistence`, `headless`, and `services` as the stable plan; `gpu` clock locking and `power` remain explicit experiments there. Generic Linux receives only `storage` as a stable default plus clearly generic experiments/capabilities such as `linuxpower` when supported. Apple Silicon accepts only explicit `macgpu`/`macpower`; AMD systems expose `amdpower` and `amdpowercap` only when the relevant AMD sysfs capabilities exist; `amdmem` additionally requires detected unified-memory integrated-GPU topology.
 
 | Tweak | Setup choice | Default | What it does | Customise / restore |
 | --- | --- | --- | --- | --- |
