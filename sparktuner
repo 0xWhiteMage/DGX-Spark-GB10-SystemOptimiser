@@ -6651,7 +6651,7 @@ def tui_loop(stdscr, args, specs, ssh_targets, scan_status=None):
         benefit_lines = write_labeled(stdscr, benefit_y, right_x, "Benefit", spec["benefit"], right_width, curses.A_BOLD | good)
         write_labeled(stdscr, benefit_y + benefit_lines, right_x, "Trade-off", spec["tradeoff"], right_width, curses.A_BOLD | warn)
 
-        footer = "↑↓ Move · ←→ Tune · Space · X Exp · I Host · C Cluster · P Sudo · Enter · ? Help"
+        footer = "↑↓ Move · ←→ Tune · Space Toggle · X Exp · I Host · C Cluster · P Sudo · Enter Review · ? Help"
         if width < 92:
             footer = "↑↓ Move · ←→ Tune · Space · X Exp · Enter Review · ? Help"
         if notice["text"] and time.monotonic() < notice["until"]:
