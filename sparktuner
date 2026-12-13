@@ -598,7 +598,8 @@ def file_meta_key(path):
 def capture_file_original(path):
     try:
         if path.is_symlink():
-            return {"kind": "symlink", "target": os.readlink(path)}, {"mode": 0o777, "uid": -1, "gid": -1}
+            stat_result = path.lstat()
+            return {"kind": "symlink", "target": os.readlink(path)}, {"mode": 0o777, "uid": stat_result.st_uid, "gid": stat_result.st_gid}
         data = path.read_bytes()
     except FileNotFoundError:
         return None, None
@@ -643,8 +644,18 @@ def require_text_capture(content, path):
 
 def write_captured_content(path, content, dry_run, meta=None):
     meta = meta or {}
+    if not isinstance(meta, dict):
+        raise RuntimeError(f"recorded metadata for {path} is invalid")  # noqa: TRY004 - rollback state shape error
     mode = meta.get("mode", 0o644)
+    if not isinstance(mode, int) or isinstance(mode, bool) or not 0 <= mode <= 0o7777:
+        raise RuntimeError(f"recorded file mode for {path} is invalid")
+    if isinstance(content, dict) and content.get("kind") not in {"symlink", "base64"}:
+        raise RuntimeError(f"recorded content for {path} is invalid")
+    if not isinstance(content, (str, dict)):
+        raise RuntimeError(f"recorded content for {path} is invalid")  # noqa: TRY004 - rollback state shape error
     if isinstance(content, dict) and content.get("kind") == "symlink":
+        if not isinstance(content.get("target"), str):
+            raise RuntimeError(f"recorded symlink target for {path} is invalid")
         print(f"+ restore symlink {path} -> {content['target']}")
         if not dry_run:
             fd, temporary_name = tempfile.mkstemp(prefix=f".{path.name}.", dir=path.parent)
@@ -660,7 +671,11 @@ def write_captured_content(path, content, dry_run, meta=None):
     elif isinstance(content, dict) and content.get("kind") == "base64":
         print(f"+ restore binary file {path}")
         if not dry_run:
-            atomic_write_bytes(path, base64.b64decode(content["data"]), mode)
+            try:
+                data = base64.b64decode(str(content.get("data", "")), validate=True)
+            except (ValueError, TypeError) as exc:
+                raise RuntimeError(f"recorded binary content for {path} is invalid") from exc
+            atomic_write_bytes(path, data, mode)
     else:
         if mode == 0o644:
             write_change(path, content, dry_run)
@@ -738,7 +753,7 @@ def restore_managed_files(files, dry_run):
             if "content" in snapshot:
                 write_captured_content(path, snapshot["content"], dry_run, snapshot.get("meta", {}))
                 continue
-            if "text" not in snapshot:
+            if "text" not in snapshot or not isinstance(snapshot["text"], str) or not isinstance(snapshot.get("mode", 0o644), int) or isinstance(snapshot.get("mode", 0o644), bool):
                 raise RuntimeError(f"malformed managed-file snapshot for {path}")
             if not dry_run:
                 atomic_write_bytes(path, snapshot["text"].encode(), snapshot.get("mode", 0o644))
@@ -1556,7 +1571,7 @@ def validate_remote_target(args):
     args.remote_probe_info = info
     args.remote_hardware_kind = ssh_info_kind(info)
     print(f"remote platform class: {args.remote_hardware_kind}", flush=True)
-    if not info["detected"] and not args.allow_non_gb10:
+    if not info["detected"] and not getattr(args, "allow_non_gb10", False):
         planned = apply_skips(expand_targets(getattr(args, "targets", []), args), getattr(args, "skip", None), getattr(args, "keep_desktop", False))
         incompatible = incompatible_targets_for_kind(planned, args.remote_hardware_kind)
         if incompatible or not planned:
@@ -6293,6 +6308,10 @@ def tui_text_input(stdscr, prompt, echo=True):
     stdscr.timeout(-1)
     text = ""
     try:
+        if echo:
+            curses.echo()
+        else:
+            curses.noecho()
         while True:
             shown = text if echo else "*" * len(text)
             visible_width = max(1, max_length)
@@ -8837,13 +8856,13 @@ def clear_completed_undo_originals(state, target):
         prefixes.update({"file./etc/chrony/", "filemeta./etc/chrony/"})
         exact.update(file_keys(CHRONY_CONF))
     elif target == "cpu":
-        exact.add("cpu_policies")
+        exact.update({"cpu_policies", f"service.{CPU_UNIT.name}"})
         exact.update(file_keys(CPU_HELPER, CPU_UNIT))
     elif target == "gpu":
-        exact.update({"gpu_locked_clock", "gpu_locked_clocks"})
+        exact.update({"gpu_locked_clock", "gpu_locked_clocks", f"service.{GPU_UNIT.name}", f"service.{LEGACY_GPU_UNIT.name}"})
         exact.update(file_keys(GPU_UNIT, LEGACY_GPU_UNIT))
     elif target == "power":
-        exact.add("gpu_power_limits")
+        exact.update({"gpu_power_limits", f"service.{GPU_POWER_UNIT.name}"})
         exact.update(file_keys(GPU_POWER_UNIT))
     elif target == "macgpu":
         exact.add("mac_gpu_wired_limit")

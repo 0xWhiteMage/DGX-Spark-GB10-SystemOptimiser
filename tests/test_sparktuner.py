@@ -2664,6 +2664,24 @@ yes
                 pass
 
 
+    def test_file_snapshot_records_symlink_owner_metadata(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            target = Path(tmp) / "target"
+            target.write_text("x")
+            path = Path(tmp) / "link"
+            path.symlink_to(target)
+            content, meta = mod.capture_file_original(path)
+            stat = path.lstat()
+            self.assertEqual(content, {"kind": "symlink", "target": str(target)})
+            self.assertEqual((meta["uid"], meta["gid"]), (stat.st_uid, stat.st_gid))
+
+    def test_file_restore_rejects_malformed_binary_snapshot(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "managed"
+            with self.assertRaises(RuntimeError):
+                mod.write_captured_content(path, {"kind": "base64", "data": "not valid base64!"}, False, {"mode": 0o644})
+            self.assertFalse(path.exists())
+
     def test_file_snapshot_restores_posix_acl_xattr(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "managed-acl"
