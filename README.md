@@ -151,12 +151,13 @@ On a normal terminal, `setup` opens the TUI:
 | `c` | Toggle cluster mode using trusted discovered peers and/or typed hosts |
 | `i` | Type one host, a comma-separated host/IP list, or `local` |
 | `v` | Set or clear an optional SSH relay/bastion host |
+| `p` | Set or clear a remote sudo password for key-authenticated SSH |
 | `L` | Include or exclude this machine in cluster mode |
 | `?` | Open the in-TUI key help |
 | Enter | Review the exact target(s), warnings, and selected steps before applying |
 | `q` | Quit before mutation |
 
-Trusted SSH peer discovery runs in the background, so the menu opens immediately and updates when discovery finishes. Bare IPs are checked for SSH before prompting for a username/password. Enter never mutates immediately: it opens a final review of the exact target list, warnings, and steps. During apply, an indeterminate spinner, per-step status, current cluster host, and bounded live output replace the raw shell drop; Ctrl+C is explained as stop-after-current-step plus rollback. Colour is used sparingly for hierarchy and state. Small terminals fall back to plain yes/no prompts with the same choices and final review.
+Trusted SSH peer discovery runs in the background, so the menu opens immediately and updates when discovery finishes. Bare IPs are checked for SSH before prompting for a username/password. Enter never mutates immediately: it opens a final review of the exact target list, warnings, and steps. During apply, an indeterminate spinner, per-step status, current cluster host, and bounded live output replace the raw shell drop; Ctrl+C is explained as stop-after-current-step plus rollback. Colour is used sparingly for hierarchy and state. Small terminals fall back to plain yes/no prompts with the same choices, inline value customisation, and final review.
 
 <a id="linux-and-ssh-targets"></a>
 
@@ -177,7 +178,7 @@ sparktuner setup --host 192.168.1.20 --ssh-user nvidia --ssh-password
 
 Password mode requires `sshpass` on the controller only (`sudo apt install sshpass` on Ubuntu). The password is not written to disk, shell history, logs, or the remote copy. Blank password uses keys/agent. Bare-IP detection uses standard SSH port 22 and warns rather than blocking valid SSH-config custom ports.
 
-Remote mode copies `sparktuner` to a temporary file, runs the selected command there with `sudo`, then deletes the copy. In the TUI it uses non-interactive sudo for key auth, or the entered SSH password as the sudo password. If those differ, run a normal non-TUI apply so sudo can prompt.
+Remote mode copies `sparktuner` to a temporary file, runs the selected command there with `sudo`, then deletes the copy. In the TUI it uses non-interactive sudo for key auth, or the entered SSH password as the sudo password. If those differ, press `p` in the TUI or pass `--sudo-password` to enter a separate remote sudo password; otherwise run a normal non-TUI apply so sudo can prompt.
 
 ### Cross-Spark detection and sync
 
@@ -200,7 +201,7 @@ sudo -E sparktuner apply cpu gpu memory storage --include-local --hosts spark2,s
 sparktuner apply cpu gpu memory storage --hosts 192.168.100.11,192.168.100.12 --ssh-user nvidia --yes
 ```
 
-Hosts are processed one at a time. The first failure stops the sync and reports which hosts completed. Cluster/multi-host mode uses existing key/agent trust only; use `--host` for password or one-off custom targets. Peer-only runs do not need controller root because the remote payload invokes sudo on each Spark. Noninteractive/TUI runs require passwordless sudo on each target; interactive CLI runs warn when sudo may prompt. `--include-local` does need controller root; if `sudo -E` does not preserve your agent or host trust in your environment, use peer-only mode and apply locally separately.
+Hosts are processed one at a time. The first failure stops the sync and reports which hosts completed. Cluster/multi-host mode uses existing key/agent trust only; use `--host` for password or one-off custom targets. Peer-only runs do not need controller root because the remote payload invokes sudo on each Spark. Noninteractive/TUI runs require passwordless sudo on each target or a verified shared remote sudo password entered with `p`/`--sudo-password`; interactive CLI runs warn when sudo may prompt. `--include-local` does need controller root; if `sudo -E` does not preserve your agent or host trust in your environment, use peer-only mode and apply locally separately.
 
 If peers are reachable only through one bastion Spark, use OpenSSH ProxyJump relay mode:
 

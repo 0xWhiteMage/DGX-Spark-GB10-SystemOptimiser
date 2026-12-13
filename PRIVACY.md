@@ -14,7 +14,7 @@ Those services see the normal network metadata required to make the connection, 
 
 ## Credentials
 
-OpenSSH keys and agents remain under OpenSSH's control. If a password is entered for SSH, it is passed transiently to `sshpass` through its environment and is not written to rollback state, install metadata, logs, or the remote payload. When streaming remote sudo output is required, the same password may be sent to the remote sudo prompt during that invocation.
+OpenSSH keys and agents remain under OpenSSH's control. If a password is entered for SSH, it is passed transiently to `sshpass` through its environment and is not written to rollback state, install metadata, logs, or the remote payload. When streaming remote sudo output is required, the SSH password may be sent to the remote sudo prompt during that invocation. If a separate remote sudo password is entered, it receives the same transient treatment and is not written to disk, shell history, logs, rollback state, install metadata, or the remote payload.
 
 ## Local state
 
