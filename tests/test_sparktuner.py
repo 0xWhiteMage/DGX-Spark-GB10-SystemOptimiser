@@ -589,9 +589,11 @@ class UtilityTests(unittest.TestCase):
             args = types.SimpleNamespace(power_limit="80%", gpu_index=None)
             state = {}
             commands = []
-            with mock.patch.object(mod, "GPU_POWER_UNIT", unit), mock.patch.object(mod.shutil, "which", return_value="/usr/bin/nvidia-smi"), mock.patch.object(mod, "nvidia_gpu_inventory", return_value=[row]), mock.patch.object(mod, "run_change", side_effect=lambda cmd, dry, **kwargs: commands.append(cmd)), contextlib.redirect_stdout(io.StringIO()):
+            with mock.patch.object(mod, "GPU_POWER_UNIT", unit), mock.patch.object(mod.shutil, "which", return_value="/usr/bin/nvidia-smi"), mock.patch.object(mod, "nvidia_gpu_inventory", return_value=[row]), mock.patch.object(mod, "unit_exists", return_value=True), mock.patch.object(mod, "unit_state", return_value={"enabled": "enabled", "active": "active"}), mock.patch.object(mod, "run_change", side_effect=lambda cmd, dry, **kwargs: commands.append(cmd)), contextlib.redirect_stdout(io.StringIO()):
                 mod.apply_power(False, state, args)
             self.assertEqual(state["originals"]["gpu_power_limits"], {"0": 350.0})
+            self.assertEqual(state["originals"]["service." + unit.name], {"enabled": "enabled", "active": "active"})
+            self.assertIn(mod.file_original_key(unit), state["originals"])
             self.assertIn("ExecStart=/usr/bin/nvidia-smi -i 0 -pl 280", unit.read_text())
             self.assertIn(["/usr/bin/nvidia-smi", "-i", "0", "-pl", "280"], commands)
 
@@ -612,6 +614,17 @@ class UtilityTests(unittest.TestCase):
             self.assertIn(["/usr/bin/nvidia-smi", "-i", "1", "-lgc", "0,1800"], commands)
             self.assertNotIn(["/usr/bin/nvidia-smi", "-i", "0", "-lgc", "0,1800"], commands)
             self.assertIn("ExecStart=/usr/bin/nvidia-smi -i 1 -lgc 0,1800", unit.read_text())
+            self.assertIn(mod.file_original_key(unit), state["originals"])
+
+    def test_apply_cpu_captures_managed_file_originals(self):
+        with tempfile.TemporaryDirectory() as directory:
+            helper = Path(directory) / "cpu-helper"
+            unit = Path(directory) / "cpu.service"
+            state = {}
+            with mock.patch.object(mod, "CPU_HELPER", helper), mock.patch.object(mod, "CPU_UNIT", unit), mock.patch.object(mod, "cpufreq_snapshot", return_value={"policy4": {"hardware_max": 3900000, "scaling_min": 1000, "scaling_max": 2000, "governor": "schedutil"}}), mock.patch.object(mod, "run_change"), contextlib.redirect_stdout(io.StringIO()):
+                mod.apply_cpu(3000, "schedutil", False, False, state)
+            self.assertIn(mod.file_original_key(helper), state["originals"])
+            self.assertIn(mod.file_original_key(unit), state["originals"])
 
     def test_gpu_undo_restores_each_recorded_gpu_clock(self):
         with tempfile.TemporaryDirectory() as directory:

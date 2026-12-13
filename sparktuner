@@ -3242,6 +3242,10 @@ def apply_gpu_uncapped(dry_run, state=None, gpu_index=None):
         raise RuntimeError("nvidia-smi was not found")
     indices = selected_gpu_indices(smi, gpu_index, dry_run)
     remember_gpu_clock(state, smi, dry_run, indices)
+    for unit in (GPU_UNIT, LEGACY_GPU_UNIT):
+        if unit_exists(unit.name):
+            remember(state, f"service.{unit.name}", unit_state(unit.name))
+        remember_file_original(state, unit)
     for index in indices:
         command = [smi or "/usr/bin/nvidia-smi"]
         if index is not None:
@@ -3280,6 +3284,10 @@ def apply_gpu(mhz, dry_run, state=None, gpu_index=None):
     rows = nvidia_gpu_inventory(smi) if smi else []
     validate_clock_rows(rows, indices, mhz)
     remember_gpu_clock(state, smi, dry_run, indices)
+    for unit in (GPU_UNIT, LEGACY_GPU_UNIT):
+        if unit_exists(unit.name):
+            remember(state, f"service.{unit.name}", unit_state(unit.name))
+        remember_file_original(state, unit)
     for index in indices:
         command = [smi or "/usr/bin/nvidia-smi"]
         if index is not None:
@@ -3437,6 +3445,8 @@ def apply_power(dry_run, state, args):
     validate_power_rows(rows, selected, watts_by_index)
     if state is not None and not dry_run:
         remember_original_mapping(state, "gpu_power_limits", {str(row["index"]): row.get("power_limit") for row in rows if row["index"] in selected})
+    if unit_exists(GPU_POWER_UNIT.name):
+        remember(state, f"service.{GPU_POWER_UNIT.name}", unit_state(GPU_POWER_UNIT.name))
     remember_file_original(state, GPU_POWER_UNIT)
     entries = dict(sorted(watts_by_index.items()))
     try:
@@ -3561,6 +3571,10 @@ def apply_cpu_uncapped(dry_run, state):
     if snapshot:
         remember(state, "cpu_policies", snapshot)
     print("+ remove CPU P-core cap; restore hardware maximum")
+    if unit_exists(CPU_UNIT.name):
+        remember(state, f"service.{CPU_UNIT.name}", unit_state(CPU_UNIT.name))
+    remember_file_original(state, CPU_UNIT)
+    remember_file_original(state, CPU_HELPER)
     run_change(["systemctl", "disable", "--now", CPU_UNIT.name], dry_run, check=False)
     remove_path(CPU_UNIT, dry_run)
     remove_path(CPU_HELPER, dry_run)
@@ -3596,6 +3610,10 @@ def apply_cpu(mhz, governor, force, dry_run, state):
         raise RuntimeError("no cpufreq policies were found")
     if dry_run and not snapshot:
         print("+ detect GB10 P-core cpufreq policies")
+    if unit_exists(CPU_UNIT.name):
+        remember(state, f"service.{CPU_UNIT.name}", unit_state(CPU_UNIT.name))
+    remember_file_original(state, CPU_HELPER)
+    remember_file_original(state, CPU_UNIT)
     write_change(CPU_HELPER, cpu_helper_text(), dry_run, mode=0o755)
     write_change(CPU_UNIT, cpu_unit_text(mhz, governor), dry_run)
     print(f"+ cap CPU P-cores at {mhz} MHz; set governor to {governor}")
@@ -8959,7 +8977,11 @@ def _undo_unlocked(args):
                 if chrony_prior.get("active") == "active":
                     run_change(["systemctl", "restart", chrony_unit], args.dry_run)
             elif target == "cpu":
-                run_change(["systemctl", "disable", "--now", CPU_UNIT.name], args.dry_run, check=False)
+                cpu_prior = originals.get(f"service.{CPU_UNIT.name}", {})
+                if cpu_prior:
+                    restore_services_or_raise([(CPU_UNIT.name, cpu_prior)], args.dry_run)
+                else:
+                    run_change(["systemctl", "disable", "--now", CPU_UNIT.name], args.dry_run, check=False)
                 cpu_recorded = "cpu_policies" in originals or file_original_key(CPU_UNIT) in originals or file_original_key(CPU_HELPER) in originals
                 for path in (CPU_UNIT, CPU_HELPER):
                     if not restore_file_original(originals, path, args.dry_run):
@@ -8995,7 +9017,11 @@ def _undo_unlocked(args):
             elif target == "gpu":
                 gpu_recorded = "gpu_locked_clock" in originals or "gpu_locked_clocks" in originals or any(file_original_key(unit) in originals for unit in (GPU_UNIT, LEGACY_GPU_UNIT))
                 for unit in (GPU_UNIT, LEGACY_GPU_UNIT):
-                    run_change(["systemctl", "disable", "--now", unit.name], args.dry_run, check=False)
+                    prior = originals.get(f"service.{unit.name}", {})
+                    if prior:
+                        restore_services_or_raise([(unit.name, prior)], args.dry_run)
+                    else:
+                        run_change(["systemctl", "disable", "--now", unit.name], args.dry_run, check=False)
                     if not restore_file_original(originals, unit, args.dry_run):
                         if gpu_recorded:
                             remove_path(unit, args.dry_run)
@@ -9031,7 +9057,11 @@ def _undo_unlocked(args):
                         command.append("-rgc")
                     run_change(command, args.dry_run)
             elif target == "power":
-                run_change(["systemctl", "disable", "--now", GPU_POWER_UNIT.name], args.dry_run, check=False)
+                power_prior = originals.get(f"service.{GPU_POWER_UNIT.name}", {})
+                if power_prior:
+                    restore_services_or_raise([(GPU_POWER_UNIT.name, power_prior)], args.dry_run)
+                else:
+                    run_change(["systemctl", "disable", "--now", GPU_POWER_UNIT.name], args.dry_run, check=False)
                 if not restore_file_original(originals, GPU_POWER_UNIT, args.dry_run):
                     print(f"no recorded power apply for {GPU_POWER_UNIT}; leaving current file unchanged")
                 run_change(["systemctl", "daemon-reload"], args.dry_run)

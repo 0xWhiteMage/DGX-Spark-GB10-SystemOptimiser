@@ -57,16 +57,19 @@ FSYNC_DIR_EOF
 trap - EXIT HUP INT TERM
 for alias_name in sparktuner sparktweak dgxgb10tweak; do
   if alias_tmp="$(mktemp "$bindir/.sparktuner-alias.XXXXXX")"; then
+    trap 'rm -f "$alias_tmp"' EXIT HUP INT TERM
     rm -f "$alias_tmp"
+    alias_path="$bindir/$alias_name"
     if ! ln -s aituner "$alias_tmp"; then
       echo "warning: could not install optional compatibility alias $alias_name" >&2
-    elif [ -d "$bindir/$alias_name" ] && [ ! -L "$bindir/$alias_name" ]; then
+    elif { [ -e "$alias_path" ] || [ -L "$alias_path" ]; } && ! { [ -L "$alias_path" ] && [ "$(readlink "$alias_path" 2>/dev/null || true)" = aituner ]; }; then
       rm -f "$alias_tmp"
-      echo "warning: $bindir/$alias_name is a directory; optional compatibility alias not replaced" >&2
-    elif ! mv -f "$alias_tmp" "$bindir/$alias_name"; then
+      echo "warning: $alias_path already exists; optional compatibility alias not replaced" >&2
+    elif ! mv -f "$alias_tmp" "$alias_path"; then
       rm -f "$alias_tmp"
       echo "warning: could not install optional compatibility alias $alias_name" >&2
     fi
+    trap - EXIT HUP INT TERM
   else
     echo "warning: could not install optional compatibility alias $alias_name" >&2
   fi
