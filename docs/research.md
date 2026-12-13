@@ -474,9 +474,13 @@ Masking packagekit, fwupd, telemetry, or udisks2 can reduce background activity 
 
 Swap behavior on a UMA GPU box is complicated. More swap can delay failure but increase thrashing; too little can make allocation failure sharper. There is not enough workload-independent evidence for a universal default.
 
+### Experimental transparent-hugepage mode
+
+`transparent_hugepage=never` is now exposed only as an explicit experimental `thp` target because it is immediately reversible and does not require a kernel or boot-configuration change. The hypothesis is that avoiding transparent hugepages may reduce fragmentation and allocation-pressure behaviour on some GB10 workloads. The strongest specific evidence is a measured 64 KiB-kernel DGX Spark write-up where `transparent_hugepage=never` reduced the recommended `vm.min_free_kbytes` from more than 6 GiB to roughly 45 MiB; that result does not automatically transfer to the stock 4 KiB kernel, and this target does not install the 64 KiB kernel. The trade-off is real: THP can reduce page-table overhead and improve large contiguous memory access, so disabling it can regress bandwidth-sensitive or otherwise well-behaved workloads. Evidence is workload-dependent rather than a universal AI-performance result, so the interface requires opt-in acknowledgement and tells users to benchmark before keeping it.
+
 ### Automatic 64 KiB kernel, memory-saver, and display-carveout reclaim
 
-NVIDIA's 64 KiB kernel packages, `transparent_hugepage=never`, Christopher Owen's patched `nvidia-uvm` memory saver, and display-carveout reclaim projects can each recover meaningful memory. They also carry kernel/module compatibility, Secure Boot signing, exact firmware-layout, bandwidth, or boot-failure risk. They are documented research leads, not automated targets in this utility. They may also overlap with the existing UEFI display-reservation strategy and should not be stacked without physical validation.
+NVIDIA's 64 KiB kernel packages, Christopher Owen's patched `nvidia-uvm` memory saver, and display-carveout reclaim projects can each recover meaningful memory. They also carry kernel/module compatibility, Secure Boot signing, exact firmware-layout, bandwidth, or boot-failure risk. They remain documented research leads, not automated targets in this utility. They may also overlap with the existing UEFI display-reservation strategy and should not be stacked without physical validation.
 
 ### CPU isolation, IRQ affinity, and automatic fan control
 
@@ -487,7 +491,7 @@ CPU isolation and IRQ affinity evidence conflicts: one guide favours keeping OS/
 The interface follows these practical rules from established CLI guidance:
 
 - Human-first defaults: common recommendations are preselected, but consequential choices state the trade-off before application.
-- Prompt only for real choices: low-impact `time` and `storage` are baseline; clock caps, memory policy, OOM killing, EFI display memory, headless boot, services, and dashboard behavior are explicit.
+- Prompt only for real choices: low-impact `time` and `storage` are baseline; clock caps, memory policy, EFI display memory, headless boot, services, and dashboard behavior are explicit. Experimental techniques are progressively disclosed behind a separate clearly labelled menu instead of being mixed into stable recommendations.
 - Never require prompting: `--yes`, `--skip`, `--keep-desktop`, `--keep-dashboard`, and the tuning value flags provide a complete noninteractive path.
 - Detect interactivity: the TUI is used only when stdin/stdout are terminals; small terminals fall back to plain yes/no prompts; non-TTY use fails safely unless `--yes` is supplied. Application progress stays inside the TUI with indeterminate braille spinners, semantic step states, current cluster-host context, and bounded live output rather than dropping the user into raw command output.
 - Make the irreversible point explicit: Enter opens a review of exact target hosts, selected steps, and principal warnings before mutation. During apply, the footer explains that Ctrl+C stops after the current step and invokes rollback handling.
@@ -496,6 +500,9 @@ The interface follows these practical rules from established CLI guidance:
 
 Sources:
 
+- [Linux kernel transparent hugepage documentation](https://www.kernel.org/doc/html/latest/admin-guide/mm/transhuge.html)
+- [NVIDIA Grace performance tuning guide: huge pages](https://docs.nvidia.com/dccpu/grace-perf-tuning-guide/os-settings.html)
+- [Measured DGX Spark 64 KiB kernel and THP memory-reclaim write-up](https://www.junczys.net/blog/recovering-4-1-gib-dgx-spark/)
 - [Command Line Interface Guidelines](https://clig.dev/)
 - [Vercel CLI design guidelines](https://vercel.com/design/cli)
 

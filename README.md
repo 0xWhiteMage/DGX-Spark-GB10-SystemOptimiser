@@ -241,6 +241,29 @@ The agent should stop after verification unless you explicitly approve an apply 
 
 Rollback is baseline restoration rather than generation-by-generation undo: reapplying a target does not stack intermediate states, and resetting it restores the earliest recorded pre-sparktuner values. This conservative behaviour is intentional because later overlapping memory/OOM ownership cannot always be attributed safely.
 
+## 🧪 Experimental optimisations
+
+Experimental techniques are **separated from the stable setup** and are always off by default. In the TUI, open them with `X` or the `Experimental…` row; each selection shows its evidence level and risk before it is added, and the final review repeats the warning before anything is applied. Small-terminal fallback mode first asks whether you want to review experiments rather than forcing you through them.
+
+| Experiment | Evidence status | Possible benefit | Important risk |
+| --- | --- | --- | --- |
+| `thp` | Kernel/community evidence; workload-dependent; not hardware-validated here | May reduce fragmentation and allocation-pressure stalls; the strongest watermark recovery evidence is specific to 64 KiB kernels | Can reduce large-copy bandwidth or regress some AI workloads |
+| `oom` | New GB10 userspace mitigation; physically unvalidated in this repository | Pressure-aware reclaim and careful workload termination | May terminate the selected GPU workload |
+| `driver` | Community-reported workaround; exact kernel/driver validation required | May avoid specific CUDA weight-loading stalls | Initramfs change and reboot; rollback needs another reboot |
+| `cppc` | Hardware-specific workaround; requires DGX OS/kernel validation | May correct CPU frequency-floor behaviour on affected kernels | Initramfs change and reboot; unsupported kernels are skipped |
+
+These are not part of normal `setup`. Inspect first, then opt in explicitly, for example:
+
+```bash
+sudo sparktuner apply thp --dry-run --yes
+sudo sparktuner apply thp --yes
+sudo sparktuner reset thp
+```
+
+Evidence anchors: [Linux THP documentation](https://www.kernel.org/doc/html/latest/admin-guide/mm/transhuge.html), [NVIDIA Grace performance tuning guide](https://docs.nvidia.com/dccpu/grace-perf-tuning-guide/os-settings.html), and a [measured DGX Spark 64 KiB kernel/THP write-up](https://www.junczys.net/blog/recovering-4-1-gib-dgx-spark/). The 64 KiB kernel itself is deliberately not installed by `thp`.
+
+Higher-risk research leads are still **not automated**: alternative 64 KiB kernels, patched `nvidia-uvm` memory savers, display-carveout reclaim, automatic fan control, CPU isolation/IRQ affinity, and zswap redesigns. They carry boot, firmware, conflicting-evidence, or workload-specific risks that are not appropriate for a one-click experimental toggle yet.
+
 <a id="tuning-reference"></a>
 
 ## 🎛️ Tuning reference
@@ -252,6 +275,7 @@ Rollback is baseline restoration rather than generation-by-generation undo: reap
 | `cpu` | asked | `3000` MHz, `schedutil` | Caps only Cortex-X925 P-core policies; E-cores are not capped. | `--cpu 3000`, `--cpu uncapped`; `reset cpu` |
 | `gpu` | asked | `2200` MHz | Applies `nvidia-smi -lgc 0,2200` now and at boot. | `--gpu 1800`, `--gpu uncapped`; `reset gpu` |
 | `memory` | asked | 512 MiB floor, watermark 100, boost off | Gives kswapd a larger, steadier free-memory reserve for sudden unified-memory GPU allocations and runs a non-lethal pressure/fragmentation watchdog that reclaims file cache, compacts memory, and logs what it would kill. | `--min-free-mb 512 --watermark 100`; `reset memory` |
+| `thp` | experimental, off by default | transparent hugepages `never` | May reduce fragmentation/allocation stalls, but can regress bandwidth-sensitive workloads. Applies immediately and persists through tmpfiles. | `sudo sparktuner apply thp`; `reset thp` |
 | `oom` | optional, off by default | swap-aware 3 GiB TERM / 1.5 GiB KILL backstop | Enables the watchdog's UMA-aware kill mode and installs earlyoom only as a conventional-memory backstop with workload `--prefer` and critical-service `--avoid` patterns. NetworkManager, systemd-resolved, journald, logind, dbus, and earlyoom receive OOM protection. SSH is deliberately not OOM-protected because child inference processes would inherit that protection. | `sudo sparktuner apply oom`; `--oom-policy ram-only`; `reset oom` |
 | `display` | asked | `0.5` GB headless / `auto` desktop | Requests the UEFI display reservation. Headless servers use 0.5 GB by default; desktop/keep-desktop setups use Auto. Applies at next boot. | `--display auto` or `--display 0.5`; `reset display` + reboot |
 | `headless` | asked | `multi-user.target` | Boots without starting the desktop; packages remain installed. | `--keep-desktop`; `reset headless` + reboot |
@@ -323,6 +347,7 @@ sparktuner reset cpu gpu --host user@spark
 | `cpu` | `sudo sparktuner reset cpu` | Restores recorded scaling min/max/governor values. |
 | `gpu` | `sudo sparktuner reset gpu` | Restores the recorded locked GPU clock when one existed, otherwise unlocks it, and restores or removes persistent unit files according to the recorded originals. |
 | `memory` | `sudo sparktuner reset memory` | Restores or removes the recorded sysctl and watchdog files, then restores recorded values. |
+| `thp` | `sudo sparktuner reset thp` | Restores recorded transparent-hugepage modes and removes or restores the tmpfiles rule. |
 | `oom` | `sudo sparktuner reset oom` | Restores the prior earlyoom config/service state, watchdog kill-mode drop-in, and OOM-score drop-ins; package remains installed. |
 | `display` | `sudo sparktuner reset display` | Requests the recorded display mode; reboot required. |
 | `headless` | `sudo sparktuner reset headless` | Restores the prior default boot target; reboot required. |

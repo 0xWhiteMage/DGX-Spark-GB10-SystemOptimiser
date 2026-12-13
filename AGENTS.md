@@ -32,7 +32,7 @@ Do not apply changes until the user explicitly approves that exact plan.
 - Use the TUI or explicit flags so the user can opt out of high-impact items such as headless boot and service reduction.
 - Never run the firmware path unless the user separately and explicitly asks for it; firmware is not part of `setup`.
 - Treat `docker` as service-disrupting and `kdump` as boot/crash-diagnostics changing; neither is part of `setup`, so do not apply them without explicit user approval.
-- Treat `driver` and `cppc` as experimental reboot/initramfs-changing targets and `protect` as service-resource-policy changing; none is part of `setup`, so do not apply them without explicit user approval.
+- Treat `thp`, `oom`, `driver`, and `cppc` as experimental validation-limited targets (`driver`/`cppc` also regenerate initramfs and require reboot) and `protect` as service-resource-policy changing; none is part of default `setup`, so do not apply them without explicit user approval.
 - Interactive setup may contact only the official GitHub repository over HTTPS (`git ls-remote` and raw file download) to compare the installed build with `main`; it must not update without explicit user approval. `--yes`, dry runs, `--no-update-check`, and `SPARKTUNER_NO_UPDATE_CHECK=1` skip the check. Do not approve the update during a verification-only audit.
 - For SSH targets, prefer the user's existing keys/agent. Password mode is optional, uses `sshpass` only on the controller, and must never write the password to disk, shell history, logs, or the remote copy.
 - Cluster/multi-host apply mutates every green-lit target. Verify the exact host list, whether `include-local` is enabled, and any `--ssh-via` relay before approval; a green preflight is not hardware validation.

@@ -26,6 +26,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   - requires interactive confirmation or `--yes`;
   - stops after the first host failure and reports completed hosts.
 - **Low-friction cluster TUI controls**: `c` toggles trusted cluster mode, `i` accepts comma-separated host/IP lists, `L` controls local-machine inclusion, and `v` configures an optional SSH relay.
+- **Evidence-labelled experimental optimisation menu**:
+  - stable recommendations remain separate from experiments in the TUI and fallback wizard;
+  - experiments are off by default, progressively disclosed, and require an explicit acknowledgement before entering final review;
+  - each experiment states evidence maturity, benefit, trade-off, risk, and rollback expectations;
+  - final review repeats the exact experimental targets before mutation.
+- **Experimental `thp` target**: transparent-hugepage `never` mode can be tested explicitly for fragmentation/pressure-sensitive workloads; it is applied immediately, persisted through tmpfiles, reversible, and warned as bandwidth/workload-dependent.
 - **Friction-reduced guided setup UX**:
   - bare `sparktuner` opens the same guided setup as `sparktuner setup`;
   - trusted SSH peer discovery runs in the background instead of blocking menu startup;
