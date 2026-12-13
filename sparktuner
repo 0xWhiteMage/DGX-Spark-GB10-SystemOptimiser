@@ -12,6 +12,7 @@ import getpass
 import glob
 import ipaddress
 import json
+import math
 import os
 import platform
 import pwd
@@ -174,48 +175,56 @@ def run_change(cmd, dry_run=False, check=True, passthrough=False, timeout=120, e
     print(f"+ {q(cmd)}")
     if dry_run:
         return subprocess.CompletedProcess(cmd, 0, "", "")
-    stdout = None if passthrough else subprocess.PIPE
-    stderr = None if passthrough else subprocess.PIPE
-    try:
-        process = subprocess.Popen(cmd, text=True, stdout=stdout, stderr=stderr, env=env)
-    except OSError as exc:
-        raise RuntimeError(f"could not start command: {q(cmd)}: {exc}") from exc
-    deadline = time.monotonic() + timeout
-    cancel = ACTIVE_CANCEL_EVENT
-    try:
-        while process.poll() is None:
-            if cancel is not None and cancel.is_set():
+    with contextlib.ExitStack() as files:
+        stdout_file = files.enter_context(tempfile.TemporaryFile()) if not passthrough else None
+        stderr_file = files.enter_context(tempfile.TemporaryFile()) if not passthrough else None
+        try:
+            process = subprocess.Popen(cmd, stdout=stdout_file, stderr=stderr_file, env=env)
+        except OSError as exc:
+            raise RuntimeError(f"could not start command: {q(cmd)}: {exc}") from exc
+        deadline = time.monotonic() + timeout
+        cancel = ACTIVE_CANCEL_EVENT
+        try:
+            while process.poll() is None:
+                if cancel is not None and cancel.is_set():
+                    process.terminate()
+                    try:
+                        process.wait(timeout=2)
+                    except subprocess.TimeoutExpired:
+                        process.kill()
+                        process.wait(timeout=2)
+                    raise KeyboardInterrupt
+                if time.monotonic() >= deadline:
+                    process.kill()
+                    process.wait(timeout=2)
+                    raise RuntimeError(f"command timed out after {timeout}s: {q(cmd)}")
+                time.sleep(0.05)
+        except BaseException:
+            if process.poll() is None:
                 process.terminate()
                 try:
                     process.wait(timeout=2)
                 except subprocess.TimeoutExpired:
                     process.kill()
                     process.wait(timeout=2)
-                raise KeyboardInterrupt
-            if time.monotonic() >= deadline:
-                process.kill()
-                process.wait(timeout=2)
-                raise RuntimeError(f"command timed out after {timeout}s: {q(cmd)}")
-            time.sleep(0.05)
-    except BaseException:
-        if process.poll() is None:
-            process.terminate()
-            try:
-                process.wait(timeout=2)
-            except subprocess.TimeoutExpired:
-                process.kill()
-                process.wait(timeout=2)
-        raise
-    out, err = process.communicate()
-    result = subprocess.CompletedProcess(cmd, process.returncode, out or "", err or "")
-    stderr_text = result.stderr if not passthrough else ""
-    if result.returncode and check:
-        raise RuntimeError(f"command failed ({result.returncode}): {q(cmd)}\n{stderr_text.strip()}")
-    if result.returncode:
-        detail = stderr_text.strip().splitlines()
-        suffix = f": {detail[-1][:200]}" if detail else ""
-        print(f"warning: command exited {result.returncode}: {q(cmd)}{suffix}", file=sys.stderr)
-    return result
+            raise
+
+        def captured(handle):
+            if handle is None:
+                return ""
+            handle.seek(0)
+            return handle.read().decode(errors="replace")
+
+        out, err = captured(stdout_file), captured(stderr_file)
+        result = subprocess.CompletedProcess(cmd, process.returncode, out, err)
+        stderr_text = result.stderr if not passthrough else ""
+        if result.returncode and check:
+            raise RuntimeError(f"command failed ({result.returncode}): {q(cmd)}\n{stderr_text.strip()}")
+        if result.returncode:
+            detail = stderr_text.strip().splitlines()
+            suffix = f": {detail[-1][:200]}" if detail else ""
+            print(f"warning: command exited {result.returncode}: {q(cmd)}{suffix}", file=sys.stderr)
+        return result
 
 
 def fsync_directory(path):
@@ -592,7 +601,7 @@ def capture_file_original(path):
     except OSError as exc:
         raise RuntimeError(f"could not read managed file {path}; rollback would be unsafe: {exc}") from exc
     stat_result = path.stat()
-    meta = {"mode": stat_result.st_mode & 0o777, "uid": stat_result.st_uid, "gid": stat_result.st_gid}
+    meta = {"mode": stat_result.st_mode & 0o7777, "uid": stat_result.st_uid, "gid": stat_result.st_gid}
     try:
         xattrs = {}
         for name in os.listxattr(path, follow_symlinks=False):
@@ -632,8 +641,16 @@ def write_captured_content(path, content, dry_run, meta=None):
     if isinstance(content, dict) and content.get("kind") == "symlink":
         print(f"+ restore symlink {path} -> {content['target']}")
         if not dry_run:
-            path.unlink(missing_ok=True)
-            os.symlink(content["target"], path)
+            fd, temporary_name = tempfile.mkstemp(prefix=f".{path.name}.", dir=path.parent)
+            temporary = Path(temporary_name)
+            try:
+                os.close(fd)
+                temporary.unlink()
+                os.symlink(content["target"], temporary)
+                os.replace(temporary, path)
+                fsync_directory(path.parent)
+            finally:
+                temporary.unlink(missing_ok=True)
     elif isinstance(content, dict) and content.get("kind") == "base64":
         print(f"+ restore binary file {path}")
         if not dry_run:
@@ -652,11 +669,21 @@ def write_captured_content(path, content, dry_run, meta=None):
             os.chown(path, uid, gid, follow_symlinks=False)
         except (AttributeError, PermissionError, OSError) as exc:
             print(f"warning: could not restore owner/group for {path}: {exc}", file=sys.stderr)
-    for name, encoded in meta.get("xattrs", {}).items():
+    wanted_xattrs = meta.get("xattrs", {})
+    for name, encoded in wanted_xattrs.items():
         try:
             os.setxattr(path, name, base64.b64decode(encoded), follow_symlinks=False)
         except (AttributeError, PermissionError, OSError) as exc:
             print(f"warning: could not restore xattr {name} on {path}: {exc}", file=sys.stderr)
+    try:
+        for name in os.listxattr(path, follow_symlinks=False):
+            if name not in wanted_xattrs:
+                try:
+                    os.removexattr(path, name, follow_symlinks=False)
+                except OSError as exc:
+                    print(f"warning: could not remove extra xattr {name} on {path}: {exc}", file=sys.stderr)
+    except (AttributeError, PermissionError, OSError):
+        pass
 
 
 def restore_file_original(originals, path, dry_run):
@@ -703,6 +730,8 @@ def restore_managed_files(files, dry_run):
             if "content" in snapshot:
                 write_captured_content(path, snapshot["content"], dry_run, snapshot.get("meta", {}))
                 continue
+            if "text" not in snapshot:
+                raise RuntimeError(f"malformed managed-file snapshot for {path}")
             if not dry_run:
                 atomic_write_bytes(path, snapshot["text"].encode(), snapshot.get("mode", 0o644))
         except (RuntimeError, OSError) as exc:
@@ -725,10 +754,19 @@ def unit_state(unit):
 @contextlib.contextmanager
 def block_package_service_start(dry_run):
     policy = Path("/usr/sbin/policy-rc.d")
-    if dry_run or policy.exists():
+    content = b"#!/bin/sh\n# Temporary sparktuner package-install guard.\nexit 101\n"
+    if dry_run:
         yield
         return
-    content = b"#!/bin/sh\n# Temporary sparktuner package-install guard.\nexit 101\n"
+    if policy.exists():
+        try:
+            if policy.read_bytes() == content:
+                policy.unlink()
+        except OSError:
+            pass
+    if policy.exists():
+        yield
+        return
     atomic_write_bytes(policy, content, 0o755)
     try:
         yield
@@ -785,9 +823,10 @@ def numeric_field(value):
     if not text or text.upper() in {"N/A", "[N/A]", "NA"}:
         return None
     try:
-        return float(text)
+        value = float(text)
     except ValueError:
         return None
+    return value if math.isfinite(value) else None
 
 
 def nvidia_gpu_inventory(smi=None):
@@ -1370,7 +1409,7 @@ SSH_PROBE_SCRIPT = (
 def ssh_probe_host(host, connect_timeout=4, password=None, strict_known=False, jump=None):
     cmd = ssh_command(host, SSH_PROBE_SCRIPT, connect_timeout, password=password, strict_known=strict_known, jump=jump)
     try:
-        result = subprocess.run(cmd, text=True, capture_output=True, timeout=connect_timeout + 4, check=False, **ssh_kwargs(password))
+        result = subprocess.run(cmd, text=True, capture_output=True, timeout=connect_timeout + 12, check=False, **ssh_kwargs(password))
     except (OSError, subprocess.TimeoutExpired) as exc:
         return {"host": host, "system": "", "linux": False, "detected": False, "gb10": False, "nvidia": False, "description": "", "sudo_nopasswd": False, "python": False, "error": str(exc)}
     if result.returncode:
@@ -1491,6 +1530,14 @@ def validate_remote_target(args):
         raise SystemExit(f"error: remote target {host} is not a supported Linux or Apple Silicon macOS system")
     if not info.get("python", False):
         raise SystemExit(f"error: remote target {host} does not have python3; install python3 before remote tuning")
+    sudo_secret = sudo_password_value(args)
+    if (
+        not getattr(args, "dry_run", False)
+        and sudo_secret
+        and not info.get("sudo_nopasswd", False)
+        and not ssh_probe_sudo_with_password(host, sudo_secret, jump=effective_ssh_jump(args, host), password=password)
+    ):
+        raise SystemExit(f"error: remote sudo password was rejected or sudo is unavailable on {host}; no changes were made")
     print(f"remote platform: {info['description']}", flush=True)
     args.remote_probe_info = info
     args.remote_hardware_kind = ssh_info_kind(info)
@@ -1701,7 +1748,10 @@ def stream_ssh_lines(host, remote_command, password, line_callback, input_text=N
         return process.wait()
     except BaseException:
         process.kill()
-        process.wait(timeout=5)
+        try:
+            process.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            pass
         raise
 
 
@@ -1895,15 +1945,16 @@ def probe_cluster_candidates(entries, args=None):
         return list(pool.map(probe_entry, entries))
 
 
-def ssh_probe_sudo_with_password(host, sudo_secret, strict_known=False, jump=None):
+def ssh_probe_sudo_with_password(host, sudo_secret, strict_known=False, jump=None, password=None):
     try:
         result = subprocess.run(
-            ssh_command(host, "sudo -S -p '' true", password=None, strict_known=strict_known, jump=jump),
+            ssh_command(host, "sudo -S -p '' true", password=password, strict_known=strict_known, jump=jump),
             input=(sudo_secret + "\n").encode(),
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
             timeout=8,
             check=False,
+            **ssh_kwargs(password),
         )
     except (OSError, subprocess.TimeoutExpired):
         return False
@@ -2109,8 +2160,8 @@ def perform_cluster_apply(targets, args, line_callback=None):
         if current and current != "local":
             args.cluster_interrupted_host = current
         raise
-    except (RuntimeError, OSError, subprocess.CalledProcessError) as exc:
-        raise RuntimeError(f"cluster apply stopped at {current}: {exc}; completed peers: {', '.join(completed) or 'none'}") from exc
+    except (RuntimeError, OSError, subprocess.CalledProcessError, SystemExit) as exc:
+        raise RuntimeError(f"cluster apply stopped at {current}: {exception_text(exc)}; completed peers: {', '.join(completed) or 'none'}") from exc
     finally:
         args.host = None
         clear_remote_passwords(args, preserve_sudo=True)
@@ -2704,7 +2755,10 @@ def parse_amd_power_cap_value(value):
     match = re.fullmatch(r"([0-9]+(?:\.[0-9]+)?)w?", text)
     if not match:
         raise SystemExit("error: --amd-power-cap must be default, minimum, watts such as 272, or a percent such as 90%")
-    return text, None, float(match.group(1))
+    watts_value = float(match.group(1))
+    if watts_value <= 0:
+        raise SystemExit("error: --amd-power-cap watts must be positive")
+    return text, None, watts_value
 
 
 def amd_power_cap_plan(value, rows):
@@ -5024,12 +5078,14 @@ def configure_interactive_target(args):
         args.cluster_hosts = []
         clear_remote_passwords(args)
         clear_remote_probe(args)
+        args.target_prepared = False
         return
     if entered.lower() == "cluster":
         args.host = None
         args.cluster = True
         clear_remote_passwords(args)
         clear_remote_probe(args)
+        args.target_prepared = False
         args.include_local = ask_yes_no("Include this machine as the first cluster target?", detect_hardware()[2])
         print("cluster mode: trusted SSH-config/known-host GB10 peers will be discovered; key/agent auth is required")
         return
@@ -5047,6 +5103,7 @@ def configure_interactive_target(args):
         args.host = None
         clear_remote_passwords(args)
         clear_remote_probe(args)
+        args.target_prepared = False
         args.include_local = ask_yes_no("Include this machine as the first target?", detect_hardware()[2])
         print("multi-host mode: key/agent SSH auth is required; every host is green-lit before any mutation")
         return
@@ -5064,6 +5121,7 @@ def configure_interactive_target(args):
     args.cluster = False
     args.cluster_hosts = []
     args.host = entered
+    args.target_prepared = False
     clear_remote_passwords(args)
     if ask_yes_no("Use SSH password instead of keys/agent?", False):
         password = getpass.getpass(f"SSH password for {entered}: ")
@@ -5357,8 +5415,9 @@ def experimental_choice_specs(args):
             clock_available = bool(remote_info.get("nv_clock"))
             power_available = bool(remote_info.get("nv_powercap"))
         else:
-            clock_available = True
-            power_available = True
+            nvidia_rows = nvidia_gpu_inventory()
+            clock_available = not nvidia_rows or all(row.get("max_graphics_clock") is not None for row in nvidia_rows)
+            power_available = not nvidia_rows or all(row.get("power_min") is not None and row.get("power_max") is not None for row in nvidia_rows)
         chosen = ([gpu_clock] if clock_available else []) + [spec for spec in specs if spec["key"] == "thp" or (spec["key"] == "power" and power_available)]
     elif kind == "gb10":
         chosen = [spec for spec in specs if spec["key"] != "power"]
@@ -5493,7 +5552,7 @@ def wizard_customise_value(args, key):
             args.watermark = watermark
         elif key == "oom":
             parts = [part.strip() for part in entered.split(",") if part.strip()]
-            if parts[0] not in {"backstop", "ram-only"} or len(parts) not in {1, 3}:
+            if not parts or parts[0] not in {"backstop", "ram-only"} or len(parts) not in {1, 3}:
                 raise ValueError("expected backstop or ram-only, optionally with term/kill MiB")
             args.oom_policy = parts[0]
             if len(parts) == 3:
@@ -7036,6 +7095,8 @@ def tui_setup(args):
     if args.keep_desktop:
         skipped.add("headless")
     specs = tui_choice_specs(args, skipped)
+    if not specs:
+        return fallback_interactive_setup(args)
     try:
         result = curses.wrapper(lambda stdscr: tui_session(stdscr, args, specs))
     except (curses.error, UnicodeError):
@@ -7228,7 +7289,7 @@ def exception_text(exc):
 
 
 def rollback_failed_apply(args, original_error):
-    if getattr(args, "dry_run", False):
+    if getattr(args, "dry_run", False) or not getattr(args, "apply_started", False):
         return
     try:
         active = load_state().get("active_apply", {}).get("targets", [])
@@ -7255,7 +7316,7 @@ def apply_targets(targets, args):
     try:
         with state_lock(args.dry_run):
             _apply_targets_unlocked(targets, args)
-    except Exception as exc:
+    except (Exception, SystemExit) as exc:
         rollback_failed_apply(args, exc)
         raise
 
@@ -7267,14 +7328,17 @@ def perform_apply(targets, args, line_callback=None, validated_host=None):
     if args.host:
         if args.host != validated_host:
             validate_remote_target(args)
+        probe_info = getattr(args, "remote_probe_info", {}) or {}
+        if not args.dry_run and not probe_info.get("sudo_nopasswd", False) and not sudo_password_value(args) and (line_callback is not None or not sys.stdin.isatty()):
+            raise SystemExit("error: noninteractive remote apply requires passwordless sudo or a verified remote sudo password; no changes were made")
         remote_apply(args.host, targets, args, line_callback=line_callback)
         reboot_note = "; reboot the remote machine for display-memory and headless changes" if any(target in {"display", "headless"} for target in targets) else ""
         print(f"\nDone. Run `aituner status --host {args.host}` to verify{reboot_note}.")
         return
     if platform.system() not in {"Linux", "Darwin"}:
         raise SystemExit("error: local tuning currently supports Linux and Apple Silicon macOS; use --host user@machine for a supported remote system")
+    require_root(args.dry_run)
     if not getattr(args, "target_prepared", False):
-        require_root(args.dry_run)
         check_platform(args)
     apply_targets(targets, args)
     if not getattr(args, "remote_payload", False):
@@ -8971,7 +9035,7 @@ def build_parser():
     setup_p.set_defaults(func=setup)
 
     apply_p = sub.add_parser("apply", help="apply selected tweaks (default: same as setup)")
-    apply_p.add_argument("targets", nargs="*", help="tweak names: time cpu gpu memory thp oom storage display headless services firmware docker wifi persistence power kdump protect driver cppc macgpu macpower amdpower linuxpower; aliases: setup recommended core")
+    apply_p.add_argument("targets", nargs="*", help="tweak names: time cpu gpu memory thp oom storage display headless services firmware docker wifi persistence power kdump protect driver cppc macgpu macpower amdpower amdpowercap amdmem linuxpower; aliases: setup recommended core")
     add_tune_options(apply_p)
     apply_p.add_argument("--remote-payload", action="store_true", help=argparse.SUPPRESS)
     apply_p.set_defaults(func=apply)

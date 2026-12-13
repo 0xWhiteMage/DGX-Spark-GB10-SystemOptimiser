@@ -3170,6 +3170,78 @@ yes
             mod.write_change(path, "high\n", dry_run=False)
         write_text.assert_called_once_with(path, "high\n")
 
+    def test_run_change_consumes_large_piped_output_without_deadlock(self):
+        script = "import sys; sys.stdout.write('x' * 1048576); sys.stderr.write('e' * 65536)"
+        with contextlib.redirect_stdout(io.StringIO()):
+            result = mod.run_change([sys.executable, "-c", script], timeout=10)
+        self.assertEqual(len(result.stdout), 1048576)
+        self.assertEqual(len(result.stderr), 65536)
+
+    def test_systemexit_during_apply_triggers_failed_apply_rollback(self):
+        args = self.wizard_args(dry_run=False)
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(mod, "STATE_PATH", Path(tmp) / "state.json"), mock.patch.object(mod, "_apply_targets_unlocked", side_effect=SystemExit("planned refusal")), mock.patch.object(mod, "rollback_failed_apply") as rollback, self.assertRaises(SystemExit):
+            mod.apply_targets(["cpu"], args)
+        rollback.assert_called_once()
+
+    def test_perform_apply_requires_root_even_when_remote_target_was_prepared(self):
+        args = self.wizard_args(dry_run=True, target_prepared=True, remote_payload=True)
+        with mock.patch.object(mod, "cluster_batch_requested", return_value=False), mock.patch.object(mod, "require_root") as root, mock.patch.object(mod, "check_platform") as platform_check, mock.patch.object(mod, "apply_targets"):
+            mod.perform_apply(["cpu"], args)
+        root.assert_called_once_with(True)
+        platform_check.assert_not_called()
+
+    def test_tui_falls_back_instead_of_indexing_empty_choice_list(self):
+        args = self.wizard_args()
+        with mock.patch.object(mod.shutil, "get_terminal_size", return_value=os.terminal_size((100, 30))), mock.patch.object(mod, "tui_choice_specs", return_value=[]), mock.patch.object(mod, "fallback_interactive_setup", return_value=(["cpu"], True)) as fallback:
+            self.assertEqual(mod.tui_setup(args), (["cpu"], True))
+        fallback.assert_called_once_with(args)
+
+    def test_wizard_rejects_separator_only_oom_custom_value_without_crashing(self):
+        args = self.wizard_args(oom_policy="backstop", oom_term_mib=None, oom_kill_mib=None)
+        with mock.patch("builtins.input", return_value=",,,"), contextlib.redirect_stdout(io.StringIO()) as output:
+            mod.wizard_customise_value(args, "oom")
+        self.assertEqual(args.oom_policy, "backstop")
+        self.assertIn("invalid value", output.getvalue())
+
+    def test_zero_watt_amd_power_cap_is_rejected(self):
+        with self.assertRaisesRegex(SystemExit, "positive"):
+            mod.parse_amd_power_cap_value("0")
+
+    def test_stale_sparktuner_policy_guard_is_removed_before_package_install(self):
+        content = b"#!/bin/sh\n# Temporary sparktuner package-install guard.\nexit 101\n"
+        with tempfile.TemporaryDirectory() as tmp:
+            policy = Path(tmp) / "policy-rc.d"
+            policy.write_bytes(content)
+            real_path = mod.Path
+            def routed(value):
+                return policy if value == "/usr/sbin/policy-rc.d" else real_path(value)
+            with mock.patch.object(mod, "Path", side_effect=routed), mock.patch.object(mod, "atomic_write_bytes", wraps=mod.atomic_write_bytes) as atomic:
+                with mod.block_package_service_start(False):
+                    self.assertEqual(policy.read_bytes(), content)
+                self.assertFalse(policy.exists())
+            atomic.assert_called_once()
+
+    def test_ssh_probe_allows_slow_multi_gpu_hosts_time_to_answer(self):
+        with mock.patch.object(mod.subprocess, "run", return_value=subprocess.CompletedProcess(["ssh"], 0, "", "")) as run:
+            mod.ssh_probe_host("user@spark", connect_timeout=4)
+        self.assertEqual(run.call_args.kwargs["timeout"], 16)
+
+    def test_explicit_remote_sudo_password_is_verified_before_payload_copy(self):
+        args = self.wizard_args(host="user@spark", dry_run=False)
+        args.sudo_password_text = "bad-test-only"
+        info = {"error": "", "linux": True, "apple_silicon": False, "python": True, "sudo_nopasswd": False, "detected": True, "gb10": True, "nvidia": True, "description": "DGX Spark"}
+        with mock.patch.object(mod, "prepare_ssh_connection", return_value=None), mock.patch.object(mod, "ssh_probe_host", return_value=info), mock.patch.object(mod, "ssh_probe_sudo_with_password", return_value=False), self.assertRaisesRegex(SystemExit, "sudo password"):
+            mod.validate_remote_target(args)
+
+    def test_numeric_field_rejects_non_finite_values(self):
+        self.assertIsNone(mod.numeric_field("nan"))
+        self.assertIsNone(mod.numeric_field("inf"))
+        self.assertEqual(mod.numeric_field("272.0"), 272.0)
+
+    def test_restore_managed_files_rejects_malformed_legacy_snapshot_cleanly(self):
+        with self.assertRaisesRegex(RuntimeError, "malformed managed-file snapshot"):
+            mod.restore_managed_files({"/tmp/example": {"mode": 0o644}}, False)
+
     def test_branding_links_are_present(self):
         self.assertEqual(mod.BRAND_NAME, "Local AI System Optimiser")
         self.assertEqual(mod.X_URL, "https://x.com/0xWhiteMage")
