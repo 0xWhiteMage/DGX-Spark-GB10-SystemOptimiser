@@ -2716,11 +2716,24 @@ yes
         self.assertIn(f"compare/main...{revision}", request.call_args.args[0])
 
     def test_check_update_compares_metadata_revision(self):
-        local = {"source": "installed", "revision": "a" * 40, "path": REMOTE_TEST_INSTALL_PATH, "root": REMOTE_TEST_ROOT, "branch": None, "dirty": False}
-        with mock.patch.object(mod, "local_source_info", return_value=local), mock.patch.object(mod, "remote_main_revision", return_value="b" * 40), mock.patch.object(mod, "compare_with_main", return_value="behind"):
-            result = mod.check_for_update()
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "aituner"
+            path.write_bytes(b"trusted-local")
+            local = {"source": "installed", "revision": "a" * 40, "path": path, "root": Path(tmp), "branch": None, "dirty": False}
+            with mock.patch.object(mod, "local_source_info", return_value=local), mock.patch.object(mod, "remote_main_revision", return_value="b" * 40), mock.patch.object(mod, "compare_with_main", return_value="behind"), mock.patch.object(mod, "fetch_remote_script", return_value=b"trusted-local"):
+                result = mod.check_for_update()
         self.assertEqual(result["status"], "update")
         self.assertEqual(result["remote"], "b" * 40)
+
+    def test_check_update_refuses_modified_installed_build(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "aituner"
+            path.write_bytes(b"locally-modified")
+            local = {"source": "installed", "revision": "a" * 40, "path": path, "root": Path(tmp), "branch": None, "dirty": False}
+            with mock.patch.object(mod, "local_source_info", return_value=local), mock.patch.object(mod, "remote_main_revision", return_value="b" * 40), mock.patch.object(mod, "compare_with_main", return_value="behind"), mock.patch.object(mod, "fetch_remote_script", return_value=b"trusted-local"):
+                result = mod.check_for_update()
+        self.assertEqual(result["status"], "unknown")
+        self.assertIn("modified after installation", result["error"])
 
     def test_check_update_current_metadata_revision(self):
         local = {"source": "installed", "revision": "b" * 40, "path": REMOTE_TEST_INSTALL_PATH, "root": REMOTE_TEST_ROOT, "branch": None, "dirty": False}
@@ -3524,6 +3537,34 @@ class PlatformCorrectnessRegressionTests(unittest.TestCase):
         linux = mod.TUI_ADJUST_STEPS["linuxpower"][1]
         self.assertLess(linux.index("power-saver"), linux.index("performance"))
 
+
+    def test_mac_gpu_default_limit_is_accepted(self):
+        self.assertEqual(mod.parse_mac_gpu_limit("default", 32768), 0)
+
+
+    def test_oom_cleanup_preserves_watchdog_state_while_memory_is_applied(self):
+        watchdog_service = f"service.{mod.MEMORY_WATCHDOG_UNIT.name}"
+        state = {
+            "applied_targets": ["memory", "oom"],
+            "originals": {
+                "earlyoom_default": None,
+                watchdog_service: {"enabled": "enabled", "active": "active"},
+                mod.file_original_key(mod.MEMORY_WATCHDOG): "old",
+            },
+        }
+        mod.clear_completed_undo_originals(state, "oom")
+        self.assertIn(watchdog_service, state["originals"])
+        self.assertIn(mod.file_original_key(mod.MEMORY_WATCHDOG), state["originals"])
+
+    def test_runtime_only_service_state_restores_with_runtime_flag(self):
+        calls = []
+        def run(cmd, dry_run=False, check=True, **kwargs):
+            calls.append(cmd)
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+        with mock.patch.object(mod, "unit_exists", return_value=True), mock.patch.object(mod, "run_change", side_effect=run):
+            failures = mod.restore_service("example.service", {"enabled": "enabled-runtime", "active": "inactive"}, True)
+        self.assertFalse(failures)
+        self.assertIn(["systemctl", "enable", "--runtime", "example.service"], calls)
 
     def test_empty_interrupted_journal_is_cleared(self):
         args = types.SimpleNamespace(host=None, dry_run=False, interrupted_rollback=True, targets=[])

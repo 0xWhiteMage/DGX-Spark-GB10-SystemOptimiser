@@ -377,6 +377,12 @@ def check_for_update():
             else:
                 comparison = compare_with_main(local["revision"])
                 if comparison == "behind":
+                    try:
+                        installed_matches_revision = local["path"].read_bytes() == fetch_remote_script(local["revision"])
+                    except (OSError, RuntimeError) as exc:
+                        return {"status": "unknown", "error": f"could not verify the installed build against its recorded revision: {exc}", "local": local, "remote": remote}
+                    if not installed_matches_revision:
+                        return {"status": "unknown", "error": "installed build was modified after installation; refusing to overwrite it automatically", "local": local, "remote": remote}
                     status = "update"
                 elif comparison in {"ahead", "diverged"}:
                     status = "development"
@@ -2398,7 +2404,7 @@ def parse_mac_gpu_limit(value, total_mb):
             mb = int(text)
         except ValueError:
             raise SystemExit("error: --mac-gpu-limit must be MiB, a percentage such as 80%, or default") from None
-    if mb < 1024:
+    if mb and mb < 1024:
         raise SystemExit("error: --mac-gpu-limit must be at least 1024 MiB")
     if mb and not total_mb:
         raise SystemExit("error: could not read total memory; refusing to set macgpu without validating safe headroom")
@@ -8711,8 +8717,10 @@ def restore_service(unit, prior, dry_run):
             failures.append(f"{unit}: {' '.join(cmd)} exited {result.returncode}")
 
     enabled = prior.get("enabled")
-    if enabled in {"enabled", "enabled-runtime"}:
+    if enabled == "enabled":
         checked(["systemctl", "enable", unit])
+    elif enabled == "enabled-runtime":
+        checked(["systemctl", "enable", "--runtime", unit])
     elif enabled == "disabled":
         checked(["systemctl", "disable", unit])
     elif enabled == "masked":
@@ -8806,7 +8814,7 @@ def clear_completed_undo_originals(state, target):
             exact.add(f"service.{MEMORY_WATCHDOG_UNIT.name}")
             exact.update(file_keys(MEMORY_WATCHDOG, MEMORY_WATCHDOG_UNIT))
     elif target == "oom":
-        exact.update({"earlyoom_default", "earlyoom_default_meta", "service.earlyoom.service", f"service.{MEMORY_WATCHDOG_UNIT.name}"})
+        exact.update({"earlyoom_default", "earlyoom_default_meta", "service.earlyoom.service"})
         exact.update(file_keys(EARLYOOM_DEFAULT, MEMORY_WATCHDOG_GUARD_DROPIN))
         exact.update(file_keys(*OOM_PROTECT_DROPINS.values()))
         if "memory" not in (applied or []):
@@ -8898,7 +8906,10 @@ def _undo_unlocked(args):
                 else:
                     print(f"+ restore rtcsync in {CHRONY_CONF}")
                 for snippet_name in originals.get("chrony_conf_d_files", []):
-                    restore_file_original(originals, Path(snippet_name), args.dry_run)
+                    snippet_path = Path(str(snippet_name))
+                    if snippet_path.parent != CHRONY_CONF_D or not snippet_path.name.endswith(".conf"):
+                        raise RuntimeError(f"invalid recorded chrony snippet path {snippet_name!r}")
+                    restore_file_original(originals, snippet_path, args.dry_run)
                 chrony_unit = "chronyd.service" if "service.chronyd.service" in originals else "chrony.service"
                 chrony_prior = originals.get(f"service.{chrony_unit}", {})
                 restore_services_or_raise([
@@ -8916,15 +8927,30 @@ def _undo_unlocked(args):
                             remove_path(path, args.dry_run)
                         else:
                             print(f"no recorded cpu apply for {path}; leaving current file unchanged")
+                cpu_failures = []
                 for name, row in originals.get("cpu_policies", {}).items():
-                    policy = Path("/sys/devices/system/cpu/cpufreq") / name
+                    if not re.fullmatch(r"policy\d+", str(name)) or not isinstance(row, dict):
+                        cpu_failures.append(f"{name}: invalid recorded cpufreq policy")
+                        continue
+                    policy = Path("/sys/devices/system/cpu/cpufreq") / str(name)
                     for field, filename in (("scaling_max", "scaling_max_freq"), ("scaling_min", "scaling_min_freq"), ("governor", "scaling_governor")):
                         if field not in row:
                             continue
+                        value = row[field]
+                        valid = re.fullmatch(r"[a-z]+", str(value)) if field == "governor" else numeric_field(value) is not None
+                        if not valid:
+                            cpu_failures.append(f"{policy / filename}: invalid recorded value {value!r}")
+                            continue
                         path = policy / filename
-                        print(f"+ restore {path} to {row[field]}")
+                        print(f"+ restore {path} to {value}")
                         if not args.dry_run and path.exists():
-                            path.write_text(str(row[field]))
+                            try:
+                                path.write_text(str(value))
+                            except OSError as exc:
+                                cpu_failures.append(f"{path}: {exc}")
+                                print(f"warning: could not restore {path}: {exc}", file=sys.stderr)
+                if cpu_failures:
+                    raise RuntimeError("CPU undo incomplete: " + "; ".join(cpu_failures))
                 run_change(["systemctl", "daemon-reload"], args.dry_run)
             elif target == "gpu":
                 gpu_recorded = "gpu_locked_clock" in originals or "gpu_locked_clocks" in originals or any(file_original_key(unit) in originals for unit in (GPU_UNIT, LEGACY_GPU_UNIT))
@@ -8946,8 +8972,9 @@ def _undo_unlocked(args):
                             print(f"warning: invalid recorded GPU clock for GPU {index}; leaving it unchanged", file=sys.stderr)
                             continue
                         command = [smi or "/usr/bin/nvidia-smi", "-i", str(index)]
-                        if int(clock):
-                            command += ["-lgc", f"0,{int(clock)}"]
+                        clock_value = int(float(clock))
+                        if clock_value:
+                            command += ["-lgc", f"0,{clock_value}"]
                         else:
                             command.append("-rgc")
                         if smi or args.dry_run:
@@ -8970,6 +8997,8 @@ def _undo_unlocked(args):
                 run_change(["systemctl", "daemon-reload"], args.dry_run)
                 smi = shutil.which("nvidia-smi")
                 power_originals = originals.get("gpu_power_limits", {})
+                if not isinstance(power_originals, dict):
+                    raise RuntimeError("invalid recorded GPU power limits")
                 if power_originals and not smi and not args.dry_run:
                     print("warning: nvidia-smi is unavailable; persistent power rollback completed but current runtime limits could not be restored", file=sys.stderr)
                 power_failures = []
@@ -9004,7 +9033,7 @@ def _undo_unlocked(args):
                     raise RuntimeError("invalid recorded AMD GPU power levels")
                 failures = []
                 for name, mode in levels.items():
-                    path = Path(name)
+                    path = Path(str(name))
                     if mode not in {"auto", "low", "high"} or not re.fullmatch(r"/sys/class/drm/card\d+/device/power_dpm_force_performance_level", str(path)):
                         failures.append(f"{path}: invalid recorded AMD power level")
                         continue
@@ -9022,7 +9051,7 @@ def _undo_unlocked(args):
                     raise RuntimeError("invalid recorded AMD GPU power caps")
                 failures = []
                 for name, micro in caps.items():
-                    path = Path(name)
+                    path = Path(str(name))
                     if not re.fullmatch(r"/sys/class/drm/card\d+/device/hwmon/hwmon\d+/power1_cap", str(path)) or not isinstance(micro, int) or isinstance(micro, bool) or micro <= 0:
                         failures.append(f"{path}: invalid recorded power cap")
                         continue
