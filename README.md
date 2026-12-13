@@ -346,6 +346,7 @@ CLI safety bounds:
 The highest MHz entries are still caps. `uncapped` is the true stock clock-ceiling removal; firmware, power, and thermal limits still apply.
 
 For RTX power/clock experiments, benchmark one variable at a time. Start from the stock floating-clock baseline, use a representative model and context length, and compare tokens/s, TTFT/TPOT, watts, GPU/memory temperature, memory clock, and stability over a sustained run rather than a short burst. `nvidia-smi dmon -s pcu` is a useful vendor-documented monitoring loop. Measured RTX results are workload- and board-specific: batching and serving configuration often change energy per token far more than a power cap. A phase-aware H200/vLLM study also found that memory-bound decode may never reach the configured cap, so actual power draw matters more than the configured number.
+ A detailed RTX 5090 measurement found the opposite trade-off for clock ceilings: they remove burst boost unconditionally and can cost much more decode speed than an equivalent power cap, so test power and clocks separately.
 
 Memory-clock locking deserves special caution. The dramatic multi-GPU low-P-state evidence is primarily Windows/WDDM-specific; on Linux, treat `nvidia-smi -lmc` as a temporary diagnostic only when memory clocks remain low during active decode, benchmark it, then reset with `-rmc`. Do not persist it blindly because idle power can rise materially and support varies by GPU/driver.
 
