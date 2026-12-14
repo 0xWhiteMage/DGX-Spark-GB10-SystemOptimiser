@@ -156,9 +156,9 @@ GB10_TOKENS = ("gb10", "dgx spark", "ascent gx10")
 AMD_INTEGRATED_PCI_IDS = {"1506", "150e", "1586", "15bf", "15c8", "164c", "164d", "164e", "164f", "1681", "15d8"}
 
 
-def amd_integrated_hint(pci_id, vram_total_mib, gtt_total_mib):
-    # shortcut: only PCI IDs are trusted as positive integrated topology; low VRAM also occurs on small discrete cards. Upgrade when sysfs exposes a reliable APU topology bit.
-    return str(pci_id or "").lower() in AMD_INTEGRATED_PCI_IDS
+def amd_integrated_hint(pci_id, vram_total_mib, gtt_total_mib, apu_sensor=False):
+    # shortcut: vddnb is amdgpu's positive APU sensor; otherwise only known PCI IDs are trusted because low VRAM also occurs on small discrete cards. Upgrade if sysfs exposes a direct topology bit.
+    return bool(apu_sensor) or str(pci_id or "").lower() in AMD_INTEGRATED_PCI_IDS
 
 
 def probe(cmd, timeout=20):
@@ -1012,19 +1012,79 @@ def gpu_ai_capability_text(row):
     return "capability depends on the installed CUDA/runtime stack"
 
 
+def normalized_pci_bus_id(value):
+    text = str(value or "").strip().lower()
+    match = re.fullmatch(r"([0-9a-f]+):([0-9a-f]{2}):([0-9a-f]{2}\.[0-7])", text)
+    if not match:
+        return ""
+    return f"{match.group(1)[-4:].rjust(4, '0')}:{match.group(2)}:{match.group(3)}"
+
+
+def pci_largest_memory_bar_mib(device):
+    try:
+        lines = (device / "resource").read_text(errors="ignore").splitlines()
+    except OSError:
+        return None
+    largest = 0
+    for line in lines[:6]:
+        parts = line.split()
+        if len(parts) < 3:
+            continue
+        try:
+            start = int(parts[0], 16)
+            end = int(parts[1], 16)
+            flags = int(parts[2], 16)
+        except ValueError:
+            continue
+        if end < start or not flags & 0x00000200:
+            continue
+        largest = max(largest, end - start + 1)
+    return largest // (1024 * 1024) if largest else 0
+
+
+def pci_rebar_status(bus_id, vram_mib=None, pci_root=Path("/sys/bus/pci/devices")):
+    normalized = normalized_pci_bus_id(bus_id)
+    if not normalized:
+        return None
+    device = pci_root / normalized
+    if not device.exists():
+        return None
+    resize_files = sorted(device.glob("resource[0-9]*_resize"))
+    largest = pci_largest_memory_bar_mib(device)
+    if resize_files:
+        if largest is not None and vram_mib:
+            percent = largest * 100 / vram_mib if vram_mib else 0
+            if largest >= vram_mib * 0.9:
+                return f"resize-capable; largest memory BAR {largest} MiB covers the reported {vram_mib:g} MiB VRAM"
+            return f"resize-capable but largest memory BAR is {largest} MiB versus {vram_mib:g} MiB VRAM ({percent:.0f}% CPU-visible)"
+        return "resize-capable according to PCI sysfs"
+    return "resize capability not exposed by PCI sysfs (unsupported, disabled, or kernel interface unavailable)"
+
+
 def nvidia_resizable_bar_states(smi):
     if not smi:
         return {}
+    states = {}
+    bus_result = probe([smi, "--query-gpu=index,pci.bus_id,memory.total", "--format=csv,noheader,nounits"], timeout=5)
+    if getattr(bus_result, "returncode", 1) == 0 and bus_result.stdout.strip():
+        for parts in csv.reader(bus_result.stdout.strip().splitlines()):
+            if len(parts) < 3:
+                continue
+            index = numeric_field(parts[0])
+            if index is None:
+                continue
+            status = pci_rebar_status(parts[1], numeric_field(parts[2]))
+            if status:
+                states[int(index)] = status
     result = probe([smi, "--query-gpu=index,resizable_bar", "--format=csv,noheader,nounits"], timeout=5)
     if getattr(result, "returncode", 0) or not result.stdout.strip():
-        return {}
-    states = {}
+        return states
     for parts in csv.reader(result.stdout.strip().splitlines()):
         if len(parts) < 2:
             continue
         index = numeric_field(parts[0])
         if index is not None:
-            states[int(index)] = parts[1].strip()
+            states.setdefault(int(index), parts[1].strip())
     return states
 
 
@@ -1134,6 +1194,25 @@ def nvidia_cuda_version(smi):
     result = probe([smi], timeout=5)
     match = re.search(r"CUDA Version:\s*([0-9]+(?:\.[0-9]+)?)", result.stdout)
     return match.group(1) if match else None
+
+
+def nvidia_kernel_module_version():
+    text = sysfs_text(Path("/sys/module/nvidia/version"))
+    if text:
+        return text.split()[0]
+    try:
+        proc_text = Path("/proc/driver/nvidia/version").read_text(errors="ignore")
+    except OSError:
+        return None
+    match = re.search(r"NVRM version:.*?\s([0-9]+(?:\.[0-9]+)+)", proc_text)
+    return match.group(1) if match else None
+
+
+def nvidia_driver_version_mismatch(rows, kernel_version):
+    userspace_versions = {str(row.get("driver_version", "")) for row in rows if row.get("driver_version")}
+    if kernel_version and userspace_versions and userspace_versions != {kernel_version}:
+        return f"NVIDIA kernel module version {kernel_version} differs from nvidia-smi userspace driver version(s) {', '.join(sorted(userspace_versions))}; repair or reboot the driver stack before tuning around instability"
+    return None
 
 
 def gpu_inventory_line(row):
@@ -1510,7 +1589,7 @@ SSH_PROBE_SCRIPT = (
     "if [ \"$(uname -s)\" = Darwin ]; then sw_vers -productVersion 2>/dev/null; uname -m; sysctl -n machdep.cpu.brand_string 2>/dev/null; sysctl -n hw.model 2>/dev/null; fi; "
     "if command -v nvidia-smi >/dev/null 2>&1; then nvidia-smi --query-gpu=name --format=csv,noheader 2>/dev/null | while read -r line; do echo \"nvidia-gpu:$line\"; done; nvpower=$(nvidia-smi --query-gpu=index,power.min_limit,power.max_limit --format=csv,noheader,nounits 2>/dev/null); echo \"$nvpower\" | while read -r line; do case \"$line\" in *[A-Za-z/]*) ;; *[0-9]*) echo \"nv-powercap-row:$line\";; esac; done; nvclock=$(nvidia-smi --query-gpu=index,clocks.max.graphics --format=csv,noheader,nounits 2>/dev/null); echo \"$nvclock\" | while read -r line; do case \"$line\" in *[A-Za-z/]*) ;; *[0-9]*) echo \"nv-clock-row:$line\";; esac; done; fi; "
     "for f in /sys/class/drm/card[0-9]*/device/power_dpm_force_performance_level; do if [ -r \"$f\" ]; then echo \"amd-dpm:$f\"; fi; done; "
-    "for d in /sys/class/drm/card[0-9]*/device; do if [ -r \"$d/vendor\" ] && [ \"$(cat \"$d/vendor\" 2>/dev/null)\" = 0x1002 ]; then echo amd-gpu:yes; pci=$(sed -n \"s/^PCI_ID=.*://p\" \"$d/uevent\" 2>/dev/null | head -n 1); vram=$(cat \"$d/mem_info_vram_total\" 2>/dev/null); gtt=$(cat \"$d/mem_info_gtt_total\" 2>/dev/null); echo \"amd-device:${pci:-unknown}:${vram}:${gtt}\"; fi; done; "
+    "for d in /sys/class/drm/card[0-9]*/device; do if [ -r \"$d/vendor\" ] && [ \"$(cat \"$d/vendor\" 2>/dev/null)\" = 0x1002 ]; then echo amd-gpu:yes; pci=$(sed -n \"s/^PCI_ID=.*://p\" \"$d/uevent\" 2>/dev/null | head -n 1); vram=$(cat \"$d/mem_info_vram_total\" 2>/dev/null); gtt=$(cat \"$d/mem_info_gtt_total\" 2>/dev/null); apu=no; for label in \"$d\"/hwmon/hwmon*/in*_label; do if [ -r \"$label\" ] && [ \"$(cat \"$label\" 2>/dev/null)\" = vddnb ]; then apu=yes; fi; done; echo \"amd-device:${pci:-unknown}:${vram}:${gtt}:${apu}\"; fi; done; "
     "for f in /sys/class/drm/card[0-9]*/device/hwmon/hwmon*/power1_cap; do if [ -r \"$f\" ] && [ -r \"${f}_default\" ] && [ -r \"${f}_min\" ] && [ -r \"${f}_max\" ]; then cap=$(cat \"$f\" 2>/dev/null); def=$(cat \"${f}_default\" 2>/dev/null); min=$(cat \"${f}_min\" 2>/dev/null); max=$(cat \"${f}_max\" 2>/dev/null); case \"$cap\" in \"\"|*[!0-9]*) continue;; esac; case \"$def\" in \"\"|*[!0-9]*) continue;; esac; case \"$min\" in \"\"|*[!0-9]*) continue;; esac; case \"$max\" in \"\"|*[!0-9]*) continue;; esac; if [ \"$def\" -gt 0 ] && [ \"$max\" -gt 0 ]; then echo \"amd-cap:$f\"; fi; fi; done; if [ -e /sys/module/ttm/parameters/pages_limit ]; then echo ttm-pages:yes; fi; "
     "if command -v omarchy >/dev/null 2>&1 || [ -x \"$HOME/.local/share/omarchy/bin/omarchy\" ] || [ -x \"$HOME/.local/share/omarchy/omarchy\" ]; then echo omarchy:yes; fi; if command -v powerprofilesctl >/dev/null 2>&1; then pp=$(powerprofilesctl get 2>/dev/null); case \"$pp\" in performance|balanced|power-saver) echo powerprofiles:yes;; esac; fi; "
     "if [ \"$(uname -s)\" = Darwin ]; then if sysctl -n iogpu.wired_limit_mb >/dev/null 2>&1; then echo iogpu-wired:yes; fi; if command -v pmset >/dev/null 2>&1; then echo pmset:yes; fi; fi; "
@@ -1585,7 +1664,8 @@ def ssh_probe_host(host, connect_timeout=4, password=None, strict_known=False, j
             gtt_mib = int(parts[3]) // (1024 * 1024) if parts[3] else None
         except ValueError:
             continue
-        if amd_integrated_hint(parts[1], vram_mib, gtt_mib):
+        apu_sensor = len(parts) > 4 and parts[4].strip().lower() == "yes"
+        if amd_integrated_hint(parts[1], vram_mib, gtt_mib, apu_sensor=apu_sensor):
             amd_integrated = True
     mac_wired = "iogpu-wired:yes" in raw_lower
     mac_pmset = "pmset:yes" in raw_lower
@@ -2731,6 +2811,15 @@ def amd_hwmon_path(device):
     return None
 
 
+def amd_hwmon_is_apu(hwmon):
+    if not hwmon:
+        return False
+    try:
+        return any(sysfs_text(path).strip().lower() == "vddnb" for path in hwmon.glob("in*_label"))
+    except OSError:
+        return False
+
+
 def sysfs_mib(path):
     value = sysfs_int(path)
     return None if value is None else value // (1024 * 1024)
@@ -2788,9 +2877,36 @@ def amd_gpu_inventory():
                 power_input=sysfs_watts(hwmon / "power1_input"),
                 temp_c=None if temp is None else temp / 1000,
             )
-        row["integrated_hint"] = amd_integrated_hint(pci_id, row.get("vram_total_mib"), row.get("gtt_total_mib"))
+        row["apu_sensor"] = amd_hwmon_is_apu(hwmon)
+        row["integrated_hint"] = amd_integrated_hint(pci_id, row.get("vram_total_mib"), row.get("gtt_total_mib"), apu_sensor=row["apu_sensor"])
         rows.append(row)
     return rows
+
+
+def amd_display_pci_addresses():
+    addresses = set()
+    for name in glob.glob("/sys/bus/pci/devices/*/vendor"):
+        vendor_path = Path(name)
+        device = vendor_path.parent
+        if sysfs_text(vendor_path).lower() == "0x1002" and sysfs_text(device / "class").lower().startswith("0x03"):
+            addresses.add(device.name.lower())
+    return addresses
+
+
+def amd_ttm_blocked_devices(rows, pci_addresses=None):
+    blocked = [f"{row.get('card', 'AMD GPU')} ({row.get('pci', 'unknown PCI')})" for row in rows if not row.get("integrated_hint")]
+    visible = {str(row.get("pci", "")).lower() for row in rows}
+    hidden = sorted((pci_addresses if pci_addresses is not None else amd_display_pci_addresses()) - visible)
+    blocked.extend(f"{address} (not bound to amdgpu/DRM)" for address in hidden)
+    return blocked
+
+
+def raise_for_amd_ttm_shared_topology(rows, dry_run=False, strict=False):
+    if not rows or not (not dry_run or strict):
+        return
+    blocked = amd_ttm_blocked_devices(rows)
+    if blocked:
+        raise SystemExit("error: TTM pages_limit is global and a discrete or unreported AMD GPU would share it: " + ", ".join(blocked) + "; refusing amdmem. Omarchy issue #21730 measured 25-30% multi-GPU ROCm slowdown from an erroneous global raise")
 
 
 def amd_inventory_line(row):
@@ -2825,6 +2941,59 @@ def amd_inventory_line(row):
             link += f"/max {row['pcie_speed_max']} x{row['pcie_width_max']}"
         pieces.append(link)
     pieces.append("integrated/unified hint" if row.get("integrated_hint") else "discrete/unknown memory topology")
+    return "; ".join(pieces)
+
+
+def intel_gpu_inventory(pci_root=Path("/sys/bus/pci/devices")):
+    rows = []
+    try:
+        vendor_paths = sorted(pci_root.glob("*/vendor"))
+    except OSError:
+        return rows
+    for vendor_path in vendor_paths:
+        device = vendor_path.parent
+        if sysfs_text(vendor_path).lower() != "0x8086" or not sysfs_text(device / "class").lower().startswith("0x03"):
+            continue
+        driver = ""
+        try:
+            driver = (device / "driver").resolve().name
+        except OSError:
+            pass
+        hwmon = None
+        for candidate in sorted((device / "hwmon").glob("hwmon*")):
+            hwmon = candidate
+            break
+        rows.append(
+            {
+                "pci": device.name,
+                "device_id": sysfs_text(device / "device"),
+                "driver": driver or "unbound/unknown",
+                "pcie_speed": sysfs_text(device / "current_link_speed"),
+                "pcie_speed_max": sysfs_text(device / "max_link_speed"),
+                "pcie_width": sysfs_int(device / "current_link_width"),
+                "pcie_width_max": sysfs_int(device / "max_link_width"),
+                "rebar": pci_rebar_status(device.name, pci_root=pci_root),
+                "power_max": sysfs_watts(hwmon / "power1_max") if hwmon else None,
+                "power_rated_max": sysfs_watts(hwmon / "power1_rated_max") if hwmon else None,
+            }
+        )
+    return rows
+
+
+def intel_inventory_line(row):
+    pieces = [f"{row['pci']} Intel graphics {row.get('device_id') or 'unknown-id'}", f"driver={row.get('driver') or 'unknown'}"]
+    if row.get("pcie_width") and row.get("pcie_speed"):
+        link = f"PCIe {row['pcie_speed']} x{row['pcie_width']}"
+        if row.get("pcie_speed_max") and row.get("pcie_width_max"):
+            link += f"/max {row['pcie_speed_max']} x{row['pcie_width_max']}"
+        pieces.append(link)
+    if row.get("power_max") is not None:
+        power = f"PL1 {row['power_max']:g} W"
+        if row.get("power_rated_max") is not None:
+            power += f"/rated {row['power_rated_max']:g} W"
+        pieces.append(power)
+    if row.get("rebar"):
+        pieces.append(row["rebar"])
     return "; ".join(pieces)
 
 
@@ -2917,10 +3086,33 @@ def parse_linux_power(value):
     return text
 
 
+POWER_POLICY_CONFLICT_UNITS = ("tuned.service", "auto-cpufreq.service", "tlp.service")
+
+
+def active_power_policy_conflicts():
+    if platform.system() != "Linux":
+        return []
+    conflicts = []
+    for unit in POWER_POLICY_CONFLICT_UNITS:
+        if not unit_exists(unit):
+            continue
+        state = unit_state(unit)
+        if state.get("active") in {"active", "activating"}:
+            conflicts.append(unit)
+    return conflicts
+
+
+def power_policy_conflict_error(conflicts):
+    return "error: active power policy service(s) already own CPU/power tuning: " + ", ".join(conflicts) + "; TuneD is documented as incompatible with power-profiles-daemon, and auto-cpufreq/TLP can fight manual profile/governor choices. Disable the service intentionally or skip linuxpower"
+
+
 def apply_linux_power(dry_run, state, args):
     mode = parse_linux_power(getattr(args, "linux_power", "performance"))
     if omarchy_detected() and not dry_run:
         raise SystemExit("error: Omarchy owns per-source power profiles; use `omarchy powerprofiles set ac performance` instead of overriding power-profiles-daemon")
+    conflicts = active_power_policy_conflicts()
+    if conflicts and not dry_run:
+        raise SystemExit(power_policy_conflict_error(conflicts))
     powerprofilesctl = shutil.which("powerprofilesctl")
     if not powerprofilesctl and not dry_run:
         raise SystemExit("error: powerprofilesctl is unavailable; linuxpower requires power-profiles-daemon")
@@ -2966,7 +3158,19 @@ def select_amd_power_states(states, selector="all"):
     return {by_card[name][0]: by_card[name][1] for name in wanted}
 
 
+def active_lactd_owner_warning():
+    if platform.system() != "Linux" or not unit_exists("lactd.service"):
+        return None
+    state = unit_state("lactd.service")
+    if state.get("active") in {"active", "activating"}:
+        return "warning: lactd.service is active; LACT owns and can reapply or reset AMD power/clock settings, so verify the setting remains after its daemon refresh"
+    return None
+
+
 def apply_amd_power(dry_run, state, args):
+    owner_warning = active_lactd_owner_warning()
+    if owner_warning:
+        print(owner_warning)
     mode = parse_amd_power(getattr(args, "amd_power", "high"))
     detected_states = amd_power_states()
     states = select_amd_power_states(detected_states, getattr(args, "amd_device", "all")) if detected_states else {}
@@ -3067,6 +3271,9 @@ def amd_power_cap_plan(value, rows):
 
 
 def apply_amd_power_cap(dry_run, state, args):
+    owner_warning = active_lactd_owner_warning()
+    if owner_warning:
+        print(owner_warning)
     inventory = amd_gpu_inventory()
     rows = amd_power_cap_rows(inventory)
     if not dry_run and parse_amd_device_selector(getattr(args, "amd_device", "all")) is None and len(rows) != len(inventory):
@@ -3244,6 +3451,7 @@ def apply_amd_memory(dry_run, state, args):
         raise SystemExit("error: no AMD DRM GPU was detected")
     if rows and not any(row.get("integrated_hint") for row in rows) and not dry_run:
         raise SystemExit("error: no AMD unified-memory iGPU topology was detected; amdmem is intended for Ryzen/RDNA integrated-memory systems")
+    raise_for_amd_ttm_shared_topology(rows, dry_run)
     if not AMD_TTM_PARAM_PATH.exists() and not dry_run:
         raise SystemExit("error: /sys/module/ttm/parameters/pages_limit is unavailable; amdmem requires a kernel exposing the TTM page limit")
     if ttm_builtin_in_kernel() and not dry_run:
@@ -7816,6 +8024,7 @@ def validate_experiment_values(targets, args):
             raise SystemExit("error: no AMD DRM GPU was detected")
         if amd_rows and not any(row.get("integrated_hint") for row in amd_rows) and (not args.dry_run or getattr(args, "strict_validation", False)):
             raise SystemExit("error: no AMD unified-memory iGPU topology was detected")
+        raise_for_amd_ttm_shared_topology(amd_rows, args.dry_run, getattr(args, "strict_validation", False))
         if not AMD_TTM_PARAM_PATH.exists() and (not args.dry_run or getattr(args, "strict_validation", False)):
             raise SystemExit("error: /sys/module/ttm/parameters/pages_limit is unavailable")
         if ttm_builtin_in_kernel() and (not args.dry_run or getattr(args, "strict_validation", False)):
@@ -7858,6 +8067,9 @@ def validate_experiment_values(targets, args):
         parse_linux_power(getattr(args, "linux_power", "performance"))
         if omarchy_detected() and (not args.dry_run or getattr(args, "strict_validation", False)):
             raise SystemExit("error: Omarchy owns per-source power profiles; use `omarchy powerprofiles set ac performance` instead of overriding power-profiles-daemon")
+        conflicts = active_power_policy_conflicts()
+        if conflicts and (not args.dry_run or getattr(args, "strict_validation", False)):
+            raise SystemExit(power_policy_conflict_error(conflicts))
         if not linux_power_profile() and (not args.dry_run or getattr(args, "strict_validation", False)):
             raise SystemExit("error: powerprofilesctl is unavailable or did not report a profile")
     if not {"gpu", "power"}.intersection(targets):
@@ -8536,15 +8748,25 @@ def competing_tuners():
     units = (
         "power-profiles-daemon.service",
         "tuned.service",
+        "auto-cpufreq.service",
+        "tlp.service",
         "cpufrequtils.service",
         "jetspark-cpu-clock-cap.service",
         "dgx-fan-control.service",
         "dgx-fan-daemon.service",
     )
-    found = [unit for unit in units if unit_exists(unit)]
+    found = []
+    for unit in units:
+        if not unit_exists(unit):
+            continue
+        state = unit_state(unit)
+        active = state.get("active", "unknown")
+        enabled = state.get("enabled", "unknown")
+        if active in {"active", "activating"} or enabled.startswith("enabled"):
+            found.append(f"{unit} ({active}/{enabled})")
     legacy = Path("/etc/systemd/system/jetspark-cpu-clock-cap.service")
-    if legacy.exists() and legacy.name not in found:
-        found.append(legacy.name)
+    if legacy.exists() and not any(item.startswith(legacy.name) for item in found):
+        found.append(legacy.name + " (unit file present)")
     return found
 
 
@@ -8601,6 +8823,8 @@ def print_linux_generic_status():
     amd_rows = amd_gpu_inventory()
     for row in amd_rows:
         print("amd gpu: " + amd_inventory_line(row))
+    for row in intel_gpu_inventory():
+        print("intel gpu: " + intel_inventory_line(row))
     if AMD_TTM_PARAM_PATH.exists():
         pages = sysfs_int(AMD_TTM_PARAM_PATH)
         total_mb = meminfo_value("MemTotal") // 1024
@@ -8882,10 +9106,27 @@ def print_amd_ai_guidance():
     print("  amdmem risk: a larger shared-memory ceiling can expose large models but also increases memory-pressure risk; validate model loading, llama-bench, swap, and OS responsiveness before keeping it")
     print("  Ryzen AI Max/RDNA3.5 support is kernel-version dependent; verify AMD's support matrix before treating amdmem as validated on a new installation")
     print("  On Ryzen APUs, power1_cap can represent APU/SoC power rather than GPU-only power")
+    if active_lactd_owner_warning():
+        print("  ownership: lactd.service is active; LACT can reapply or reset AMD power/clock settings, so coordinate changes instead of fighting the daemon")
     print("  performance level: one reproducible Strix Point llama.cpp Vulkan result roughly doubled generation throughput with power_dpm_force_performance_level=high because auto kept fabric clocks low; hardware/workload-specific, not universal")
     print("  application-owned choices: ROCm/HIP versus Vulkan/RADV, ROCR_VISIBLE_DEVICES, hipBLASLt, flash attention, mmap behaviour, KV-cache type, batching, MoE offload, and speculative decoding often dominate OS tuning and must be set per workload")
     print("  measured runtime caveat: one RX 7900 XT study found MTP speculative decoding was the largest lever, while HIP graphs and the COMPUTE power profile did not help; do not copy runtime flags blindly")
     print("  not automated: undervolting, pp_od_clk_voltage clock/clock-voltage control, ppfeaturemask/overdrive unlocking, fan-speed control, kernel boot flags, BIOS carve-out changes, global ROCm/HIP environment variables, driver upgrades, or universal clock/power presets")
+
+
+def print_intel_ai_guidance():
+    rows = intel_gpu_inventory()
+    if not rows:
+        return
+    print("\nintel graphics local AI guidance:")
+    for row in rows:
+        print("  inventory: " + intel_inventory_line(row))
+    print("  topology: vendor documentation recommends checking PCIe width/speed, NUMA placement, ACS/IOMMU routing, CPU governor, power limits, firmware, and driver versions before comparing AI results")
+    print("  resizable bar: Intel discrete GPU guidance treats Re-Size BAR and Above 4G decoding as firmware prerequisites for full local-memory exposure; inspect the sysfs status above rather than changing firmware blindly")
+    if any(row.get("driver") == "i915" for row in rows):
+        print("  xe driver: independent Arc A770 measurements show meaningful host-overhead reductions and some LLM gains with xe versus i915, but stability is kernel/device-specific; do not treat force-probe boot flags as a safe automatic default")
+    print("  power: kernel xe hwmon exposes power1_max/power1_rated_max only on particular platforms; support and persistence must be verified before any power-cap experiment")
+    print("  not automated: xe/i915 force-probe boot flags, firmware/BIOS changes, ACS or IOMMU weakening, runtime SYCL/Vulkan/OpenVINO selection, or universal clock/power presets")
 
 
 def print_apple_ai_guidance():
@@ -8988,8 +9229,13 @@ def doctor(args):
     if platform.system() == "Linux":
         print_linux_ai_guidance()
         print_amd_ai_guidance()
+        print_intel_ai_guidance()
     findings = []
     smi = shutil.which("nvidia-smi")
+    kernel_module_version = nvidia_kernel_module_version() if inventory else None
+    mismatch = nvidia_driver_version_mismatch(inventory, kernel_module_version)
+    if mismatch:
+        findings.append(mismatch)
     memory_metrics = nvidia_memory_metrics(smi)
     throttle_states = nvidia_throttle_states(smi)
     power_fan_metrics = nvidia_power_fan_metrics(smi)

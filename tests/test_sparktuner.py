@@ -593,10 +593,67 @@ class UtilityTests(unittest.TestCase):
         self.assertFalse(mod.throttle_active("Not Active"))
         self.assertFalse(mod.throttle_active("[N/A]"))
 
+    def test_nvidia_driver_version_mismatch_is_detected_only_when_versions_conflict(self):
+        rows = [{"driver_version": "580.1"}]
+        self.assertIsNone(mod.nvidia_driver_version_mismatch(rows, "580.1"))
+        warning = mod.nvidia_driver_version_mismatch(rows, "575.2")
+        self.assertIn("differs", warning)
+        self.assertIn("repair or reboot", warning)
+
+    def test_pci_rebar_status_uses_kernel_sysfs_resize_files(self):
+        self.assertEqual(mod.normalized_pci_bus_id("00000000:0A:00.0"), "0000:0a:00.0")
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            device = root / "0000:0a:00.0"
+            device.mkdir()
+            (device / "resource").write_text("0x0000000000000000 0x0000000001ffffff 0x0000000000002200\n")
+            self.assertEqual(mod.pci_rebar_status("00000000:0a:00.0", 16, pci_root=root), "resize capability not exposed by PCI sysfs (unsupported, disabled, or kernel interface unavailable)")
+            (device / "resource1_resize").write_text("000000000000ffff\n")
+            status = mod.pci_rebar_status("00000000:0a:00.0", 16, pci_root=root)
+            self.assertIn("resize-capable", status)
+            self.assertIn("32 MiB", status)
+
+    def test_intel_gpu_inventory_reads_driver_link_power_and_rebar(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            device = root / "0000:03:00.0"
+            hwmon = device / "hwmon" / "hwmon0"
+            driver_target = root / "xe"
+            hwmon.mkdir(parents=True)
+            driver_target.mkdir()
+            (device / "driver").symlink_to(driver_target)
+            (device / "vendor").write_text("0x8086\n")
+            (device / "class").write_text("0x030000\n")
+            (device / "device").write_text("0x56a0\n")
+            (device / "current_link_speed").write_text("16.0 GT/s PCIe\n")
+            (device / "max_link_speed").write_text("16.0 GT/s PCIe\n")
+            (device / "current_link_width").write_text("16\n")
+            (device / "max_link_width").write_text("16\n")
+            (device / "resource").write_text("0x0000000000000000 0x00000000ffffffff 0x0000000000002200\n")
+            (device / "resource2_resize").write_text("000000000000ffff\n")
+            (hwmon / "power1_max").write_text("190000000\n")
+            (hwmon / "power1_rated_max").write_text("225000000\n")
+            rows = mod.intel_gpu_inventory(pci_root=root)
+        self.assertEqual(len(rows), 1)
+        row = rows[0]
+        self.assertEqual(row["driver"], "xe")
+        self.assertEqual(row["power_max"], 190.0)
+        self.assertEqual(row["power_rated_max"], 225.0)
+        self.assertIn("PCIe 16.0 GT/s PCIe x16/max 16.0 GT/s PCIe x16", mod.intel_inventory_line(row))
+        self.assertIn("resize-capable", row["rebar"])
+
     def test_nvidia_resizable_bar_states_parse_optional_query(self):
         result = subprocess.CompletedProcess(["nvidia-smi"], 0, "0, Enabled\n1, Disabled\n", "")
         with mock.patch.object(mod, "probe", return_value=result):
             self.assertEqual(mod.nvidia_resizable_bar_states("/usr/bin/nvidia-smi"), {0: "Enabled", 1: "Disabled"})
+
+    def test_nvidia_resizable_bar_states_merges_sysfs_and_legacy_fallback(self):
+        bus = subprocess.CompletedProcess(["nvidia-smi"], 0, "0, 00000000:01:00.0, 24576\n1, 00000000:02:00.0, 24576\n", "")
+        legacy = subprocess.CompletedProcess(["nvidia-smi"], 0, "0, Enabled\n1, Disabled\n", "")
+        def status(bus_id, vram, pci_root=None):
+            return "sysfs-full" if "01:00.0" in bus_id else None
+        with mock.patch.object(mod, "probe", side_effect=[bus, legacy]), mock.patch.object(mod, "pci_rebar_status", side_effect=status):
+            self.assertEqual(mod.nvidia_resizable_bar_states("/usr/bin/nvidia-smi"), {0: "sysfs-full", 1: "Disabled"})
 
     def test_gpu_family_classification_covers_rtx_generations(self):
         cases = [
@@ -944,6 +1001,15 @@ AC Power:
         self.assertFalse(mod.amd_integrated_hint("744c", None, 65536))
         self.assertFalse(mod.amd_integrated_hint("744c", 512, 65536))
         self.assertTrue(mod.amd_integrated_hint("1586", None, None))
+        self.assertTrue(mod.amd_integrated_hint("ffff", None, None, apu_sensor=True))
+
+    def test_amd_vddnb_hwmon_label_is_positive_apu_evidence(self):
+        with tempfile.TemporaryDirectory() as directory:
+            hwmon = Path(directory)
+            (hwmon / "in0_label").write_text("vddgfx\n")
+            self.assertFalse(mod.amd_hwmon_is_apu(hwmon))
+            (hwmon / "in1_label").write_text("vddnb\n")
+            self.assertTrue(mod.amd_hwmon_is_apu(hwmon))
 
     def test_amd_inventory_reads_power_memory_pcie_and_topology(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -984,6 +1050,21 @@ AC Power:
         line = mod.amd_inventory_line(row)
         self.assertIn("power cap 272 W", line)
         self.assertIn("integrated/unified hint", line)
+
+    def test_amdmem_refuses_mixed_integrated_and_discrete_topology(self):
+        integrated = dict(self.amd_cap_row(), integrated_hint=True)
+        discrete = dict(self.amd_cap_row(), card="card1", integrated_hint=False)
+        args = self.wizard_args(amd_memory_limit="65%")
+        with mock.patch.object(mod, "amd_gpu_inventory", return_value=[integrated, discrete]), mock.patch.object(mod, "AMD_TTM_PARAM_PATH") as param, self.assertRaisesRegex(SystemExit, "TTM pages_limit is global"):
+            param.exists.return_value = True
+            mod.apply_amd_memory(False, {"targets": {}}, args)
+
+    def test_amdmem_refuses_unreported_amd_display_pci_devices(self):
+        row = dict(self.amd_cap_row(), integrated_hint=True, pci="0000:65:00.0")
+        args = self.wizard_args(amd_memory_limit="65%")
+        with mock.patch.object(mod, "amd_gpu_inventory", return_value=[row]), mock.patch.object(mod, "amd_display_pci_addresses", return_value={"0000:65:00.0", "0000:03:00.0"}), mock.patch.object(mod, "AMD_TTM_PARAM_PATH") as param, self.assertRaisesRegex(SystemExit, "not bound to amdgpu"):
+            param.exists.return_value = True
+            mod.apply_amd_memory(False, {"targets": {}}, args)
 
     def test_amdmem_refuses_discrete_only_topology_even_when_explicitly_requested(self):
         row = dict(self.amd_cap_row(), integrated_hint=False)
@@ -1481,6 +1562,9 @@ yes
         self.assertNotIn("amd-device:", info["description"])
         sparse = types.SimpleNamespace(returncode=0, stdout=output.replace("amd-device:1506:536870912:33285996544", "amd-device:1506::"), stderr="")
         with mock.patch.object(mod.subprocess, "run", return_value=sparse):
+            self.assertTrue(mod.ssh_probe_host("amd-apu.example")["amd_integrated"])
+        sensor = types.SimpleNamespace(returncode=0, stdout=output.replace("amd-device:1506:536870912:33285996544", "amd-device:ffff:536870912:33285996544:yes"), stderr="")
+        with mock.patch.object(mod.subprocess, "run", return_value=sensor):
             self.assertTrue(mod.ssh_probe_host("amd-apu.example")["amd_integrated"])
 
     def test_unknown_remote_platform_does_not_offer_controller_linux_or_amd_options(self):
@@ -2321,11 +2405,32 @@ yes
             mod.perform_cluster_apply(["cpu"], args)
         remote.assert_not_called()
 
-    def test_competing_tuners_reports_installed_units_and_legacy_file(self):
-        with mock.patch.object(mod, "unit_exists", side_effect=lambda unit: unit == "tuned.service"), mock.patch.object(mod.Path, "exists", return_value=False):
-            self.assertEqual(mod.competing_tuners(), ["tuned.service"])
+    def test_competing_tuners_reports_active_or_enabled_units_and_legacy_file(self):
+        states = {"tuned.service": {"active": "active", "enabled": "enabled"}}
+        with mock.patch.object(mod, "unit_exists", side_effect=lambda unit: unit == "tuned.service"), mock.patch.object(mod, "unit_state", side_effect=lambda unit: states[unit]), mock.patch.object(mod.Path, "exists", return_value=False):
+            self.assertEqual(mod.competing_tuners(), ["tuned.service (active/enabled)"])
         with mock.patch.object(mod, "unit_exists", return_value=False), mock.patch.object(mod.Path, "exists", return_value=True):
-            self.assertEqual(mod.competing_tuners(), ["jetspark-cpu-clock-cap.service"])
+            self.assertEqual(mod.competing_tuners(), ["jetspark-cpu-clock-cap.service (unit file present)"])
+
+    def test_active_lactd_owner_warning_only_reports_running_daemon(self):
+        with mock.patch.object(mod.platform, "system", return_value="Linux"), mock.patch.object(mod, "unit_exists", return_value=True), mock.patch.object(mod, "unit_state", return_value={"active": "active", "enabled": "enabled"}):
+            self.assertIn("lactd.service", mod.active_lactd_owner_warning())
+        with mock.patch.object(mod.platform, "system", return_value="Linux"), mock.patch.object(mod, "unit_exists", return_value=True), mock.patch.object(mod, "unit_state", return_value={"active": "inactive", "enabled": "enabled"}):
+            self.assertIsNone(mod.active_lactd_owner_warning())
+
+    def test_active_power_policy_conflicts_only_reports_running_services(self):
+        states = {
+            "tuned.service": {"active": "active", "enabled": "enabled"},
+            "auto-cpufreq.service": {"active": "inactive", "enabled": "enabled"},
+        }
+        with mock.patch.object(mod.platform, "system", return_value="Linux"), mock.patch.object(mod, "unit_exists", side_effect=lambda unit: unit in states), mock.patch.object(mod, "unit_state", side_effect=lambda unit: states[unit]):
+            self.assertEqual(mod.active_power_policy_conflicts(), ["tuned.service"])
+
+    def test_linuxpower_refuses_active_conflicting_power_daemon_before_mutating(self):
+        args = self.wizard_args(linux_power="performance")
+        with mock.patch.object(mod, "omarchy_detected", return_value=False), mock.patch.object(mod, "active_power_policy_conflicts", return_value=["tuned.service"]), mock.patch.object(mod, "run_change") as run, self.assertRaisesRegex(SystemExit, "already own"):
+            mod.apply_linux_power(False, {}, args)
+        run.assert_not_called()
 
     def wizard_args(self, **overrides):
         args = types.SimpleNamespace(
