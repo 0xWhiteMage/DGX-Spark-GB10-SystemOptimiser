@@ -160,6 +160,8 @@ On a normal terminal, `setup` opens the TUI:
 | Enter | Review the exact target(s), warnings, and selected steps before applying |
 | `q` | Quit before mutation |
 
+Values marked `rec` are the research-backed default recommendation: 3000 MHz P-cores, 2200 MHz GPU, 512 MiB/watermark 100 memory reserve, and Auto display memory for desktop use or 0.5 GB for headless use. High-impact rows remain optional; when Idle Services is deliberately enabled, its detail copy identifies Standard as the balanced recommendation.
+
 Trusted SSH peer discovery runs in the background, so the menu opens immediately and updates when discovery finishes. A single bare IP is checked for SSH before prompting for a username/password. Comma-separated hostname lists do not ask for a redundant username; bare-IP lists ask once for the shared SSH user, then rely on preflight. Enter never mutates immediately: it opens a scrollable final review of the exact target list, selected steps, persistent file/service effects, prioritised warnings, and rollback command. During apply, an indeterminate spinner, per-step status, current cluster host, and bounded live output replace the raw shell drop; Ctrl+C is explained as stop-after-current-step plus rollback. After curses exits, the completion summary repeats verification, reboot, rollback, firmware, and headless recovery instructions. Colour is used sparingly for hierarchy and state. Small terminals fall back to plain yes/no prompts with the same choices, inline value customisation, and final review.
 
 ### Interface walkthroughs

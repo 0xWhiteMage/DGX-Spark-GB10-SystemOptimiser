@@ -3964,7 +3964,7 @@ def choice_specs(args):
         {
             "key": "headless",
             "title": "Headless Boot",
-            "benefit": "Frees memory and idle power",
+            "benefit": "Optional for SSH-only servers; frees memory and idle power",
             "tradeoff": "No local desktop; use SSH",
             "question": "Run headless?",
             "value": "multi-user.target",
@@ -3995,7 +3995,7 @@ def display_benefit(value):
     if value == "auto":
         return "Auto recommended for desktop use"
     if value == "0.5":
-        return "Frees about 1.5 GiB for compute"
+        return "Recommended for headless; frees about 1.5 GiB"
     if value == "1":
         return "Balances console use and compute memory"
     if value == "4":
@@ -4375,7 +4375,20 @@ def draw_ansi_art(stdscr, y, x, rows, color_attrs):
                 tui_write(stdscr, y + dy, x + dx, char, color_attrs.get(color, 0))
 
 
-def short_value(spec, args, width=None, enabled=None, unavailable=False):
+def is_recommended_value(key, args, all_enabled=None):
+    if key == "cpu":
+        return str(args.cpu) == "3000"
+    if key == "gpu":
+        return str(args.gpu) == "2200"
+    if key == "memory":
+        return str(args.min_free_mb) == "512" and str(args.watermark) == "100"
+    if key == "display":
+        recommended = "0.5" if all_enabled and all_enabled.get("headless", False) else "auto"
+        return display_value(args.display) == recommended
+    return False
+
+
+def short_value(spec, args, width=None, enabled=None, unavailable=False, all_enabled=None):
     values = {
         "cpu": "Uncapped" if str(args.cpu).lower() == "uncapped" else f"{args.cpu} MHz",
         "gpu": "Uncapped" if str(args.gpu).lower() == "uncapped" else f"{args.gpu} MHz",
@@ -4387,6 +4400,9 @@ def short_value(spec, args, width=None, enabled=None, unavailable=False):
         "dashboard": "—" if unavailable else ("Disable" if enabled else "Keep"),
     }
     value = values.get(spec["key"], spec["value"])
+    recommended = is_recommended_value(spec["key"], args, all_enabled)
+    if recommended:
+        value += " rec"
     compact = {"oom": str(args.oom_policy).capitalize(), "services": args.services.capitalize()}
     if width is not None and len(value) > width and spec["key"] in compact:
         return compact[spec["key"]]
@@ -4594,30 +4610,34 @@ def dynamic_spec_copy(spec, args, tui_enabled=None):
     copy = dict(spec)
     key = spec["key"]
     if key in {"cpu", "gpu"} and str(getattr(args, key)).lower() == "uncapped":
+        recommended = "3000 MHz" if key == "cpu" else "2200 MHz"
         copy["benefit"] = "Maximum speed; more heat"
-        copy["tradeoff"] = "Higher power and thermals"
+        copy["tradeoff"] = f"Higher power and thermals; recommended {recommended}"
     elif key == "cpu":
         clock = int(args.cpu)
         if clock == 3000:
             copy["benefit"] = "3000 MHz recommended; less heat"
             copy["tradeoff"] = "Below 2808 MHz, threads use E-cores"
         elif clock < 3000:
-            copy["benefit"] = f"{clock} MHz; lower power"
+            copy["benefit"] = f"{clock} MHz; lower power than recommended"
             copy["tradeoff"] = "Slower CPU-side work" + ("; threads use E-cores" if clock < 2808 else "")
         else:
-            copy["benefit"] = f"{clock} MHz; more compute"
+            copy["benefit"] = f"{clock} MHz; more compute than recommended"
             copy["tradeoff"] = "Higher power and thermals"
     elif key == "gpu":
         clock = int(args.gpu)
         if clock == 2200:
-            copy["benefit"] = "2200 MHz balanced; less heat"
+            copy["benefit"] = "2200 MHz recommended; balanced"
         elif clock < 2200:
-            copy["benefit"] = f"{clock} MHz efficient; less heat"
+            copy["benefit"] = f"{clock} MHz efficient alternative; less heat"
         else:
-            copy["benefit"] = f"{clock} MHz; more compute"
+            copy["benefit"] = f"{clock} MHz; more compute than recommended"
         copy["tradeoff"] = "Prefill slows more; decode similar" if clock == 1800 else ("Small prefill cost; decode similar" if clock < 2200 else "More heat and power")
     elif key == "memory":
-        copy["benefit"] = f"{args.min_free_mb} MiB GPU-spike reserve plus fragmentation watchdog"
+        if str(args.min_free_mb) == "512" and str(args.watermark) == "100":
+            copy["benefit"] = "512 MiB recommended reserve plus fragmentation watchdog"
+        else:
+            copy["benefit"] = f"{args.min_free_mb} MiB custom reserve; recommended 512 MiB"
     elif key == "display":
         copy["benefit"] = display_benefit(args.display)
         copy["tradeoff"] = display_tradeoff(args.display)
@@ -4627,7 +4647,7 @@ def dynamic_spec_copy(spec, args, tui_enabled=None):
         elif args.services == "extended":
             copy["benefit"] = "Maximum debloat; more breakage"
         else:
-            copy["benefit"] = "Balanced debloat; firmware checks stay"
+            copy["benefit"] = "Standard recommended; firmware checks stay"
         copy["tradeoff"] = "Bluetooth, printing, snaps stop"
     elif key == "dashboard" and tui_enabled is not None and (not tui_enabled.get("services", False) or args.services == "basic"):
         copy["benefit"] = "Requires Idle Services; then frees memory"
@@ -4915,6 +4935,7 @@ def tui_help_screen(stdscr):
     x = max(2, (width - content_width) // 2)
     y = max(1, height // 2 - 10)
     rows = [
+        ("rec", "research-backed default value"),
         ("↑ / ↓", "move through recommendations"),
         ("← / →", "adjust values where offered"),
         ("Space", "toggle the highlighted recommendation or open Experimental"),
@@ -5185,13 +5206,15 @@ def tui_loop(stdscr, args, specs, ssh_targets, scan_status=None):
                 value = f"{experimental_selection_count(enabled)}/{len(experimental_choice_specs(args))} on"
                 state = "›› "
             else:
-                value = ellipsize(short_value(spec, args, value_width, enabled=enabled[key], unavailable=dashboard_unavailable), value_width)
+                value = ellipsize(short_value(spec, args, value_width, enabled=enabled[key], unavailable=dashboard_unavailable, all_enabled=enabled), value_width)
             line = f"{marker} [{state}] {title:<{title_width}} {value:>{value_width}}"
             tui_write(stdscr, row, right_x, line, attr)
 
         baseline = [name for name in ("time", "storage") if name not in set(split_names(args.skip))]
         baseline_text = "Baseline: " + " · ".join(baseline) if baseline else "Baseline skipped"
         tui_write(stdscr, body_y + 10, right_x, baseline_text, muted)
+        legend = "rec=recommended"
+        tui_write(stdscr, body_y + 10, right_x + right_width - len(legend), legend, muted)
         tui_write(stdscr, body_y + 11, right_x, "─" * min(right_width, 46), muted)
 
         spec = dynamic_spec_copy(specs[selected], args, enabled)
