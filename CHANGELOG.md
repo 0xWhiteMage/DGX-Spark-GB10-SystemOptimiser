@@ -2,9 +2,33 @@
 
 All notable changes to DGX Spark / GB10 System Optimiser are documented here.
 
-The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project intends to follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html). Dates use UTC.
+The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and published releases intend to follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html). `v0.3` is the current milestone label while its development builds report `v0.3-dev`. Dates use UTC.
 
-## [Unreleased]
+## [0.3] - Unreleased
+
+> **Status:** active development milestone on the `v0.3` integration branch; builds report `v0.3-dev`. It is not merged into `main` unless the maintainer explicitly promotes it. The short-lived v0.3.0–v0.3.3 public pre-release tags are legacy preview/scan artifacts rather than an ongoing patch series. Physical GB10 and multi-Spark validation remains limited as documented in the detailed v0.3.0 notes below.
+
+### Added
+
+- Adaptive OS/kernel/DGX/driver/firmware preflight detection, passive ConnectX topology classification, display EFI capability, fan-controller state, and CPPC capability detection.
+- Read-only `doctor` diagnostics for throttle symptoms, firmware/fans, memory pressure, OOM conflicts, display support, direct-fabric MTU warnings, and detected Basalt/Qwen4 experimental-prefill guidance.
+- UMA-aware memory-pressure guarding, configurable earlyoom backstop, one-shot multi-Spark apply, explicit opt-in `protect`, `driver`, `cppc`, and evidence-labelled experimental paths.
+- Scrollable exact target/step/warning review, in-TUI apply progress, trusted-peer discovery, strict SSH host-key trust, relay support, frozen reviewed targets, interrupted-host rollback, and completed-peer rollback.
+- Explicit `rec` markers for research-backed default values: CPU 3000 MHz, GPU 2200 MHz, memory 512 MiB/watermark 100, and contextual display memory (`Auto` desktop or 0.5 GB headless).
+
+### Changed
+
+- Guided TUI hierarchy and symbolism are standardised around theme-adaptive foregrounds, cyan selection, explicit key labels, aligned experimental evidence columns, wider input panels, and more useful live apply output.
+- Final review, fallback wizard, help, input, and apply copy use consistent capitalisation, display-memory units, explicit `Warning:`/`Note:` labels, and clear outcome values such as `Graphical`/`Multi-user` and `Keep`/`Disable`.
+- Benefit/trade-off guidance now follows the actual selected CPU, GPU, memory, display, services, headless, and Dashboard values and identifies recommended, efficient-alternative, custom, and above-recommended choices.
+- README walkthroughs, screenshots, GIFs, security policy, evidence notes, and branch/release hygiene documentation are consolidated around the single v0.3 milestone.
+
+### Fixed
+
+- Narrow terminals no longer hard-break wizard rules, prompts, review paths, help text, input prompts, recommendation titles, or continuation indentation.
+- Hostname-only comma-separated cluster entry no longer prompts for a redundant bare-IP SSH username.
+- RepoBeagle v1.205.0 scan hygiene is green for the current source tree.
+- Dashboard dependency and boolean-row outcomes are explicit rather than ambiguous.
 
 ## [0.3.3] - 2026-12-14
 
@@ -221,7 +245,7 @@ The following still require physical GB10 validation before v0.3 is promoted: NV
 - One-shot cache drop and memory compaction.
 - Initial best-effort rollback state.
 
-[Unreleased]: https://github.com/0xWhiteMage/DGX-Spark-GB10-SystemOptimiser/compare/v0.3.3...v0.3
+[0.3]: https://github.com/0xWhiteMage/DGX-Spark-GB10-SystemOptimiser/tree/v0.3
 [0.3.3]: https://github.com/0xWhiteMage/DGX-Spark-GB10-SystemOptimiser/releases/tag/v0.3.3
 [0.3.2]: https://github.com/0xWhiteMage/DGX-Spark-GB10-SystemOptimiser/releases/tag/v0.3.2
 [0.3.1]: https://github.com/0xWhiteMage/DGX-Spark-GB10-SystemOptimiser/releases/tag/v0.3.1

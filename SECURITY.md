@@ -6,10 +6,8 @@ Security fixes are applied to the current release branch and `main` when applica
 
 | Version | Supported |
 | --- | --- |
-| v0.3.3 release branch/tag | Yes |
-| v0.3.2 release tag | Superseded by v0.3.3; scan evidence is green, but it predates the guided-interface polish pass |
-| v0.3.1 release tag | Superseded by v0.3.3; scan evidence is green, but it lacks the final documentation/media walkthroughs and hostname-cluster entry fix |
-| v0.3.0 release tag | Superseded by v0.3.3; its test fixtures predate the RepoBeagle v1.205.0 green-scan hygiene commit, and it lacks later UX/documentation fixes |
+| v0.3 development branch (`v0.3-dev` builds) | Yes |
+| v0.3.0–v0.3.3 legacy preview tags | No; superseded by the consolidated v0.3 development line |
 | `main` / v0.2 line | Yes, until superseded |
 | Older development branches | No |
 
