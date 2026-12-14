@@ -17,12 +17,12 @@
     "mode": "docker (--network none, read-only)",
     "profile": "balanced",
     "files": 21,
-    "seconds": 8.2,
-    "scanned_at": "2026-12-14T12:31:32Z",
+    "seconds": 9.1,
+    "scanned_at": "2026-12-14T16:29:04Z",
     "tools": {
       "gitleaks": {
         "findings": 0,
-        "seconds": 0.6,
+        "seconds": 0.4,
         "ok": true,
         "version": "8.30.1"
       },
@@ -40,13 +40,13 @@
       },
       "bandit": {
         "findings": 1,
-        "seconds": 0.4,
+        "seconds": 0.6,
         "ok": true,
         "version": "1.9.4"
       },
       "agent-checks": {
         "findings": 14,
-        "seconds": 1.9,
+        "seconds": 1.7,
         "ok": true,
         "files": 21
       },
@@ -116,8 +116,8 @@
         {
           "value": "github.com",
           "file": "CHANGELOG.md",
-          "line": 156,
-          "count": 46,
+          "line": 174,
+          "count": 47,
           "doc": true,
           "test": false,
           "verified": false,
@@ -216,7 +216,7 @@
         {
           "value": "kearugalabs.com",
           "file": "README.md",
-          "line": 565,
+          "line": 566,
           "count": 2,
           "doc": true,
           "test": false,
@@ -379,7 +379,7 @@
         {
           "value": "exec(",
           "file": "tests/test_sparktuner.py",
-          "line": 2096,
+          "line": 2167,
           "count": 1,
           "doc": false,
           "test": true,
@@ -393,9 +393,9 @@
     "coverage": {
       "files_total": 21,
       "files_scanned": 10,
-      "bytes_total": 1746197,
-      "bytes_scanned": 254683,
-      "bytes_scanned_pct": 14.6,
+      "bytes_total": 1767205,
+      "bytes_scanned": 261472,
+      "bytes_scanned_pct": 14.8,
       "skipped": {
         "archive": 0,
         "binary": 0,
@@ -554,9 +554,9 @@
     "image_ref": "ghcr.io/javierbits/repobeagle:v1.205.0",
     "image_digest": "ghcr.io/javierbits/repobeagle@sha256:3c8d2d88be8508a71d4c941e9fcf4b911150b5bd13423e9f95b361ec6f0528f2",
     "toolchain_ref": "04f272460f6c36b5debb90ce8a03b927800a9bae",
-    "run_url": "https://github.com/0xWhiteMage/DGX-Spark-GB10-SystemOptimiser/actions/runs/49286714618",
+    "run_url": "https://github.com/0xWhiteMage/DGX-Spark-GB10-SystemOptimiser/actions/runs/49335201513",
     "scanned_repo": "0xWhiteMage/DGX-Spark-GB10-SystemOptimiser",
-    "scanned_sha": "8d81cb4cb5e74426b7bcc822ac8309ba7e033734"
+    "scanned_sha": "6ed60f2c24eabcfdfa3fdc29a247be5f20ea5cbc"
   },
   "privacy_summary": {
     "network": [
@@ -591,7 +591,7 @@
       "rule": "Coverage-low",
       "file": "(repo)",
       "line": 0,
-      "title": "Coverage-low: only 14.6% of source bytes were inspected",
+      "title": "Coverage-low: only 14.8% of source bytes were inspected",
       "snippet": "10/21 files",
       "meaning": "Large or unsupported files are skipped, so a GREEN verdict over them is not evidence of safety.",
       "evidence": "static",
@@ -616,7 +616,7 @@
       "severity": "info",
       "rule": "external-endpoint",
       "file": "tests/test_sparktuner.py",
-      "line": 2156,
+      "line": 2227,
       "title": "external-endpoint: kearugalabs.com",
       "snippet": "self.assertEqual(mod.COMPANY_URL, \"https://kearugalabs.com\")",
       "meaning": "Unknown third-party host kearugalabs.com: test fixture URL.",
@@ -628,7 +628,7 @@
       "severity": "info",
       "rule": "external-endpoint",
       "file": "tests/test_sparktuner.py",
-      "line": 2155,
+      "line": 2226,
       "title": "external-endpoint: x.com",
       "snippet": "self.assertEqual(mod.X_URL, \"https://x.com/0xWhiteMage\")",
       "meaning": "Network destination x.com (known platform/infrastructure).",
