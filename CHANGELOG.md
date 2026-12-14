@@ -32,7 +32,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   - PCIe clock locking remains explicit experimental rather than a stable recommendation;
   - `--gpu-index` can select one or more GPUs;
   - per-GPU locked-clock originals are recorded and restored independently; driver-reported maximum clocks are validated where inventory exposes them.
-- **PCIe AI guidance in `doctor`**, covering persistence, measured/conflicting clock and power evidence, datatype capability, memory temperature/clock behaviour, NUMA/application placement, batching, KV-cache/flash-attention, speculative-decoding, multi-GPU topology/split mode, memory-clock/P-state diagnosis, kernel-stability warnings, and MoE offload considerations, PCIe link degradation, platform-dependent power support, unexpected power-cap/thermal symptoms, live power-draw-versus-cap engagement, zero-fan/high-power suspicion, and techniques deliberately not automated.
+- **PCIe AI guidance in `doctor`**, covering persistence, measured/conflicting clock and power evidence, datatype capability, memory temperature/clock behaviour, NUMA/application placement, batching, KV-cache/flash-attention, speculative-decoding, multi-GPU topology/split mode, memory-clock/P-state diagnosis, kernel-stability warnings, and MoE offload considerations, PCIe link degradation, platform-dependent power support, unexpected power-cap/thermal symptoms, live power-draw-versus-cap engagement, zero-fan/high-power suspicion, swappiness/swap/zswap/zram memory-policy state, multi-node GPU NUMA topology, and techniques deliberately not automated.
 - **PCIe link findings** in `doctor` when current width or generation is below the maximum reported by the driver, with model-load/offload context.
 - **Remote and multi-host RTX awareness**:
   - manual `--host`/`--hosts` targets can be PCIe NVIDIA machines as well as GB10 systems, with remote platform detection driving the default plan and TUI choices;
@@ -59,8 +59,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   - AMD guidance now separates reproducible RX 7900 XTX power-cap evidence, AMD RDNA3.5 shared-memory documentation, Strix Point performance-level evidence, runtime-owned ROCm/HIP/Vulkan/speculative-decoding choices, and explicitly non-automated undervolt/OverDrive/fan/unlock/BIOS mechanisms;
   - explicit experimental `linuxpower` sets power-profiles-daemon on non-Omarchy Linux, records/restores the first profile, is refused on Omarchy so native per-source ownership is preserved, and is refused when active TuneD, auto-cpufreq, or TLP services already own power policy;
   - active LACT ownership is detected and warned about before AMD power/cap writes because the daemon can reapply or reset GPU settings;
-  - Intel graphics receives read-only PCI/xe/i915 inventory, PCIe link, kernel ReBAR sysfs, and xe hwmon power-limit diagnostics without any mutation target;
-  - remote SSH probes report Apple Silicon, AMD GPU/power-level/power-cap/TTM/unified-memory topology, NVIDIA power/clock mutation capability, wired-memory-sysctl, pmset, Omarchy, and power-profiles-daemon capability so mixed manual host batches are green-lit per target before any mutation.
+  - Intel graphics receives PCI/xe/i915 inventory, PCIe link, kernel ReBAR sysfs, and xe hwmon power-limit diagnostics; explicit experimental `intelpowercap` writes positive xe `power1_max` values within `power1_rated_max`, deliberately refuses `0` because that disables protection, supports PCI targeting, warns when hardware clamps the value, and rolls back exact microWatt originals. xe/i915 force-probe flags, firmware changes, fan control, and runtime selection remain non-automated;
+  - remote SSH probes report Apple Silicon, AMD GPU/power-level/power-cap/TTM/unified-memory topology, Intel xe power-cap interface, NVIDIA power/clock mutation capability, wired-memory-sysctl, pmset, Omarchy, and power-profiles-daemon capability so mixed manual host batches are green-lit per target before any mutation.
 
 - **Adaptive preflight detection** before local and remote apply:
   - OS, kernel, DGX release where present, NVIDIA driver, and firmware versions where exposed through fwupd;
@@ -83,7 +83,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   - experiments are off by default, progressively disclosed, and require an explicit acknowledgement before entering final review;
   - each experiment states evidence maturity, benefit, trade-off, risk, and rollback expectations;
   - final review repeats the exact experimental targets before mutation.
-- **Experimental `thp` target**: transparent-hugepage `never` mode can be tested explicitly for fragmentation/pressure-sensitive workloads; it is applied immediately, persisted through tmpfiles, reversible, and warned as bandwidth/workload-dependent.
+- **Experimental `thp` target**: transparent-hugepage `never` mode remains the conservative default, while explicit `madvise` and high-risk `always` modes can now be tested through `--thp-mode`; the implementation uses `defer+madvise` defrag outside `never`, applies immediately, persists through tmpfiles, restores exact original enabled/defrag modes, and warns that evidence is workload-dependent.
 - **Friction-reduced guided setup UX**:
   - bare `aituner` opens the same guided setup as `aituner setup`;
   - trusted SSH peer discovery runs in the background instead of blocking menu startup;
