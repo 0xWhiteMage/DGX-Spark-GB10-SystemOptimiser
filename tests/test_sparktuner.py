@@ -23,6 +23,7 @@ REMOTE_TEST_ROOT = Path(tempfile.gettempdir())
 REMOTE_TEST_PATH = str(REMOTE_TEST_ROOT / "sparktuner.remote")
 REMOTE_TEST_INSTALL_PATH = REMOTE_TEST_ROOT / "sparktuner"
 TEST_ONLY_CREDENTIAL = "test-only-credential"
+TEST_ONLY_CREDENTIAL_ALT = "test-only-credential-alt"
 
 
 class UtilityTests(unittest.TestCase):
@@ -811,11 +812,11 @@ class UtilityTests(unittest.TestCase):
 
     def test_interrupted_cluster_apply_preserves_sudo_secret_for_rollback(self):
         args = self.wizard_args(hosts="user@spark-b", host=None, yes=True, ssh_password_auth=False, dry_run=False)
-        args.sudo_password_text = "sudosecret"
+        args.sudo_password_text = TEST_ONLY_CREDENTIAL
         infos = [{"host": "user@spark-b", "linux": True, "detected": True, "description": "DGX Spark", "sudo_nopasswd": True, "python": True, "error": "", "source": "manual"}]
         with mock.patch.object(mod, "probe_cluster_candidates", return_value=infos), mock.patch.object(mod, "remote_apply", side_effect=KeyboardInterrupt), self.assertRaises(KeyboardInterrupt), contextlib.redirect_stdout(io.StringIO()):
             mod.perform_cluster_apply(["cpu"], args)
-        self.assertEqual(args.sudo_password_text, "sudosecret")
+        self.assertEqual(args.sudo_password_text, TEST_ONLY_CREDENTIAL)
 
     def test_noninteractive_cluster_apply_requires_passwordless_sudo_before_mutation(self):
         args = self.wizard_args(hosts="user@spark-b", host=None, yes=True, ssh_password_auth=False, dry_run=False)
@@ -827,7 +828,7 @@ class UtilityTests(unittest.TestCase):
 
     def test_cluster_preflight_can_verify_explicit_sudo_password_before_mutation(self):
         args = self.wizard_args(dry_run=False)
-        args.sudo_password_text = "sudosecret"
+        args.sudo_password_text = TEST_ONLY_CREDENTIAL
         infos = [{"host": "user@spark-b", "linux": True, "detected": True, "description": "DGX Spark", "sudo_nopasswd": False, "python": True, "error": "", "source": "manual"}]
         with mock.patch.object(mod, "ssh_probe_sudo_with_password", return_value=True) as probe, contextlib.redirect_stdout(io.StringIO()) as output:
             mod.cluster_greenlight(infos, args, require_sudo_nopasswd=True)
@@ -1016,9 +1017,9 @@ class UtilityTests(unittest.TestCase):
 
     def test_cluster_sudo_password_prompt_is_shared_and_in_memory(self):
         args = types.SimpleNamespace(sudo_password_auth=True, sudo_password_text=None)
-        with mock.patch.object(mod.sys.stdin, "isatty", return_value=True), mock.patch.object(mod.getpass, "getpass", return_value="secret") as prompt:
+        with mock.patch.object(mod.sys.stdin, "isatty", return_value=True), mock.patch.object(mod.getpass, "getpass", return_value=TEST_ONLY_CREDENTIAL) as prompt:
             mod.ensure_sudo_password(args, shared=True)
-        self.assertEqual(args.sudo_password_text, "secret")
+        self.assertEqual(args.sudo_password_text, TEST_ONLY_CREDENTIAL)
         self.assertIn("every cluster host", prompt.call_args.args[0])
 
     def test_tui_reviewed_cluster_hosts_are_frozen_for_apply(self):
@@ -1037,7 +1038,7 @@ class UtilityTests(unittest.TestCase):
     def test_remote_ssh_drop_rolls_back_interrupted_and_completed_targets(self):
         args = self.wizard_args(host="user@spark", dry_run=False)
         returns = iter([0, 255])
-        with mock.patch.object(mod, "copy_remote_script", return_value="/tmp/sparktuner"), mock.patch.object(mod, "stream_ssh_lines", side_effect=lambda *args_, **kwargs: next(returns)), mock.patch.object(mod, "remote_undo") as undo, mock.patch.object(mod, "cleanup_remote_script"), self.assertRaisesRegex(RuntimeError, "remote apply failed"):
+        with mock.patch.object(mod, "copy_remote_script", return_value=str(REMOTE_TEST_INSTALL_PATH)), mock.patch.object(mod, "stream_ssh_lines", side_effect=lambda *args_, **kwargs: next(returns)), mock.patch.object(mod, "remote_undo") as undo, mock.patch.object(mod, "cleanup_remote_script"), self.assertRaisesRegex(RuntimeError, "remote apply failed"):
             mod.remote_apply("user@spark", ["cpu", "gpu"], args, line_callback=lambda line: None)
         self.assertEqual(undo.call_args_list[0], mock.call("user@spark", [], args, interrupted=True, strict_known=False))
         self.assertEqual(undo.call_args_list[1], mock.call("user@spark", ["cpu"], args, strict_known=False))
@@ -1153,24 +1154,24 @@ class UtilityTests(unittest.TestCase):
 
     def test_remote_apply_uses_explicit_sudo_password_without_ssh_password(self):
         args = self.wizard_args(host="user@spark", dry_run=False)
-        args.sudo_password_text = "sudosecret"
+        args.sudo_password_text = TEST_ONLY_CREDENTIAL
         seen = {}
         def stream(host, command, password, callback, input_text=None, **kwargs):
             seen["command"] = command
             seen["ssh_password"] = password
             seen["input_text"] = input_text
             return 0
-        with mock.patch.object(mod, "copy_remote_script", return_value="/tmp/sparktuner"), mock.patch.object(mod, "stream_ssh_lines", side_effect=stream), mock.patch.object(mod, "cleanup_remote_script"):
+        with mock.patch.object(mod, "copy_remote_script", return_value=str(REMOTE_TEST_INSTALL_PATH)), mock.patch.object(mod, "stream_ssh_lines", side_effect=stream), mock.patch.object(mod, "cleanup_remote_script"):
             mod.remote_apply("user@spark", ["cpu"], args, line_callback=lambda line: None)
         self.assertIn("sudo -S", seen["command"])
         self.assertIsNone(seen["ssh_password"])
-        self.assertEqual(seen["input_text"], "sudosecret\n")
+        self.assertEqual(seen["input_text"], TEST_ONLY_CREDENTIAL + "\n")
 
 
     def test_remote_apply_runs_targets_separately_and_rolls_back_completed_targets(self):
         args = self.wizard_args(host="user@spark", dry_run=False)
         returns = iter([0, 0, 1])
-        with mock.patch.object(mod, "copy_remote_script", return_value="/tmp/sparktuner"), mock.patch.object(mod, "stream_ssh_lines", side_effect=lambda *args_, **kwargs: next(returns)) as stream, mock.patch.object(mod, "remote_undo") as undo, mock.patch.object(mod, "cleanup_remote_script"), self.assertRaisesRegex(RuntimeError, "memory"):
+        with mock.patch.object(mod, "copy_remote_script", return_value=str(REMOTE_TEST_INSTALL_PATH)), mock.patch.object(mod, "stream_ssh_lines", side_effect=lambda *args_, **kwargs: next(returns)) as stream, mock.patch.object(mod, "remote_undo") as undo, mock.patch.object(mod, "cleanup_remote_script"), self.assertRaisesRegex(RuntimeError, "memory"):
             mod.remote_apply("user@spark", ["cpu", "gpu", "memory"], args, line_callback=lambda line: None)
         self.assertEqual(stream.call_count, 3)
         # remote_undo reverses apply-order targets itself; passing pre-reversed targets would double-reverse them.
@@ -1179,7 +1180,7 @@ class UtilityTests(unittest.TestCase):
 
     def test_remote_dry_run_uses_one_payload_invocation(self):
         args = self.wizard_args(host="user@spark", dry_run=True)
-        with mock.patch.object(mod, "copy_remote_script", return_value="/tmp/sparktuner"), mock.patch.object(mod, "stream_ssh_lines", return_value=0) as stream, mock.patch.object(mod, "cleanup_remote_script"):
+        with mock.patch.object(mod, "copy_remote_script", return_value=str(REMOTE_TEST_INSTALL_PATH)), mock.patch.object(mod, "stream_ssh_lines", return_value=0) as stream, mock.patch.object(mod, "cleanup_remote_script"):
             mod.remote_apply("user@spark", ["cpu", "gpu"], args, line_callback=lambda line: None)
         self.assertEqual(stream.call_count, 1)
         self.assertIn("apply cpu gpu", stream.call_args.args[1])
@@ -1190,18 +1191,18 @@ class UtilityTests(unittest.TestCase):
         def cancel_after_first(*args_, **kwargs):
             args.cancel_apply.set()
             return 0
-        with mock.patch.object(mod, "copy_remote_script", return_value="/tmp/sparktuner"), mock.patch.object(mod, "stream_ssh_lines", side_effect=cancel_after_first) as stream, mock.patch.object(mod, "remote_undo") as undo, mock.patch.object(mod, "cleanup_remote_script"), self.assertRaises(KeyboardInterrupt):
+        with mock.patch.object(mod, "copy_remote_script", return_value=str(REMOTE_TEST_INSTALL_PATH)), mock.patch.object(mod, "stream_ssh_lines", side_effect=cancel_after_first) as stream, mock.patch.object(mod, "remote_undo") as undo, mock.patch.object(mod, "cleanup_remote_script"), self.assertRaises(KeyboardInterrupt):
             mod.remote_apply("user@spark", ["cpu", "gpu"], args, line_callback=lambda line: None)
         self.assertEqual(stream.call_count, 1)
         undo.assert_called_once_with("user@spark", ["cpu"], args, strict_known=False)
 
     def test_sudo_password_falls_back_to_ssh_password(self):
         args = self.wizard_args()
-        args.ssh_password_text = "samepassword"
+        args.ssh_password_text = TEST_ONLY_CREDENTIAL
         args.ssh_password_auth = True
-        self.assertEqual(mod.sudo_password_value(args), "samepassword")
-        args.sudo_password_text = "different"
-        self.assertEqual(mod.sudo_password_value(args), "different")
+        self.assertEqual(mod.sudo_password_value(args), TEST_ONLY_CREDENTIAL)
+        args.sudo_password_text = TEST_ONLY_CREDENTIAL_ALT
+        self.assertEqual(mod.sudo_password_value(args), TEST_ONLY_CREDENTIAL_ALT)
 
     def test_sudo_password_flag_is_available_for_apply_and_undo(self):
         apply_args = mod.parse_cli_args(["apply", "cpu", "--sudo-password"])
