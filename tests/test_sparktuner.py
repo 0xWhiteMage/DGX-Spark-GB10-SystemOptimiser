@@ -1090,6 +1090,16 @@ class UtilityTests(unittest.TestCase):
         updated = mod.dynamic_spec_copy(spec, args, {"services": False})
         self.assertIn("Requires Idle Services", updated["benefit"])
 
+    def test_short_value_marks_research_recommended_values(self):
+        args = self.wizard_args(cpu="3000", gpu="2200", min_free_mb=512, watermark=100, display="auto", services="standard")
+        self.assertEqual(mod.short_value({"key": "cpu", "value": ""}, args), "3000 MHz rec")
+        self.assertEqual(mod.short_value({"key": "gpu", "value": ""}, args), "2200 MHz rec")
+        self.assertEqual(mod.short_value({"key": "memory", "value": ""}, args), "512 MiB rec")
+        self.assertEqual(mod.short_value({"key": "display", "value": ""}, args, all_enabled={"headless": False}), "Auto rec")
+        self.assertEqual(mod.short_value({"key": "display", "value": ""}, args, all_enabled={"headless": True}), "Auto")
+        args.cpu = "3200"
+        self.assertEqual(mod.short_value({"key": "cpu", "value": ""}, args), "3200 MHz")
+
     def test_short_value_describes_boolean_action_outcomes(self):
         args = types.SimpleNamespace(cpu="3000", gpu="2200", min_free_mb=512, oom_policy="backstop", display="auto", services="standard", firmware_refresh_time="06:00")
         self.assertEqual(mod.short_value({"key": "headless", "value": ""}, args, enabled=False), "Graphical")
