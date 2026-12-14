@@ -6,7 +6,7 @@
     "critical": 0,
     "high": 0,
     "medium": 0,
-    "low": 1,
+    "low": 2,
     "info": 4
   },
   "meta": {
@@ -16,9 +16,9 @@
     "fetched_via": "local path (copied)",
     "mode": "docker (--network none, read-only)",
     "profile": "balanced",
-    "files": 19,
-    "seconds": 8.3,
-    "scanned_at": "2026-12-14T10:58:19Z",
+    "files": 21,
+    "seconds": 10.9,
+    "scanned_at": "2026-12-14T12:31:22Z",
     "tools": {
       "gitleaks": {
         "findings": 0,
@@ -28,7 +28,7 @@
       },
       "semgrep": {
         "findings": 0,
-        "seconds": 2.5,
+        "seconds": 2.0,
         "ok": true,
         "version": "1.188.0"
       },
@@ -40,15 +40,15 @@
       },
       "bandit": {
         "findings": 1,
-        "seconds": 0.9,
+        "seconds": 0.5,
         "ok": true,
         "version": "1.9.4"
       },
       "agent-checks": {
         "findings": 14,
-        "seconds": 2.9,
+        "seconds": 1.9,
         "ok": true,
-        "files": 19
+        "files": 21
       },
       "osv-scanner": {
         "findings": 0,
@@ -106,18 +106,18 @@
         "critical": 0,
         "high": 0,
         "medium": 0,
-        "low": 1,
+        "low": 2,
         "info": 4
       }
     },
     "capabilities": {
-      "files": 19,
+      "files": 21,
       "network": [
         {
           "value": "github.com",
           "file": "CHANGELOG.md",
-          "line": 139,
-          "count": 45,
+          "line": 156,
+          "count": 46,
           "doc": true,
           "test": false,
           "verified": false,
@@ -126,7 +126,7 @@
         {
           "value": "forums.developer.nvidia.com",
           "file": "README.md",
-          "line": 495,
+          "line": 515,
           "count": 12,
           "doc": true,
           "test": false,
@@ -136,7 +136,7 @@
         {
           "value": "docs.nvidia.com",
           "file": "README.md",
-          "line": 270,
+          "line": 290,
           "count": 11,
           "doc": true,
           "test": false,
@@ -166,7 +166,7 @@
         {
           "value": "al-engr.com",
           "file": "README.md",
-          "line": 498,
+          "line": 518,
           "count": 4,
           "doc": true,
           "test": false,
@@ -176,7 +176,7 @@
         {
           "value": "technotim.com",
           "file": "README.md",
-          "line": 505,
+          "line": 525,
           "count": 4,
           "doc": true,
           "test": false,
@@ -186,7 +186,7 @@
         {
           "value": "www.junczys.net",
           "file": "README.md",
-          "line": 270,
+          "line": 290,
           "count": 4,
           "doc": true,
           "test": false,
@@ -196,7 +196,7 @@
         {
           "value": "adithya-rajendran.com",
           "file": "README.md",
-          "line": 498,
+          "line": 518,
           "count": 2,
           "doc": true,
           "test": false,
@@ -206,7 +206,7 @@
         {
           "value": "geetachauhan.substack.com",
           "file": "README.md",
-          "line": 501,
+          "line": 521,
           "count": 2,
           "doc": true,
           "test": false,
@@ -216,7 +216,7 @@
         {
           "value": "kearugalabs.com",
           "file": "README.md",
-          "line": 544,
+          "line": 565,
           "count": 2,
           "doc": true,
           "test": false,
@@ -236,7 +236,7 @@
         {
           "value": "kernelsparks.com",
           "file": "README.md",
-          "line": 508,
+          "line": 528,
           "count": 2,
           "doc": true,
           "test": false,
@@ -246,7 +246,7 @@
         {
           "value": "sparkrun.dev",
           "file": "README.md",
-          "line": 508,
+          "line": 528,
           "count": 2,
           "doc": true,
           "test": false,
@@ -256,7 +256,7 @@
         {
           "value": "www.kernel.org",
           "file": "README.md",
-          "line": 270,
+          "line": 290,
           "count": 2,
           "doc": true,
           "test": false,
@@ -379,7 +379,7 @@
         {
           "value": "exec(",
           "file": "tests/test_sparktuner.py",
-          "line": 2090,
+          "line": 2096,
           "count": 1,
           "doc": false,
           "test": true,
@@ -391,17 +391,17 @@
       "storage": []
     },
     "coverage": {
-      "files_total": 19,
+      "files_total": 21,
       "files_scanned": 10,
-      "bytes_total": 1084364,
-      "bytes_scanned": 251450,
-      "bytes_scanned_pct": 23.2,
+      "bytes_total": 1746197,
+      "bytes_scanned": 254683,
+      "bytes_scanned_pct": 14.6,
       "skipped": {
         "archive": 0,
         "binary": 0,
         "oversize": 0,
         "unreadable": 0,
-        "unsupported": 9
+        "unsupported": 11
       },
       "unscanned_extensions": [
         [
@@ -409,12 +409,12 @@
           6
         ],
         [
-          ".png",
-          2
+          ".gif",
+          3
         ],
         [
-          ".gif",
-          1
+          ".png",
+          2
         ]
       ],
       "languages": {
@@ -427,7 +427,7 @@
     },
     "evidence": {
       "counts": {
-        "static": 5,
+        "static": 6,
         "manifest": 0,
         "dependency": 0,
         "api": 0,
@@ -453,7 +453,7 @@
     "checks": {
       "gha-curl-pipe-shell": {
         "evaluated": true,
-        "files": 19,
+        "files": 21,
         "hits": 0,
         "suppressed": 0,
         "negative": "no workflow pipes a downloaded script into a shell",
@@ -462,7 +462,7 @@
       },
       "gha-unpinned-action": {
         "evaluated": true,
-        "files": 19,
+        "files": 21,
         "hits": 0,
         "suppressed": 0,
         "negative": "no action is referenced by a moving tag/branch instead of a commit SHA",
@@ -471,7 +471,7 @@
       },
       "gha-pwn-request": {
         "evaluated": true,
-        "files": 19,
+        "files": 21,
         "hits": 0,
         "suppressed": 0,
         "negative": "no pull_request_target/workflow_run workflow checks out the PR head with secrets",
@@ -480,7 +480,7 @@
       },
       "npm lifecycle script 'postinstall' runs automatically on install": {
         "evaluated": true,
-        "files": 19,
+        "files": 21,
         "hits": 0,
         "suppressed": 0,
         "negative": "no npm lifecycle hook runs automatically on install",
@@ -489,7 +489,7 @@
       },
       "Download-and-execute": {
         "evaluated": true,
-        "files": 19,
+        "files": 21,
         "hits": 0,
         "suppressed": 0,
         "negative": "no installer/script is downloaded and executed",
@@ -498,7 +498,7 @@
       },
       "gguf-chat-template-command": {
         "evaluated": true,
-        "files": 19,
+        "files": 21,
         "hits": 0,
         "suppressed": 0,
         "negative": "no GGUF chat template makes the model print a shell command",
@@ -507,7 +507,7 @@
       },
       "Code reads secrets/credentials near a network call": {
         "evaluated": true,
-        "files": 19,
+        "files": 21,
         "hits": 0,
         "suppressed": 0,
         "negative": "no credential file is read next to a network sink",
@@ -516,7 +516,7 @@
       },
       "import-time-network": {
         "evaluated": true,
-        "files": 19,
+        "files": 21,
         "hits": 0,
         "suppressed": 0,
         "negative": "no network call runs at module scope",
@@ -525,7 +525,7 @@
       },
       "third-party-script": {
         "evaluated": true,
-        "files": 19,
+        "files": 21,
         "hits": 0,
         "suppressed": 0,
         "negative": "no script is loaded from a third-party host",
@@ -534,7 +534,7 @@
       },
       "cookie-flags": {
         "evaluated": true,
-        "files": 19,
+        "files": 21,
         "hits": 0,
         "suppressed": 0,
         "negative": "no cookie is written without Secure/SameSite where it matters",
@@ -543,7 +543,7 @@
       },
       "pii-in-url": {
         "evaluated": true,
-        "files": 19,
+        "files": 21,
         "hits": 0,
         "suppressed": 0,
         "negative": "no PII is placed in URL query parameters",
@@ -554,9 +554,9 @@
     "image_ref": "ghcr.io/javierbits/repobeagle:v1.205.0",
     "image_digest": "ghcr.io/javierbits/repobeagle@sha256:3c8d2d88be8508a71d4c941e9fcf4b911150b5bd13423e9f95b361ec6f0528f2",
     "toolchain_ref": "04f272460f6c36b5debb90ce8a03b927800a9bae",
-    "run_url": "https://github.com/0xWhiteMage/DGX-Spark-GB10-SystemOptimiser/actions/runs/49270420423",
+    "run_url": "https://github.com/0xWhiteMage/DGX-Spark-GB10-SystemOptimiser/actions/runs/49286709577",
     "scanned_repo": "0xWhiteMage/DGX-Spark-GB10-SystemOptimiser",
-    "scanned_sha": "f8b65940763eb9dececb70de3f679ae810044ec1"
+    "scanned_sha": "8d81cb4cb5e74426b7bcc822ac8309ba7e033734"
   },
   "privacy_summary": {
     "network": [
@@ -586,6 +586,19 @@
       "owner": "unowned"
     },
     {
+      "tool": "agent-checks",
+      "severity": "low",
+      "rule": "Coverage-low",
+      "file": "(repo)",
+      "line": 0,
+      "title": "Coverage-low: only 14.6% of source bytes were inspected",
+      "snippet": "10/21 files",
+      "meaning": "Large or unsupported files are skipped, so a GREEN verdict over them is not evidence of safety.",
+      "evidence": "static",
+      "remediation": "inspect the large or unsupported files manually; the verdict does not cover them",
+      "owner": "unowned"
+    },
+    {
       "tool": "privacy",
       "severity": "info",
       "rule": "upload-surface",
@@ -603,7 +616,7 @@
       "severity": "info",
       "rule": "external-endpoint",
       "file": "tests/test_sparktuner.py",
-      "line": 2150,
+      "line": 2156,
       "title": "external-endpoint: kearugalabs.com",
       "snippet": "self.assertEqual(mod.COMPANY_URL, \"https://kearugalabs.com\")",
       "meaning": "Unknown third-party host kearugalabs.com: test fixture URL.",
@@ -615,7 +628,7 @@
       "severity": "info",
       "rule": "external-endpoint",
       "file": "tests/test_sparktuner.py",
-      "line": 2149,
+      "line": 2155,
       "title": "external-endpoint: x.com",
       "snippet": "self.assertEqual(mod.X_URL, \"https://x.com/0xWhiteMage\")",
       "meaning": "Network destination x.com (known platform/infrastructure).",
@@ -845,7 +858,7 @@
       }
     }
   ],
-  "raw_findings_count": 15,
+  "raw_findings_count": 16,
   "notes": [
     "guarddog: no python/npm package manifest at repo root (skipped)",
     "suppressed 10 finding(s) via .repobeagleignore: data-retention, gha-write-permissions, pii-email, referrer-policy, upload-limit",
