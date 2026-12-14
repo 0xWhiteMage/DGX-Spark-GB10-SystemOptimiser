@@ -1,12 +1,12 @@
 {
   "version": "1.205.0",
-  "verdict": "YELLOW",
-  "why": "No critical issues; 0 high, 5 medium, 6 low findings worth a look",
+  "verdict": "GREEN",
+  "why": "No significant findings from any scanner",
   "counts": {
     "critical": 0,
     "high": 0,
-    "medium": 5,
-    "low": 6,
+    "medium": 0,
+    "low": 1,
     "info": 4
   },
   "meta": {
@@ -17,8 +17,8 @@
     "mode": "docker (--network none, read-only)",
     "profile": "balanced",
     "files": 19,
-    "seconds": 12.1,
-    "scanned_at": "2026-12-14T09:48:02Z",
+    "seconds": 7.7,
+    "scanned_at": "2026-12-14T10:53:29Z",
     "tools": {
       "gitleaks": {
         "findings": 0,
@@ -28,7 +28,7 @@
       },
       "semgrep": {
         "findings": 0,
-        "seconds": 2.5,
+        "seconds": 2.4,
         "ok": true,
         "version": "1.188.0"
       },
@@ -39,7 +39,7 @@
         "version": "3.2.0"
       },
       "bandit": {
-        "findings": 11,
+        "findings": 1,
         "seconds": 0.9,
         "ok": true,
         "version": "1.9.4"
@@ -105,8 +105,8 @@
       "unowned": {
         "critical": 0,
         "high": 0,
-        "medium": 5,
-        "low": 6,
+        "medium": 0,
+        "low": 1,
         "info": 4
       }
     },
@@ -379,7 +379,7 @@
         {
           "value": "exec(",
           "file": "tests/test_sparktuner.py",
-          "line": 2089,
+          "line": 2090,
           "count": 1,
           "doc": false,
           "test": true,
@@ -393,8 +393,8 @@
     "coverage": {
       "files_total": 19,
       "files_scanned": 10,
-      "bytes_total": 1082998,
-      "bytes_scanned": 249960,
+      "bytes_total": 1083219,
+      "bytes_scanned": 250181,
       "bytes_scanned_pct": 23.1,
       "skipped": {
         "archive": 0,
@@ -427,7 +427,7 @@
     },
     "evidence": {
       "counts": {
-        "static": 15,
+        "static": 5,
         "manifest": 0,
         "dependency": 0,
         "api": 0,
@@ -554,9 +554,9 @@
     "image_ref": "ghcr.io/javierbits/repobeagle:v1.205.0",
     "image_digest": "ghcr.io/javierbits/repobeagle@sha256:3c8d2d88be8508a71d4c941e9fcf4b911150b5bd13423e9f95b361ec6f0528f2",
     "toolchain_ref": "04f272460f6c36b5debb90ce8a03b927800a9bae",
-    "run_url": "https://github.com/0xWhiteMage/DGX-Spark-GB10-SystemOptimiser/actions/runs/49257931936",
+    "run_url": "https://github.com/0xWhiteMage/DGX-Spark-GB10-SystemOptimiser/actions/runs/49269599295",
     "scanned_repo": "0xWhiteMage/DGX-Spark-GB10-SystemOptimiser",
-    "scanned_sha": "635b95d2ce231189a37577d295c08a72a546803f"
+    "scanned_sha": "68f58018fc7fa3c30a69b48000456af00f48ef68"
   },
   "privacy_summary": {
     "network": [
@@ -574,71 +574,6 @@
   "findings": [
     {
       "tool": "bandit",
-      "severity": "medium",
-      "rule": "Bandit B108",
-      "file": "tests/test_sparktuner.py",
-      "line": 1040,
-      "title": "Bandit B108: hardcoded_tmp_directory",
-      "snippet": "1039 returns = iter([0, 255]) 1040 with mock.patch.object(mod, \"copy_remote_script\", return_value=\"/tmp/sparktuner\"), mock.patch.object(mod, \"stream_ssh_lines\",",
-      "meaning": "Probable insecure usage of temp file/directory.",
-      "evidence": "static",
-      "remediation": "read the bandit rule documentation for the flagged call and fix the call site",
-      "owner": "unowned"
-    },
-    {
-      "tool": "bandit",
-      "severity": "medium",
-      "rule": "Bandit B108",
-      "file": "tests/test_sparktuner.py",
-      "line": 1163,
-      "title": "Bandit B108: hardcoded_tmp_directory",
-      "snippet": "1162 return 0 1163 with mock.patch.object(mod, \"copy_remote_script\", return_value=\"/tmp/sparktuner\"), mock.patch.object(mod, \"stream_ssh_lines\", side_effect=str",
-      "meaning": "Probable insecure usage of temp file/directory.",
-      "evidence": "static",
-      "remediation": "read the bandit rule documentation for the flagged call and fix the call site",
-      "owner": "unowned"
-    },
-    {
-      "tool": "bandit",
-      "severity": "medium",
-      "rule": "Bandit B108",
-      "file": "tests/test_sparktuner.py",
-      "line": 1173,
-      "title": "Bandit B108: hardcoded_tmp_directory",
-      "snippet": "1172 returns = iter([0, 0, 1]) 1173 with mock.patch.object(mod, \"copy_remote_script\", return_value=\"/tmp/sparktuner\"), mock.patch.object(mod, \"stream_ssh_lines\"",
-      "meaning": "Probable insecure usage of temp file/directory.",
-      "evidence": "static",
-      "remediation": "read the bandit rule documentation for the flagged call and fix the call site",
-      "owner": "unowned"
-    },
-    {
-      "tool": "bandit",
-      "severity": "medium",
-      "rule": "Bandit B108",
-      "file": "tests/test_sparktuner.py",
-      "line": 1182,
-      "title": "Bandit B108: hardcoded_tmp_directory",
-      "snippet": "1181 args = self.wizard_args(host=\"user@spark\", dry_run=True) 1182 with mock.patch.object(mod, \"copy_remote_script\", return_value=\"/tmp/sparktuner\"), mock.patch",
-      "meaning": "Probable insecure usage of temp file/directory.",
-      "evidence": "static",
-      "remediation": "read the bandit rule documentation for the flagged call and fix the call site",
-      "owner": "unowned"
-    },
-    {
-      "tool": "bandit",
-      "severity": "medium",
-      "rule": "Bandit B108",
-      "file": "tests/test_sparktuner.py",
-      "line": 1193,
-      "title": "Bandit B108: hardcoded_tmp_directory",
-      "snippet": "1192 return 0 1193 with mock.patch.object(mod, \"copy_remote_script\", return_value=\"/tmp/sparktuner\"), mock.patch.object(mod, \"stream_ssh_lines\", side_effect=can",
-      "meaning": "Probable insecure usage of temp file/directory.",
-      "evidence": "static",
-      "remediation": "read the bandit rule documentation for the flagged call and fix the call site",
-      "owner": "unowned"
-    },
-    {
-      "tool": "bandit",
       "severity": "low",
       "rule": "Bandit B404",
       "file": "tests/test_sparktuner.py",
@@ -646,71 +581,6 @@
       "title": "Bandit B404: blacklist",
       "snippet": "7 import struct 8 import subprocess 9 import tempfile",
       "meaning": "Consider possible security implications associated with the subprocess module.",
-      "evidence": "static",
-      "remediation": "read the bandit rule documentation for the flagged call and fix the call site",
-      "owner": "unowned"
-    },
-    {
-      "tool": "bandit",
-      "severity": "low",
-      "rule": "Bandit B105",
-      "file": "tests/test_sparktuner.py",
-      "line": 814,
-      "title": "Bandit B105: hardcoded_password_string",
-      "snippet": "813 args = self.wizard_args(hosts=\"user@spark-b\", host=None, yes=True, ssh_password_auth=False, dry_run=False) 814 args.sudo_password_text = \"sudosecret\" 815 in",
-      "meaning": "Possible hardcoded password: 'sudosecret'",
-      "evidence": "static",
-      "remediation": "read the bandit rule documentation for the flagged call and fix the call site",
-      "owner": "unowned"
-    },
-    {
-      "tool": "bandit",
-      "severity": "low",
-      "rule": "Bandit B105",
-      "file": "tests/test_sparktuner.py",
-      "line": 830,
-      "title": "Bandit B105: hardcoded_password_string",
-      "snippet": "829 args = self.wizard_args(dry_run=False) 830 args.sudo_password_text = \"sudosecret\" 831 infos = [{\"host\": \"user@spark-b\", \"linux\": True, \"detected\": True, \"de",
-      "meaning": "Possible hardcoded password: 'sudosecret'",
-      "evidence": "static",
-      "remediation": "read the bandit rule documentation for the flagged call and fix the call site",
-      "owner": "unowned"
-    },
-    {
-      "tool": "bandit",
-      "severity": "low",
-      "rule": "Bandit B105",
-      "file": "tests/test_sparktuner.py",
-      "line": 1156,
-      "title": "Bandit B105: hardcoded_password_string",
-      "snippet": "1155 args = self.wizard_args(host=\"user@spark\", dry_run=False) 1156 args.sudo_password_text = \"sudosecret\" 1157 seen = {}",
-      "meaning": "Possible hardcoded password: 'sudosecret'",
-      "evidence": "static",
-      "remediation": "read the bandit rule documentation for the flagged call and fix the call site",
-      "owner": "unowned"
-    },
-    {
-      "tool": "bandit",
-      "severity": "low",
-      "rule": "Bandit B105",
-      "file": "tests/test_sparktuner.py",
-      "line": 1200,
-      "title": "Bandit B105: hardcoded_password_string",
-      "snippet": "1199 args = self.wizard_args() 1200 args.ssh_password_text = \"samepassword\" 1201 args.ssh_password_auth = True",
-      "meaning": "Possible hardcoded password: 'samepassword'",
-      "evidence": "static",
-      "remediation": "read the bandit rule documentation for the flagged call and fix the call site",
-      "owner": "unowned"
-    },
-    {
-      "tool": "bandit",
-      "severity": "low",
-      "rule": "Bandit B105",
-      "file": "tests/test_sparktuner.py",
-      "line": 1203,
-      "title": "Bandit B105: hardcoded_password_string",
-      "snippet": "1202 self.assertEqual(mod.sudo_password_value(args), \"samepassword\") 1203 args.sudo_password_text = \"different\" 1204 self.assertEqual(mod.sudo_password_value(ar",
-      "meaning": "Possible hardcoded password: 'different'",
       "evidence": "static",
       "remediation": "read the bandit rule documentation for the flagged call and fix the call site",
       "owner": "unowned"
@@ -733,7 +603,7 @@
       "severity": "info",
       "rule": "external-endpoint",
       "file": "tests/test_sparktuner.py",
-      "line": 2149,
+      "line": 2150,
       "title": "external-endpoint: kearugalabs.com",
       "snippet": "self.assertEqual(mod.COMPANY_URL, \"https://kearugalabs.com\")",
       "meaning": "Unknown third-party host kearugalabs.com: test fixture URL.",
@@ -745,7 +615,7 @@
       "severity": "info",
       "rule": "external-endpoint",
       "file": "tests/test_sparktuner.py",
-      "line": 2148,
+      "line": 2149,
       "title": "external-endpoint: x.com",
       "snippet": "self.assertEqual(mod.X_URL, \"https://x.com/0xWhiteMage\")",
       "meaning": "Network destination x.com (known platform/infrastructure).",
@@ -975,7 +845,7 @@
       }
     }
   ],
-  "raw_findings_count": 25,
+  "raw_findings_count": 15,
   "notes": [
     "guarddog: no python/npm package manifest at repo root (skipped)",
     "suppressed 10 finding(s) via .repobeagleignore: data-retention, gha-write-permissions, pii-email, referrer-policy, upload-limit",
@@ -983,8 +853,7 @@
     "owners: no CODEOWNERS found; every finding is unowned"
   ],
   "recommended_actions": [
-    "Read the listed findings before trusting it; most may be benign, but confirm each.",
-    "Install only in an isolated environment (container/VM/throwaway user) with no secrets present.",
-    "Don't let an AI agent auto-run its install steps or MCP servers without reviewing them."
+    "No red flags found by static analysis. Still pin versions and install in a venv/container.",
+    "Static scanning can't prove safety; it does not observe runtime behavior."
   ]
 }
