@@ -1641,6 +1641,16 @@ def perform_cluster_apply(targets, args, line_callback=None):
         clear_remote_passwords(args, preserve_sudo=True)
     print("\nCluster sync complete for: " + ", ".join(completed))
     print("Run `sparktuner cluster` to inspect the topology again, or verify each peer with `sparktuner status --host <peer>`.")
+    boot_targets = selected_boot_recovery_targets(targets)
+    if boot_targets:
+        print("Reboot required on each applied peer for boot-affecting changes: " + ", ".join(boot_targets))
+    rollback_lines = cluster_rollback_lines(targets, completed)
+    if rollback_lines:
+        print("Rollback if needed, per host:")
+        for line in rollback_lines:
+            print("  " + line)
+    if "firmware" in targets:
+        print("Firmware updates are permanent and are not covered by rollback.")
 
 
 def cluster(args):
@@ -5622,6 +5632,20 @@ def apply_targets(targets, args):
         raise
 
 
+def cluster_rollback_lines(targets, hosts):
+    reversible = [target for target in targets if target != "firmware"]
+    if not reversible:
+        return []
+    target_text = " ".join(reversible)
+    lines = []
+    for host in hosts:
+        if host == "local":
+            lines.append("local: sudo sparktuner reset " + target_text)
+        else:
+            lines.append(f"{host}: sparktuner reset {target_text} --host {shlex.quote(host)}")
+    return lines
+
+
 def print_apply_completion(targets, args, remote=False):
     boot_targets = selected_boot_recovery_targets(targets)
     target_text = ", ".join(boot_targets)
@@ -5652,7 +5676,16 @@ def print_tui_completion_summary(targets, args):
             print("\nApply finished for targets: " + ", ".join(targets))
             if boot_targets:
                 print("Reboot required for boot-affecting changes: " + ", ".join(boot_targets))
-            print(rollback_review_text(targets, args))
+            hosts = manual_cluster_hosts(args)
+            if getattr(args, "include_local", False) and "local" not in hosts:
+                hosts.insert(0, "local")
+            rollback_lines = cluster_rollback_lines(targets, hosts)
+            if rollback_lines:
+                print("Rollback if needed, per host:")
+                for line in rollback_lines:
+                    print("  " + line)
+            if "firmware" in targets:
+                print("Firmware updates are permanent and are not covered by rollback.")
         return
     print_apply_completion(targets, args, remote=bool(getattr(args, "host", None)))
 

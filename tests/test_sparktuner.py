@@ -1061,6 +1061,10 @@ class UtilityTests(unittest.TestCase):
             mod.perform_cluster_apply(["storage"], args)
         self.assertEqual(calls, [("user@one", ["storage"])])
 
+    def test_cluster_rollback_lines_are_per_host_and_exclude_firmware(self):
+        lines = mod.cluster_rollback_lines(["cpu", "firmware", "headless"], ["local", "user@spark"])
+        self.assertEqual(lines, ["local: sudo sparktuner reset cpu headless", "user@spark: sparktuner reset cpu headless --host user@spark"])
+
     def test_undo_does_not_claim_reboot_for_unapplied_boot_target(self):
         state = {"originals": {}, "applied_targets": []}
         args = types.SimpleNamespace(host=None, dry_run=True, targets=["headless"], interrupted_rollback=False)
