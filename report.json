@@ -1,11 +1,11 @@
 {
   "version": "1.205.0",
   "verdict": "YELLOW",
-  "why": "No critical issues; 0 high, 4 medium, 6 low findings worth a look",
+  "why": "No critical issues; 0 high, 5 medium, 6 low findings worth a look",
   "counts": {
     "critical": 0,
     "high": 0,
-    "medium": 4,
+    "medium": 5,
     "low": 6,
     "info": 4
   },
@@ -16,19 +16,19 @@
     "fetched_via": "local path (copied)",
     "mode": "docker (--network none, read-only)",
     "profile": "balanced",
-    "files": 18,
-    "seconds": 9.6,
-    "scanned_at": "2026-12-14T09:11:57Z",
+    "files": 19,
+    "seconds": 10.9,
+    "scanned_at": "2026-12-14T09:46:01Z",
     "tools": {
       "gitleaks": {
         "findings": 0,
-        "seconds": 0.6,
+        "seconds": 0.7,
         "ok": true,
         "version": "8.30.1"
       },
       "semgrep": {
         "findings": 0,
-        "seconds": 2.0,
+        "seconds": 2.2,
         "ok": true,
         "version": "1.188.0"
       },
@@ -39,16 +39,16 @@
         "version": "3.2.0"
       },
       "bandit": {
-        "findings": 10,
-        "seconds": 0.5,
+        "findings": 11,
+        "seconds": 0.6,
         "ok": true,
         "version": "1.9.4"
       },
       "agent-checks": {
-        "findings": 13,
-        "seconds": 1.6,
+        "findings": 14,
+        "seconds": 2.3,
         "ok": true,
-        "files": 18
+        "files": 19
       },
       "osv-scanner": {
         "findings": 0,
@@ -57,7 +57,7 @@
         "version": "2.7.0"
       }
     },
-    "suppressed": 9,
+    "suppressed": 10,
     "suppressions": [
       {
         "rule": "pii-email",
@@ -105,19 +105,19 @@
       "unowned": {
         "critical": 0,
         "high": 0,
-        "medium": 4,
+        "medium": 5,
         "low": 6,
         "info": 4
       }
     },
     "capabilities": {
-      "files": 18,
+      "files": 19,
       "network": [
         {
           "value": "github.com",
           "file": "CHANGELOG.md",
-          "line": 117,
-          "count": 43,
+          "line": 125,
+          "count": 44,
           "doc": true,
           "test": false,
           "verified": false,
@@ -126,7 +126,7 @@
         {
           "value": "forums.developer.nvidia.com",
           "file": "README.md",
-          "line": 490,
+          "line": 495,
           "count": 12,
           "doc": true,
           "test": false,
@@ -136,7 +136,7 @@
         {
           "value": "docs.nvidia.com",
           "file": "README.md",
-          "line": 265,
+          "line": 270,
           "count": 11,
           "doc": true,
           "test": false,
@@ -166,7 +166,7 @@
         {
           "value": "al-engr.com",
           "file": "README.md",
-          "line": 493,
+          "line": 498,
           "count": 4,
           "doc": true,
           "test": false,
@@ -176,7 +176,7 @@
         {
           "value": "technotim.com",
           "file": "README.md",
-          "line": 500,
+          "line": 505,
           "count": 4,
           "doc": true,
           "test": false,
@@ -186,7 +186,7 @@
         {
           "value": "www.junczys.net",
           "file": "README.md",
-          "line": 265,
+          "line": 270,
           "count": 4,
           "doc": true,
           "test": false,
@@ -196,7 +196,7 @@
         {
           "value": "adithya-rajendran.com",
           "file": "README.md",
-          "line": 493,
+          "line": 498,
           "count": 2,
           "doc": true,
           "test": false,
@@ -206,7 +206,7 @@
         {
           "value": "geetachauhan.substack.com",
           "file": "README.md",
-          "line": 496,
+          "line": 501,
           "count": 2,
           "doc": true,
           "test": false,
@@ -216,7 +216,7 @@
         {
           "value": "kearugalabs.com",
           "file": "README.md",
-          "line": 538,
+          "line": 543,
           "count": 2,
           "doc": true,
           "test": false,
@@ -236,7 +236,7 @@
         {
           "value": "kernelsparks.com",
           "file": "README.md",
-          "line": 503,
+          "line": 508,
           "count": 2,
           "doc": true,
           "test": false,
@@ -246,7 +246,7 @@
         {
           "value": "sparkrun.dev",
           "file": "README.md",
-          "line": 503,
+          "line": 508,
           "count": 2,
           "doc": true,
           "test": false,
@@ -256,7 +256,7 @@
         {
           "value": "www.kernel.org",
           "file": "README.md",
-          "line": 265,
+          "line": 270,
           "count": 2,
           "doc": true,
           "test": false,
@@ -379,7 +379,7 @@
         {
           "value": "exec(",
           "file": "tests/test_sparktuner.py",
-          "line": 1982,
+          "line": 2089,
           "count": 1,
           "doc": false,
           "test": true,
@@ -391,11 +391,11 @@
       "storage": []
     },
     "coverage": {
-      "files_total": 18,
-      "files_scanned": 9,
-      "bytes_total": 869887,
-      "bytes_scanned": 236840,
-      "bytes_scanned_pct": 27.2,
+      "files_total": 19,
+      "files_scanned": 10,
+      "bytes_total": 1082998,
+      "bytes_scanned": 249960,
+      "bytes_scanned_pct": 23.1,
       "skipped": {
         "archive": 0,
         "binary": 0,
@@ -427,7 +427,7 @@
     },
     "evidence": {
       "counts": {
-        "static": 14,
+        "static": 15,
         "manifest": 0,
         "dependency": 0,
         "api": 0,
@@ -453,7 +453,7 @@
     "checks": {
       "gha-curl-pipe-shell": {
         "evaluated": true,
-        "files": 18,
+        "files": 19,
         "hits": 0,
         "suppressed": 0,
         "negative": "no workflow pipes a downloaded script into a shell",
@@ -462,7 +462,7 @@
       },
       "gha-unpinned-action": {
         "evaluated": true,
-        "files": 18,
+        "files": 19,
         "hits": 0,
         "suppressed": 0,
         "negative": "no action is referenced by a moving tag/branch instead of a commit SHA",
@@ -471,7 +471,7 @@
       },
       "gha-pwn-request": {
         "evaluated": true,
-        "files": 18,
+        "files": 19,
         "hits": 0,
         "suppressed": 0,
         "negative": "no pull_request_target/workflow_run workflow checks out the PR head with secrets",
@@ -480,7 +480,7 @@
       },
       "npm lifecycle script 'postinstall' runs automatically on install": {
         "evaluated": true,
-        "files": 18,
+        "files": 19,
         "hits": 0,
         "suppressed": 0,
         "negative": "no npm lifecycle hook runs automatically on install",
@@ -489,7 +489,7 @@
       },
       "Download-and-execute": {
         "evaluated": true,
-        "files": 18,
+        "files": 19,
         "hits": 0,
         "suppressed": 0,
         "negative": "no installer/script is downloaded and executed",
@@ -498,7 +498,7 @@
       },
       "gguf-chat-template-command": {
         "evaluated": true,
-        "files": 18,
+        "files": 19,
         "hits": 0,
         "suppressed": 0,
         "negative": "no GGUF chat template makes the model print a shell command",
@@ -507,7 +507,7 @@
       },
       "Code reads secrets/credentials near a network call": {
         "evaluated": true,
-        "files": 18,
+        "files": 19,
         "hits": 0,
         "suppressed": 0,
         "negative": "no credential file is read next to a network sink",
@@ -516,7 +516,7 @@
       },
       "import-time-network": {
         "evaluated": true,
-        "files": 18,
+        "files": 19,
         "hits": 0,
         "suppressed": 0,
         "negative": "no network call runs at module scope",
@@ -525,7 +525,7 @@
       },
       "third-party-script": {
         "evaluated": true,
-        "files": 18,
+        "files": 19,
         "hits": 0,
         "suppressed": 0,
         "negative": "no script is loaded from a third-party host",
@@ -534,7 +534,7 @@
       },
       "cookie-flags": {
         "evaluated": true,
-        "files": 18,
+        "files": 19,
         "hits": 0,
         "suppressed": 0,
         "negative": "no cookie is written without Secure/SameSite where it matters",
@@ -543,7 +543,7 @@
       },
       "pii-in-url": {
         "evaluated": true,
-        "files": 18,
+        "files": 19,
         "hits": 0,
         "suppressed": 0,
         "negative": "no PII is placed in URL query parameters",
@@ -554,9 +554,9 @@
     "image_ref": "ghcr.io/javierbits/repobeagle:v1.205.0",
     "image_digest": "ghcr.io/javierbits/repobeagle@sha256:3c8d2d88be8508a71d4c941e9fcf4b911150b5bd13423e9f95b361ec6f0528f2",
     "toolchain_ref": "04f272460f6c36b5debb90ce8a03b927800a9bae",
-    "run_url": "https://github.com/0xWhiteMage/DGX-Spark-GB10-SystemOptimiser/actions/runs/49251530534",
+    "run_url": "https://github.com/0xWhiteMage/DGX-Spark-GB10-SystemOptimiser/actions/runs/49257582852",
     "scanned_repo": "0xWhiteMage/DGX-Spark-GB10-SystemOptimiser",
-    "scanned_sha": "1194941abbaaaa1c28ec93a77e6cd4d80624f49d"
+    "scanned_sha": "635b95d2ce231189a37577d295c08a72a546803f"
   },
   "privacy_summary": {
     "network": [
@@ -577,9 +577,9 @@
       "severity": "medium",
       "rule": "Bandit B108",
       "file": "tests/test_sparktuner.py",
-      "line": 1056,
+      "line": 1040,
       "title": "Bandit B108: hardcoded_tmp_directory",
-      "snippet": "1055 return 0 1056 with mock.patch.object(mod, \"copy_remote_script\", return_value=\"/tmp/sparktuner\"), mock.patch.object(mod, \"stream_ssh_lines\", side_effect=str",
+      "snippet": "1039 returns = iter([0, 255]) 1040 with mock.patch.object(mod, \"copy_remote_script\", return_value=\"/tmp/sparktuner\"), mock.patch.object(mod, \"stream_ssh_lines\",",
       "meaning": "Probable insecure usage of temp file/directory.",
       "evidence": "static",
       "remediation": "read the bandit rule documentation for the flagged call and fix the call site",
@@ -590,9 +590,9 @@
       "severity": "medium",
       "rule": "Bandit B108",
       "file": "tests/test_sparktuner.py",
-      "line": 1066,
+      "line": 1163,
       "title": "Bandit B108: hardcoded_tmp_directory",
-      "snippet": "1065 returns = iter([0, 0, 1]) 1066 with mock.patch.object(mod, \"copy_remote_script\", return_value=\"/tmp/sparktuner\"), mock.patch.object(mod, \"stream_ssh_lines\"",
+      "snippet": "1162 return 0 1163 with mock.patch.object(mod, \"copy_remote_script\", return_value=\"/tmp/sparktuner\"), mock.patch.object(mod, \"stream_ssh_lines\", side_effect=str",
       "meaning": "Probable insecure usage of temp file/directory.",
       "evidence": "static",
       "remediation": "read the bandit rule documentation for the flagged call and fix the call site",
@@ -603,9 +603,9 @@
       "severity": "medium",
       "rule": "Bandit B108",
       "file": "tests/test_sparktuner.py",
-      "line": 1075,
+      "line": 1173,
       "title": "Bandit B108: hardcoded_tmp_directory",
-      "snippet": "1074 args = self.wizard_args(host=\"user@spark\", dry_run=True) 1075 with mock.patch.object(mod, \"copy_remote_script\", return_value=\"/tmp/sparktuner\"), mock.patch",
+      "snippet": "1172 returns = iter([0, 0, 1]) 1173 with mock.patch.object(mod, \"copy_remote_script\", return_value=\"/tmp/sparktuner\"), mock.patch.object(mod, \"stream_ssh_lines\"",
       "meaning": "Probable insecure usage of temp file/directory.",
       "evidence": "static",
       "remediation": "read the bandit rule documentation for the flagged call and fix the call site",
@@ -616,9 +616,22 @@
       "severity": "medium",
       "rule": "Bandit B108",
       "file": "tests/test_sparktuner.py",
-      "line": 1086,
+      "line": 1182,
       "title": "Bandit B108: hardcoded_tmp_directory",
-      "snippet": "1085 return 0 1086 with mock.patch.object(mod, \"copy_remote_script\", return_value=\"/tmp/sparktuner\"), mock.patch.object(mod, \"stream_ssh_lines\", side_effect=can",
+      "snippet": "1181 args = self.wizard_args(host=\"user@spark\", dry_run=True) 1182 with mock.patch.object(mod, \"copy_remote_script\", return_value=\"/tmp/sparktuner\"), mock.patch",
+      "meaning": "Probable insecure usage of temp file/directory.",
+      "evidence": "static",
+      "remediation": "read the bandit rule documentation for the flagged call and fix the call site",
+      "owner": "unowned"
+    },
+    {
+      "tool": "bandit",
+      "severity": "medium",
+      "rule": "Bandit B108",
+      "file": "tests/test_sparktuner.py",
+      "line": 1193,
+      "title": "Bandit B108: hardcoded_tmp_directory",
+      "snippet": "1192 return 0 1193 with mock.patch.object(mod, \"copy_remote_script\", return_value=\"/tmp/sparktuner\"), mock.patch.object(mod, \"stream_ssh_lines\", side_effect=can",
       "meaning": "Probable insecure usage of temp file/directory.",
       "evidence": "static",
       "remediation": "read the bandit rule documentation for the flagged call and fix the call site",
@@ -668,9 +681,9 @@
       "severity": "low",
       "rule": "Bandit B105",
       "file": "tests/test_sparktuner.py",
-      "line": 1049,
+      "line": 1156,
       "title": "Bandit B105: hardcoded_password_string",
-      "snippet": "1048 args = self.wizard_args(host=\"user@spark\", dry_run=False) 1049 args.sudo_password_text = \"sudosecret\" 1050 seen = {}",
+      "snippet": "1155 args = self.wizard_args(host=\"user@spark\", dry_run=False) 1156 args.sudo_password_text = \"sudosecret\" 1157 seen = {}",
       "meaning": "Possible hardcoded password: 'sudosecret'",
       "evidence": "static",
       "remediation": "read the bandit rule documentation for the flagged call and fix the call site",
@@ -681,9 +694,9 @@
       "severity": "low",
       "rule": "Bandit B105",
       "file": "tests/test_sparktuner.py",
-      "line": 1093,
+      "line": 1200,
       "title": "Bandit B105: hardcoded_password_string",
-      "snippet": "1092 args = self.wizard_args() 1093 args.ssh_password_text = \"samepassword\" 1094 args.ssh_password_auth = True",
+      "snippet": "1199 args = self.wizard_args() 1200 args.ssh_password_text = \"samepassword\" 1201 args.ssh_password_auth = True",
       "meaning": "Possible hardcoded password: 'samepassword'",
       "evidence": "static",
       "remediation": "read the bandit rule documentation for the flagged call and fix the call site",
@@ -694,9 +707,9 @@
       "severity": "low",
       "rule": "Bandit B105",
       "file": "tests/test_sparktuner.py",
-      "line": 1096,
+      "line": 1203,
       "title": "Bandit B105: hardcoded_password_string",
-      "snippet": "1095 self.assertEqual(mod.sudo_password_value(args), \"samepassword\") 1096 args.sudo_password_text = \"different\" 1097 self.assertEqual(mod.sudo_password_value(ar",
+      "snippet": "1202 self.assertEqual(mod.sudo_password_value(args), \"samepassword\") 1203 args.sudo_password_text = \"different\" 1204 self.assertEqual(mod.sudo_password_value(ar",
       "meaning": "Possible hardcoded password: 'different'",
       "evidence": "static",
       "remediation": "read the bandit rule documentation for the flagged call and fix the call site",
@@ -720,7 +733,7 @@
       "severity": "info",
       "rule": "external-endpoint",
       "file": "tests/test_sparktuner.py",
-      "line": 2042,
+      "line": 2149,
       "title": "external-endpoint: kearugalabs.com",
       "snippet": "self.assertEqual(mod.COMPANY_URL, \"https://kearugalabs.com\")",
       "meaning": "Unknown third-party host kearugalabs.com: test fixture URL.",
@@ -732,7 +745,7 @@
       "severity": "info",
       "rule": "external-endpoint",
       "file": "tests/test_sparktuner.py",
-      "line": 2041,
+      "line": 2148,
       "title": "external-endpoint: x.com",
       "snippet": "self.assertEqual(mod.X_URL, \"https://x.com/0xWhiteMage\")",
       "meaning": "Network destination x.com (known platform/infrastructure).",
@@ -902,6 +915,27 @@
       "tool": "privacy",
       "severity": "info",
       "rule": "pii-email",
+      "file": "SECURITY.md",
+      "line": 1,
+      "title": "pii-email: docs: 1 address(es) in SECURITY.md",
+      "snippet": "m***@kearugalabs.com",
+      "meaning": "Docs publish these email addresses (contact/maintainer info); confirm they are meant to be public.",
+      "evidence": "static",
+      "remediation": "move the value to config/env, or mark it as an example so the rule can ignore it",
+      "owner": "unowned",
+      "suppressed": true,
+      "suppression": {
+        "rule": "pii-email",
+        "reason": "intentional public maintainer contact, not collected user data",
+        "until": "2027-12-10",
+        "line": 2,
+        "status": "active"
+      }
+    },
+    {
+      "tool": "privacy",
+      "severity": "info",
+      "rule": "pii-email",
       "file": "tests/test_sparktuner.py",
       "line": 1,
       "title": "pii-email: docs: 1 address(es) in tests/test_sparktuner.py",
@@ -941,10 +975,10 @@
       }
     }
   ],
-  "raw_findings_count": 23,
+  "raw_findings_count": 25,
   "notes": [
     "guarddog: no python/npm package manifest at repo root (skipped)",
-    "suppressed 9 finding(s) via .repobeagleignore: data-retention, gha-write-permissions, pii-email, referrer-policy, upload-limit",
+    "suppressed 10 finding(s) via .repobeagleignore: data-retention, gha-write-permissions, pii-email, referrer-policy, upload-limit",
     "AI review skipped (set BEAGLE_LLM_URL to enable; REPO_GUARD_LLM_URL also accepted)",
     "owners: no CODEOWNERS found; every finding is unowned"
   ],
