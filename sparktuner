@@ -496,16 +496,20 @@ def load_state():
     try:
         state = json.loads(text)
     except json.JSONDecodeError as exc:
-        raise RuntimeError(f"rollback state {STATE_PATH} is corrupt; move it aside or restore it before applying") from exc
+        raise RuntimeError(f"rollback state {STATE_PATH} is corrupt; move it aside only after backing it up (moving it discards recorded rollback originals) or restore it before applying") from exc
     if not isinstance(state, dict):
-        raise RuntimeError(f"rollback state {STATE_PATH} has an invalid shape; move it aside or restore it before applying")  # noqa: TRY004
+        raise RuntimeError(f"rollback state {STATE_PATH} has an invalid shape; move it aside only after backing it up (moving it discards recorded rollback originals) or restore it before applying")  # noqa: TRY004
     originals = state.get("originals", {})
     active = state.get("active_apply", {})
     if not isinstance(originals, dict) or not isinstance(active, dict):
-        raise RuntimeError(f"rollback state {STATE_PATH} has an invalid shape; move it aside or restore it before applying")  # noqa: TRY004
+        raise RuntimeError(f"rollback state {STATE_PATH} has an invalid shape; move it aside only after backing it up (moving it discards recorded rollback originals) or restore it before applying")  # noqa: TRY004
     applied_targets = state.get("applied_targets", [])
     if not isinstance(applied_targets, list) or not all(isinstance(target, str) for target in applied_targets):
-        raise RuntimeError(f"rollback state {STATE_PATH} has an invalid applied-target history; move it aside or restore it before applying")
+        raise RuntimeError(f"rollback state {STATE_PATH} has an invalid applied-target history; move it aside only after backing it up (moving it discards recorded rollback originals) or restore it before applying")
+    active_targets = active.get("targets", [])
+    active_files = active.get("files", {})
+    if not isinstance(active_targets, list) or not isinstance(active_files, dict):
+        raise RuntimeError(f"rollback state {STATE_PATH} has an invalid shape; move it aside only after backing it up (moving it discards recorded rollback originals) or restore it before applying")  # noqa: TRY004
     return state
 
 
@@ -703,23 +707,6 @@ def unit_state(unit):
     return {"enabled": enabled, "active": active}
 
 
-@contextlib.contextmanager
-def block_package_service_start(dry_run):
-    policy = Path("/usr/sbin/policy-rc.d")
-    if dry_run or policy.exists():
-        yield
-        return
-    content = b"#!/bin/sh\n# Temporary sparktuner package-install guard.\nexit 101\n"
-    atomic_write_bytes(policy, content, 0o755)
-    try:
-        yield
-    finally:
-        try:
-            policy.unlink()
-        except FileNotFoundError:
-            pass
-
-
 def apt_install(packages, dry_run):
     if not shutil.which("apt-get"):
         raise RuntimeError("apt-get is required; install these packages manually: " + ", ".join(packages))
@@ -729,11 +716,10 @@ def apt_install(packages, dry_run):
     print(f"+ apt-get install {' '.join(packages)}")
     if dry_run:
         return
-    with block_package_service_start(False):
-        if not APT_UPDATED:
-            run_change(["apt-get", "update"], False, timeout=600, env=env)
-            APT_UPDATED = True
-        run_change(["apt-get", "install", "-y", *packages], False, timeout=1800, env=env)
+    if not APT_UPDATED:
+        run_change(["apt-get", "update"], False, timeout=600, env=env)
+        APT_UPDATED = True
+    run_change(["apt-get", "install", "-y", *packages], False, timeout=1800, env=env)
 
 
 def detect_hardware():
@@ -944,6 +930,21 @@ def clear_remote_passwords(args, preserve_sudo=False):
     args.sudo_password_text = sudo_password
 
 
+def ensure_sudo_password(args, shared=False):
+    if not getattr(args, "sudo_password_auth", False) or getattr(args, "sudo_password_text", None):
+        return
+    if not sys.stdin.isatty():
+        raise SystemExit("error: --sudo-password requires an interactive terminal; configure passwordless sudo for automation")
+    prompt = "Shared remote sudo password for every cluster host: " if shared else "Remote sudo password: "
+    try:
+        password = getpass.getpass(prompt)
+    except EOFError:
+        raise SystemExit("error: sudo password prompt ended before input; configure passwordless sudo for automation") from None
+    if not password:
+        raise SystemExit("error: empty remote sudo password; omit --sudo-password to use passwordless sudo or interactive sudo")
+    args.sudo_password_text = password
+
+
 def ensure_ssh_password(args):
     if not getattr(args, "ssh_password_auth", False) or password_value(args) is not None:
         return
@@ -966,13 +967,20 @@ def validate_password_auth(password):
 def ssh_hostname_key(value):
     bracketed = bracketed_ssh_target_parts(value or "")
     if bracketed:
-        return f"{bracketed[1].lower()}:{bracketed[2]}"
-    return split_ssh_target(value or "")[1].strip("[]").lower()
+        user, hostname, port = bracketed
+        hostkey = hostname.lower() if port == 22 else f"{hostname.lower()}:{port}"
+        return f"{user or ''}@{hostkey}"
+    user, hostname = split_ssh_target(value or "")
+    return f"{user or ''}@{hostname.strip('[]').lower()}"
+
+
+def ssh_machine_key(value):
+    return ssh_hostname_key(value).split("@", 1)[1]
 
 
 def effective_ssh_jump(args, host):
     jump = getattr(args, "ssh_via", None)
-    if not jump or ssh_hostname_key(jump) == ssh_hostname_key(host):
+    if not jump or ssh_machine_key(jump) == ssh_machine_key(host):
         return None
     return jump
 
@@ -992,6 +1000,13 @@ SSH_PROBE_SCRIPT = (
 )
 
 
+def ssh_probe_error_text(error, host):
+    text = str(error or "ssh failed")
+    if "host key verification failed" in text.lower():
+        return f"host key is not trusted for {host}; connect once with normal `ssh {host}`, verify the fingerprint, then rerun sparktuner"
+    return text
+
+
 def ssh_probe_host(host, connect_timeout=4, password=None, strict_known=False, jump=None):
     cmd = ssh_command(host, SSH_PROBE_SCRIPT, connect_timeout, password=password, strict_known=strict_known, jump=jump)
     try:
@@ -1000,7 +1015,7 @@ def ssh_probe_host(host, connect_timeout=4, password=None, strict_known=False, j
         return {"host": host, "linux": False, "detected": False, "description": "", "sudo_nopasswd": False, "python": False, "error": str(exc)}
     if result.returncode:
         error = (result.stderr or result.stdout).strip().splitlines()
-        return {"host": host, "linux": False, "detected": False, "description": "", "sudo_nopasswd": False, "python": False, "error": error[-1] if error else "ssh failed"}
+        return {"host": host, "linux": False, "detected": False, "description": "", "sudo_nopasswd": False, "python": False, "error": ssh_probe_error_text(error[-1] if error else "ssh failed", host)}
     lines = result.stdout.splitlines()
     uname_line = next((line for line in lines if line.startswith("__SPARKTUNER_UNAME__")), "")
     system = uname_line.removeprefix("__SPARKTUNER_UNAME__").strip()
@@ -1034,11 +1049,7 @@ def prepare_ssh_connection(args):
         raise SystemExit("error: ssh is required for --host remote tuning")
     normalize_bare_ip_host(args)
     ensure_ssh_password(args)
-    if getattr(args, "sudo_password_auth", False) and not getattr(args, "sudo_password_text", None):
-        try:
-            args.sudo_password_text = getpass.getpass("Remote sudo password: ") or None
-        except EOFError:
-            raise SystemExit("aborted") from None
+    ensure_sudo_password(args)
     validate_ssh_via(args)
     password = password_value(args)
     validate_password_auth(password)
@@ -1189,7 +1200,7 @@ def copy_remote_script(host, password=None, strict_known=False, jump=None):
 
 def remote_argv(remote_path, targets, args, streaming=False, sudo_password=False):
     validate_oom_options(args)
-    argv = [remote_path, "apply", *targets, "--yes", "--remote-payload"]
+    argv = ["python3", remote_path, "apply", *targets, "--yes", "--remote-payload"]
     if args.dry_run:
         argv.append("--dry-run")
     if args.allow_non_gb10:
@@ -1306,6 +1317,12 @@ def remote_apply(host, targets, args, line_callback=None):
                 result = subprocess.run(ssh_command(host, remote_command, tty=tty, password=password, strict_known=strict_known, jump=jump), input=input_data, check=False, **ssh_kwargs(password))
                 returncode = result.returncode
             if returncode:
+                if returncode == 255 and not args.dry_run:
+                    print(f"warning: SSH to {host} failed during {target_label}; attempting interrupted remote rollback", file=sys.stderr, flush=True)
+                    try:
+                        remote_undo(host, [], args, interrupted=True, strict_known=strict_known)
+                    except (KeyboardInterrupt, RuntimeError, OSError, subprocess.CalledProcessError, SystemExit) as recovery_error:
+                        print(f"warning: interrupted remote rollback on {host} is incomplete: {exception_text(recovery_error)}", file=sys.stderr)
                 raise RuntimeError(f"remote apply failed on {host} while applying {target_label} ({returncode})")
             completed_targets.extend(target_group)
         args.apply_started = False
@@ -1313,7 +1330,7 @@ def remote_apply(host, targets, args, line_callback=None):
         if completed_targets and not args.dry_run:
             print(f"warning: rolling back {len(completed_targets)} completed remote target(s) on {host}", file=sys.stderr, flush=True)
             try:
-                remote_undo(host, completed_targets, args)
+                remote_undo(host, list(completed_targets), args, strict_known=strict_known)
             except (KeyboardInterrupt, RuntimeError, OSError, subprocess.CalledProcessError, SystemExit) as rollback_error:
                 print(f"warning: rollback of completed remote targets on {host} is incomplete: {exception_text(rollback_error)}", file=sys.stderr)
         raise
@@ -1323,7 +1340,7 @@ def remote_apply(host, targets, args, line_callback=None):
 
 
 def remote_undo_argv(remote_path, targets, args, interrupted=False, sudo_password=False):
-    argv = [remote_path, "undo", *targets]
+    argv = ["python3", remote_path, "undo", *targets]
     if interrupted:
         argv.append("--interrupted-rollback")
     if args.dry_run:
@@ -1335,9 +1352,10 @@ def remote_undo_argv(remote_path, targets, args, interrupted=False, sudo_passwor
     return argv
 
 
-def remote_undo(host, targets, args, interrupted=False):
+def remote_undo(host, targets, args, interrupted=False, strict_known=None):
     password = password_value(args)
-    strict_known = bool(getattr(args, "cluster", False))
+    if strict_known is None:
+        strict_known = bool(getattr(args, "cluster", False))
     jump = effective_ssh_jump(args, host)
     remote_path = copy_remote_script(host, password, strict_known=strict_known, jump=jump)
     try:
@@ -1360,7 +1378,7 @@ def remote_undo(host, targets, args, interrupted=False):
 def remote_status(host, password=None, jump=None):
     remote_path = copy_remote_script(host, password, jump=jump)
     try:
-        result = subprocess.run(ssh_command(host, shlex.quote(remote_path) + " status", password=password, jump=jump), check=False, timeout=30, **ssh_kwargs(password))
+        result = subprocess.run(ssh_command(host, "python3 " + shlex.quote(remote_path) + " status", password=password, jump=jump), check=False, timeout=30, **ssh_kwargs(password))
         if result.returncode:
             raise RuntimeError(f"remote status failed on {host} ({result.returncode})")
     finally:
@@ -1426,15 +1444,25 @@ def cluster_candidates(args):
     entries = []
     for host in manual_cluster_hosts(args):
         entries.append({"host": host, "source": "manual", "strict_known": False})
-    if getattr(args, "cluster", False):
+    if getattr(args, "cluster", False) and not getattr(args, "cluster_hosts", None):
         for info in discover_ssh_target_details():
             entries.append({"host": info["host"], "source": "discovered", "strict_known": True, "description": info.get("description")})
     unique = []
     seen = set()
+    machine_seen = {}
+    machine_warnings = set()
     for entry in entries:
-        if entry["host"] not in seen:
-            seen.add(entry["host"])
-            unique.append(entry)
+        key = ssh_hostname_key(entry["host"])
+        if key in seen:
+            continue
+        seen.add(key)
+        machine_key = ssh_machine_key(entry["host"])
+        previous = machine_seen.get(machine_key)
+        if previous and machine_key not in machine_warnings:
+            print(f"warning: {previous} and {entry['host']} appear to target the same machine through different SSH users/aliases; machine-wide tuning may be applied twice", file=sys.stderr)
+            machine_warnings.add(machine_key)
+        machine_seen.setdefault(machine_key, entry["host"])
+        unique.append(entry)
     return unique
 
 
@@ -1538,9 +1566,33 @@ def confirm_cluster_apply(hosts, args, tui=False):
         raise SystemExit("aborted")
 
 
+def rollback_completed_cluster_peers(completed, targets, args, infos):
+    if getattr(args, "dry_run", False):
+        return
+    for completed_host in reversed(completed):
+        print(f"warning: rolling back completed cluster peer {completed_host}", file=sys.stderr, flush=True)
+        try:
+            if completed_host == "local":
+                rollback_args = copy.copy(args)
+                rollback_args.host = None
+                rollback_args.targets = list(targets)
+                rollback_args.dry_run = False
+                undo(rollback_args)
+            else:
+                completed_info = next((info for info in infos if info.get("host") == completed_host), {})
+                remote_undo(completed_host, list(targets), args, strict_known=completed_info.get("source") == "discovered")
+        except (KeyboardInterrupt, RuntimeError, OSError, subprocess.CalledProcessError, SystemExit) as rollback_error:
+            print(f"warning: rollback of completed cluster peer {completed_host} is incomplete: {exception_text(rollback_error)}", file=sys.stderr)
+            if completed_host == "local":
+                print(f"warning: manual recovery command: sudo sparktuner reset {' '.join(targets)}", file=sys.stderr)
+            else:
+                print(f"warning: manual recovery command: sparktuner reset {' '.join(targets)} --host {completed_host}", file=sys.stderr)
+
+
 def perform_cluster_apply(targets, args, line_callback=None):
     validate_cluster_request(args)
     validate_ssh_via(args)
+    ensure_sudo_password(args, shared=True)
     entries = cluster_candidates(args)
     if not entries:
         raise SystemExit("error: no trusted GB10 SSH peers were discovered; add them to SSH config/known_hosts, use --hosts, or use --host")
@@ -1575,9 +1627,15 @@ def perform_cluster_apply(targets, args, line_callback=None):
     except KeyboardInterrupt:
         if current and current != "local":
             args.cluster_interrupted_host = current
+        if completed:
+            print("warning: cluster apply interrupted; completed peers will be rolled back best-effort", file=sys.stderr, flush=True)
+            rollback_completed_cluster_peers(completed, targets, args, infos)
         raise
     except (RuntimeError, OSError, subprocess.CalledProcessError) as exc:
-        raise RuntimeError(f"cluster apply stopped at {current}: {exc}; completed peers: {', '.join(completed) or 'none'}") from exc
+        if completed:
+            print("warning: cluster apply failed; completed peers will be rolled back best-effort", file=sys.stderr, flush=True)
+            rollback_completed_cluster_peers(completed, targets, args, infos)
+        raise RuntimeError(f"cluster apply stopped at {current}: {exc}; completed peers were rolled back best-effort: {', '.join(completed) or 'none'}") from exc
     finally:
         args.host = None
         clear_remote_passwords(args, preserve_sudo=True)
@@ -3012,6 +3070,18 @@ def headless_fan_check(dry_run, force):
     return fan_units
 
 
+def ssh_recovery_available():
+    if platform.system() != "Linux":
+        return True
+    for unit in ("ssh.service", "sshd.service"):
+        if unit_exists(unit) and unit_state(unit).get("active") == "active":
+            return True
+    for unit in ("ssh.socket", "sshd.socket"):
+        if unit_exists(unit) and unit_state(unit).get("enabled") in {"enabled", "static", "indirect"}:
+            return True
+    return False
+
+
 def apply_headless(dry_run, state, force=False):
     fan_units = headless_fan_check(dry_run, force)
     versions = firmware_versions() if fan_units else {}
@@ -3021,12 +3091,24 @@ def apply_headless(dry_run, state, force=False):
     rpms = fan_rpms()
     hottest = hottest_thermal_c()
     if rpms and max(rpms) == 0 and hottest is not None and hottest >= 70:
-        print(f"warning: fan tachometer reads 0 RPM at {hottest:.0f} C; check cooling before headless boot")
-    current = probe(["systemctl", "get-default"]).stdout.strip()
+        message = f"fan tachometer reads 0 RPM at {hottest:.0f} C; check cooling before headless boot"
+        if not dry_run and not force:
+            raise RuntimeError(message + "; refusing to switch to headless while cooling is uncertain")
+        print("warning: " + message)
+    if not dry_run and not ssh_recovery_available():
+        message = "no active or enabled SSH service/socket was detected; headless boot can remove the graphical recovery path"
+        if not force:
+            raise RuntimeError(message + "; enable SSH first or rerun with --force only if local-console recovery is acceptable")
+        print("warning: " + message)
+    current_result = probe(["systemctl", "get-default"])
+    current = current_result.stdout.strip()
+    if not dry_run and (current_result.returncode or not current):
+        raise RuntimeError("could not read the current systemd default target; rollback would be incomplete")
     if current:
         remember(state, "default_target", current)
     run_change(["systemctl", "set-default", "multi-user.target"], dry_run)
     print("note: this takes effect at the next boot; desktop packages remain installed")
+    print("note: recovery without reinstalling: use SSH or Ctrl+Alt+F2, run `sudo sparktuner reset headless`, then reboot or run `sudo systemctl isolate graphical.target`")
 
 
 def protect_service_content(memory_min="256M"):
@@ -3256,6 +3338,22 @@ def firmware_update(dry_run):
     if result.returncode:
         raise RuntimeError(f"fwupdmgr upgrade failed ({result.returncode}); see fwupdmgr output above")
     print("note: NVIDIA documents this path for DGX Spark Founders Edition; OEM GB10 systems may use maker-specific firmware channels")
+
+
+def firmware_command(args):
+    require_root(args.dry_run)
+    check_platform(args)
+    print("warning: firmware updates can require reboots, have OEM-specific recovery implications, and cannot be rolled back by this tool")
+    print("planned firmware commands: fwupdmgr refresh; fwupdmgr upgrade")
+    if args.dry_run:
+        firmware_update(True)
+        return
+    if not getattr(args, "yes", False):
+        if not sys.stdin.isatty():
+            raise SystemExit("error: refusing firmware update without confirmation; rerun with --yes after reviewing the firmware risk")
+        if not ask_yes_no("Run fwupdmgr refresh and upgrade now?", False):
+            raise SystemExit("aborted")
+    firmware_update(False)
 
 
 def merge_missing_defaults(current, defaults, prefix=""):
@@ -3516,27 +3614,150 @@ def apply_skips(targets, skips, keep_desktop=False):
     return [target for target in targets if target not in skipped]
 
 
+BOOT_RECOVERY_TARGETS = {"display", "headless", "driver", "cppc", "kdump"}
+DASHBOARD_UPDATE_WARNING = "DGX Dashboard update checks will be disabled; firmware metadata refresh stays enabled and updates become manual"
+BOOT_RECOVERY_WARNING = "Boot-affecting selections need reboot and rollback also needs reboot; keep local-console or SSH recovery access before applying"
+CLUSTER_PAYLOAD_WARNING = "Every remote host receives a temporary sparktuner copy over SSH; it is removed after use, while selected system changes remain persistent as listed"
+HOST_KEY_WARNING = "SSH uses strict existing host-key trust; connect once with normal ssh and verify the fingerprint before using a new manual/relay target"
+
+TARGET_EFFECT_TAGS = {
+    "time": "persistent /etc/chrony/chrony.conf + service state",
+    "cpu": "applies now + persists /etc/systemd/system/dgxgb10-cpu.service at boot",
+    "gpu": "applies now + persists /etc/systemd/system/dgxgb10-gpu.service at boot",
+    "memory": "persists /etc/sysctl.d/99-dgxgb10-memory.conf + memory watchdog service",
+    "storage": "applies now + persists /etc/udev/rules.d/99-dgxgb10-readahead.rules",
+    "display": "persistent UEFI request; next boot + reboot to undo",
+    "headless": "persistent systemd default target; next boot + reboot/reset to undo",
+    "services": "persists systemd service states + fwupd refresh schedule drop-in",
+    "firmware": "irreversible firmware update; reboot possible",
+    "docker": "persists /etc/docker/daemon.json; may restart Docker",
+    "wifi": "persists /etc/NetworkManager/conf.d/99-sparktuner-wifi-powersave.conf",
+    "persistence": "persists nvidia-persistenced service state",
+    "kdump": "persistent GRUB/service state + reboot to undo",
+    "protect": "persists systemd resource-weight drop-ins",
+    "driver": "persists /etc/modprobe.d config + initramfs; reboot to apply/undo",
+    "cppc": "persists /etc/modprobe.d config + initramfs; reboot to apply/undo",
+    "thp": "applies now + persists /etc/tmpfiles.d/sparktuner-thp.conf at boot",
+    "oom": "persists /etc/default/earlyoom + memory watchdog/drop-in policy",
+}
+
+
+def target_effect_tag(target):
+    return TARGET_EFFECT_TAGS.get(target, "configuration change")
+
+
+def review_step_detail(target, args):
+    labels = {
+        "time": "time sync without periodic EFI RTC writes",
+        "cpu": f"CPU P-core cap {args.cpu} MHz with {args.governor}" if str(args.cpu).lower() != "uncapped" else "CPU P-cores uncapped",
+        "gpu": f"GPU clock ceiling {args.gpu} MHz" if str(args.gpu).lower() != "uncapped" else "GPU clock ceiling removed",
+        "memory": f"memory floor {args.min_free_mb} MiB, watermark scale {args.watermark}, watchdog",
+        "storage": f"storage read-ahead {args.readahead} KiB",
+        "display": f"display memory {args.display}",
+        "headless": "boot to multi-user target without desktop",
+        "services": f"service reduction {args.services}" + ("; keep dashboard" if getattr(args, "keep_dashboard", False) else ""),
+        "thp": "transparent hugepages never mode",
+        "oom": "experimental memory guard and earlyoom backstop",
+        "driver": f"NVIDIA coherent memory mode {getattr(args, 'coherent_mode', 'numa')}",
+        "cppc": "CPPC auto_sel_mode fix",
+    }
+    return labels.get(target, target) + " — " + target_effect_tag(target)
+
+
+def services_affected_text(args):
+    groups = ["Bluetooth", "printing", "Snapd"]
+    mode = str(getattr(args, "services", "standard"))
+    if mode in {"standard", "extended"} and not getattr(args, "keep_dashboard", False):
+        groups.append("DGX Dashboard")
+    if mode == "extended":
+        groups.extend(["Avahi", "ModemManager", "Apport", "GNOME Remote Desktop"])
+    return ", ".join(groups)
+
+
+def selected_boot_recovery_targets(targets):
+    return [target for target in targets if target in BOOT_RECOVERY_TARGETS]
+
+
+def rollback_review_text(targets, args):
+    reversible = [target for target in targets if target != "firmware"]
+    if not reversible:
+        return "Rollback: firmware updates are permanent and are not covered by reset"
+    command = "sudo sparktuner reset " + " ".join(reversible)
+    if getattr(args, "host", None):
+        command += " --host " + shlex.quote(args.host)
+    return "Rollback: " + command + " restores first-recorded values best-effort"
+
+
+def review_messages(targets, args):
+    messages = []
+
+    def add(kind, text):
+        if text and text not in [item[1] for item in messages]:
+            messages.append((kind, text))
+
+    if args.dry_run:
+        add("note", "Dry run only: commands/files are previewed and no system changes are written")
+    if getattr(args, "include_local", False) and not args.dry_run and hasattr(os, "geteuid") and os.geteuid() != 0:
+        add("warning", "Including this machine requires root before apply")
+    experimental = [target for target in targets if target in {"thp", "oom", "driver", "cppc"}]
+    if experimental:
+        add("warning", "Experimental selections are evidence-emerging and hardware-validation-limited: " + ", ".join(experimental))
+    if "thp" in targets:
+        add("warning", "THP never mode can reduce fragmentation but may regress memory-bandwidth-sensitive workloads")
+    if "driver" in targets or "cppc" in targets:
+        add("warning", "Driver/CPPC module options regenerate initramfs and require reboot; rollback requires another reboot")
+    if "oom" in targets:
+        add("warning", "Memory guard may terminate the selected GPU workload")
+    if "memory" in targets:
+        add("note", "Memory installs a gated compaction watchdog; compaction can briefly stall the machine")
+    if "display" in targets:
+        add("warning", "Display memory changes apply at next boot" + ("; 0.5 GB is text-console oriented" if display_value(args.display) == "0.5" else ""))
+    if "headless" in targets:
+        add("warning", "Headless mode disables the local desktop at next boot; keep SSH or Ctrl+Alt+F2 recovery access")
+    boot_targets = selected_boot_recovery_targets(targets)
+    if boot_targets:
+        add("warning", BOOT_RECOVERY_WARNING + ": " + ", ".join(boot_targets))
+    if "services" in targets:
+        add("warning", "Services affected: " + services_affected_text(args) + "; they are disabled, not removed")
+        if args.services in {"standard", "extended"} and not getattr(args, "keep_dashboard", False):
+            add("warning", DASHBOARD_UPDATE_WARNING)
+    if "firmware" in targets:
+        add("warning", "Firmware updates can require reboots, have OEM-specific recovery implications, and are irreversible through this tool")
+    if "docker" in targets:
+        add("warning", "Docker hardening may restart Docker and interrupt running containers")
+    if "kdump" in targets:
+        add("warning", "Disabling kdump reduces crash diagnostics and reclaims memory only after reboot")
+    if cluster_batch_requested(args) and not args.dry_run:
+        add("warning", CLUSTER_PAYLOAD_WARNING)
+        add("warning", HOST_KEY_WARNING)
+    elif getattr(args, "host", None):
+        add("warning", HOST_KEY_WARNING)
+    add("note", rollback_review_text(targets, args))
+
+    def priority(item):
+        kind, text = item
+        lower = text.lower()
+        if text.startswith("Dry run only"):
+            return 0
+        if text.startswith("Rollback:"):
+            return 4
+        if kind == "warning" and any(token in lower for token in ("headless", "ssh", "services affected", "dashboard", "boot-affecting", "firmware", "host-key")):
+            return 1
+        if kind == "warning":
+            return 2
+        return 3
+
+    return sorted(messages, key=priority)
+
+
 def confirm_plan(targets, args):
     if not targets:
         raise SystemExit("error: nothing selected")
     print("planned tweaks: " + ", ".join(targets))
-    if "headless" in targets or "services" in targets:
-        print("note: setup is server-oriented; use --keep-desktop and/or --keep-dashboard to opt out")
-    if "memory" in targets:
-        print("note: memory installs a gated compaction watchdog; compaction can briefly stall the machine")
-    if "firmware" in targets:
-        print("warning: firmware updates can require reboots and have OEM-specific recovery implications")
-    if "docker" in targets:
-        print("warning: docker hardening may restart Docker and interrupt running containers")
-    if "kdump" in targets:
-        print("warning: disabling kdump reduces crash diagnostics and reclaims memory only after reboot")
-    experimental = [target for target in targets if target in {"thp", "oom", "driver", "cppc"}]
-    if experimental:
-        print("warning: experimental selections are evidence-emerging and hardware-validation-limited: " + ", ".join(experimental))
-    if "thp" in targets:
-        print("warning: THP never mode can reduce fragmentation but may reduce large-copy bandwidth or regress some AI workloads")
-    if "driver" in targets or "cppc" in targets:
-        print("warning: driver/cppc module options regenerate initramfs and require reboot; verify the exact hardware/kernel guidance first")
+    for target in targets:
+        print("  step: " + review_step_detail(target, args))
+    for kind, message in review_messages(targets, args):
+        print(("warning: " if kind == "warning" else "note: ") + message)
     if args.dry_run or args.yes:
         return
     if not sys.stdin.isatty():
@@ -3706,20 +3927,21 @@ def choice_specs(args):
             "value": f"{args.min_free_mb} MiB / scale {args.watermark}",
         },
         {
-            "key": "display",
-            "title": "Display Memory",
-            "benefit": "Auto recommended; saves ~1.5 GiB",
-            "tradeoff": "Next boot; old firmware may ignore",
-            "question": f"Set display memory to {args.display}?",
-            "value": args.display,
-        },
-        {
             "key": "headless",
             "title": "Headless Boot",
             "benefit": "Frees memory and idle power",
             "tradeoff": "No local desktop; use SSH",
             "question": "Run headless?",
             "value": "multi-user.target",
+            "default": False,
+        },
+        {
+            "key": "display",
+            "title": "Display Memory",
+            "benefit": "Auto recommended; saves ~1.5 GiB",
+            "tradeoff": "Next boot; old firmware may ignore" + ("; text console only" if display_value(args.display) == "0.5" else ""),
+            "question": f"Set display memory to {args.display}?",
+            "value": args.display,
         },
         {
             "key": "services",
@@ -3728,6 +3950,7 @@ def choice_specs(args):
             "tradeoff": "Bluetooth, printing, snaps stop",
             "question": "Disable idle services?",
             "value": args.services,
+            "default": False,
         },
     ]
 
@@ -3873,22 +4096,30 @@ def interactive_setup(args):
     root_error = local_root_error(args)
     if root_error:
         raise SystemExit(root_error)
+    if not getattr(args, "display_explicit", False) and not getattr(args, "display_touched", False):
+        args.display = "auto"
     chosen = {"time", "storage"} - skipped
 
     for spec in choice_specs(args):
-        if wizard_choice(spec["key"], spec["title"], spec["benefit"], spec["tradeoff"], spec["question"], skipped, spec.get("default", True)):
+        if spec["key"] == "display":
+            spec = next(item for item in choice_specs(args) if item["key"] == "display")
+        accepted = wizard_choice(spec["key"], spec["title"], spec["benefit"], spec["tradeoff"], spec["question"], skipped, spec.get("default", True))
+        if accepted:
             chosen.add(spec["key"])
             wizard_customise_value(args, spec["key"])
-            if spec["key"] == "services" and args.services in {"standard", "extended"} and not args.keep_dashboard:
-                disable_dashboard = wizard_choice(
-                    "dashboard",
-                    "DGX Dashboard",
-                    "Removes dashboard memory and update checks",
-                    "NVIDIA's update path; manual updates required",
-                    "Disable DGX Dashboard too?",
-                    set(),
-                )
-                args.keep_dashboard = not disable_dashboard
+        if spec["key"] == "headless" and not getattr(args, "display_explicit", False) and not getattr(args, "display_touched", False):
+            args.display = "0.5" if accepted else "auto"
+        if accepted and spec["key"] == "services" and args.services in {"standard", "extended"} and not args.keep_dashboard:
+            disable_dashboard = wizard_choice(
+                "dashboard",
+                "DGX Dashboard",
+                "Removes dashboard memory and update checks",
+                "NVIDIA's update path; manual updates required",
+                "Disable DGX Dashboard too?",
+                set(),
+                False,
+            )
+            args.keep_dashboard = not disable_dashboard
 
     print()
     wizard_rule()
@@ -3918,13 +4149,10 @@ def interactive_setup(args):
     print(styled("Selected Setup", "1"))
     print("  Target: " + target_review_text(args))
     print("  Steps:  " + ", ".join(targets))
-    experimental = [target for target in targets if target in {"thp", "oom", "driver", "cppc"}]
-    if experimental:
-        print("  Experimental: " + ", ".join(experimental) + " — evidence emerging, validation limited")
-    if "thp" in targets:
-        print("  THP never can reduce fragmentation but may regress memory-bandwidth-sensitive workloads")
-    if "driver" in targets or "cppc" in targets:
-        print("  Driver/CPPC experiments regenerate initramfs and require reboot")
+    for target in targets:
+        print("  step: " + review_step_detail(target, args))
+    for kind, message in review_messages(targets, args):
+        print(("  warning: " if kind == "warning" else "  note: ") + message)
     if not targets:
         raise SystemExit("aborted: nothing selected")
     if not ask_yes_no("Apply this setup now?", False):
@@ -3947,7 +4175,7 @@ def tui_choice_specs(args, skipped):
             "tradeoff": "NVIDIA update path becomes manual",
             "question": "Disable DGX Dashboard?",
             "value": "Requires Services",
-            "enabled": not args.keep_dashboard,
+            "enabled": False,
             "disabled": args.keep_dashboard,
         }
     )
@@ -4393,7 +4621,7 @@ def tui_update_gate(stdscr, args, attrs):
     local_revision = result["local"].get("revision") or "unknown"
     prompt = f"{local_revision[:7]} → {remote_short} on GitHub main"
     while True:
-        draw_update_screen(stdscr, attrs, art_colors, frame, "Update available", (prompt, "U update now · Enter continue with this version"), "updates are syntax-checked before replacing the executable", spinning=False)
+        draw_update_screen(stdscr, attrs, art_colors, frame, "Update available", (prompt, "U update now · Enter continue with this version"), "unsigned GitHub-main build; syntax check is not a signature", spinning=False)
         stdscr.timeout(-1)
         key = stdscr.getch()
         if key in (ord("u"), ord("U"), ord("y"), ord("Y")):
@@ -4439,7 +4667,7 @@ def plain_update_gate(args):
     if result.get("status") != "update":
         return
     try:
-        answer = input(f"update available ({result.get('remote', '')[:7]}); update now? [y/N] ").strip().lower()
+        answer = input(f"update available ({result.get('remote', '')[:7]}); install unsigned GitHub-main build now? [y/N] ").strip().lower()
     except EOFError:
         return None
     if answer not in {"y", "yes"}:
@@ -4505,10 +4733,15 @@ def cluster_review_hosts(args, ssh_targets):
     return hosts
 
 
+def review_wrap(text, width):
+    return textwrap.wrap(str(text), width=max(12, width), break_long_words=False, break_on_hyphens=False) or [""]
+
+
 def tui_confirm_apply(stdscr, args, targets, ssh_targets, scan_status=None):
     import curses
 
     attrs = init_tui_colors(curses)
+    scroll = 0
     while True:
         stdscr.erase()
         height, width = stdscr.getmaxyx()
@@ -4519,77 +4752,75 @@ def tui_confirm_apply(stdscr, args, targets, ssh_targets, scan_status=None):
         tui_center(stdscr, y, f"{BRAND_NAME}  v{VERSION}", attrs["accent"] | attrs["bold"])
         tui_center(stdscr, y + 1, title, attrs["primary"] | attrs["bold"])
         tui_center(stdscr, y + 2, "─" * min(width - 8, 66), attrs["muted"])
-        row = y + 4
 
         cluster_mode = cluster_batch_requested(args)
+        scan_pending = bool(cluster_mode and scan_status and not scan_status.get("done", True) and getattr(args, "cluster", False))
+        hosts = cluster_review_hosts(args, ssh_targets) if cluster_mode else []
+        no_cluster_hosts = bool(cluster_mode and not scan_pending and not hosts)
+        lines = []
+
+        def add(text, attr, indent=0, output=lines):
+            output.append((text, attr, indent))
+
         if cluster_mode:
-            hosts = cluster_review_hosts(args, ssh_targets)
-            tui_write(stdscr, row, x, "Targets", attrs["accent"] | attrs["bold"])
-            row += 1
+            add("Targets", attrs["accent"] | attrs["bold"])
             if hosts:
-                for host in hosts[:3]:
-                    tui_write(stdscr, row, x + 2, "• " + ellipsize(host, content_width - 4), attrs["primary"])
-                    row += 1
-                if len(hosts) > 3:
-                    tui_write(stdscr, row, x + 2, f"… plus {len(hosts) - 3} more", attrs["muted"])
-                    row += 1
+                for line in review_wrap("• " + ", ".join(hosts), content_width - 4):
+                    add(line, attrs["primary"], 2)
             else:
-                tui_write(stdscr, row, x + 2, "No hosts selected yet", attrs["error"] | attrs["bold"])
-                row += 1
-            if scan_status and not scan_status.get("done", True) and getattr(args, "cluster", False):
-                tui_write(stdscr, row, x + 2, "trusted-peer scan is still running", attrs["warn"])
-                row += 1
+                add("• No hosts selected yet", attrs["error"] | attrs["bold"], 2)
+            if scan_pending:
+                add("• trusted-peer scan is still running", attrs["warn"], 2)
         else:
             target = args.host or "local"
-            tui_write(stdscr, row, x, "Target", attrs["accent"] | attrs["bold"])
-            tui_write(stdscr, row, x + 10, ellipsize(target, content_width - 11), attrs["primary"])
-            row += 1
+            add("Target", attrs["accent"] | attrs["bold"])
+            for line in review_wrap(target, content_width - 4):
+                add(line, attrs["primary"], 2)
 
-        row += 1
-        tui_write(stdscr, row, x, "Steps", attrs["accent"] | attrs["bold"])
-        row += 1
-        for line in clipped_wrap(", ".join(targets), content_width - 4, 2):
-            tui_write(stdscr, row, x + 2, line, attrs["primary"])
-            row += 1
+        add("", attrs["muted"])
+        add("Steps", attrs["accent"] | attrs["bold"])
+        for target in targets:
+            for line in review_wrap("• " + review_step_detail(target, args), content_width - 4):
+                add(line, attrs["primary"], 2)
 
-        warnings = []
-        if args.dry_run:
-            warnings.append("Dry run only: no system changes will be written")
-        if getattr(args, "include_local", False) and not args.dry_run and hasattr(os, "geteuid") and os.geteuid() != 0:
-            warnings.append("Including this machine requires root before apply")
-        experimental = [target for target in targets if target in {"thp", "oom", "driver", "cppc"}]
-        if experimental:
-            warnings.append("Experimental: " + ", ".join(experimental) + " — evidence emerging, validation limited")
-        if "thp" in targets:
-            warnings.append("THP never mode may regress memory-bandwidth-sensitive workloads")
-        if "driver" in targets or "cppc" in targets:
-            warnings.append("Driver/CPPC experiments regenerate initramfs and need reboot")
-        if "oom" in targets:
-            warnings.append("Memory guard may terminate the selected GPU workload")
-        if "display" in targets:
-            warnings.append("Display memory changes apply at next boot")
-        if "headless" in targets:
-            warnings.append("Headless mode disables the local desktop at next boot")
-        if cluster_mode and not args.dry_run:
-            warnings.append("Every host is probed first; noninteractive sudo must already work")
-        if "services" in targets:
-            warnings.append("Idle services will be disabled, not removed")
+        warnings = review_messages(targets, args)
         if warnings:
-            row += 1
-            tui_write(stdscr, row, x, "Before you continue", attrs["warn"] | attrs["bold"])
-            row += 1
-            for warning in warnings:
-                for line in clipped_wrap("• " + warning, content_width - 4, 1):
-                    tui_write(stdscr, row, x + 2, line, attrs["warn"])
-                    row += 1
+            add("", attrs["muted"])
+            add("Before you continue", attrs["warn"] | attrs["bold"])
+            for kind, warning in warnings:
+                for line in review_wrap("• " + warning, content_width - 4):
+                    add(line, attrs["warn"] if kind == "warning" else attrs["muted"], 2)
 
-        footer = "Enter Apply · Esc/B Back" if not args.dry_run else "Enter Run dry run · Esc/B Back"
-        tui_center(stdscr, height - 1, footer, attrs["accent"] | attrs["bold"])
+        first_row = y + 4
+        visible_rows = max(1, height - first_row - 2)
+        max_scroll = max(0, len(lines) - visible_rows)
+        scroll = min(scroll, max_scroll)
+        row = first_row
+        for text, attr, indent in lines[scroll : scroll + visible_rows]:
+            tui_write(stdscr, row, x + indent, ellipsize(text, content_width - indent), attr)
+            row += 1
+
+        footer = "Trusted-peer scan still running… · Esc/B Back" if scan_pending else ("No cluster hosts selected · Esc/B Back" if no_cluster_hosts else ("Enter Apply · Esc/B Back" if not args.dry_run else "Enter Run dry run · Esc/B Back"))
+        if max_scroll:
+            footer = "↑↓ Scroll · " + footer
+        tui_center(stdscr, height - 1, ellipsize(footer, width - 4), attrs["accent"] | attrs["bold"])
         stdscr.refresh()
         key = stdscr.getch()
-        if key in (10, 13, curses.KEY_ENTER, ord("y"), ord("Y")):
+        if key in (curses.KEY_UP, ord("k")) and max_scroll:
+            scroll = max(0, scroll - 1)
+        elif key in (curses.KEY_DOWN, ord("j")) and max_scroll:
+            scroll = min(max_scroll, scroll + 1)
+        elif key == curses.KEY_PPAGE and max_scroll:
+            scroll = max(0, scroll - visible_rows)
+        elif key == curses.KEY_NPAGE and max_scroll:
+            scroll = min(max_scroll, scroll + visible_rows)
+        elif key in (10, 13, curses.KEY_ENTER, ord("y"), ord("Y")):
+            if scan_pending or no_cluster_hosts:
+                continue
+            if cluster_mode:
+                args.cluster_hosts = tui_cluster_hosts(args, ssh_targets)
             return True
-        if key in (27, ord("b"), ord("B"), ord("q"), ord("Q"), curses.KEY_BACKSPACE):
+        elif key in (27, ord("b"), ord("B"), ord("q"), ord("Q"), curses.KEY_BACKSPACE):
             return False
 
 
@@ -5390,6 +5621,41 @@ def apply_targets(targets, args):
         raise
 
 
+def print_apply_completion(targets, args, remote=False):
+    boot_targets = selected_boot_recovery_targets(targets)
+    target_text = ", ".join(boot_targets)
+    reboot_note = "; reboot the remote machine for boot-affecting changes: " + target_text if remote and boot_targets else "; reboot for boot-affecting changes: " + target_text if boot_targets else ""
+    if args.dry_run:
+        print("\nDry run complete; no system changes were written.")
+        return
+    status_command = "sparktuner status --host " + shlex.quote(args.host) if remote else "sparktuner status"
+    print(f"\nDone. Run `{status_command}` to verify{reboot_note}.")
+    reversible = [target for target in targets if target != "firmware"]
+    if reversible:
+        rollback_command = "sudo sparktuner reset " + " ".join(reversible)
+        if remote:
+            rollback_command += " --host " + shlex.quote(args.host)
+        print(f"Rollback if needed: `{rollback_command}`")
+    if "headless" in targets:
+        print("Headless recovery: use SSH or Ctrl+Alt+F2; `sudo sparktuner reset headless` then reboot or `sudo systemctl isolate graphical.target`.")
+    if "firmware" in targets:
+        print("Firmware updates are permanent and are not covered by rollback.")
+
+
+def print_tui_completion_summary(targets, args):
+    if cluster_batch_requested(args):
+        boot_targets = selected_boot_recovery_targets(targets)
+        if args.dry_run:
+            print("\nDry run complete; no system changes were written.")
+        else:
+            print("\nApply finished for targets: " + ", ".join(targets))
+            if boot_targets:
+                print("Reboot required for boot-affecting changes: " + ", ".join(boot_targets))
+            print(rollback_review_text(targets, args))
+        return
+    print_apply_completion(targets, args, remote=bool(getattr(args, "host", None)))
+
+
 def perform_apply(targets, args, line_callback=None, validated_host=None):
     if cluster_batch_requested(args):
         perform_cluster_apply(targets, args, line_callback=line_callback)
@@ -5398,7 +5664,7 @@ def perform_apply(targets, args, line_callback=None, validated_host=None):
         if args.host != validated_host:
             validate_remote_target(args)
         remote_apply(args.host, targets, args, line_callback=line_callback)
-        print(f"\nDone. Run `sparktuner status --host {args.host}` to verify; reboot the remote machine for display-memory and headless changes.")
+        print_apply_completion(targets, args, remote=True)
         return
     if platform.system() != "Linux":
         raise SystemExit("error: local tuning is Linux-only; use --host user@machine to control a Linux DGX Spark/GB10 over SSH")
@@ -5407,7 +5673,7 @@ def perform_apply(targets, args, line_callback=None, validated_host=None):
         check_platform(args)
     apply_targets(targets, args)
     if not getattr(args, "remote_payload", False):
-        print("\nDone. Run `sparktuner status` to verify; reboot for display-memory and headless changes.")
+        print_apply_completion(targets, args)
 
 
 def setup(args):
@@ -5422,6 +5688,7 @@ def setup(args):
     if use_tui:
         targets, applied_in_tui = tui_setup(args)
         if applied_in_tui:
+            print_tui_completion_summary(targets, args)
             return
     elif sys.stdin.isatty() and not args.yes:
         if plain_update_gate(args) == "updated":
@@ -6154,6 +6421,7 @@ def _undo_unlocked(args):
         return
     require_root(args.dry_run)
     state = load_state()
+    print("note: rollback restores the earliest recorded pre-sparktuner values, not intermediate states")
     originals = state.get("originals", {})
     active_apply = {}
     if getattr(args, "interrupted_rollback", False):
@@ -6167,11 +6435,13 @@ def _undo_unlocked(args):
     else:
         targets = undo_expand_targets(args.targets)
     completed_undo_targets = []
+    skipped_unapplied_targets = set()
     for target in targets:
         print(f"\n== undo {target} ==")
         if not getattr(args, "interrupted_rollback", False) and not target_was_applied(state, target):
             print(f"skip {target}: no completed apply is recorded")
             completed_undo_targets.append(target)
+            skipped_unapplied_targets.add(target)
             continue
         failures = getattr(args, "_undo_failures", None)
         if failures is None:
@@ -6367,6 +6637,7 @@ def _undo_unlocked(args):
                     print("no recorded headless apply; leaving the systemd default target unchanged")
                 else:
                     run_change(["systemctl", "set-default", target_name], args.dry_run)
+                    print("note: desktop default restored; reboot or run `sudo systemctl isolate graphical.target` to return to the desktop now")
             elif target == "services":
                 restore_services_or_raise([(unit, originals.get(f"service.{unit}", {})) for unit in reversed(selected_services("extended", False))], args.dry_run)
                 if "fwupd_refresh_dropin" in originals:
@@ -6451,6 +6722,11 @@ def _undo_unlocked(args):
     failures = getattr(args, "_undo_failures", [])
     if failures:
         raise RuntimeError("undo incomplete for: " + "; ".join(failures))
+    boot_undo = [target for target in completed_undo_targets if target in BOOT_RECOVERY_TARGETS and target not in skipped_unapplied_targets]
+    if boot_undo:
+        print("note: reboot required to complete rollback for: " + ", ".join(boot_undo))
+    if "firmware" in state.get("applied_targets", []):
+        print("note: firmware updates are permanent and are not covered by rollback")
     print("\nundo complete; apt packages are intentionally left installed")
 
 
@@ -6518,7 +6794,7 @@ def add_tune_options(parser):
     parser.add_argument("--keep-desktop", action="store_true", help="do not switch to headless boot")
     parser.add_argument("--keep-dashboard", action="store_true", help="do not disable DGX Dashboard")
     parser.add_argument("--allow-non-gb10", action="store_true")
-    parser.add_argument("--force", action="store_true", help="allow unusually low CPU caps")
+    parser.add_argument("--force", action="store_true", help="allow unusually low CPU caps or headless without detected SSH recovery")
     parser.add_argument("--gpu", "--gpu-max-mhz", default="2200", help="GPU ceiling in MHz, or uncapped (default: 2200)")
     parser.add_argument("--cpu", "--cpu-mhz", default="3000", help="P-core ceiling in MHz, or uncapped (default: 3000)")
     parser.add_argument("--governor", default="schedutil", help="CPU governor (default: schedutil)")
@@ -6551,11 +6827,11 @@ def add_tune_options(parser):
 
 
 def build_parser():
-    parser = argparse.ArgumentParser(description=f"{BRAND_NAME} {BRAND_BYLINE}: tune GB10 systems with one simple command.")
+    parser = argparse.ArgumentParser(description=f"{BRAND_NAME} {BRAND_BYLINE}: tune GB10 systems with one simple command.", epilog="Safest first: sparktuner doctor; preview: sparktuner setup --dry-run --yes; apply interactively: sudo sparktuner setup")
     parser.add_argument("--version", action="version", version=VERSION)
     sub = parser.add_subparsers(dest="command", required=True)
 
-    status_p = sub.add_parser("status", help="show current tuning status")
+    status_p = sub.add_parser("status", help="read-only current tuning status")
     status_p.add_argument("--host", help="SSH target, user@host or a bare IP")
     status_p.add_argument("--ssh-user", help="SSH username when --host is a bare IP address")
     status_p.add_argument("--ssh-via", "--via", dest="ssh_via", help="SSH relay/bastion host used with OpenSSH ProxyJump")
@@ -6575,7 +6851,7 @@ def build_parser():
     doctor_p.add_argument("--allow-non-gb10", action="store_true")
     doctor_p.set_defaults(func=doctor)
 
-    cluster_p = sub.add_parser("cluster", help="detect local fabric topology and trusted GB10 SSH peers")
+    cluster_p = sub.add_parser("cluster", help="read-only local fabric topology and trusted SSH peer detection")
     cluster_p.set_defaults(func=cluster)
 
     for name in ("clean", "maintain"):
@@ -6586,7 +6862,8 @@ def build_parser():
     firmware_p = sub.add_parser("firmware", help="refresh and apply LVFS firmware updates")
     firmware_p.add_argument("--dry-run", action="store_true")
     firmware_p.add_argument("--allow-non-gb10", action="store_true")
-    firmware_p.set_defaults(func=lambda args: (require_root(args.dry_run), check_platform(args), firmware_update(args.dry_run)))
+    firmware_p.add_argument("--yes", action="store_true", help="confirm the irreversible firmware update without an interactive prompt")
+    firmware_p.set_defaults(func=firmware_command)
 
     for name in ("undo", "revert", "reset"):
         undo_p = sub.add_parser(name, help="best-effort rollback of managed changes")

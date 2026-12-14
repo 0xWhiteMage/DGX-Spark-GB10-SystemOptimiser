@@ -902,15 +902,22 @@ class UtilityTests(unittest.TestCase):
         self.assertEqual((args.min_free_mb, args.watermark), (512, 100))
         self.assertIn("invalid value", output.getvalue())
 
-    def test_interactive_defaults_select_full_setup(self):
+    def test_interactive_defaults_keep_access_and_update_reducing_choices_off(self):
         args = self.wizard_args()
         output = io.StringIO()
         with mock.patch("builtins.input", side_effect=lambda prompt="": "y" if "Apply this setup now?" in prompt else ""), contextlib.redirect_stdout(output):
             targets = mod.interactive_setup(args)
-        self.assertEqual(targets, mod.SETUP)
+        self.assertEqual(targets, ["time", "cpu", "gpu", "memory", "storage", "display"])
         self.assertIn("Low-impact baseline", output.getvalue())
         self.assertIn("Trade-off:", output.getvalue())
         self.assertIn("Selected Setup", output.getvalue())
+        specs = {spec["key"]: spec for spec in mod.choice_specs(args)}
+        self.assertFalse(specs["headless"].get("default", True))
+        self.assertFalse(specs["services"].get("default", True))
+        tui_specs = {spec["key"]: spec for spec in mod.tui_choice_specs(args, set())}
+        self.assertFalse(tui_specs["headless"]["enabled"])
+        self.assertFalse(tui_specs["services"]["enabled"])
+        self.assertFalse(tui_specs["dashboard"]["enabled"])
 
     def test_interactive_can_explicitly_enable_oom(self):
         args = self.wizard_args()
@@ -918,7 +925,7 @@ class UtilityTests(unittest.TestCase):
         def answer(prompt=""):
             if "Custom value" in prompt:
                 return ""
-            if "Review experimental optimisations?" in prompt or "memory guard" in prompt or "Apply this setup now?" in prompt:
+            if "Run headless?" in prompt or "Disable idle services?" in prompt or "Review experimental optimisations?" in prompt or "memory guard" in prompt or "Apply this setup now?" in prompt:
                 return "y"
             return ""
 
@@ -953,6 +960,8 @@ class UtilityTests(unittest.TestCase):
         def answer(prompt=""):
             if "Custom value" in prompt:
                 return ""
+            if "Disable idle services?" in prompt:
+                return "y"
             if "Disable DGX Dashboard too?" in prompt:
                 return "n"
             if "Apply this setup now?" in prompt:
@@ -963,6 +972,11 @@ class UtilityTests(unittest.TestCase):
             mod.interactive_setup(args)
         self.assertTrue(args.keep_dashboard)
 
+    def test_plain_wizard_asks_headless_before_display_memory(self):
+        args = self.wizard_args()
+        keys = [spec["key"] for spec in mod.choice_specs(args)]
+        self.assertLess(keys.index("headless"), keys.index("display"))
+
     def test_tui_specs_include_tradeoffs_and_respect_skips(self):
         args = self.wizard_args(skip=["gpu"])
         specs = mod.tui_choice_specs(args, {"gpu"})
@@ -971,6 +985,85 @@ class UtilityTests(unittest.TestCase):
         self.assertTrue(by_key["cpu"]["enabled"])
         self.assertTrue(by_key["cpu"]["tradeoff"])
         self.assertIn("dashboard", by_key)
+
+    def test_review_prioritises_access_update_and_reboot_warnings(self):
+        args = self.wizard_args(dry_run=False)
+        messages = mod.review_messages(["thp", "headless", "services", "display"], args)
+        headless_index = next(i for i, (_kind, text) in enumerate(messages) if "Headless mode" in text)
+        thp_index = next(i for i, (_kind, text) in enumerate(messages) if text.startswith("THP"))
+        self.assertLess(headless_index, thp_index)
+        details = {target: mod.review_step_detail(target, args) for target in ("storage", "display", "thp", "firmware")}
+        self.assertIn("99-dgxgb10-readahead.rules", details["storage"])
+        self.assertIn("reboot to undo", details["display"])
+        self.assertIn("sparktuner-thp.conf", details["thp"])
+        self.assertIn("irreversible firmware update", details["firmware"])
+
+    def test_headless_refuses_hot_zero_rpm_fan_and_missing_ssh_recovery(self):
+        with mock.patch.object(mod, "fan_control_state", return_value=(False, [], False)), mock.patch.object(mod, "fan_rpms", return_value=[0]), mock.patch.object(mod, "hottest_thermal_c", return_value=75.0), self.assertRaisesRegex(RuntimeError, "refusing to switch to headless"):
+            mod.apply_headless(False, {}, force=False)
+        with mock.patch.object(mod, "fan_control_state", return_value=(False, [], False)), mock.patch.object(mod, "fan_rpms", return_value=[1200]), mock.patch.object(mod, "hottest_thermal_c", return_value=45.0), mock.patch.object(mod, "ssh_recovery_available", return_value=False), self.assertRaisesRegex(RuntimeError, "enable SSH first"):
+            mod.apply_headless(False, {}, force=False)
+
+    def test_cluster_sudo_password_prompt_is_shared_and_in_memory(self):
+        args = types.SimpleNamespace(sudo_password_auth=True, sudo_password_text=None)
+        with mock.patch.object(mod.sys.stdin, "isatty", return_value=True), mock.patch.object(mod.getpass, "getpass", return_value="secret") as prompt:
+            mod.ensure_sudo_password(args, shared=True)
+        self.assertEqual(args.sudo_password_text, "secret")
+        self.assertIn("every cluster host", prompt.call_args.args[0])
+
+    def test_tui_reviewed_cluster_hosts_are_frozen_for_apply(self):
+        args = types.SimpleNamespace(cluster=True, cluster_hosts=["spark-a", "spark-b"], hosts=None, ssh_user=None)
+        with mock.patch.object(mod, "discover_ssh_target_details", return_value=[{"host": "spark-c"}]) as discover:
+            entries = mod.cluster_candidates(args)
+        self.assertEqual([entry["host"] for entry in entries], ["spark-a", "spark-b"])
+        discover.assert_not_called()
+
+    def test_ssh_host_key_error_tells_user_to_verify_with_normal_ssh(self):
+        result = subprocess.CompletedProcess([], 255, "", "Host key verification failed.\n")
+        with mock.patch.object(mod.subprocess, "run", return_value=result), mock.patch.object(mod.shutil, "which", return_value="/usr/bin/ssh"):
+            info = mod.ssh_probe_host("user@spark")
+        self.assertIn("connect once with normal", info["error"])
+
+    def test_remote_ssh_drop_rolls_back_interrupted_and_completed_targets(self):
+        args = self.wizard_args(host="user@spark", dry_run=False)
+        returns = iter([0, 255])
+        with mock.patch.object(mod, "copy_remote_script", return_value="/tmp/sparktuner"), mock.patch.object(mod, "stream_ssh_lines", side_effect=lambda *args_, **kwargs: next(returns)), mock.patch.object(mod, "remote_undo") as undo, mock.patch.object(mod, "cleanup_remote_script"), self.assertRaisesRegex(RuntimeError, "remote apply failed"):
+            mod.remote_apply("user@spark", ["cpu", "gpu"], args, line_callback=lambda line: None)
+        self.assertEqual(undo.call_args_list[0], mock.call("user@spark", [], args, interrupted=True, strict_known=False))
+        self.assertEqual(undo.call_args_list[1], mock.call("user@spark", ["cpu"], args, strict_known=False))
+
+    def test_failed_cluster_rolls_back_completed_peers_best_effort(self):
+        args = types.SimpleNamespace(hosts="user@one,user@two", cluster=False, cluster_hosts=None, include_local=False, host=None, yes=True, ssh_password_auth=False, sudo_password_auth=False, dry_run=False, targets=["storage"], apply_started=True, ssh_via=None, ssh_user=None)
+        infos = [
+            {"host": "user@one", "linux": True, "detected": True, "description": "Linux", "python": True, "sudo_nopasswd": True, "error": "", "source": "manual"},
+            {"host": "user@two", "linux": True, "detected": True, "description": "Linux", "python": True, "sudo_nopasswd": True, "error": "", "source": "manual"},
+        ]
+        calls = []
+
+        def remote_apply(host, targets, args, **kwargs):
+            if host == "user@two":
+                raise RuntimeError("peer failed")
+
+        def remote_undo(host, targets, args, **kwargs):
+            calls.append((host, targets))
+
+        with mock.patch.object(mod, "probe_cluster_candidates", return_value=infos), mock.patch.object(mod, "remote_apply", side_effect=remote_apply), mock.patch.object(mod, "remote_undo", side_effect=remote_undo), self.assertRaisesRegex(RuntimeError, "rolled back best-effort"):
+            mod.perform_cluster_apply(["storage"], args)
+        self.assertEqual(calls, [("user@one", ["storage"])])
+
+    def test_undo_does_not_claim_reboot_for_unapplied_boot_target(self):
+        state = {"originals": {}, "applied_targets": []}
+        args = types.SimpleNamespace(host=None, dry_run=True, targets=["headless"], interrupted_rollback=False)
+        output = io.StringIO()
+        with mock.patch.object(mod, "require_root"), mock.patch.object(mod, "load_state", return_value=state), mock.patch.object(mod, "save_state"), contextlib.redirect_stdout(output):
+            mod._undo_unlocked(args)
+        self.assertNotIn("reboot required to complete rollback", output.getvalue())
+
+    def test_firmware_requires_interactive_confirmation_or_yes(self):
+        args = types.SimpleNamespace(dry_run=False, yes=False, allow_non_gb10=True)
+        with mock.patch.object(mod, "require_root"), mock.patch.object(mod, "check_platform"), mock.patch.object(mod.sys.stdin, "isatty", return_value=False), mock.patch.object(mod, "firmware_update") as firmware, self.assertRaisesRegex(SystemExit, "refusing firmware update"):
+            mod.firmware_command(args)
+        firmware.assert_not_called()
 
     def test_square_art_aspect_matches_terminal_cells(self):
         for art in (mod.WHITEMAGE_ART_MINI, mod.WHITEMAGE_ART_MEDIUM):
@@ -1029,7 +1122,7 @@ class UtilityTests(unittest.TestCase):
     def test_remote_argv_uses_sudo_only_for_real_apply(self):
         args = self.wizard_args(host="user@dgx", dry_run=True)
         argv = mod.remote_argv(REMOTE_TEST_PATH, ["cpu", "gpu"], args)
-        self.assertEqual(argv[:4], [REMOTE_TEST_PATH, "apply", "cpu", "gpu"])
+        self.assertEqual(argv[:5], ["python3", REMOTE_TEST_PATH, "apply", "cpu", "gpu"])
         self.assertNotIn("sudo", argv)
         args.dry_run = False
         argv = mod.remote_argv(REMOTE_TEST_PATH, ["cpu"], args)
@@ -1039,9 +1132,9 @@ class UtilityTests(unittest.TestCase):
     def test_streaming_remote_argv_uses_noninteractive_or_stdin_sudo(self):
         args = self.wizard_args(host="user@dgx", dry_run=False)
         argv = mod.remote_argv(REMOTE_TEST_PATH, ["cpu"], args, streaming=True)
-        self.assertEqual(argv[:3], ["sudo", "-n", REMOTE_TEST_PATH])
+        self.assertEqual(argv[:4], ["sudo", "-n", "python3", REMOTE_TEST_PATH])
         argv = mod.remote_argv(REMOTE_TEST_PATH, ["cpu"], args, streaming=True, sudo_password=True)
-        self.assertEqual(argv[:5], ["sudo", "-S", "-p", "", REMOTE_TEST_PATH])
+        self.assertEqual(argv[:6], ["sudo", "-S", "-p", "", "python3", REMOTE_TEST_PATH])
 
 
     def test_remote_apply_uses_explicit_sudo_password_without_ssh_password(self):
@@ -1067,7 +1160,7 @@ class UtilityTests(unittest.TestCase):
             mod.remote_apply("user@spark", ["cpu", "gpu", "memory"], args, line_callback=lambda line: None)
         self.assertEqual(stream.call_count, 3)
         # remote_undo reverses apply-order targets itself; passing pre-reversed targets would double-reverse them.
-        undo.assert_called_once_with("user@spark", ["cpu", "gpu"], args)
+        undo.assert_called_once_with("user@spark", ["cpu", "gpu"], args, strict_known=False)
 
 
     def test_remote_dry_run_uses_one_payload_invocation(self):
@@ -1086,7 +1179,7 @@ class UtilityTests(unittest.TestCase):
         with mock.patch.object(mod, "copy_remote_script", return_value="/tmp/sparktuner"), mock.patch.object(mod, "stream_ssh_lines", side_effect=cancel_after_first) as stream, mock.patch.object(mod, "remote_undo") as undo, mock.patch.object(mod, "cleanup_remote_script"), self.assertRaises(KeyboardInterrupt):
             mod.remote_apply("user@spark", ["cpu", "gpu"], args, line_callback=lambda line: None)
         self.assertEqual(stream.call_count, 1)
-        undo.assert_called_once_with("user@spark", ["cpu"], args)
+        undo.assert_called_once_with("user@spark", ["cpu"], args, strict_known=False)
 
     def test_sudo_password_falls_back_to_ssh_password(self):
         args = self.wizard_args()
@@ -1263,10 +1356,10 @@ class UtilityTests(unittest.TestCase):
     def test_remote_undo_argv_uses_sudo_only_for_real_undo(self):
         args = self.wizard_args(dry_run=True)
         argv = mod.remote_undo_argv(REMOTE_TEST_PATH, ["cpu"], args)
-        self.assertEqual(argv, [REMOTE_TEST_PATH, "undo", "cpu", "--dry-run"])
+        self.assertEqual(argv, ["python3", REMOTE_TEST_PATH, "undo", "cpu", "--dry-run"])
         args.dry_run = False
         argv = mod.remote_undo_argv(REMOTE_TEST_PATH, ["gpu"], args)
-        self.assertEqual(argv, ["sudo", REMOTE_TEST_PATH, "undo", "gpu"])
+        self.assertEqual(argv, ["sudo", "python3", REMOTE_TEST_PATH, "undo", "gpu"])
 
     def test_uncapped_tui_copy_updates_dynamically(self):
         args = self.wizard_args(cpu="uncapped")
