@@ -16,6 +16,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - **NVIDIA GPU inventory and capability classification** for GB10 and PCIe NVIDIA systems:
   - GPU name, RTX 20/30/40/50 or GB10 family, compute capability, driver version, CUDA driver API, VRAM use, power constraints, maximum clocks, optional memory clocks/temperature, Resizable BAR state, and PCIe current/maximum generation/width where exposed by the driver;
   - robust fallback query sets for older `nvidia-smi` implementations;
+  - kernel PCI `resourceN_resize`/`resource` diagnostics for Resizable BAR capability and allocated memory-BAR coverage, plus NVIDIA kernel-module/userspace driver-version mismatch warnings;
   - AI datatype guidance for Turing, Ampere, Ada, consumer Blackwell, and GB10, including the R570/CUDA 12.8 Blackwell baseline warning.
 - **Hardware-adaptive platform plans**:
   - PCIe NVIDIA systems default to `storage`, `persistence`, `headless`, and `services`;
@@ -54,9 +55,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   - read-only RDNA3.5 kernel-support, Linux 7.4 PerfOpt, IOMMU boot-mode, deprecated `amdgpu.gttsize`, TTM `pages_limit`, and permanently reserved `ttm.page_pool_size` diagnostics;
   - explicit experimental `amdpower` writes AMD `power_dpm_force_performance_level` only when the sysfs interface exists, supports `--amd-device` selection, records original per-device values, and rolls them back;
   - explicit experimental `amdpowercap` writes AMD `power1_cap` within driver/vBIOS-reported bounds, accepts watts/percent/minimum/default, refuses cards without verifiable factory/current caps, refuses increases above factory default, supports `--amd-device` selection, records exact microWatt originals, and rolls them back;
-  - explicit experimental `amdmem` writes managed `/etc/modprobe.d/ttm.conf` TTM/GTT shared-memory configuration for unified-memory Ryzen/RDNA3.5 systems, validates RAM headroom and percentage bounds, refuses user-owned TTM configuration, regenerates initramfs only when TTM is present or conservatively when unknown, and rolls back the prior configuration with reboot required;
+  - explicit experimental `amdmem` writes managed `/etc/modprobe.d/ttm.conf` TTM/GTT shared-memory configuration for unified-memory Ryzen/RDNA3.5 systems, validates RAM headroom and percentage bounds, refuses user-owned TTM configuration, regenerates initramfs only when TTM is present or conservatively when unknown, and rolls back the prior configuration with reboot required. It now uses amdgpu `vddnb` as positive APU evidence and refuses mixed discrete/integrated or unreported AMD display topologies because TTM `pages_limit` is global;
   - AMD guidance now separates reproducible RX 7900 XTX power-cap evidence, AMD RDNA3.5 shared-memory documentation, Strix Point performance-level evidence, runtime-owned ROCm/HIP/Vulkan/speculative-decoding choices, and explicitly non-automated undervolt/OverDrive/fan/unlock/BIOS mechanisms;
-  - explicit experimental `linuxpower` sets power-profiles-daemon on non-Omarchy Linux, records/restores the first profile, and is refused on Omarchy so native per-source ownership is preserved;
+  - explicit experimental `linuxpower` sets power-profiles-daemon on non-Omarchy Linux, records/restores the first profile, is refused on Omarchy so native per-source ownership is preserved, and is refused when active TuneD, auto-cpufreq, or TLP services already own power policy;
+  - active LACT ownership is detected and warned about before AMD power/cap writes because the daemon can reapply or reset GPU settings;
+  - Intel graphics receives read-only PCI/xe/i915 inventory, PCIe link, kernel ReBAR sysfs, and xe hwmon power-limit diagnostics without any mutation target;
   - remote SSH probes report Apple Silicon, AMD GPU/power-level/power-cap/TTM/unified-memory topology, NVIDIA power/clock mutation capability, wired-memory-sysctl, pmset, Omarchy, and power-profiles-daemon capability so mixed manual host batches are green-lit per target before any mutation.
 
 - **Adaptive preflight detection** before local and remote apply:
