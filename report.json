@@ -16,19 +16,19 @@
     "fetched_via": "local path (copied)",
     "mode": "docker (--network none, read-only)",
     "profile": "balanced",
-    "files": 21,
-    "seconds": 12.1,
-    "scanned_at": "2026-12-14T18:25:18Z",
+    "files": 23,
+    "seconds": 8.4,
+    "scanned_at": "2026-12-14T18:25:24Z",
     "tools": {
       "gitleaks": {
         "findings": 0,
-        "seconds": 0.5,
+        "seconds": 0.6,
         "ok": true,
         "version": "8.30.1"
       },
       "semgrep": {
         "findings": 0,
-        "seconds": 2.3,
+        "seconds": 1.7,
         "ok": true,
         "version": "1.188.0"
       },
@@ -40,15 +40,15 @@
       },
       "bandit": {
         "findings": 1,
-        "seconds": 0.7,
+        "seconds": 0.6,
         "ok": true,
         "version": "1.9.4"
       },
       "agent-checks": {
         "findings": 14,
-        "seconds": 2.3,
+        "seconds": 2.0,
         "ok": true,
-        "files": 21
+        "files": 23
       },
       "osv-scanner": {
         "findings": 0,
@@ -111,12 +111,12 @@
       }
     },
     "capabilities": {
-      "files": 21,
+      "files": 23,
       "network": [
         {
           "value": "github.com",
           "file": "CHANGELOG.md",
-          "line": 174,
+          "line": 198,
           "count": 47,
           "doc": true,
           "test": false,
@@ -216,7 +216,7 @@
         {
           "value": "kearugalabs.com",
           "file": "README.md",
-          "line": 568,
+          "line": 574,
           "count": 2,
           "doc": true,
           "test": false,
@@ -379,7 +379,7 @@
         {
           "value": "exec(",
           "file": "tests/test_sparktuner.py",
-          "line": 2177,
+          "line": 2179,
           "count": 1,
           "doc": false,
           "test": true,
@@ -391,11 +391,11 @@
       "storage": []
     },
     "coverage": {
-      "files_total": 21,
-      "files_scanned": 10,
-      "bytes_total": 1769576,
-      "bytes_scanned": 262660,
-      "bytes_scanned_pct": 14.8,
+      "files_total": 23,
+      "files_scanned": 12,
+      "bytes_total": 1791687,
+      "bytes_scanned": 268400,
+      "bytes_scanned_pct": 15.0,
       "skipped": {
         "archive": 0,
         "binary": 0,
@@ -453,7 +453,7 @@
     "checks": {
       "gha-curl-pipe-shell": {
         "evaluated": true,
-        "files": 21,
+        "files": 23,
         "hits": 0,
         "suppressed": 0,
         "negative": "no workflow pipes a downloaded script into a shell",
@@ -462,7 +462,7 @@
       },
       "gha-unpinned-action": {
         "evaluated": true,
-        "files": 21,
+        "files": 23,
         "hits": 0,
         "suppressed": 0,
         "negative": "no action is referenced by a moving tag/branch instead of a commit SHA",
@@ -471,7 +471,7 @@
       },
       "gha-pwn-request": {
         "evaluated": true,
-        "files": 21,
+        "files": 23,
         "hits": 0,
         "suppressed": 0,
         "negative": "no pull_request_target/workflow_run workflow checks out the PR head with secrets",
@@ -480,7 +480,7 @@
       },
       "npm lifecycle script 'postinstall' runs automatically on install": {
         "evaluated": true,
-        "files": 21,
+        "files": 23,
         "hits": 0,
         "suppressed": 0,
         "negative": "no npm lifecycle hook runs automatically on install",
@@ -489,7 +489,7 @@
       },
       "Download-and-execute": {
         "evaluated": true,
-        "files": 21,
+        "files": 23,
         "hits": 0,
         "suppressed": 0,
         "negative": "no installer/script is downloaded and executed",
@@ -498,7 +498,7 @@
       },
       "gguf-chat-template-command": {
         "evaluated": true,
-        "files": 21,
+        "files": 23,
         "hits": 0,
         "suppressed": 0,
         "negative": "no GGUF chat template makes the model print a shell command",
@@ -507,7 +507,7 @@
       },
       "Code reads secrets/credentials near a network call": {
         "evaluated": true,
-        "files": 21,
+        "files": 23,
         "hits": 0,
         "suppressed": 0,
         "negative": "no credential file is read next to a network sink",
@@ -516,7 +516,7 @@
       },
       "import-time-network": {
         "evaluated": true,
-        "files": 21,
+        "files": 23,
         "hits": 0,
         "suppressed": 0,
         "negative": "no network call runs at module scope",
@@ -525,7 +525,7 @@
       },
       "third-party-script": {
         "evaluated": true,
-        "files": 21,
+        "files": 23,
         "hits": 0,
         "suppressed": 0,
         "negative": "no script is loaded from a third-party host",
@@ -534,7 +534,7 @@
       },
       "cookie-flags": {
         "evaluated": true,
-        "files": 21,
+        "files": 23,
         "hits": 0,
         "suppressed": 0,
         "negative": "no cookie is written without Secure/SameSite where it matters",
@@ -543,7 +543,7 @@
       },
       "pii-in-url": {
         "evaluated": true,
-        "files": 21,
+        "files": 23,
         "hits": 0,
         "suppressed": 0,
         "negative": "no PII is placed in URL query parameters",
@@ -554,9 +554,9 @@
     "image_ref": "ghcr.io/javierbits/repobeagle:v1.205.0",
     "image_digest": "ghcr.io/javierbits/repobeagle@sha256:3c8d2d88be8508a71d4c941e9fcf4b911150b5bd13423e9f95b361ec6f0528f2",
     "toolchain_ref": "04f272460f6c36b5debb90ce8a03b927800a9bae",
-    "run_url": "https://github.com/0xWhiteMage/DGX-Spark-GB10-SystemOptimiser/actions/runs/49359822688",
+    "run_url": "https://github.com/0xWhiteMage/DGX-Spark-GB10-SystemOptimiser/actions/runs/49359836646",
     "scanned_repo": "0xWhiteMage/DGX-Spark-GB10-SystemOptimiser",
-    "scanned_sha": "a3d38ce7576e3588ee2fafd5cab6c695158260e3"
+    "scanned_sha": "886dcf0ebb068ac899666cf3e118ee11383a831d"
   },
   "privacy_summary": {
     "network": [
@@ -591,8 +591,8 @@
       "rule": "Coverage-low",
       "file": "(repo)",
       "line": 0,
-      "title": "Coverage-low: only 14.8% of source bytes were inspected",
-      "snippet": "10/21 files",
+      "title": "Coverage-low: only 15.0% of source bytes were inspected",
+      "snippet": "12/23 files",
       "meaning": "Large or unsupported files are skipped, so a GREEN verdict over them is not evidence of safety.",
       "evidence": "static",
       "remediation": "inspect the large or unsupported files manually; the verdict does not cover them",
@@ -616,7 +616,7 @@
       "severity": "info",
       "rule": "external-endpoint",
       "file": "tests/test_sparktuner.py",
-      "line": 2237,
+      "line": 2239,
       "title": "external-endpoint: kearugalabs.com",
       "snippet": "self.assertEqual(mod.COMPANY_URL, \"https://kearugalabs.com\")",
       "meaning": "Unknown third-party host kearugalabs.com: test fixture URL.",
@@ -628,7 +628,7 @@
       "severity": "info",
       "rule": "external-endpoint",
       "file": "tests/test_sparktuner.py",
-      "line": 2236,
+      "line": 2238,
       "title": "external-endpoint: x.com",
       "snippet": "self.assertEqual(mod.X_URL, \"https://x.com/0xWhiteMage\")",
       "meaning": "Network destination x.com (known platform/infrastructure).",
