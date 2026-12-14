@@ -6,7 +6,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [0.3] - Unreleased
 
-> **Status:** active development milestone on the `v0.3` integration branch; builds report `v0.3-dev`. It is not merged into `main` unless the maintainer explicitly promotes it. The short-lived v0.3.0–v0.3.3 public pre-release tags are legacy preview/scan artifacts rather than an ongoing patch series. Physical GB10 and multi-Spark validation remains limited as documented in the detailed v0.3.0 notes below.
+> **Status:** active development milestone on the `v0.3` integration branch; builds report `v0.3-dev`. It is not merged into `main` unless the maintainer explicitly promotes it. The short-lived v0.3.0–v0.3.3 public pre-release tags/releases were deleted on 2026-12-14 and are retained below only as historical implementation notes, not as supported releases. Physical GB10 and multi-Spark validation remains limited as documented in the detailed v0.3.0 notes below.
 
 ### Added
 
@@ -32,7 +32,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [0.3.3] - 2026-12-14
 
-> **Status:** v0.3.3 release branch/tag. It is not merged into `main` unless the maintainer explicitly promotes it. Physical GB10 and multi-Spark validation remains limited as documented for v0.3.0 below.
+> **Status:** deleted v0.3.3 preview tag; historical notes only. It was never merged into `main`. Physical GB10 and multi-Spark validation remains limited as documented for v0.3.0 below.
 
 ### Changed
 
@@ -50,7 +50,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [0.3.2] - 2026-12-14
 
-> **Status:** v0.3.2 release branch/tag. It is not merged into `main` unless the maintainer explicitly promotes it. Physical GB10 and multi-Spark validation remains limited as documented for v0.3.0 below.
+> **Status:** deleted v0.3.2 preview tag; historical notes only. It was never merged into `main`. Physical GB10 and multi-Spark validation remains limited as documented for v0.3.0 below.
 
 ### Added
 
@@ -63,11 +63,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Notes
 
-- Immutable release practice is retained: v0.3.0 and v0.3.1 tags are not moved or rewritten.
+- The preview tags were later deleted because they were created before the v0.3 milestone was merged; they must not be treated as supported releases.
 
 ## [0.3.1] - 2026-12-14
 
-> **Status:** v0.3.1 release branch/tag. It is not merged into `main` unless the maintainer explicitly promotes it. Physical GB10 and multi-Spark validation remains limited as documented for v0.3.0 below.
+> **Status:** deleted v0.3.1 preview tag; historical notes only. It was never merged into `main`. Physical GB10 and multi-Spark validation remains limited as documented for v0.3.0 below.
 
 ### Fixed
 
@@ -76,12 +76,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Notes
 
-- `sparktuner` runtime behaviour is unchanged from v0.3.0 apart from the reported version; v0.3.1 is a scan/test-hygiene and release-evidence patch release.
-- Immutable release practice is retained: the public v0.3.0 tag is not moved or rewritten, even though RepoBeagle v1.205.0 reports its pre-patch test fixtures as YELLOW.
+- `sparktuner` runtime behaviour is unchanged from v0.3.0 apart from the reported version; v0.3.1 was a scan/test-hygiene and release-evidence patch preview.
+- The preview tags were later deleted because they were created before the v0.3 milestone was merged; they must not be treated as supported releases.
 
 ## [0.3.0] - 2026-12-14
 
-> **Status:** v0.3.0 release branch. It is not merged into `main` unless the maintainer explicitly promotes it. Physical GB10 and multi-Spark validation remains limited; see the hardware-validation status below.
+> **Status:** deleted v0.3.0 preview tag; historical notes only. It was never merged into `main`. Physical GB10 and multi-Spark validation remains limited; see the hardware-validation status below.
 
 ### Added
 
@@ -246,9 +246,9 @@ The following still require physical GB10 validation before v0.3 is promoted: NV
 - Initial best-effort rollback state.
 
 [0.3]: https://github.com/0xWhiteMage/DGX-Spark-GB10-SystemOptimiser/tree/v0.3
-[0.3.3]: https://github.com/0xWhiteMage/DGX-Spark-GB10-SystemOptimiser/releases/tag/v0.3.3
-[0.3.2]: https://github.com/0xWhiteMage/DGX-Spark-GB10-SystemOptimiser/releases/tag/v0.3.2
-[0.3.1]: https://github.com/0xWhiteMage/DGX-Spark-GB10-SystemOptimiser/releases/tag/v0.3.1
-[0.3.0]: https://github.com/0xWhiteMage/DGX-Spark-GB10-SystemOptimiser/releases/tag/v0.3.0
+[0.3.3]: https://github.com/0xWhiteMage/DGX-Spark-GB10-SystemOptimiser/commit/6ed60f2c24eabcfdfa3fdc29a247be5f20ea5cbc
+[0.3.2]: https://github.com/0xWhiteMage/DGX-Spark-GB10-SystemOptimiser/commit/8d81cb4cb5e74426b7bcc822ac8309ba7e033734
+[0.3.1]: https://github.com/0xWhiteMage/DGX-Spark-GB10-SystemOptimiser/commit/f8b65940763eb9dececb70de3f679ae810044ec1
+[0.3.0]: https://github.com/0xWhiteMage/DGX-Spark-GB10-SystemOptimiser/commit/635b95d2ce231189a37577d295c08a72a546803f
 [0.2.0]: https://github.com/0xWhiteMage/DGX-Spark-GB10-SystemOptimiser/tree/main
 [0.1.0]: https://github.com/0xWhiteMage/DGX-Spark-GB10-SystemOptimiser/tree/76155f5

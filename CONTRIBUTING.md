@@ -29,4 +29,4 @@ For guided-interface changes, also capture or inspect the real terminal flow at 
 
 ## Releases
 
-A v0.3 release is created only after the integration branch is reviewed, validated, merged into `main`, and approved by the maintainer. The release should use one annotated tag from the merged commit, release notes, checksums, and verified assets. The public v0.3.0–v0.3.3 pre-releases are legacy preview/scan artifacts, not an ongoing patch series.
+A v0.3 release is created only after the integration branch is reviewed, validated, merged into `main`, and approved by the maintainer. The release should use one annotated `v0.3.0` tag from the merged commit, release notes, checksums, and verified assets. The deleted v0.3.0–v0.3.3 pre-releases were preview/scan artifacts, not an ongoing patch series; do not recreate them before the merged release.

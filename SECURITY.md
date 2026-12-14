@@ -7,7 +7,7 @@ Security fixes are applied to the current release branch and `main` when applica
 | Version | Supported |
 | --- | --- |
 | v0.3 development branch (`v0.3-dev` builds) | Yes |
-| v0.3.0–v0.3.3 legacy preview tags | No; superseded by the consolidated v0.3 development line |
+| v0.3.0–v0.3.3 deleted preview tags | No; deleted and superseded by the consolidated v0.3 development line |
 | `main` / v0.2 line | Yes, until superseded |
 | Older development branches | No |
 

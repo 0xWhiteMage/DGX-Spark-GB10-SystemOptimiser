@@ -544,11 +544,11 @@ This utility packages community research; it does not claim those discoveries as
 | Release | Status | Notes |
 | --- | --- | --- |
 | v0.3-dev | Active development branch | Consolidates the v0.3 milestone: adaptive preflight detection, UMA-aware memory guarding, cross-Spark sync, exact review/apply flow, machine-safety hardening, `doctor`, hardware guards, opt-in driver/CPPC/protect targets, polished guided interface, and explicit recommended-value markers. See [CHANGELOG.md](CHANGELOG.md#03---unreleased). |
-| v0.3.0–v0.3.3 | Legacy preview tags | Short-lived public pre-release/scan artifacts. They are superseded by the consolidated v0.3 development line and are not a supported patch series. |
+| v0.3.0–v0.3.3 | Deleted preview artifacts | Short-lived public pre-release/scan artifacts deleted on 2026-12-14 after maintainer review. They are consolidated into the v0.3 development line and must not be used or recreated as a patch series. |
 | v0.2 | Current `main` | Guided TUI, reversible tuning, SSH targets, update checks, rollback hardening, firmware scheduling, and polished documentation. See [CHANGELOG.md](CHANGELOG.md#020---2026-12-10). |
 | v0.1 | Initial release | Dependency-free CLI baseline for clock, memory, display, storage, service, and firmware tuning. See [CHANGELOG.md](CHANGELOG.md#010---2026-12-09). |
 
-The changelog follows the [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) structure. v0.3 remains a branch-based development milestone so users can inspect and pin exact revisions without noise from unmerged patch tags; promotion to `main` and a single release tag remain separate maintainer decisions after physical GB10 and multi-Spark validation.
+The changelog follows the [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) structure. v0.3 remains a branch-based development milestone so users can inspect and pin exact revisions without noise from unmerged patch tags; promotion to `main` and a single annotated `v0.3.0` release tag remain separate maintainer decisions after physical GB10 and multi-Spark validation.
 
 ## 🧪 Development
 
@@ -565,8 +565,8 @@ Evidence, measurements, exclusions, and source links: [docs/research.md](docs/re
 - `main` is the published stable line; `v0.3` is the integration branch for the current v0.3 milestone.
 - Each focused change should land through its own reviewable PR into `v0.3`; large cross-cutting work should be split by semantic layer rather than pushed directly.
 - While v0.3 is unmerged, builds report `v0.3-dev` and no v0.3.x patch release tags are cut.
-- When the milestone is accepted, open one release PR from `v0.3` into `main`, merge only after validation and review, then create the single annotated release tag and assets from the merged commit.
-- The existing v0.3.0–v0.3.3 public pre-releases are legacy preview/scan artifacts, not the ongoing patch series.
+- When the milestone is accepted, open one release PR from `v0.3` into `main`, merge only after validation and review, then create the single annotated `v0.3.0` release tag and assets from the merged commit.
+- The deleted v0.3.0–v0.3.3 public pre-releases were preview/scan artifacts, not an ongoing patch series; do not recreate them before the merged release.
 
 ---
 
