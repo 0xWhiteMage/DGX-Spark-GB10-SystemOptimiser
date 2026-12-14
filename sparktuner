@@ -30,7 +30,7 @@ import urllib.request
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 
-VERSION = "0.3.2"
+VERSION = "0.3.3"
 BRAND_NAME = "DGX Spark / GB10 System Optimiser"
 BRAND_BYLINE = "by thewhitemage"
 X_URL = "https://x.com/0xWhiteMage"
@@ -746,7 +746,7 @@ def check_platform(args):
     if not detected and not args.allow_non_gb10:
         raise SystemExit("error: GB10/DGX Spark was not detected; rerun with --allow-non-gb10 if you are certain")
     if not detected:
-        print("warning: proceeding on unrecognized hardware because --allow-non-gb10 was supplied")
+        print("warning: proceeding on unrecognised hardware because --allow-non-gb10 was supplied")
 
 
 def uses_password_auth(password):
@@ -1079,7 +1079,7 @@ def validate_remote_target(args):
     if not info["detected"] and not args.allow_non_gb10:
         raise SystemExit("error: remote GB10/DGX Spark was not detected; rerun with --allow-non-gb10 if you are certain")
     if not info["detected"]:
-        print("warning: proceeding on unrecognized remote hardware because --allow-non-gb10 was supplied")
+        print("warning: proceeding on unrecognised remote hardware because --allow-non-gb10 was supplied")
 
 
 def ssh_config_hosts(config, seen, depth=0):
@@ -3667,16 +3667,16 @@ def target_effect_tag(target):
 
 def review_step_detail(target, args):
     labels = {
-        "time": "time sync without periodic EFI RTC writes",
+        "time": "Time sync without periodic EFI RTC writes",
         "cpu": f"CPU P-core cap {args.cpu} MHz with {args.governor}" if str(args.cpu).lower() != "uncapped" else "CPU P-cores uncapped",
         "gpu": f"GPU clock ceiling {args.gpu} MHz" if str(args.gpu).lower() != "uncapped" else "GPU clock ceiling removed",
-        "memory": f"memory floor {args.min_free_mb} MiB, watermark scale {args.watermark}, watchdog",
-        "storage": f"storage read-ahead {args.readahead} KiB",
-        "display": f"display memory {args.display}",
-        "headless": "boot to multi-user target without desktop",
-        "services": f"service reduction {args.services}" + ("; keep dashboard" if getattr(args, "keep_dashboard", False) else ""),
-        "thp": "transparent hugepages never mode",
-        "oom": "experimental memory guard and earlyoom backstop",
+        "memory": f"Memory floor {args.min_free_mb} MiB, watermark scale {args.watermark}, watchdog",
+        "storage": f"Storage read-ahead {args.readahead} KiB",
+        "display": "Display memory Auto" if display_value(args.display) == "auto" else f"Display memory {display_value(args.display)} GB",
+        "headless": "Boot to multi-user target without desktop",
+        "services": f"Service reduction {args.services}" + ("; keep dashboard" if getattr(args, "keep_dashboard", False) else ""),
+        "thp": "Transparent hugepages never mode",
+        "oom": "Experimental memory guard and earlyoom backstop",
         "driver": f"NVIDIA coherent memory mode {getattr(args, 'coherent_mode', 'numa')}",
         "cppc": "CPPC auto_sel_mode fix",
     }
@@ -3772,11 +3772,11 @@ def review_messages(targets, args):
 def confirm_plan(targets, args):
     if not targets:
         raise SystemExit("error: nothing selected")
-    print("planned tweaks: " + ", ".join(targets))
+    wizard_print_indented("planned tweaks: ", ", ".join(targets))
     for target in targets:
-        print("  step: " + review_step_detail(target, args))
+        wizard_print_indented("  step: ", review_step_detail(target, args))
     for kind, message in review_messages(targets, args):
-        print(("warning: " if kind == "warning" else "note: ") + message)
+        wizard_print_indented("  warning: " if kind == "warning" else "  note: ", message)
     if args.dry_run or args.yes:
         return
     if not sys.stdin.isatty():
@@ -3798,25 +3798,41 @@ def styled(text, code):
 
 
 def wizard_rule():
-    print(styled("─" * 72, "2"))
+    width = max(24, min(72, shutil.get_terminal_size((80, 24)).columns - 2))
+    print(styled("─" * width, "2"))
+
+
+def wizard_print_indented(prefix, text):
+    width = max(30, shutil.get_terminal_size((80, 24)).columns)
+    subsequent = " " * len(prefix) if prefix else "  "
+    print(textwrap.fill(str(text), width=width, initial_indent=prefix, subsequent_indent=subsequent, break_long_words=True, break_on_hyphens=False))
+
+
+
+def wizard_prompt(prompt):
+    width = max(30, shutil.get_terminal_size((80, 24)).columns)
+    if len(prompt) <= width:
+        return prompt + " "
+    return textwrap.fill(prompt, width=width, initial_indent="", subsequent_indent="  ", break_long_words=True, break_on_hyphens=False) + " "
 
 
 def wizard_intro(args):
     print(styled(f"\n{BRAND_NAME} v{VERSION}", "1"))
-    print(f"{BRAND_BYLINE} · {X_URL} · {COMPANY_URL} · {CONTACT_EMAIL}")
+    wizard_print_indented("", f"{BRAND_BYLINE} · x.com/0xWhiteMage · KearugaLabs")
     wizard_rule()
     print("Low-impact baseline:")
     print("  • time     stop EFI RTC writes; keep NTP time")
     print("  • storage  8192 KiB read-ahead for faster model loads")
-    print("\nEnter accepts the capitalized answer. Flags can skip or override every choice.")
+    print()
+    wizard_print_indented("", "Enter accepts the capitalised answer. Flags can skip or override every choice.")
     if args.skip:
-        print("Already skipped: " + ", ".join(split_names(args.skip)))
+        wizard_print_indented("", "Already skipped: " + ", ".join(split_names(args.skip)))
 
 
 def configure_interactive_target(args):
     current = args.host or ("cluster" if cluster_batch_requested(args) else "local")
     try:
-        entered = input(f"SSH target/IP, comma list, cluster, or local [{current}]: ").strip()
+        entered = input(wizard_prompt(f"SSH target/IP, comma list, cluster, or local [{current}]:")).strip()
     except EOFError:
         raise SystemExit("aborted") from None
     if not entered:
@@ -3837,7 +3853,7 @@ def configure_interactive_target(args):
     if "," in entered:
         default_user = args.ssh_user or getpass.getuser()
         try:
-            bare_user = input(f"SSH user for bare IPs in the list [{default_user}]: ").strip() or default_user
+            bare_user = input(wizard_prompt(f"SSH user for bare IPs in the list [{default_user}]:")).strip() or default_user
         except EOFError:
             raise SystemExit("aborted") from None
         previous_user = getattr(args, "ssh_user", None)
@@ -3857,7 +3873,7 @@ def configure_interactive_target(args):
         print(service_note)
         default_user = getpass.getuser()
         try:
-            user = input(f"SSH user for {hostname} [{default_user}]: ").strip() or default_user
+            user = input(wizard_prompt(f"SSH user for {hostname} [{default_user}]:")).strip() or default_user
         except EOFError:
             raise SystemExit("aborted") from None
         entered = ssh_target_with_user(entered, user)
@@ -3896,7 +3912,7 @@ def ask_yes_no(question, default=True):
     suffix = "[Y/n]" if default else "[y/N]"
     while True:
         try:
-            answer = input(f"{question} {suffix} ").strip().lower()
+            answer = input(wizard_prompt(f"{question} {suffix}")).strip().lower()
         except EOFError:
             raise SystemExit("aborted") from None
         if not answer:
@@ -3914,8 +3930,8 @@ def wizard_choice(key, title, benefit, tradeoff, question, skipped, default=True
     print()
     wizard_rule()
     print(styled(title, "1"))
-    print(f"  Benefit:   {benefit}")
-    print(f"  Trade-off: {tradeoff}")
+    wizard_print_indented("  Benefit:   ", benefit)
+    wizard_print_indented("  Trade-off: ", tradeoff)
     return ask_yes_no(question, default)
 
 
@@ -3923,7 +3939,7 @@ def choice_specs(args):
     return [
         {
             "key": "cpu",
-            "title": "CPU P-Core Cap",
+            "title": "CPU P-core Cap",
             "benefit": "Maximum speed; more heat" if str(args.cpu).lower() == "uncapped" else "3000 MHz recommended; less heat",
             "tradeoff": "Higher power and thermals" if str(args.cpu).lower() == "uncapped" else "Below 2808 MHz, threads use E-cores",
             "question": "Remove the CPU P-core cap?" if str(args.cpu).lower() == "uncapped" else f"Cap Cortex-X925 P-cores at {args.cpu} MHz with {args.governor}?",
@@ -3957,14 +3973,14 @@ def choice_specs(args):
         {
             "key": "display",
             "title": "Display Memory",
-            "benefit": "Auto recommended; saves ~1.5 GiB",
-            "tradeoff": "Next boot; old firmware may ignore" + ("; text console only" if display_value(args.display) == "0.5" else ""),
+            "benefit": display_benefit(args.display),
+            "tradeoff": display_tradeoff(args.display),
             "question": f"Set display memory to {args.display}?",
             "value": args.display,
         },
         {
             "key": "services",
-            "title": "Idle Service Reduction",
+            "title": "Idle Services",
             "benefit": "Standard recommended; firmware checks stay",
             "tradeoff": "Bluetooth, printing, snaps stop",
             "question": "Disable idle services?",
@@ -3972,6 +3988,31 @@ def choice_specs(args):
             "default": False,
         },
     ]
+
+
+def display_benefit(value):
+    value = display_value(value)
+    if value == "auto":
+        return "Auto recommended for desktop use"
+    if value == "0.5":
+        return "Frees about 1.5 GiB for compute"
+    if value == "1":
+        return "Balances console use and compute memory"
+    if value == "4":
+        return "Reserves more memory for graphics"
+    return "Keeps a larger display reservation"
+
+
+def display_tradeoff(value):
+    value = display_value(value)
+    detail = ""
+    if value == "0.5":
+        detail = "; text console oriented"
+    elif value == "auto":
+        detail = "; Auto may reserve more with a monitor"
+    elif value == "4":
+        detail = "; less compute memory"
+    return "Next boot; old firmware may ignore" + detail
 
 
 def experimental_choice_specs(args):
@@ -4060,7 +4101,7 @@ def wizard_customise_value(args, key):
         return
     prompt, current = prompts[key]
     try:
-        entered = input(f"Custom value — {prompt}; Enter keeps current: ").strip()
+        entered = input(wizard_prompt(f"Custom value — {prompt}; Enter keeps current:")).strip()
     except EOFError:
         raise SystemExit("aborted") from None
     if not entered or entered == current:
@@ -4122,6 +4163,7 @@ def interactive_setup(args):
     for spec in choice_specs(args):
         if spec["key"] == "display":
             spec = next(item for item in choice_specs(args) if item["key"] == "display")
+        spec = dynamic_spec_copy(spec, args)
         accepted = wizard_choice(spec["key"], spec["title"], spec["benefit"], spec["tradeoff"], spec["question"], skipped, spec.get("default", True))
         if accepted:
             chosen.add(spec["key"])
@@ -4166,12 +4208,12 @@ def interactive_setup(args):
     print()
     wizard_rule()
     print(styled("Selected Setup", "1"))
-    print("  Target: " + target_review_text(args))
-    print("  Steps:  " + ", ".join(targets))
+    wizard_print_indented("  Target: ", target_review_text(args))
+    wizard_print_indented("  Steps:  ", ", ".join(targets))
     for target in targets:
-        print("  step: " + review_step_detail(target, args))
+        wizard_print_indented("  step: ", review_step_detail(target, args))
     for kind, message in review_messages(targets, args):
-        print(("  warning: " if kind == "warning" else "  note: ") + message)
+        wizard_print_indented("  warning: " if kind == "warning" else "  note: ", message)
     if not targets:
         raise SystemExit("aborted: nothing selected")
     if not ask_yes_no("Apply this setup now?", False):
@@ -4333,16 +4375,16 @@ def draw_ansi_art(stdscr, y, x, rows, color_attrs):
                 tui_write(stdscr, y + dy, x + dx, char, color_attrs.get(color, 0))
 
 
-def short_value(spec, args, width=None):
+def short_value(spec, args, width=None, enabled=None, unavailable=False):
     values = {
         "cpu": "Uncapped" if str(args.cpu).lower() == "uncapped" else f"{args.cpu} MHz",
         "gpu": "Uncapped" if str(args.gpu).lower() == "uncapped" else f"{args.gpu} MHz",
         "memory": f"{args.min_free_mb} MiB",
         "oom": oom_summary(args),
         "display": "Auto" if display_value(args.display) == "auto" else f"{display_value(args.display)} GB",
-        "headless": "Multi-user",
+        "headless": "Multi-user" if enabled else "Graphical",
         "services": args.services.capitalize() if getattr(args, "firmware_refresh_time", "06:00") == "vendor" else f"{args.services.capitalize()} · {args.firmware_refresh_time}",
-        "dashboard": "Off",
+        "dashboard": "—" if unavailable else ("Disable" if enabled else "Keep"),
     }
     value = values.get(spec["key"], spec["value"])
     compact = {"oom": str(args.oom_policy).capitalize(), "services": args.services.capitalize()}
@@ -4408,10 +4450,10 @@ def init_tui_colors(curses):
         return attrs
     modern = curses.COLORS >= 256
     try:
-        curses.init_pair(1, 255 if modern else curses.COLOR_WHITE, -1)
-        curses.init_pair(2, 250 if modern else curses.COLOR_WHITE, -1)
+        curses.init_pair(1, -1, -1)
+        curses.init_pair(2, -1, -1)
         curses.init_pair(3, 244 if modern else curses.COLOR_WHITE, -1)
-        curses.init_pair(4, curses.COLOR_BLACK, curses.COLOR_WHITE)
+        curses.init_pair(4, curses.COLOR_BLACK, 81 if modern else curses.COLOR_CYAN)
         curses.init_pair(5, 81 if modern else curses.COLOR_CYAN, -1)
         curses.init_pair(6, 114 if modern else curses.COLOR_GREEN, -1)
         curses.init_pair(7, 222 if modern else curses.COLOR_YELLOW, -1)
@@ -4454,7 +4496,7 @@ def tui_write_segments(stdscr, y, x, segments):
 
 def draw_input_panel(stdscr, prompt, attrs):
     height, width = stdscr.getmaxyx()
-    box_width = min(68, width - 8)
+    box_width = min(76, width - 4)
     x = max(2, (width - box_width) // 2)
     y = max(1, height - 6)
     inner = box_width - 4
@@ -4463,7 +4505,7 @@ def draw_input_panel(stdscr, prompt, attrs):
     tui_write(stdscr, y + 1, x, "│" + " " * (box_width - 2) + "│", border)
     tui_write(stdscr, y + 2, x, "│" + " " * (box_width - 2) + "│", border)
     tui_write(stdscr, y + 3, x, "╰" + "─" * (box_width - 2) + "╯", border)
-    tui_write(stdscr, y + 1, x + 2, prompt[:inner], attrs["accent"] | attrs["bold"])
+    tui_write(stdscr, y + 1, x + 2, ellipsize(prompt, inner), attrs["accent"] | attrs["bold"])
     return y + 2, x + 2, inner
 
 
@@ -4548,24 +4590,37 @@ def tui_probe_ssh_service(stdscr, target, attrs):
     return result.get("open", False)
 
 
-def dynamic_spec_copy(spec, args):
+def dynamic_spec_copy(spec, args, tui_enabled=None):
     copy = dict(spec)
     key = spec["key"]
     if key in {"cpu", "gpu"} and str(getattr(args, key)).lower() == "uncapped":
         copy["benefit"] = "Maximum speed; more heat"
         copy["tradeoff"] = "Higher power and thermals"
+    elif key == "cpu":
+        clock = int(args.cpu)
+        if clock == 3000:
+            copy["benefit"] = "3000 MHz recommended; less heat"
+            copy["tradeoff"] = "Below 2808 MHz, threads use E-cores"
+        elif clock < 3000:
+            copy["benefit"] = f"{clock} MHz; lower power"
+            copy["tradeoff"] = "Slower CPU-side work" + ("; threads use E-cores" if clock < 2808 else "")
+        else:
+            copy["benefit"] = f"{clock} MHz; more compute"
+            copy["tradeoff"] = "Higher power and thermals"
     elif key == "gpu":
         clock = int(args.gpu)
-        copy["benefit"] = "2200 MHz balanced; less heat" if clock == 2200 else ("1800 MHz efficient; slower prefill" if clock == 1800 else f"{clock} MHz; more compute")
-        copy["tradeoff"] = "Prefill slows more; decode similar" if clock == 1800 else ("Small prefill cost; decode similar" if clock <= 2200 else "More heat and power")
+        if clock == 2200:
+            copy["benefit"] = "2200 MHz balanced; less heat"
+        elif clock < 2200:
+            copy["benefit"] = f"{clock} MHz efficient; less heat"
+        else:
+            copy["benefit"] = f"{clock} MHz; more compute"
+        copy["tradeoff"] = "Prefill slows more; decode similar" if clock == 1800 else ("Small prefill cost; decode similar" if clock < 2200 else "More heat and power")
     elif key == "memory":
-        copy["benefit"] = f"{args.min_free_mb} MiB floor plus fragmentation watchdog"
+        copy["benefit"] = f"{args.min_free_mb} MiB GPU-spike reserve plus fragmentation watchdog"
     elif key == "display":
-        if display_value(args.display) == "auto":
-            copy["benefit"] = "Auto adapts; best with monitor"
-        elif display_value(args.display) == "0.5":
-            copy["benefit"] = "0.5 GB headless; frees ~1.6 GiB"
-            copy["tradeoff"] = "Text console only; apply at boot"
+        copy["benefit"] = display_benefit(args.display)
+        copy["tradeoff"] = display_tradeoff(args.display)
     elif key == "services":
         if args.services == "basic":
             copy["benefit"] = "Lowest risk; least savings"
@@ -4574,6 +4629,8 @@ def dynamic_spec_copy(spec, args):
         else:
             copy["benefit"] = "Balanced debloat; firmware checks stay"
         copy["tradeoff"] = "Bluetooth, printing, snaps stop"
+    elif key == "dashboard" and tui_enabled is not None and (not tui_enabled.get("services", False) or args.services == "basic"):
+        copy["benefit"] = "Requires Idle Services; then frees memory"
     return copy if copy != spec else spec
 
 
@@ -4613,7 +4670,7 @@ def tui_update_gate(stdscr, args, attrs):
     started = time.monotonic()
     stdscr.timeout(80)
     while worker.is_alive() and time.monotonic() - started < 2.4:
-        draw_update_screen(stdscr, attrs, art_colors, frame, "Checking GitHub main", ("comparing the installed build with the latest commit",), "Esc skips")
+        draw_update_screen(stdscr, attrs, art_colors, frame, "Checking GitHub main", ("comparing the installed build with the latest commit",), "Esc Skip")
         key = stdscr.getch()
         if key == 27 and time.monotonic() - started > 0.35:
             return None
@@ -4640,7 +4697,7 @@ def tui_update_gate(stdscr, args, attrs):
     local_revision = result["local"].get("revision") or "unknown"
     prompt = f"{local_revision[:7]} → {remote_short} on GitHub main"
     while True:
-        draw_update_screen(stdscr, attrs, art_colors, frame, "Update available", (prompt, "U update now · Enter continue with this version"), "unsigned GitHub-main build; syntax check is not a signature", spinning=False)
+        draw_update_screen(stdscr, attrs, art_colors, frame, "Update available", (prompt, "U Update now · Enter Continue with this version"), "unsigned GitHub-main build; syntax check is not a signature", spinning=False)
         stdscr.timeout(-1)
         key = stdscr.getch()
         if key in (ord("u"), ord("U"), ord("y"), ord("Y")):
@@ -4756,6 +4813,10 @@ def review_wrap(text, width):
     return textwrap.wrap(str(text), width=max(12, width), break_long_words=False, break_on_hyphens=False) or [""]
 
 
+def bullet_wrap(text, width):
+    return textwrap.wrap(str(text), width=max(12, width), initial_indent="• ", subsequent_indent="  ", break_long_words=False, break_on_hyphens=False) or ["•"]
+
+
 def tui_confirm_apply(stdscr, args, targets, ssh_targets, scan_status=None):
     import curses
 
@@ -4784,7 +4845,7 @@ def tui_confirm_apply(stdscr, args, targets, ssh_targets, scan_status=None):
         if cluster_mode:
             add("Targets", attrs["accent"] | attrs["bold"])
             if hosts:
-                for line in review_wrap("• " + ", ".join(hosts), content_width - 4):
+                for line in bullet_wrap(", ".join(hosts), content_width - 4):
                     add(line, attrs["primary"], 2)
             else:
                 add("• No hosts selected yet", attrs["error"] | attrs["bold"], 2)
@@ -4799,7 +4860,7 @@ def tui_confirm_apply(stdscr, args, targets, ssh_targets, scan_status=None):
         add("", attrs["muted"])
         add("Steps", attrs["accent"] | attrs["bold"])
         for target in targets:
-            for line in review_wrap("• " + review_step_detail(target, args), content_width - 4):
+            for line in bullet_wrap(review_step_detail(target, args), content_width - 4):
                 add(line, attrs["primary"], 2)
 
         warnings = review_messages(targets, args)
@@ -4807,7 +4868,8 @@ def tui_confirm_apply(stdscr, args, targets, ssh_targets, scan_status=None):
             add("", attrs["muted"])
             add("Before you continue", attrs["warn"] | attrs["bold"])
             for kind, warning in warnings:
-                for line in review_wrap("• " + warning, content_width - 4):
+                label = "Warning: " if kind == "warning" else "Note: "
+                for line in bullet_wrap(label + warning, content_width - 4):
                     add(line, attrs["warn"] if kind == "warning" else attrs["muted"], 2)
 
         first_row = y + 4
@@ -4819,7 +4881,7 @@ def tui_confirm_apply(stdscr, args, targets, ssh_targets, scan_status=None):
             tui_write(stdscr, row, x + indent, ellipsize(text, content_width - indent), attr)
             row += 1
 
-        footer = "Trusted-peer scan still running… · Esc/B Back" if scan_pending else ("No cluster hosts selected · Esc/B Back" if no_cluster_hosts else ("Enter Apply · Esc/B Back" if not args.dry_run else "Enter Run dry run · Esc/B Back"))
+        footer = "Trusted-peer scan still running… · Esc/B Back" if scan_pending else ("No cluster hosts selected · Esc/B Back" if no_cluster_hosts else ("Enter Apply · Esc/B Back" if not args.dry_run else "Enter Run · Esc/B Back"))
         if max_scroll:
             footer = "↑↓ Scroll · " + footer
         tui_center(stdscr, height - 1, ellipsize(footer, width - 4), attrs["accent"] | attrs["bold"])
@@ -4854,7 +4916,7 @@ def tui_help_screen(stdscr):
     y = max(1, height // 2 - 10)
     rows = [
         ("↑ / ↓", "move through recommendations"),
-        ("← / →", "adjust CPU, GPU, memory, OOM, display, or services"),
+        ("← / →", "adjust values where offered"),
         ("Space", "toggle the highlighted recommendation or open Experimental"),
         ("X", "open evidence-labelled experimental optimisations"),
         ("I", "enter one host, a comma-separated host list, or local"),
@@ -4864,6 +4926,7 @@ def tui_help_screen(stdscr):
         ("V", "set an optional SSH relay/bastion host"),
         ("P", "set or clear a remote sudo password for key-authenticated SSH"),
         ("Enter", "review exact targets, warnings, and steps"),
+        ("?", "show this help"),
         ("Ctrl+C", "during apply: stop after the current step and roll back"),
         ("Q / Esc", "quit before mutation or go back from review"),
     ]
@@ -4874,8 +4937,12 @@ def tui_help_screen(stdscr):
         if row >= height - 2:
             break
         tui_write(stdscr, row, x, key, attrs["accent"] | attrs["bold"])
-        tui_write(stdscr, row, x + 10, ellipsize(description, content_width - 11), attrs["primary"])
-        row += 1
+        wrapped = review_wrap(description, content_width - 11)
+        for index, line in enumerate(wrapped):
+            if row + index >= height - 2:
+                break
+            tui_write(stdscr, row + index, x + 10, line, attrs["primary"])
+        row += len(wrapped)
     tui_center(stdscr, height - 1, "press any key to return", attrs["muted"])
     stdscr.refresh()
     stdscr.timeout(-1)
@@ -4907,7 +4974,7 @@ def tui_confirm_experimental(stdscr, spec, attrs):
         for line in clipped_wrap("Selecting it only adds it to the review. Nothing changes until you approve the final apply screen. Rollback is best-effort.", content_width - 2, 2):
             tui_write(stdscr, row, x, line, attrs["muted"])
             row += 1
-        tui_center(stdscr, height - 1, "Y select for review · any other key cancel", attrs["warn"] | attrs["bold"])
+        tui_center(stdscr, height - 1, "Y = select for review · any other key = cancel", attrs["warn"] | attrs["bold"])
         stdscr.refresh()
         while True:
             key = stdscr.getch()
@@ -4929,13 +4996,14 @@ def tui_experimental_menu(stdscr, args, enabled, confirmed):
         attrs = init_tui_colors(curses)
         content_width = min(width - 8, 78)
         x = max(2, (width - content_width) // 2)
-        y = 2
+        y = max(1, (height - 20) // 2)
         tui_center(stdscr, y, "Experimental optimisations", attrs["warn"] | attrs["bold"])
         tui_center(stdscr, y + 1, "promising techniques, not commonly proven", attrs["warn"])
         tui_center(stdscr, y + 2, "off by default · review required · rollback best-effort", attrs["muted"])
         row = y + 4
+        evidence_width = 22
         tui_write(stdscr, row, x, "Use  Experiment", attrs["muted"])
-        tui_write(stdscr, row, x + content_width - 15, "Evidence", attrs["muted"])
+        tui_write(stdscr, row, x + content_width - evidence_width, f"{'Evidence':>{evidence_width}}", attrs["muted"])
         row += 1
         for index, spec in enumerate(specs):
             key = spec["key"]
@@ -4943,7 +5011,8 @@ def tui_experimental_menu(stdscr, args, enabled, confirmed):
             marker = "›" if index == selected else " "
             attr = attrs["inverse"] if index == selected else attrs["muted"] if key in skipped else attrs["primary"]
             evidence = spec.get("short_evidence", "emerging")
-            line = f"{marker} [{state}] {spec['title']:<28} {evidence:>22}"
+            left = ellipsize(f"{marker} [{state}] {spec['title']}", content_width - evidence_width - 1)
+            line = left.ljust(content_width - evidence_width) + evidence.rjust(evidence_width)
             tui_write(stdscr, row, x, line, attr)
             row += 1
         row += 1
@@ -5111,12 +5180,12 @@ def tui_loop(stdscr, args, specs, ssh_targets, scan_status=None):
             attr = inverse if index == selected else primary
             if disabled:
                 attr |= curses.A_DIM
-            title = spec["title"][:title_width]
+            title = ellipsize(spec["title"], title_width)
             if key == "experimental":
                 value = f"{experimental_selection_count(enabled)}/{len(experimental_choice_specs(args))} on"
                 state = "›› "
             else:
-                value = ellipsize(short_value(spec, args, value_width), value_width)
+                value = ellipsize(short_value(spec, args, value_width, enabled=enabled[key], unavailable=dashboard_unavailable), value_width)
             line = f"{marker} [{state}] {title:<{title_width}} {value:>{value_width}}"
             tui_write(stdscr, row, right_x, line, attr)
 
@@ -5125,14 +5194,16 @@ def tui_loop(stdscr, args, specs, ssh_targets, scan_status=None):
         tui_write(stdscr, body_y + 10, right_x, baseline_text, muted)
         tui_write(stdscr, body_y + 11, right_x, "─" * min(right_width, 46), muted)
 
-        spec = dynamic_spec_copy(specs[selected], args)
+        spec = dynamic_spec_copy(specs[selected], args, enabled)
         benefit_y = body_y + 12
         benefit_lines = write_labeled(stdscr, benefit_y, right_x, "Benefit", spec["benefit"], right_width, curses.A_BOLD | good)
         write_labeled(stdscr, benefit_y + benefit_lines, right_x, "Trade-off", spec["tradeoff"], right_width, curses.A_BOLD | warn)
 
-        footer = "↑↓ Move · ←→ Tune · Space · X Exp · I Host · C Cluster · P Sudo · Enter · ? Help"
-        if width < 92:
-            footer = "↑↓ Move · ←→ Tune · Space · X Exp · Enter Review · ? Help"
+        footer = "↑↓ Move · ←→ Tune · Space Toggle · X Experiments · I Target · C Cluster · P Sudo · Enter Review · ? Help"
+        if width < 110:
+            footer = footer.replace("X Experiments", "X Exp")
+        if width < 100:
+            footer = "↑↓ Move · ←→ Tune · Space Toggle · X Exp · Enter Review · ? Help"
         if notice["text"] and time.monotonic() < notice["until"]:
             notice_attr = attrs["error"] if notice["error"] else attrs["good"]
             tui_center(stdscr, height - 2, ellipsize(notice["text"], width - 8), notice_attr | curses.A_BOLD)
@@ -5337,7 +5408,7 @@ def draw_apply_frame(stdscr, args, targets, statuses, log_lines, spinner, finish
 
     content_width = min(width - 6, 88)
     content_x = max(2, (width - content_width) // 2)
-    steps_width = 27 if width >= 88 else 23
+    steps_width = 22 if width >= 88 else 18
     log_x = content_x + steps_width + 3
     log_width = max(20, content_x + content_width - log_x)
     top = 5
@@ -5362,7 +5433,7 @@ def draw_apply_frame(stdscr, args, targets, statuses, log_lines, spinner, finish
         tui_write(stdscr, row, log_x, ellipsize(line, log_width), attr)
 
     if finished:
-        footer = "Enter/Q close"
+        footer = "Enter/Q Close"
         footer_attr = good if not error else error_attr
     else:
         footer = ("Dry run" if args.dry_run else "Applying") + " — Ctrl+C stops after this step and rolls back"
@@ -6134,7 +6205,7 @@ def applied_protect_names():
 
 def print_status():
     description, gpu, detected = detect_hardware()
-    print(f"platform: {description} ({'GB10-like' if detected else 'not recognized as GB10'})")
+    print(f"platform: {description} ({'GB10-like' if detected else 'not recognised as GB10'})")
     sta_unsync, raw = rtc_status()
     rtc_note = "unknown"
     if sta_unsync is not None:

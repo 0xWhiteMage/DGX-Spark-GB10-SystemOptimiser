@@ -6,6 +6,24 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.3.3] - 2026-12-14
+
+> **Status:** v0.3.3 release branch/tag. It is not merged into `main` unless the maintainer explicitly promotes it. Physical GB10 and multi-Spark validation remains limited as documented for v0.3.0 below.
+
+### Changed
+
+- Guided TUI hierarchy and symbolism are more consistent: cyan accent selection, theme-adaptive default foregrounds, explicit key labels, a wider input panel, aligned experimental evidence columns, and more room for live apply output.
+- Final review and fallback-wizard copy now use consistent capitalisation, display-memory units, explicit `Warning:`/`Note:` labels, and cleaner action wording.
+- README walkthrough media is regenerated for the polished interface.
+
+### Fixed
+
+- Narrow terminals no longer hard-break fallback wizard rules, prompts, review paths, help text, or continuation indentation.
+- Input prompts and recommendation titles ellipsise instead of silently losing characters.
+- Benefit/trade-off copy now follows the actual CPU, GPU, memory, display, services, headless, and Dashboard selections instead of occasionally describing a different value or outcome.
+- Boolean rows now show their outcome (`Graphical`/`Multi-user`, `Keep`/`Disable`) and the Dashboard row explains its Idle Services dependency.
+- The compact apply layout gives enough width for the dry-run completion line and more command context.
+
 ## [0.3.2] - 2026-12-14
 
 > **Status:** v0.3.2 release branch/tag. It is not merged into `main` unless the maintainer explicitly promotes it. Physical GB10 and multi-Spark validation remains limited as documented for v0.3.0 below.
@@ -203,7 +221,8 @@ The following still require physical GB10 validation before v0.3 is promoted: NV
 - One-shot cache drop and memory compaction.
 - Initial best-effort rollback state.
 
-[Unreleased]: https://github.com/0xWhiteMage/DGX-Spark-GB10-SystemOptimiser/compare/v0.3.2...v0.3
+[Unreleased]: https://github.com/0xWhiteMage/DGX-Spark-GB10-SystemOptimiser/compare/v0.3.3...v0.3
+[0.3.3]: https://github.com/0xWhiteMage/DGX-Spark-GB10-SystemOptimiser/releases/tag/v0.3.3
 [0.3.2]: https://github.com/0xWhiteMage/DGX-Spark-GB10-SystemOptimiser/releases/tag/v0.3.2
 [0.3.1]: https://github.com/0xWhiteMage/DGX-Spark-GB10-SystemOptimiser/releases/tag/v0.3.1
 [0.3.0]: https://github.com/0xWhiteMage/DGX-Spark-GB10-SystemOptimiser/releases/tag/v0.3.0

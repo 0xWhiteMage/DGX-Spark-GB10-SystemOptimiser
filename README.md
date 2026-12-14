@@ -1,13 +1,13 @@
 <div align="center">
   <h1>⚡ DGX Spark / GB10 System Optimiser</h1>
   <p>
-    <strong>by thewhitemage.</strong> · <strong>v0.3.2</strong><br>
+    <strong>by thewhitemage.</strong> · <strong>v0.3.3</strong><br>
     Tune NVIDIA DGX Spark and GB10 systems for more usable memory, lower thermals, and fewer background interruptions — in one guided, reversible setup.
   </p>
   <p>
     <a href="https://github.com/0xWhiteMage/DGX-Spark-GB10-SystemOptimiser/actions/workflows/test.yml"><img src="https://github.com/0xWhiteMage/DGX-Spark-GB10-SystemOptimiser/actions/workflows/test.yml/badge.svg" alt="CI"></a>
     <a href="https://github.com/0xWhiteMage/DGX-Spark-GB10-SystemOptimiser/tree/repobeagle"><img src="https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/0xWhiteMage/DGX-Spark-GB10-SystemOptimiser/repobeagle/badge.json" alt="RepoBeagle security scan"></a>
-    <a href="README.md"><img src="https://img.shields.io/badge/version-v0.3.2-111111?style=for-the-badge" alt="Version"></a>
+    <a href="README.md"><img src="https://img.shields.io/badge/version-v0.3.3-111111?style=for-the-badge" alt="Version"></a>
     <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-green?style=for-the-badge" alt="License: MIT"></a>
     <a href="sparktuner"><img src="https://img.shields.io/badge/python-stdlib%20only-blue?style=for-the-badge&logo=python&logoColor=white" alt="Python stdlib"></a>
   </p>
@@ -69,7 +69,7 @@ Evidence, measurements, exclusions, and source links live in [docs/research.md](
 
 ## 🆕 What is new in v0.3
 
-> **Status:** v0.3.2 is packaged as a versioned release branch. `main` remains v0.2 unless the maintainer explicitly promotes it. Physical GB10 and multi-Spark validation is still limited; the full, versioned notes and hardware-validation status are in [CHANGELOG.md](CHANGELOG.md#032---2026-12-14).
+> **Status:** v0.3.3 is packaged as a versioned release branch. `main` remains v0.2 unless the maintainer explicitly promotes it. Physical GB10 and multi-Spark validation is still limited; the full, versioned notes and hardware-validation status are in [CHANGELOG.md](CHANGELOG.md#033---2026-12-14).
 
 | Area | What changes in v0.3 | Why it helps |
 | --- | --- | --- |
@@ -164,7 +164,7 @@ Trusted SSH peer discovery runs in the background, so the menu opens immediately
 
 ### Interface walkthroughs
 
-The main GIF above demonstrates the stable guided path: tune clock/memory/display values, explicitly opt in to a high-impact choice, inspect the scrollable exact review, watch the dry-run progress, and read the completion guidance. The additional real-terminal captures below demonstrate the two v0.3 flows users most often need to understand before trusting the tool.
+The main GIF above demonstrates the stable guided path: tune clock/memory/display values, explicitly opt in to a high-impact choice, inspect the scrollable exact review, and watch the dry-run progress complete. The additional real-terminal captures below demonstrate the two v0.3 flows users most often need to understand before trusting the tool.
 
 <p align="center">
   <img src="docs/screenshots/tui-experimental.gif" width="76%" alt="experimental optimisation evidence and acknowledgement flow">
@@ -541,7 +541,8 @@ This utility packages community research; it does not claim those discoveries as
 
 | Release | Status | Notes |
 | --- | --- | --- |
-| v0.3.2 | Release branch | v0.3 feature set plus real-terminal experimental/multi-Spark walkthroughs, RepoBeagle v1.205.0 green-scan hygiene, and lower-friction hostname cluster entry. See [CHANGELOG.md](CHANGELOG.md#032---2026-12-14). |
+| v0.3.3 | Release branch | v0.3 feature set plus a professional guided-interface polish pass, accurate value-dependent guidance, clearer safety hierarchy, improved narrow-terminal fallback wrapping, and refreshed real-terminal walkthroughs. See [CHANGELOG.md](CHANGELOG.md#033---2026-12-14). |
+| v0.3.2 | Superseded release | v0.3 feature set plus real-terminal experimental/multi-Spark walkthroughs, RepoBeagle v1.205.0 green-scan hygiene, and lower-friction hostname cluster entry. See [CHANGELOG.md](CHANGELOG.md#032---2026-12-14). |
 | v0.3.1 | Superseded release | v0.3.0 feature set plus RepoBeagle v1.205.0 green-scan test hygiene. See [CHANGELOG.md](CHANGELOG.md#031---2026-12-14). |
 | v0.3.0 | Superseded release | Adaptive preflight detection, UMA-aware memory guarding, cross-Spark sync, scrollable exact review/apply flow, machine-safety hardening, `doctor`, hardware guards, and opt-in driver/CPPC/protect targets. See [CHANGELOG.md](CHANGELOG.md#030---2026-12-14). |
 | v0.2 | Current `main` | Guided TUI, reversible tuning, SSH targets, update checks, rollback hardening, firmware scheduling, and polished documentation. See [CHANGELOG.md](CHANGELOG.md#020---2026-12-10). |

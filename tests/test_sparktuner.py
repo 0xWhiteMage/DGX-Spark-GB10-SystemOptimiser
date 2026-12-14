@@ -1062,6 +1062,76 @@ class UtilityTests(unittest.TestCase):
             mod.perform_cluster_apply(["storage"], args)
         self.assertEqual(calls, [("user@one", ["storage"])])
 
+    def test_review_display_detail_uses_units(self):
+        args = types.SimpleNamespace(cpu="3000", gpu="2200", min_free_mb=512, watermark=100, readahead=8192, display="0.5", services="standard", governor="schedutil")
+        self.assertIn("Display memory 0.5 GB", mod.review_step_detail("display", args))
+        args.display = "auto"
+        self.assertIn("Display memory Auto", mod.review_step_detail("display", args))
+
+    def test_dynamic_gpu_copy_distinguishes_efficiency_from_compute(self):
+        spec = {"key": "gpu", "benefit": "2200 MHz balanced; less heat", "tradeoff": "Small prefill cost; decode similar"}
+        args = types.SimpleNamespace(cpu="3000", gpu="2000", min_free_mb=512, display="auto", services="standard")
+        updated = mod.dynamic_spec_copy(spec, args)
+        self.assertIn("efficient", updated["benefit"])
+        args.gpu = "2400"
+        updated = mod.dynamic_spec_copy(spec, args)
+        self.assertIn("more compute", updated["benefit"])
+
+    def test_dynamic_cpu_copy_follows_selected_clock(self):
+        spec = {"key": "cpu", "benefit": "3000 MHz recommended; less heat", "tradeoff": "Below 2808 MHz, threads use E-cores"}
+        args = types.SimpleNamespace(cpu="3200", gpu="2200", min_free_mb=512, display="auto", services="standard")
+        updated = mod.dynamic_spec_copy(spec, args)
+        self.assertIn("3200 MHz", updated["benefit"])
+        self.assertIn("Higher power", updated["tradeoff"])
+
+    def test_dynamic_dashboard_copy_explains_service_dependency(self):
+        spec = {"key": "dashboard", "benefit": "Frees memory; update checks stop", "tradeoff": "NVIDIA update path becomes manual"}
+        args = types.SimpleNamespace(cpu="3000", gpu="2200", min_free_mb=512, display="auto", services="standard")
+        updated = mod.dynamic_spec_copy(spec, args, {"services": False})
+        self.assertIn("Requires Idle Services", updated["benefit"])
+
+    def test_short_value_describes_boolean_action_outcomes(self):
+        args = types.SimpleNamespace(cpu="3000", gpu="2200", min_free_mb=512, oom_policy="backstop", display="auto", services="standard", firmware_refresh_time="06:00")
+        self.assertEqual(mod.short_value({"key": "headless", "value": ""}, args, enabled=False), "Graphical")
+        self.assertEqual(mod.short_value({"key": "headless", "value": ""}, args, enabled=True), "Multi-user")
+        self.assertEqual(mod.short_value({"key": "dashboard", "value": ""}, args, enabled=False), "Keep")
+        self.assertEqual(mod.short_value({"key": "dashboard", "value": ""}, args, enabled=True), "Disable")
+        self.assertEqual(mod.short_value({"key": "dashboard", "value": ""}, args, enabled=False, unavailable=True), "—")
+
+    def test_display_benefit_matches_selected_reservation(self):
+        self.assertIn("desktop", mod.display_benefit("auto"))
+        self.assertIn("1.5 GiB", mod.display_benefit("0.5"))
+        self.assertIn("graphics", mod.display_benefit("4"))
+
+    def test_wizard_prompt_wraps_without_splitting_words(self):
+        with mock.patch.object(mod.shutil, "get_terminal_size", return_value=os.terminal_size((42, 24))):
+            prompt = mod.wizard_prompt("Enable experimental memory guard with earlyoom backstop? [y/N]")
+        lines = prompt.rstrip().splitlines()
+        self.assertGreater(len(lines), 1)
+        self.assertTrue(all(len(line) <= 42 for line in lines))
+        self.assertTrue(lines[-1].endswith("[y/N]"))
+
+    def test_wizard_print_indented_preserves_hierarchy_when_wrapping(self):
+        output = io.StringIO()
+        with mock.patch.object(mod.shutil, "get_terminal_size", return_value=os.terminal_size((44, 24))), contextlib.redirect_stdout(output):
+            mod.wizard_print_indented("  step: ", "display memory auto — persistent UEFI request; next boot + reboot to undo")
+        lines = output.getvalue().splitlines()
+        self.assertGreater(len(lines), 1)
+        self.assertTrue(lines[0].startswith("  step: "))
+        self.assertTrue(all(line.startswith("        ") for line in lines[1:]))
+        output = io.StringIO()
+        with mock.patch.object(mod.shutil, "get_terminal_size", return_value=os.terminal_size((44, 24))), contextlib.redirect_stdout(output):
+            mod.wizard_print_indented("", "Enter accepts the capitalised answer. Flags can skip or override every choice.")
+        lines = output.getvalue().splitlines()
+        self.assertGreater(len(lines), 1)
+        self.assertTrue(all(line.startswith("  ") for line in lines[1:]))
+
+    def test_bullet_wrap_indents_continuation_lines(self):
+        wrapped = mod.bullet_wrap("display memory auto — persistent UEFI request; next boot + reboot to undo", 52)
+        self.assertGreater(len(wrapped), 1)
+        self.assertTrue(wrapped[0].startswith("• "))
+        self.assertTrue(all(line.startswith("  ") for line in wrapped[1:]))
+
     def test_cluster_hosts_need_user_only_for_bare_ips(self):
         self.assertFalse(mod.cluster_hosts_need_user("spark2,spark3"))
         self.assertFalse(mod.cluster_hosts_need_user("user@192.0.2.10,spark3"))
@@ -1388,7 +1458,8 @@ class UtilityTests(unittest.TestCase):
         updated = mod.dynamic_spec_copy(spec, args)
         self.assertEqual(updated["benefit"], "Maximum speed; more heat")
         args.cpu = 3000
-        self.assertIs(mod.dynamic_spec_copy(spec, args), spec)
+        updated = mod.dynamic_spec_copy(spec, args)
+        self.assertEqual(updated["benefit"], "3000 MHz recommended; less heat")
 
     def test_reset_alias_supports_remote_undo_flags(self):
         args = mod.build_parser().parse_args(["reset", "cpu", "--host", "user@spark", "--ssh-password"])
@@ -2155,7 +2226,7 @@ class UtilityTests(unittest.TestCase):
         self.assertEqual(mod.X_URL, "https://x.com/0xWhiteMage")
         self.assertEqual(mod.COMPANY_URL, "https://kearugalabs.com")
         self.assertEqual(mod.CONTACT_EMAIL, "mage@kearugalabs.com")
-        self.assertEqual(mod.VERSION, "0.3.2")
+        self.assertEqual(mod.VERSION, "0.3.3")
         for art in (mod.WHITEMAGE_ART_MINI, mod.WHITEMAGE_ART_MEDIUM):
             self.assertGreaterEqual(len(art), 10)
             self.assertTrue(any(color is not None for row in art for _, color in row))
