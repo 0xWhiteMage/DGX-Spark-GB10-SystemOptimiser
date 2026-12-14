@@ -30,7 +30,7 @@ import urllib.request
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 
-VERSION = "0.3.1"
+VERSION = "0.3.2"
 BRAND_NAME = "DGX Spark / GB10 System Optimiser"
 BRAND_BYLINE = "by thewhitemage"
 X_URL = "https://x.com/0xWhiteMage"
@@ -1410,6 +1410,14 @@ def normalize_cluster_host(value, args):
         user = getattr(args, "ssh_user", None) or getpass.getuser()
         return ssh_target_with_user(value, user)
     return value
+
+
+def cluster_hosts_need_user(value):
+    for item in split_cluster_hosts(value):
+        user, hostname = split_ssh_target(item)
+        if user is None and literal_ip(hostname):
+            return True
+    return False
 
 
 def manual_cluster_hosts(args):
@@ -5215,7 +5223,9 @@ def tui_loop(stdscr, args, specs, ssh_targets, scan_status=None):
                 set_notice("target reset to local")
             elif entered and "," in entered:
                 default_user = getattr(args, "ssh_user", None) or getpass.getuser()
-                bare_user = tui_text_input(stdscr, f"SSH user for bare IPs [{default_user}]") or default_user
+                bare_user = default_user
+                if cluster_hosts_need_user(entered):
+                    bare_user = tui_text_input(stdscr, f"SSH user for bare IPs [{default_user}]") or default_user
                 host_args = types.SimpleNamespace(hosts=entered, cluster_hosts=None, ssh_user=bare_user)
                 try:
                     tui_manual_hosts = manual_cluster_hosts(host_args)

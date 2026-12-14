@@ -1,13 +1,13 @@
 <div align="center">
   <h1>⚡ DGX Spark / GB10 System Optimiser</h1>
   <p>
-    <strong>by thewhitemage.</strong> · <strong>v0.3.1</strong><br>
+    <strong>by thewhitemage.</strong> · <strong>v0.3.2</strong><br>
     Tune NVIDIA DGX Spark and GB10 systems for more usable memory, lower thermals, and fewer background interruptions — in one guided, reversible setup.
   </p>
   <p>
     <a href="https://github.com/0xWhiteMage/DGX-Spark-GB10-SystemOptimiser/actions/workflows/test.yml"><img src="https://github.com/0xWhiteMage/DGX-Spark-GB10-SystemOptimiser/actions/workflows/test.yml/badge.svg" alt="CI"></a>
     <a href="https://github.com/0xWhiteMage/DGX-Spark-GB10-SystemOptimiser/tree/repobeagle"><img src="https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/0xWhiteMage/DGX-Spark-GB10-SystemOptimiser/repobeagle/badge.json" alt="RepoBeagle security scan"></a>
-    <a href="README.md"><img src="https://img.shields.io/badge/version-v0.3.1-111111?style=for-the-badge" alt="Version"></a>
+    <a href="README.md"><img src="https://img.shields.io/badge/version-v0.3.2-111111?style=for-the-badge" alt="Version"></a>
     <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-green?style=for-the-badge" alt="License: MIT"></a>
     <a href="sparktuner"><img src="https://img.shields.io/badge/python-stdlib%20only-blue?style=for-the-badge&logo=python&logoColor=white" alt="Python stdlib"></a>
   </p>
@@ -69,7 +69,7 @@ Evidence, measurements, exclusions, and source links live in [docs/research.md](
 
 ## 🆕 What is new in v0.3
 
-> **Status:** v0.3.1 is packaged as a versioned release branch. `main` remains v0.2 unless the maintainer explicitly promotes it. Physical GB10 and multi-Spark validation is still limited; the full, versioned notes and hardware-validation status are in [CHANGELOG.md](CHANGELOG.md#031---2026-12-14).
+> **Status:** v0.3.2 is packaged as a versioned release branch. `main` remains v0.2 unless the maintainer explicitly promotes it. Physical GB10 and multi-Spark validation is still limited; the full, versioned notes and hardware-validation status are in [CHANGELOG.md](CHANGELOG.md#032---2026-12-14).
 
 | Area | What changes in v0.3 | Why it helps |
 | --- | --- | --- |
@@ -160,7 +160,27 @@ On a normal terminal, `setup` opens the TUI:
 | Enter | Review the exact target(s), warnings, and selected steps before applying |
 | `q` | Quit before mutation |
 
-Trusted SSH peer discovery runs in the background, so the menu opens immediately and updates when discovery finishes. Bare IPs are checked for SSH before prompting for a username/password. Enter never mutates immediately: it opens a scrollable final review of the exact target list, selected steps, persistent file/service effects, prioritised warnings, and rollback command. During apply, an indeterminate spinner, per-step status, current cluster host, and bounded live output replace the raw shell drop; Ctrl+C is explained as stop-after-current-step plus rollback. After curses exits, the completion summary repeats verification, reboot, rollback, firmware, and headless recovery instructions. Colour is used sparingly for hierarchy and state. Small terminals fall back to plain yes/no prompts with the same choices, inline value customisation, and final review.
+Trusted SSH peer discovery runs in the background, so the menu opens immediately and updates when discovery finishes. A single bare IP is checked for SSH before prompting for a username/password. Comma-separated hostname lists do not ask for a redundant username; bare-IP lists ask once for the shared SSH user, then rely on preflight. Enter never mutates immediately: it opens a scrollable final review of the exact target list, selected steps, persistent file/service effects, prioritised warnings, and rollback command. During apply, an indeterminate spinner, per-step status, current cluster host, and bounded live output replace the raw shell drop; Ctrl+C is explained as stop-after-current-step plus rollback. After curses exits, the completion summary repeats verification, reboot, rollback, firmware, and headless recovery instructions. Colour is used sparingly for hierarchy and state. Small terminals fall back to plain yes/no prompts with the same choices, inline value customisation, and final review.
+
+### Interface walkthroughs
+
+The main GIF above demonstrates the stable guided path: tune clock/memory/display values, explicitly opt in to a high-impact choice, inspect the scrollable exact review, watch the dry-run progress, and read the completion guidance. The additional real-terminal captures below demonstrate the two v0.3 flows users most often need to understand before trusting the tool.
+
+<p align="center">
+  <img src="docs/screenshots/tui-experimental.gif" width="76%" alt="experimental optimisation evidence and acknowledgement flow">
+</p>
+<p align="center">
+  <sub><strong>Experimental flow:</strong> all four experiments are visible with evidence labels; selecting one requires a separate acknowledgement and still does not mutate anything until final review.</sub>
+</p>
+
+<p align="center">
+  <img src="docs/screenshots/tui-cluster.gif" width="76%" alt="multi Spark host entry and exact cluster review flow">
+</p>
+<p align="center">
+  <sub><strong>Multi-Spark flow:</strong> enter several hosts, see the reviewed target count, inspect the frozen host list and exact persistent effects, then choose whether to continue.</sub>
+</p>
+
+The command reference remains the complete list of functions; the GIFs intentionally focus on decision points where a wrong click could have operational impact.
 
 <a id="linux-and-ssh-targets"></a>
 
@@ -189,7 +209,7 @@ Remote mode copies `sparktuner` to a temporary file, runs the selected command t
 
 `sparktuner cluster` inspects the local ConnectX fabric heuristically (standalone/unlinked, likely direct/switchless, likely switched, or unknown) and lists trusted GB10 peers already present in SSH config/known_hosts. It does not scan arbitrary networks and does not accept new host keys automatically during discovery.
 
-The low-friction path is the TUI: press `c` to use discovered trusted peers, or press `i` and enter a comma-separated list such as `spark2,spark3,user@192.168.100.12`. Bare IPs use `--ssh-user` or your current username. On a GB10 controller, TUI cluster mode includes that machine as the first target so one reviewed selection is applied everywhere in one shot. Every host is probed and green-lit before any mutation.
+The low-friction path is the TUI: press `c` to use discovered trusted peers, or press `i` and enter a comma-separated list such as `spark2,spark3,user@192.168.100.12`. Bare IPs use `--ssh-user` or your current username; in the TUI they prompt once for the shared SSH user. Hostname-only lists skip that redundant prompt. On a GB10 controller, TUI cluster mode includes that machine as the first target so one reviewed selection is applied everywhere in one shot. Every host is probed and green-lit before any mutation.
 
 The equivalent CLI forms are:
 
@@ -521,7 +541,8 @@ This utility packages community research; it does not claim those discoveries as
 
 | Release | Status | Notes |
 | --- | --- | --- |
-| v0.3.1 | Release branch | v0.3.0 feature set plus RepoBeagle v1.205.0 green-scan test hygiene. See [CHANGELOG.md](CHANGELOG.md#031---2026-12-14). |
+| v0.3.2 | Release branch | v0.3 feature set plus real-terminal experimental/multi-Spark walkthroughs, RepoBeagle v1.205.0 green-scan hygiene, and lower-friction hostname cluster entry. See [CHANGELOG.md](CHANGELOG.md#032---2026-12-14). |
+| v0.3.1 | Superseded release | v0.3.0 feature set plus RepoBeagle v1.205.0 green-scan test hygiene. See [CHANGELOG.md](CHANGELOG.md#031---2026-12-14). |
 | v0.3.0 | Superseded release | Adaptive preflight detection, UMA-aware memory guarding, cross-Spark sync, scrollable exact review/apply flow, machine-safety hardening, `doctor`, hardware guards, and opt-in driver/CPPC/protect targets. See [CHANGELOG.md](CHANGELOG.md#030---2026-12-14). |
 | v0.2 | Current `main` | Guided TUI, reversible tuning, SSH targets, update checks, rollback hardening, firmware scheduling, and polished documentation. See [CHANGELOG.md](CHANGELOG.md#020---2026-12-10). |
 | v0.1 | Initial release | Dependency-free CLI baseline for clock, memory, display, storage, service, and firmware tuning. See [CHANGELOG.md](CHANGELOG.md#010---2026-12-09). |

@@ -6,6 +6,23 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.3.2] - 2026-12-14
+
+> **Status:** v0.3.2 release branch/tag. It is not merged into `main` unless the maintainer explicitly promotes it. Physical GB10 and multi-Spark validation remains limited as documented for v0.3.0 below.
+
+### Added
+
+- Real-terminal README walkthroughs for the experimental evidence/acknowledgement flow and multi-Spark comma-list/review flow, alongside the existing guided setup GIF.
+- Explicit documentation of what each walkthrough demonstrates and a pointer that the command reference remains the complete function list.
+
+### Fixed
+
+- Hostname-only comma-separated cluster entry no longer prompts for a redundant bare-IP SSH username. Bare-IP lists still ask once for the shared SSH user.
+
+### Notes
+
+- Immutable release practice is retained: v0.3.0 and v0.3.1 tags are not moved or rewritten.
+
 ## [0.3.1] - 2026-12-14
 
 > **Status:** v0.3.1 release branch/tag. It is not merged into `main` unless the maintainer explicitly promotes it. Physical GB10 and multi-Spark validation remains limited as documented for v0.3.0 below.
@@ -186,7 +203,8 @@ The following still require physical GB10 validation before v0.3 is promoted: NV
 - One-shot cache drop and memory compaction.
 - Initial best-effort rollback state.
 
-[Unreleased]: https://github.com/0xWhiteMage/DGX-Spark-GB10-SystemOptimiser/compare/v0.3.1...v0.3
+[Unreleased]: https://github.com/0xWhiteMage/DGX-Spark-GB10-SystemOptimiser/compare/v0.3.2...v0.3
+[0.3.2]: https://github.com/0xWhiteMage/DGX-Spark-GB10-SystemOptimiser/releases/tag/v0.3.2
 [0.3.1]: https://github.com/0xWhiteMage/DGX-Spark-GB10-SystemOptimiser/releases/tag/v0.3.1
 [0.3.0]: https://github.com/0xWhiteMage/DGX-Spark-GB10-SystemOptimiser/releases/tag/v0.3.0
 [0.2.0]: https://github.com/0xWhiteMage/DGX-Spark-GB10-SystemOptimiser/tree/main

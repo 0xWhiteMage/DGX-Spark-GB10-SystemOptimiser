@@ -1062,6 +1062,12 @@ class UtilityTests(unittest.TestCase):
             mod.perform_cluster_apply(["storage"], args)
         self.assertEqual(calls, [("user@one", ["storage"])])
 
+    def test_cluster_hosts_need_user_only_for_bare_ips(self):
+        self.assertFalse(mod.cluster_hosts_need_user("spark2,spark3"))
+        self.assertFalse(mod.cluster_hosts_need_user("user@192.0.2.10,spark3"))
+        self.assertTrue(mod.cluster_hosts_need_user("192.0.2.10,spark3"))
+        self.assertTrue(mod.cluster_hosts_need_user("spark2,192.0.2.11"))
+
     def test_cluster_rollback_lines_are_per_host_and_exclude_firmware(self):
         lines = mod.cluster_rollback_lines(["cpu", "firmware", "headless"], ["local", "user@spark"])
         self.assertEqual(lines, ["local: sudo sparktuner reset cpu headless", "user@spark: sparktuner reset cpu headless --host user@spark"])
@@ -2149,7 +2155,7 @@ class UtilityTests(unittest.TestCase):
         self.assertEqual(mod.X_URL, "https://x.com/0xWhiteMage")
         self.assertEqual(mod.COMPANY_URL, "https://kearugalabs.com")
         self.assertEqual(mod.CONTACT_EMAIL, "mage@kearugalabs.com")
-        self.assertEqual(mod.VERSION, "0.3.1")
+        self.assertEqual(mod.VERSION, "0.3.2")
         for art in (mod.WHITEMAGE_ART_MINI, mod.WHITEMAGE_ART_MEDIUM):
             self.assertGreaterEqual(len(art), 10)
             self.assertTrue(any(color is not None for row in art for _, color in row))
