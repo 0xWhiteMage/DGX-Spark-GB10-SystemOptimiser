@@ -76,8 +76,8 @@ Evidence, measurements, exclusions, and source links live in [docs/research.md](
 | 🧭 Generic local-AI positioning | The project becomes **Local AI System Optimiser**, with `aituner` as the primary installed command and `sparktuner` retained as a compatibility alias. | The utility is no longer conceptually limited to DGX Spark while remaining backwards-compatible for existing users. |
 | 🔍 NVIDIA hardware inventory | `status`, `doctor`, and preflight report GPU name, RTX/GB10 family, compute capability, driver/CUDA capability, VRAM use, power constraints, clocks, memory clocks/temperature, kernel PCI Resizable BAR state, driver/kernel-module consistency, and PCIe generation/width where exposed. | Recommendations are based on the installed GPU instead of a one-size-fits-all preset. |
 | 🎮 RTX 20/30/40/50 awareness | Turing, Ampere, Ada, and consumer Blackwell receive datatype-capability guidance: FP16/INT8 on Turing, BF16 plus runtime-dependent W8A8 INT8 prefill paths on Ampere, FP8 software dependencies on Ada/Blackwell, and R570+/CUDA 12.8 Blackwell baselines and CUDA 12.9+ caveats for FP8 block scaling. | Users see which AI runtime paths are plausible without the tool pretending model-format choice is a system tweak. |
-| ⚡ PCIe power experiments | New explicit `power` target validates user-selected watts or percentage against each GPU's reported VBIOS power range and refuses cards that do not report that range, applies per-GPU limits, persists them through systemd, and restores first-observed limits on rollback. | Performance-per-watt, thermal, acoustic, and sustained-throughput experiments become reversible without hard-coding a universal wattage. |
-| ⏱️ Multi-GPU clock control | Experimental PCIe clock locking can target all GPUs or selected `--gpu-index` values and restores per-GPU locked clocks where the driver exposes them; otherwise undo resets clocks to the driver default. | Benchmark consistency and efficiency tests work on multi-GPU workstations rather than assuming one GB10 GPU. |
+| ⚡ PCIe power experiments | New explicit `power` target validates user-selected watts or percentage against each GPU's reported VBIOS power range and refuses cards that do not report that range, applies per-GPU limits, persists them through systemd using stable GPU UUID/PCI selectors where available, and restores first-observed limits on rollback. | Performance-per-watt, thermal, acoustic, and sustained-throughput experiments become reversible without hard-coding a universal wattage. |
+| ⏱️ Multi-GPU clock control | Experimental PCIe graphics clock ceilings can target all GPUs or selected `--gpu-index` values and persists boot-time ceilings using stable GPU UUID/PCI selectors where available, and restores per-GPU locked clocks where the driver exposes them; otherwise undo resets clocks to the driver default. | Benchmark consistency and efficiency tests work on multi-GPU workstations rather than assuming one GB10 GPU. |
 | 🧷 RTX-safe default setup | PCIe NVIDIA systems use `storage`, `persistence`, `headless`, and `services`; GB10-only UMA memory, display, CPPC, coherent-driver, and timing tweaks are refused rather than misapplied. | Generic does not mean careless: platform-specific mutation stays platform-specific. |
 | 🩺 PCIe AI doctor | Read-only guidance covers persistence, evidence-labelled power/clock experiments, PCIe link degradation, datatype capability, memory temperature/clock behaviour, NUMA placement, batching, KV-cache/flash-attention, speculative-decoding, multi-GPU topology/split mode, memory-clock/P-state diagnosis, kernel-stability warnings, and MoE offload considerations, plus techniques deliberately not automated. | Users get practical next steps without unsafe firmware, driver, vBIOS, or kernel-module mutation. |
 | 🧪 Experimental UX retained | v0.3's separate default-off experimental menu, evidence/risk acknowledgement, final-review warnings, and rollback-first design remain intact. | Newer techniques are easy to try without being mistaken for stable defaults. |
@@ -180,7 +180,7 @@ It changes the current daemon profile and records the original profile for rollb
 > **Target machine:** Linux with a supported NVIDIA GB10/DGX Spark or RTX GPU, generic Linux for safe baseline/storage guidance, AMD Radeon/Ryzen Linux for explicit `amdpower`/`amdpowercap`/`amdmem`, or Apple Silicon macOS for explicit `macgpu`/`macpower`. Windows and Intel Macs are not tuning targets.
 
 ```bash
-git clone https://github.com/0xWhiteMage/DGX-Spark-GB10-SystemOptimiser.git
+git clone --branch v0.4 https://github.com/0xWhiteMage/DGX-Spark-GB10-SystemOptimiser.git
 cd DGX-Spark-GB10-SystemOptimiser
 
 # 1. Inspect the exact plan first. Nothing is written.
@@ -192,10 +192,10 @@ sudo aituner setup
 # Bare `sudo aituner` opens the same guided setup.
 ```
 
-Prefer automation?
+Prefer automation? The recommended plan is server-oriented: it may enable headless boot, reduce desktop/background services, and disable the DGX Dashboard update path on GB10 unless you opt out. Read the dry-run output first, especially on a workstation.
 
 ```bash
-sudo aituner setup --yes                              # accept recommendations
+sudo aituner setup --yes                              # accept recommendations after reviewing them
 sudo aituner setup --yes --skip headless,services     # customise noninteractively
 ```
 
@@ -213,14 +213,16 @@ This utility is designed to tune, not damage. The guardrails are:
 | --- | --- |
 | ✅ Dry run first | `--dry-run` prints the plan without writing changes. |
 | ✅ Hardware-adaptive choices | GB10 exposes UMA memory/display/firmware choices; PCIe RTX systems expose persistence, storage, headless/services, clock, and power choices; generic Linux receives only safe generic choices; Apple Silicon exposes only explicit Mac experiments. Only low-impact baseline items are automatic. |
-| ✅ Bounded values | CPU, GPU, memory, watermark, read-ahead, display, service modes, GPU indices, power limits/caps, shared-memory ceilings, and PCIe clock ceilings are validated before any mutation; NVIDIA power is checked against each VBIOS-reported range, AMD power caps against driver/vBIOS limits, and clock locks against driver-reported maxima where available. |
+| ✅ Bounded values | CPU, GPU, memory, watermark, read-ahead, display, service modes, GPU indices, power limits/caps, shared-memory ceilings, and PCIe clock ceilings are validated before any mutation; NVIDIA power is checked against each VBIOS-reported range, AMD power caps against driver/vBIOS limits, and clock ceilings against driver-reported maxima where available. |
 | ✅ No package purges | Services are disabled, not masked; desktop packages are never removed. |
-| ✅ Firmware separated | Firmware is never part of `setup`; it requires a deliberate command. |
+| ✅ Access-loss choices explicit | Guided setup leaves `headless` and service reduction off until you enable them; `headless` refuses machines without detected SSH recovery unless `--force` is explicit. |
+| ✅ Firmware separated | Firmware is never part of `setup`; it requires a deliberate irreversible command plus confirmation or `--yes`. |
+| ✅ Boot persistence disclosed | Final review names the persistent systemd/UEFI/sysctl/modprobe path or runtime-only behaviour and warns which targets need reboot to apply or undo. |
 | ✅ Rollback state | First-observed values and managed configuration snapshots are stored owner-only in `/var/lib/dgxgb10tweak/state.json` on Linux or `/var/db/aituner/state.json` on macOS so rollback can restore them. |
-| ✅ Interrupt rollback | Ctrl+C during apply attempts to undo the interrupted invocation before exiting. |
+| ✅ Interrupt rollback | Ctrl+C during apply attempts to undo the interrupted invocation before exiting; failed cluster applies roll back completed peers best-effort and print manual recovery commands for incomplete hosts. |
 | ✅ Uncapped/restorable presets | CPU and GPU can be returned to an uncapped state; per-GPU power and clock originals are recorded before experiments. |
 | ✅ EFI care | Display-request immutable flags are restored after writing. |
-| ✅ Remote cleanup | Remote copies are temporary and deleted after use. |
+| ✅ Remote cleanup | Remote copies are temporary and deleted after use; SSH requires existing host-key trust rather than silently accepting unknown keys. |
 | ✅ Static safety scan | RepoBeagle scans `main`, release branches, tags, and pull requests, then publishes a signed report/badge. |
 | ✅ Consent-based updates | Stable interactive builds check the official GitHub repo, syntax-check the downloaded executable, and never install without approval. Development builds skip that check. |
 | ✅ No telemetry | The utility does not collect analytics or upload local system data; see [PRIVACY.md](PRIVACY.md). |
@@ -267,15 +269,15 @@ aituner setup --host 192.168.1.20 --ssh-user nvidia
 aituner setup --host 192.168.1.20 --ssh-user nvidia --ssh-password
 ```
 
-Password mode requires `sshpass` on the controller only (`sudo apt install sshpass` on Ubuntu). The password is not written to disk, shell history, logs, or the remote copy. Blank password uses keys/agent. Bare-IP detection honours explicit `[host]:port` targets and SSH-config custom ports, warns when SSH is not reachable, and otherwise uses the standard port 22.
+Password mode requires `sshpass` on the controller only (`sudo apt install sshpass` on Ubuntu). The password is not written to disk, shell history, logs, or the remote copy. Blank password uses keys/agent. Bare-IP detection honours explicit `[host]:port` targets and SSH-config custom ports, warns when SSH is not reachable, and otherwise uses the standard port 22. All aituner SSH paths use strict host-key checking: for a new target, first run normal `ssh user@host`, verify its fingerprint, and then rerun aituner.
 
-Remote targets may be supported GB10 or PCIe NVIDIA/RTX Linux machines, generic Linux machines for compatible generic targets, or Apple Silicon Macs for explicit `macgpu`/`macpower`. The remote probe detects the platform and capabilities before mutation; the copied payload then applies the same hardware gating as a local run. Automatic SSH discovery remains deliberately GB10-specific because it is designed for trusted Spark-to-Spark sync, while typed `--hosts` entries can be RTX, generic-Linux, AMD Radeon/Ryzen, or Apple Silicon machines.
+Remote targets may be supported GB10 or PCIe NVIDIA/RTX Linux machines, generic Linux machines for compatible generic targets, or Apple Silicon Macs for explicit `macgpu`/`macpower`. The remote probe detects the platform and capabilities before mutation; the copied payload then applies the same hardware gating as a local run. Automatic SSH discovery includes only positively identified local-AI platforms (GB10/NVIDIA, Apple Silicon, AMD GPU, or Intel xe power-capability hosts) and never plain unknown/generic Linux machines; typed `--hosts` entries can additionally be generic Linux machines for compatible generic targets.
 
 Remote mode copies `aituner` to a temporary file, runs the selected command there with `sudo`, then deletes the copy. In the TUI it uses non-interactive sudo for key auth, or the entered SSH password as the sudo password. If those differ, press `p` in the TUI or pass `--sudo-password` to enter a separate remote sudo password; otherwise run a normal non-TUI apply so sudo can prompt.
 
 ### Cross-Spark detection and sync
 
-`aituner cluster` inspects the local ConnectX fabric heuristically (standalone/unlinked, likely direct/switchless, likely switched, or unknown) and lists trusted GB10 peers already present in SSH config/known_hosts. It does not scan arbitrary networks and does not accept new host keys automatically during discovery.
+`aituner cluster` inspects the local ConnectX fabric heuristically (standalone/unlinked, likely direct/switchless, likely switched, or unknown) and lists trusted GB10 peers already present in SSH config/known_hosts. It does not scan arbitrary networks and uses strict existing host-key trust during discovery. Manual and relay targets also use strict existing host-key trust. For a new machine, connect once with normal `ssh user@host`, verify the fingerprint, then rerun aituner.
 
 The low-friction path is the TUI: press `c` to use discovered trusted peers, or press `i` and enter a comma-separated list such as `spark2,spark3,user@192.168.100.12`. Bare IPs use `--ssh-user` or your current username. On a GB10 controller, TUI cluster mode includes that machine as the first target so one reviewed selection is applied everywhere in one shot. Every host is probed and green-lit before any mutation.
 
@@ -294,7 +296,7 @@ sudo -E aituner apply cpu gpu memory storage --include-local --hosts spark2,spar
 aituner apply cpu gpu memory storage --hosts 192.168.100.11,192.168.100.12 --ssh-user nvidia --yes
 ```
 
-Hosts are processed one at a time. The first failure stops the sync and reports which hosts completed. Mixed GB10/RTX batches are refused for platform-specific plans because one clock, memory, display, power, or firmware plan cannot safely describe both architectures; run those platforms separately. Mixed Apple/Linux batches are even more constrained because almost no mutation is meaningfully shared. Only clearly generic targets may be shared across mixed hosts, and target/capability compatibility is green-lit per host before any machine is changed. Cluster/multi-host mode uses existing key/agent trust only; use `--host` for password or one-off custom targets. Peer-only runs do not need controller root because the remote payload invokes sudo on each Spark. Noninteractive/TUI runs require passwordless sudo on each target or a verified shared remote sudo password entered with `p`/`--sudo-password`; interactive CLI runs warn when sudo may prompt. `--include-local` does need controller root; if `sudo -E` does not preserve your agent or host trust in your environment, use peer-only mode and apply locally separately.
+Hosts are processed one at a time. The first failure stops the sync and previously completed hosts are rolled back best-effort in reverse order; any incomplete rollback prints the exact manual recovery command. Mixed GB10/RTX batches are refused for platform-specific plans because one clock, memory, display, power, or firmware plan cannot safely describe both architectures; run those platforms separately. Mixed Apple/Linux batches are even more constrained because almost no mutation is meaningfully shared. Only clearly generic targets may be shared across mixed hosts, and target/capability compatibility is green-lit per host before any machine is changed. Cluster/multi-host mode uses existing key/agent trust only; use `--host` for password or one-off custom targets. Peer-only runs do not need controller root because the remote payload invokes sudo on each Spark. Noninteractive/TUI runs require passwordless sudo on each target or a verified shared remote sudo password entered with `p`/`--sudo-password`; interactive CLI runs warn when sudo may prompt. `--include-local` does need controller root; if `sudo -E` does not preserve your agent or host trust in your environment, use peer-only mode and apply locally separately.
 
 If peers are reachable only through one bastion Spark, use OpenSSH ProxyJump relay mode:
 
@@ -344,15 +346,15 @@ The evidence rule is explicit: vendor documentation or reproducible cross-system
 
 | Toggle | Benefit | Trade-offs and rollback | Evidence and credit trace |
 | --- | --- | --- | --- |
-| `power` (PCIe NVIDIA) | May improve performance-per-watt, thermals, acoustics, or sustained throughput | Too low can severely reduce inference speed; decode and prefill respond differently. Immediate per-GPU rollback plus optional persistent unit. | [Detailed RTX 5090 power/clock measurements](https://github.com/adrienbrault/qwen3.8-27b-rtx5090/blob/main/bench/results/r208-gpu-power-limits.md), [two-RTX-3090 vLLM power study](https://github.com/konon4/vllm-rtx3090-power-study), and the broader [v0.4 evidence matrix](docs/v0.4-local-ai-evidence.md). |
-| `gpu` clock lock (PCIe NVIDIA) | May improve efficiency or benchmark consistency | Removes burst boost unconditionally; can cost more decode speed than a power cap or increase idle power. Per-GPU rollback. | [NVIDIA clock-locking documentation](https://docs.nvidia.com/deploy/nvidia-smi/) plus the RTX measurements above. |
+| `power` (PCIe NVIDIA) | May improve performance-per-watt, thermals, acoustics, or sustained throughput | Too low can severely reduce inference speed; decode and prefill respond differently. Applies immediately and persists through systemd until reset; rollback restores first-recorded per-GPU limits. | [Detailed RTX 5090 power/clock measurements](https://github.com/adrienbrault/qwen3.8-27b-rtx5090/blob/main/bench/results/r208-gpu-power-limits.md), [two-RTX-3090 vLLM power study](https://github.com/konon4/vllm-rtx3090-power-study), and the broader [v0.4 evidence matrix](docs/v0.4-local-ai-evidence.md). |
+| `gpu` graphics clock ceiling (PCIe NVIDIA) | May improve efficiency or benchmark consistency | Removes burst boost unconditionally; can cost more decode speed than a power cap or increase idle power. Applies immediately and persists through systemd until reset; rollback restores per-GPU recorded clocks where available. | [NVIDIA clock-locking documentation](https://docs.nvidia.com/deploy/nvidia-smi/) plus the RTX measurements above. |
 | `intelpowercap` (Intel xe) | May improve tokens per watt, temperatures, and acoustics on supported Intel GPUs | Too low can sharply reduce prompt/generation speed; firmware may clamp arbitrary values; support exists only on particular xe platforms. Immediate rollback of the recorded microWatt value. | [Linux kernel xe hwmon sysfs ABI](https://www.kernel.org/doc/Documentation/ABI/testing/sysfs-driver-intel-xe-hwmon), [Intel Xe performance checklist](https://dgpu-docs.intel.com/configuration-and-optimization/performance-resources.html), and credit to [BarzinL/arc-a770-pytorch-notes](https://github.com/BarzinL/arc-a770-pytorch-notes) for the xe-versus-i915 measurement trail. Intel-specific AI benefit evidence remains limited, so this stays experimental. |
 | `thp` | `never` may reduce fragmentation/allocation stalls; `madvise` lets applications opt in; `always` is available only as an explicit high-risk comparison mode | Hugepages can regress bandwidth, increase allocation latency, fragmentation, or memory pressure. `always` is especially risky. Applies immediately, persists through tmpfiles, and rollback restores the exact recorded enabled/defrag modes. | [Linux THP documentation](https://docs.kernel.org/admin-guide/mm/transhuge.html), [Tensward hugepage measurement](https://tensward.com/blog/huge-pages-llama-cpp), and credit to ggml/llama.cpp contributors in [PR #32758](https://github.com/ggml-org/llama.cpp/pull/32758) and [PR #34060](https://github.com/ggml-org/llama.cpp/pull/34060). Harness-specific flags are not installed; only the kernel mode is exposed. |
 | `macgpu` | Can keep larger models GPU-resident on Apple Silicon | Can starve macOS/applications, increases memory pressure, resets at reboot; rollback restores first recorded value. | [Apple MLX `set_wired_limit` documentation](https://ml-explore.github.io/mlx/build/html/python/_autosummary/mlx.core.set_wired_limit.html). |
 | `macpower` | High Power mode can improve sustained throughput on supported Macs | More heat, fan noise, and charger power use; unsupported hardware may reject it; rollback restores recorded charger mode. | [Apple Power Modes documentation](https://support.apple.com/en-us/101613) plus independent measurements in the evidence matrix. |
-| `amdpower` | Can roughly double generation throughput on affected Strix Point iGPU systems | Forces clocks/power high, increasing heat/noise/idle power/battery drain; normally resets at reboot and rollback restores exact per-card modes. | [Reproducible Radeon 890M measurement](https://github.com/ggml-org/llama.cpp/discussions/27051) and [gfx1150 benchmark harness](https://github.com/chris-youngblut-solutions/gfx1150-bench). |
+| `amdpower` | Can roughly double generation throughput on affected Strix Point iGPU systems | Forces clocks/power high, increasing heat/noise/idle power/battery drain; normally resets at reboot and rollback restores exact per-card modes. Positive integrated-memory topology is required unless `--force` is explicit. | [Reproducible Radeon 890M measurement](https://github.com/ggml-org/llama.cpp/discussions/27051) and [gfx1150 benchmark harness](https://github.com/chris-youngblut-solutions/gfx1150-bench). |
 | `amdpowercap` | May improve tokens per watt, temperatures, and acoustics with a small decode cost | Too low can sharply reduce prompt processing; card/cooling/model/phase-specific. Immediate microWatt rollback. | [Linux AMD power/thermal sysfs documentation](https://docs.kernel.org/gpu/amdgpu/thermal.html) and credit to [szafranski/rx7900xtx-qwen3.8-27b-tuning](https://github.com/szafranski/rx7900xtx-qwen3.8-27b-tuning/). |
-| `amdmem` | Can expose much more unified memory to large models on RDNA3.5/Ryzen APU systems | Boot configuration, possible initramfs regeneration, reboot, global TTM side effects, and memory-pressure risk; rollback needs another reboot. Mixed/discrete/unreported AMD topology is refused. | [AMD RDNA3.5 shared-memory guidance](https://rocm.docs.amd.com/en/latest/reference/system-optimization/rdna3-5.html), plus credit to Omarchy for the mixed-GPU regression evidence in [PR #22049](https://github.com/omacom/omarchy/pull/22049). |
+| `amdmem` | Can expose much more unified memory to large models on RDNA3.5/Ryzen APU systems | Boot configuration, possible initramfs regeneration, reboot, global TTM side effects, and memory-pressure risk; rollback needs another reboot. Mixed/discrete/unreported AMD topology and kernels without established RDNA3.5 support are refused unless `--force` is explicit. | [AMD RDNA3.5 shared-memory guidance](https://rocm.docs.amd.com/en/latest/reference/system-optimization/rdna3-5.html), plus credit to Omarchy for the mixed-GPU regression evidence in [PR #22049](https://github.com/omacom/omarchy/pull/22049). |
 | `linuxpower` | Can avoid severe power-saver prompt/generation slowdowns | More heat, power use, fan noise, and battery drain; desktop policy may retake ownership. Refused when Omarchy, TuneD, auto-cpufreq, or TLP owns policy; rollback restores recorded profile. | [Framework/Ryzen AI platform measurements](https://www.phoronix.com/review/framework-13-ryzen-ai-power/6), [TuneD documentation](https://github.com/redhat-performance/tuned), and [Omarchy power documentation](https://omarchylinux.org/hardware/battery-power/). |
 | `oom` | Pressure-aware reclaim and careful workload termination on GB10 | May terminate the selected GPU workload; physically unvalidated here. Rollback restores service/config state. | New GB10 userspace mitigation; evidence remains limited, so it remains experimental. |
 | `driver` | May avoid specific CUDA weight-loading stalls on affected GB10 systems | Initramfs change and reboot; rollback needs another reboot. | Community-reported workaround; exact kernel/driver validation is required. |
@@ -387,7 +389,7 @@ Higher-risk research leads are still **not automated**: alternative 64 KiB kerne
 
 ## 🎛️ Tuning reference
 
-Platform gating is deliberate: `time`, `cpu`, `memory`, `oom`, `display`, `driver`, and `cppc` are GB10/UMA-specific and are refused elsewhere. PCIe RTX systems use `storage`, `persistence`, `headless`, and `services` as the stable plan; `gpu` clock locking and `power` remain explicit experiments there. Generic Linux receives only `storage` as a stable default plus clearly generic experiments/capabilities such as `linuxpower` when supported. Apple Silicon accepts only explicit `macgpu`/`macpower`; AMD systems expose `amdpower` and `amdpowercap` only when the relevant AMD sysfs capabilities exist; `amdmem` additionally requires detected unified-memory integrated-GPU topology.
+Platform gating is deliberate: `time`, `cpu`, `memory`, `oom`, `display`, `driver`, and `cppc` are GB10/UMA-specific and are refused elsewhere. PCIe RTX systems use `storage`, `persistence`, `headless`, and `services` as the stable plan; `gpu` clock ceilings and `power` remain explicit experiments there. Generic Linux receives only `storage` as a stable default plus clearly generic experiments/capabilities such as `linuxpower` when supported. Apple Silicon accepts only explicit `macgpu`/`macpower`; AMD systems expose `amdpower` and `amdpowercap` only when the relevant AMD sysfs capabilities exist; `amdpower` additionally requires positive integrated-memory topology unless `--force` is explicit, and `amdmem` requires detected unified-memory integrated-GPU topology plus established RDNA3.5 kernel support unless forced.
 
 | Tweak | Setup choice | Default | What it does | Customise / restore |
 | --- | --- | --- | --- | --- |
@@ -529,7 +531,7 @@ sudo aituner apply power --power-limit 85% --gpu-index 0 --dry-run --yes
 sudo aituner apply power --power-limit 85% --gpu-index 0 --yes
 sudo aituner reset power
 
-# PCIe RTX: lock one GPU clock for benchmark consistency, then restore it.
+# PCIe RTX: set one GPU graphics-clock ceiling for benchmark consistency, then restore it.
 sudo aituner apply gpu --gpu 1800 --gpu-index 0 --yes
 sudo aituner reset gpu
 
@@ -593,6 +595,17 @@ sudo reboot
 aituner status
 ```
 
+### If the desktop or network does not come back
+
+The machine is usually recoverable without reinstalling:
+
+1. Press **Ctrl+Alt+F2** and log in on the text console (or use SSH if it is still available).
+2. Run `sudo aituner reset headless display` to restore the recorded boot/display settings.
+3. Reboot, or run `sudo systemctl isolate graphical.target` after resetting headless to try the desktop immediately.
+4. If rollback fails, copy the exact error before experimenting; `/var/lib/dgxgb10tweak/state.json` contains the recorded originals.
+5. As a last resort for a one-off desktop boot, edit the kernel line in GRUB and append `systemd.unit=graphical.target`, then run the rollback after logging in.
+
+
 ## 🧯 Firmware, cache cleaning, and caveats
 
 <details>
@@ -627,12 +640,12 @@ This performs `sync`, writes `3` to `drop_caches`, and requests memory compactio
 
 Important caveats:
 
-- `setup` is server-oriented and includes `headless` plus service disabling. Use `--keep-desktop` or `--skip` if that is not what you want. PCIe RTX and GB10 plans are intentionally different.
-- The 2200 MHz GPU default is the recommended GB10 balance of throughput, power, and heat. Choose 1800–2000 MHz for maximum efficiency when some prefill slowdown is acceptable, or higher/`uncapped` when compute throughput matters most. PCIe clock locks are experimental and have no universal optimum.
+- Noninteractive `setup --yes` is server-oriented and includes `headless` plus service disabling. Guided setup now leaves both access/update-reducing choices off until you explicitly enable them. Use `--keep-desktop` or `--skip` for further control. PCIe RTX and GB10 plans are intentionally different.
+- The 2200 MHz GPU default is the recommended GB10 balance of throughput, power, and heat. Choose 1800–2000 MHz for maximum efficiency when some prefill slowdown is acceptable, or higher/`uncapped` when compute throughput matters most. PCIe graphics clock ceilings are experimental and have no universal optimum.
 - The 3000 MHz CPU default is the community P-core efficiency point. E-cores are deliberately not capped.
 - The memory watchdog is intentionally non-lethal unless `oom` is explicitly applied. In dry-run mode it logs the victim it would choose. In kill mode it uses MemAvailable, the GB10-conservative KReclaimable adjustment, MemFree, PSI, allocation-rate projection, and swap-drain rate before acting; it first asks the kernel to reclaim file cache, then uses NVML per-process GPU memory where available with protected-process exclusions, SIGTERM before SIGKILL, cooldowns, and kill-rate limits.
 - The watchdog compacts only when order-10 free blocks are scarce, more than 12 GiB is conservatively available, and at least five minutes have passed since the previous compaction. Compaction can still briefly stall the machine. earlyoom remains useful only as a backstop: its kernel `oom_score` victim selection can still be wrong for NVIDIA UMA allocations, especially in expert RAM-only mode.
-- RTX power limits and clock locks are experimental performance/efficiency changes, not guaranteed speed-ups. Measure tokens/s, watts, temperatures, and stability before keeping them; conflicting RTX 3090 measurements are precisely why no universal wattage is hard-coded.
+- RTX power limits and graphics clock ceilings are experimental performance/efficiency changes, not guaranteed speed-ups. Measure tokens/s, watts, temperatures, and stability before keeping them; conflicting RTX 3090 measurements are precisely why no universal wattage is hard-coded.
 - PCIe link generation can downshift at idle. Treat a lower current generation as a prompt to verify under load; width degradation is more consistently actionable.
 - Docker hardening can restart Docker and interrupt running containers. Existing `/etc/docker/daemon.json` values win over the packaged defaults.
 - `kdump` trades kernel crash diagnostics for memory headroom. It is explicit-only and never part of `setup`.

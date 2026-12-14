@@ -29,17 +29,32 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   - immediate per-GPU application plus a persistent systemd unit;
   - first-observed per-GPU rollback, including values captured across separate subset applications.
 - **Multi-GPU clock targeting and rollback**:
-  - PCIe clock locking remains explicit experimental rather than a stable recommendation;
+  - PCIe graphics clock ceilings remain explicit experimental rather than a stable recommendation;
   - `--gpu-index` can select one or more GPUs;
   - per-GPU locked-clock originals are recorded and restored independently; driver-reported maximum clocks are validated where inventory exposes them.
 - **PCIe AI guidance in `doctor`**, covering persistence, measured/conflicting clock and power evidence, datatype capability, memory temperature/clock behaviour, NUMA/application placement, batching, KV-cache/flash-attention, speculative-decoding, multi-GPU topology/split mode, memory-clock/P-state diagnosis, kernel-stability warnings, and MoE offload considerations, PCIe link degradation, platform-dependent power support, unexpected power-cap/thermal symptoms, live power-draw-versus-cap engagement, zero-fan/high-power suspicion, swappiness/swap/zswap/zram memory-policy state, multi-node GPU NUMA topology, and techniques deliberately not automated.
 - **PCIe link findings** in `doctor` when current width or generation is below the maximum reported by the driver, with model-load/offload context.
 - **Remote and multi-host RTX awareness**:
   - manual `--host`/`--hosts` targets can be PCIe NVIDIA machines as well as GB10 systems, with remote platform detection driving the default plan and TUI choices;
-  - automatic discovery remains deliberately GB10-specific for trusted Spark sync;
+  - automatic discovery is limited to positively identified local-AI platforms and excludes unknown/generic Linux machines; manual hosts may still be generic where the selected targets are compatible;
   - mixed GB10/PCIe batches are refused for platform-specific plans and limited to clearly generic targets.
 - **GB10 CPPC feedback diagnostics** using kernel-documented `acpi_cppc` reference/delivered counters, with an explicit warning that idle samples are low and users should run `doctor` during inference.
 - **Evidence matrix** at `docs/v0.4-local-ai-evidence.md`, separating vendor-documented mechanisms, measured community evidence, weak evidence, advisory-only decisions, and techniques that must not be automated.
+- **UX and machine-safety hardening from a seven-specialist review swarm**:
+  - every CLI, fallback-wizard, TUI, and cluster review now shares the same target-specific warning generator, including persistence, reboot, service/update, recovery-access, rollback, experimental, host-key, and remote-payload consequences;
+  - final TUI review is scrollable, no longer ellipsizes the exact host/target list, and keeps access/update/reboot warnings ahead of lower-priority experiment text;
+  - review lines now name the persistent file/systemd/UEFI/boot effect for each selected target instead of only saying that a tweak will be applied;
+  - TUI completion/failure leaves durable terminal output after curses exits, including verification, reboot, and rollback guidance;
+  - headless boot, service reduction, and DGX Dashboard disabling are explicit guided opt-ins rather than pre-enabled choices; noninteractive `--yes` remains the explicit server-oriented automation path;
+  - headless apply refuses machines with no detected SSH recovery unless `--force` is explicit, refuses a hot zero-RPM fan state without force, and prints Ctrl+Alt+F2/reset recovery guidance;
+  - the plain wizard asks headless before display memory so an implicit desktop plan returns to Auto instead of silently retaining the 0.5 GB text-console reservation;
+  - package installation no longer writes a global `/usr/sbin/policy-rc.d` guard that could survive a crash and affect unrelated future upgrades;
+  - firmware update command now warns and requires confirmation or `--yes` at its own irreversible entry point;
+  - undo explains baseline-restoration semantics, consolidates reboot-pending rollback targets, reminds users that firmware is permanent, and warns that discarding corrupt state destroys rollback originals;
+  - PCIe power/clock experiments explicitly disclose boot persistence, above-default NVIDIA power requires `--force`, and persistent units and newly recorded power/clock rollback originals use GPU UUID/PCI selectors where available rather than unstable numeric indices;
+  - PCIe clock copy now correctly says graphics clock ceiling rather than fixed clock lock;
+  - `amdpower` requires positive integrated-memory topology without force, `amdmem` requires established RDNA3.5 kernel support without force, and AMD temperature reporting enumerates labelled sensors;
+  - first-use documentation now follows the inspect → dry-run → interactive-apply sequence, uses the v0.4 branch explicitly, and includes a desktop/headless recovery card.
 - **Apple Silicon macOS support**:
   - ARM64 macOS platform detection through local hardware inventory and remote SSH probing;
   - macOS-aware install/state paths (`/usr/local/bin` and `/var/db/aituner` on macOS);
@@ -73,10 +88,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   - can include the local Spark first through `--include-local`; the TUI does this automatically on a GB10 controller;
   - probes and green-lights every host before any mutation, including passwordless sudo where noninteractive application requires it;
   - copies only a temporary remote payload and removes it afterwards;
-  - uses existing key/agent trust and strict host-key checking for discovered peers;
+  - uses existing key/agent trust and strict host-key checking for discovered, manual, relay, and mutation paths; users verify a new host once through normal OpenSSH before use;
   - supports `--ssh-via`/`--via` OpenSSH ProxyJump relay mode when peers are reachable through one bastion Spark;
   - requires interactive confirmation or `--yes`;
-  - stops after the first host failure and reports completed hosts.
+  - freezes the reviewed TUI host set for apply, stops after the first host failure, and rolls back previously completed hosts best-effort in reverse order.
 - **Low-friction cluster TUI controls**: `c` toggles trusted cluster mode, `i` accepts comma-separated host/IP lists, `L` controls local-machine inclusion, and `v` configures an optional SSH relay.
 - **Evidence-labelled experimental optimisation menu**:
   - stable recommendations remain separate from experiments in the TUI and fallback wizard;

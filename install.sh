@@ -134,4 +134,6 @@ else
 fi
 echo "installed Local AI System Optimiser as $target"
 echo "compatibility aliases: $bindir/sparktuner, $bindir/sparktweak, and $bindir/dgxgb10tweak"
-echo "run: sudo aituner setup"
+echo "first inspect: aituner doctor"
+echo "preview plan: aituner setup --dry-run --yes"
+echo "then apply interactively: sudo aituner setup"
