@@ -570,16 +570,16 @@ def load_state():
     try:
         state = json.loads(text)
     except json.JSONDecodeError as exc:
-        raise RuntimeError(f"rollback state {STATE_PATH} is corrupt; move it aside or restore it before applying") from exc
+        raise RuntimeError(f"rollback state {STATE_PATH} is corrupt; move it aside only after backing it up (moving it discards recorded rollback originals) or restore it before applying") from exc
     if not isinstance(state, dict):
-        raise RuntimeError(f"rollback state {STATE_PATH} has an invalid shape; move it aside or restore it before applying")  # noqa: TRY004
+        raise RuntimeError(f"rollback state {STATE_PATH} has an invalid shape; move it aside only after backing it up (moving it discards recorded rollback originals) or restore it before applying")  # noqa: TRY004
     originals = state.get("originals", {})
     active = state.get("active_apply", {})
     if not isinstance(originals, dict) or not isinstance(active, dict):
-        raise RuntimeError(f"rollback state {STATE_PATH} has an invalid shape; move it aside or restore it before applying")  # noqa: TRY004
+        raise RuntimeError(f"rollback state {STATE_PATH} has an invalid shape; move it aside only after backing it up (moving it discards recorded rollback originals) or restore it before applying")  # noqa: TRY004
     applied_targets = state.get("applied_targets", [])
     if not isinstance(applied_targets, list) or not all(isinstance(target, str) for target in applied_targets):
-        raise RuntimeError(f"rollback state {STATE_PATH} has an invalid applied-target history; move it aside or restore it before applying")
+        raise RuntimeError(f"rollback state {STATE_PATH} has an invalid applied-target history; move it aside only after backing it up (moving it discards recorded rollback originals) or restore it before applying")
     active_targets = active.get("targets", [])
     active_files = active.get("files", {})
     active_originals = active.get("originals", {})
@@ -589,7 +589,7 @@ def load_state():
         or not isinstance(active_files, dict)
         or not isinstance(active_originals, dict)
     ):
-        raise RuntimeError(f"rollback state {STATE_PATH} has an invalid interrupted-apply journal; move it aside or restore it before applying")
+        raise RuntimeError(f"rollback state {STATE_PATH} has an invalid interrupted-apply journal; move it aside only after backing it up (moving it discards recorded rollback originals) or restore it before applying")
     return state
 
 
@@ -830,43 +830,6 @@ def unit_state(unit):
     return {"enabled": enabled, "active": active}
 
 
-@contextlib.contextmanager
-def block_package_service_start(dry_run):
-    policy = Path("/usr/sbin/policy-rc.d")
-    content = b"#!/bin/sh\n# Temporary sparktuner package-install guard.\nexit 101\n"
-    if dry_run:
-        yield
-        return
-    lock_path = STATE_PATH.with_name("policy-rcd.lock")
-    STATE_PATH.parent.mkdir(parents=True, exist_ok=True)
-    lock_fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
-    try:
-        fcntl.flock(lock_fd, fcntl.LOCK_EX)
-        if policy.exists():
-            try:
-                if policy.read_bytes() == content:
-                    # A crashed prior install can leave this exact guard behind; the flock proves no live coordinated install still owns it.
-                    policy.unlink()
-            except OSError:
-                pass
-        if policy.exists():
-            yield
-            return
-        atomic_write_bytes(policy, content, 0o755)
-        try:
-            yield
-        finally:
-            try:
-                policy.unlink()
-            except FileNotFoundError:
-                pass
-    finally:
-        try:
-            fcntl.flock(lock_fd, fcntl.LOCK_UN)
-        finally:
-            os.close(lock_fd)
-
-
 def apt_install(packages, dry_run):
     if not shutil.which("apt-get"):
         raise RuntimeError("apt-get is required; install these packages manually: " + ", ".join(packages))
@@ -876,11 +839,10 @@ def apt_install(packages, dry_run):
     print(f"+ apt-get install {' '.join(packages)}")
     if dry_run:
         return
-    with block_package_service_start(False):
-        if not APT_UPDATED:
-            run_change(["apt-get", "update"], False, timeout=600, env=env)
-            APT_UPDATED = True
-        run_change(["apt-get", "install", "-y", *packages], False, timeout=1800, env=env)
+    if not APT_UPDATED:
+        run_change(["apt-get", "update"], False, timeout=600, env=env)
+        APT_UPDATED = True
+    run_change(["apt-get", "install", "-y", *packages], False, timeout=1800, env=env)
 
 
 def detect_hardware():
@@ -920,6 +882,48 @@ def numeric_field(value):
     return value if math.isfinite(value) else None
 
 
+NVIDIA_UUID_RE = re.compile(r"GPU-[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}")
+NVIDIA_PCI_BUS_RE = re.compile(r"[0-9a-fA-F]{4}:[0-9a-fA-F]{2}:[0-9a-fA-F]{2}\.[0-7]")
+
+
+def valid_nvidia_selector(value):
+    text = str(value)
+    return bool(re.fullmatch(r"\d+", text) or NVIDIA_UUID_RE.fullmatch(text) or NVIDIA_PCI_BUS_RE.fullmatch(text))
+
+
+def nvidia_persistent_selector(row):
+    uuid = str(row.get("uuid") or "").strip()
+    if NVIDIA_UUID_RE.fullmatch(uuid):
+        return uuid
+    bus = normalized_pci_bus_id(row.get("pci_bus_id"))
+    if bus and NVIDIA_PCI_BUS_RE.fullmatch(bus):
+        return bus
+    return str(row["index"])
+
+
+def nvidia_gpu_identity_rows(smi):
+    result = probe([smi, "--query-gpu=index,uuid,pci.bus_id", "--format=csv,noheader,nounits"], timeout=8)
+    if getattr(result, "returncode", 0) or not result.stdout.strip():
+        return {}
+    rows = {}
+    for parts in csv.reader(result.stdout.strip().splitlines()):
+        if len(parts) < 2:
+            continue
+        index = numeric_field(parts[0])
+        if index is None:
+            continue
+        row = {}
+        uuid = parts[1].strip()
+        if NVIDIA_UUID_RE.fullmatch(uuid):
+            row["uuid"] = uuid
+        if len(parts) >= 3:
+            bus = normalized_pci_bus_id(parts[2])
+            if bus:
+                row["pci_bus_id"] = bus
+        rows[int(index)] = row
+    return rows
+
+
 def nvidia_gpu_inventory(smi=None):
     smi = smi or shutil.which("nvidia-smi")
     if not smi:
@@ -953,6 +957,7 @@ def nvidia_gpu_inventory(smi=None):
         "pcie.link.width.max": "pcie_width_max",
         "memory.total": "memory_total",
         "memory.used": "memory_used",
+        "pci.bus_id": "pci_bus_id",
     }
     for parts in csv.reader(output.splitlines()):
         if len(parts) < len(keys):
@@ -965,9 +970,12 @@ def nvidia_gpu_inventory(smi=None):
             continue
         row["index"] = int(index)
         for key in list(row):
-            if key not in {"index", "name", "driver_version"}:
+            if key not in {"index", "name", "driver_version", "uuid", "pci_bus_id"}:
                 row[key] = numeric_field(row[key])
         rows.append(row)
+    identities = nvidia_gpu_identity_rows(smi)
+    for row in rows:
+        row.update(identities.get(row["index"], {}))
     return rows
 
 
@@ -1381,6 +1389,7 @@ def ssh_user_file_options():
 
 
 def ssh_options(connect_timeout=4, password_auth=False, strict_known=False, jump=None):
+    # strict_known is retained for call-site compatibility; every path requires existing host-key trust.
     options = ssh_user_file_options() + [
         "-o",
         f"BatchMode={'no' if password_auth else 'yes'}",
@@ -1389,7 +1398,7 @@ def ssh_options(connect_timeout=4, password_auth=False, strict_known=False, jump
         "-o",
         "NumberOfPasswordPrompts=1",
         "-o",
-        f"StrictHostKeyChecking={'yes' if strict_known else 'accept-new'}",
+        "StrictHostKeyChecking=yes",
         "-o",
         "ServerAliveInterval=5",
         "-o",
@@ -1550,6 +1559,21 @@ def ensure_ssh_password(args):
     args.ssh_password_text = password
 
 
+def ensure_sudo_password(args, shared=False):
+    if not getattr(args, "sudo_password_auth", False) or getattr(args, "sudo_password_text", None):
+        return
+    if not sys.stdin.isatty():
+        raise SystemExit("error: --sudo-password requires an interactive terminal; configure passwordless sudo for automation")
+    prompt = "Shared remote sudo password for every cluster host: " if shared else "Remote sudo password: "
+    try:
+        password = getpass.getpass(prompt)
+    except EOFError:
+        raise SystemExit("error: sudo password prompt ended before input; configure passwordless sudo for automation") from None
+    if not password:
+        raise SystemExit("error: empty remote sudo password; omit --sudo-password to use passwordless sudo or interactive sudo")
+    args.sudo_password_text = password
+
+
 def validate_password_auth(password):
     if uses_password_auth(password) and not shutil.which("sshpass"):
         raise SystemExit("error: password SSH requires sshpass on this controller; install sshpass or use key/agent authentication")
@@ -1599,6 +1623,13 @@ SSH_PROBE_SCRIPT = (
 )
 
 
+def ssh_probe_error_text(error, host):
+    text = str(error or "ssh failed")
+    if "host key verification failed" in text.lower():
+        return f"host key is not trusted for {host}; connect once with normal `ssh {host}`, verify the fingerprint, then rerun aituner"
+    return text
+
+
 def ssh_probe_host(host, connect_timeout=4, password=None, strict_known=False, jump=None):
     cmd = ssh_command(host, SSH_PROBE_SCRIPT, connect_timeout, password=password, strict_known=strict_known, jump=jump)
     try:
@@ -1607,7 +1638,7 @@ def ssh_probe_host(host, connect_timeout=4, password=None, strict_known=False, j
         return {"host": host, "system": "", "linux": False, "detected": False, "gb10": False, "nvidia": False, "description": "", "sudo_nopasswd": False, "python": False, "error": str(exc)}
     if result.returncode:
         error = (result.stderr or result.stdout).strip().splitlines()
-        return {"host": host, "system": "", "linux": False, "detected": False, "gb10": False, "nvidia": False, "description": "", "sudo_nopasswd": False, "python": False, "error": error[-1] if error else "ssh failed"}
+        return {"host": host, "system": "", "linux": False, "detected": False, "gb10": False, "nvidia": False, "description": "", "sudo_nopasswd": False, "python": False, "error": ssh_probe_error_text(error[-1] if error else "ssh failed", host)}
     lines = result.stdout.splitlines()
     uname_line = next((line for line in lines if line.startswith("__SPARKTUNER_UNAME__")), "")
     if not uname_line:
@@ -1713,11 +1744,7 @@ def prepare_ssh_connection(args):
         raise SystemExit("error: ssh is required for --host remote tuning")
     normalize_bare_ip_host(args)
     ensure_ssh_password(args)
-    if getattr(args, "sudo_password_auth", False) and not getattr(args, "sudo_password_text", None):
-        try:
-            args.sudo_password_text = getpass.getpass("Remote sudo password: ") or None
-        except EOFError:
-            raise SystemExit("aborted") from None
+    ensure_sudo_password(args)
     validate_ssh_via(args)
     password = password_value(args)
     validate_password_auth(password)
@@ -1835,6 +1862,10 @@ def ssh_candidates(limit=16):
     return candidates[:limit]
 
 
+def ssh_info_auto_discoverable(info):
+    return bool(info.get("gb10") or info.get("nvidia") or info.get("apple_silicon") or info.get("amd_gpu") or info.get("intel_powercap"))
+
+
 def discover_ssh_target_details_with_errors():
     if not shutil.which("ssh"):
         return [], ["ssh is not installed on the controller"]
@@ -1852,7 +1883,7 @@ def discover_ssh_target_details_with_errors():
             except Exception as exc:  # noqa: BLE001 - one bad probe must not hide other peers
                 errors.append(f"{host}: probe failed: {exc}")
                 continue
-            if (info["linux"] or info.get("apple_silicon")) and (info.get("gb10") or info.get("detected")):
+            if (info["linux"] or info.get("apple_silicon")) and ssh_info_auto_discoverable(info):
                 found.append(info)
             elif info.get("error"):
                 errors.append(f"{info['host']}: {info['error']}")
@@ -2075,8 +2106,6 @@ def remote_apply(host, targets, args, line_callback=None, strict_known=None):
                         remote_undo(host, [], args, interrupted=True, strict_known=strict_known)
                     except (KeyboardInterrupt, RuntimeError, OSError, subprocess.CalledProcessError, SystemExit) as recovery_error:
                         print(f"warning: interrupted remote rollback on {host} is incomplete: {exception_text(recovery_error)}", file=sys.stderr)
-                    else:
-                        completed_targets = []
                 raise RuntimeError(f"remote apply failed on {host} while applying {target_label} ({returncode})")
             completed_targets.extend(target_group)
         args.apply_started = False
@@ -2210,16 +2239,25 @@ def cluster_candidates(args):
     entries = []
     for host in manual_cluster_hosts(args):
         entries.append({"host": host, "source": "manual", "strict_known": False})
-    if getattr(args, "cluster", False):
+    if getattr(args, "cluster", False) and not getattr(args, "cluster_hosts", None):
         for info in discover_ssh_target_details():
             entries.append({"host": info["host"], "source": "discovered", "strict_known": True, "description": info.get("description")})
     unique = []
     seen = set()
+    machine_seen = {}
+    machine_warnings = set()
     for entry in entries:
         key = ssh_hostname_key(entry["host"])
-        if key not in seen:
-            seen.add(key)
-            unique.append(entry)
+        if key in seen:
+            continue
+        seen.add(key)
+        machine_key = ssh_machine_key(entry["host"])
+        previous = machine_seen.get(machine_key)
+        if previous and machine_key not in machine_warnings:
+            print(f"warning: {previous} and {entry['host']} appear to target the same machine through different SSH users/aliases; machine-wide tuning may be applied twice", file=sys.stderr)
+            machine_warnings.add(machine_key)
+        machine_seen.setdefault(machine_key, entry["host"])
+        unique.append(entry)
     return unique
 
 
@@ -2312,6 +2350,9 @@ def cluster_greenlight(infos, args, require_sudo_nopasswd=False, targets=None):
         elif "amdpower" in (targets or []) and not info.get("amd_power"):
             failures.append(f"{host}: AMD GPU power interface not detected")
             print(f"  ✗ {host} ({source}): AMD GPU power interface not detected")
+        elif "amdpower" in (targets or []) and not info.get("amd_integrated"):
+            failures.append(f"{host}: AMD integrated-memory topology not detected for the Strix Point-specific power experiment")
+            print(f"  ✗ {host} ({source}): AMD integrated-memory topology not detected for the Strix Point-specific power experiment")
         elif "amdpowercap" in (targets or []) and not info.get("amd_powercap"):
             failures.append(f"{host}: AMD power1_cap interface not detected")
             print(f"  ✗ {host} ({source}): AMD power1_cap interface not detected")
@@ -2414,7 +2455,7 @@ def local_cluster_info(args):
 
 def confirm_cluster_apply(hosts, args, tui=False):
     print("cluster peers: " + ", ".join(hosts))
-    print("note: each peer receives a temporary aituner payload over SSH; nothing is installed permanently on the peer")
+    print("note: " + CLUSTER_PAYLOAD_WARNING)
     if args.dry_run or args.yes or tui:
         return
     if not sys.stdin.isatty():
@@ -2427,9 +2468,33 @@ def confirm_cluster_apply(hosts, args, tui=False):
         raise SystemExit("aborted")
 
 
+def rollback_completed_cluster_peers(completed, targets, args, infos):
+    if getattr(args, "dry_run", False):
+        return
+    for completed_host in reversed(completed):
+        print(f"warning: rolling back completed cluster peer {completed_host}", file=sys.stderr, flush=True)
+        try:
+            if completed_host == "local":
+                rollback_args = copy.copy(args)
+                rollback_args.host = None
+                rollback_args.targets = list(targets)
+                rollback_args.dry_run = False
+                undo(rollback_args)
+            else:
+                completed_info = next((info for info in infos if info.get("host") == completed_host), {})
+                remote_undo(completed_host, list(targets), args, strict_known=completed_info.get("source") == "discovered")
+        except (KeyboardInterrupt, RuntimeError, OSError, subprocess.CalledProcessError, SystemExit) as rollback_error:
+            print(f"warning: rollback of completed cluster peer {completed_host} is incomplete: {exception_text(rollback_error)}", file=sys.stderr)
+            if completed_host == "local":
+                print(f"warning: manual recovery command: sudo aituner reset {' '.join(targets)}", file=sys.stderr)
+            else:
+                print(f"warning: manual recovery command: aituner reset {' '.join(targets)} --host {completed_host}", file=sys.stderr)
+
+
 def perform_cluster_apply(targets, args, line_callback=None):
     validate_cluster_request(args)
     validate_ssh_via(args)
+    ensure_sudo_password(args, shared=True)
     entries = cluster_candidates(args)
     if not entries:
         raise SystemExit("error: no trusted SSH peers were discovered; add them to SSH config/known_hosts, use --hosts, or use --host")
@@ -2476,23 +2541,11 @@ def perform_cluster_apply(targets, args, line_callback=None):
     except KeyboardInterrupt:
         if current and current != "local":
             args.cluster_interrupted_host = current
-        for completed_host in reversed(completed):
-            print(f"warning: rolling back completed cluster peer {completed_host}", file=sys.stderr, flush=True)
-            try:
-                if completed_host == "local":
-                    rollback_args = copy.copy(args)
-                    rollback_args.host = None
-                    rollback_args.targets = list(targets)
-                    rollback_args.dry_run = False
-                    undo(rollback_args)
-                else:
-                    completed_info = next((info for info in infos if info.get("host") == completed_host), {})
-                    remote_undo(completed_host, list(targets), args, strict_known=completed_info.get("source") == "discovered")
-            except (KeyboardInterrupt, RuntimeError, OSError, subprocess.CalledProcessError, SystemExit) as rollback_error:
-                print(f"warning: rollback of completed cluster peer {completed_host} is incomplete: {exception_text(rollback_error)}", file=sys.stderr)
+        rollback_completed_cluster_peers(completed, targets, args, infos)
         raise
     except (RuntimeError, OSError, subprocess.CalledProcessError, SystemExit) as exc:
-        raise RuntimeError(f"cluster apply stopped at {current}: {exception_text(exc)}; completed peers: {', '.join(completed) or 'none'}") from exc
+        rollback_completed_cluster_peers(completed, targets, args, infos)
+        raise RuntimeError(f"cluster apply stopped at {current}: {exception_text(exc)}; completed peers were rolled back best-effort: {', '.join(completed) or 'none'}") from exc
     finally:
         args.host = None
         clear_remote_passwords(args, preserve_sudo=True)
@@ -2885,10 +2938,25 @@ def amd_gpu_inventory():
                 power_average=sysfs_watts(hwmon / "power1_average"),
                 power_input=sysfs_watts(hwmon / "power1_input"),
                 temp_c=None if temp is None else temp / 1000,
+                temperatures=amd_hwmon_temperatures(hwmon),
             )
         row["apu_sensor"] = amd_hwmon_is_apu(hwmon)
         row["integrated_hint"] = amd_integrated_hint(pci_id, row.get("vram_total_mib"), row.get("gtt_total_mib"), apu_sensor=row["apu_sensor"])
         rows.append(row)
+    return rows
+
+
+def amd_hwmon_temperatures(hwmon):
+    rows = []
+    if not hwmon:
+        return rows
+    for input_path in sorted(hwmon.glob("temp*_input")):
+        value = sysfs_int(input_path)
+        if value is None:
+            continue
+        stem = input_path.name.removesuffix("_input")
+        label = sysfs_text(hwmon / (stem + "_label")) or stem
+        rows.append((label, value / 1000))
     return rows
 
 
@@ -2940,8 +3008,11 @@ def amd_inventory_line(row):
     draw = row.get("power_average") if row.get("power_average") is not None else row.get("power_input")
     if draw is not None:
         pieces.append(f"draw {draw:g} W")
-    if row.get("temp_c") is not None:
-        pieces.append(f"temp {row['temp_c']:g} C")
+    temperatures = row.get("temperatures") or ([("temp", row["temp_c"])] if row.get("temp_c") is not None else [])
+    if temperatures:
+        pieces.append("temps " + ",".join(f"{label} {value:g} C" for label, value in temperatures))
+    else:
+        pieces.append("no temperature telemetry")
     if row.get("performance_level"):
         pieces.append("level=" + row["performance_level"])
     if row.get("pcie_width") and row.get("pcie_speed"):
@@ -3701,9 +3772,9 @@ def gpu_unit_text(mhz, indices=None, smi_path="/usr/bin/nvidia-smi"):
 def gpu_clock_unit_entries(text):
     entries = {}
     for line in str(text or "").splitlines():
-        match = re.fullmatch(r"ExecStart=\S+ -i (\d+) -lgc 0,(\d+)", line.strip())
+        match = re.fullmatch(r"ExecStart=\S+ -i (\S+) -lgc 0,(\d+)", line.strip())
         if match:
-            entries[int(match.group(1))] = int(match.group(2))
+            entries[match.group(1)] = int(match.group(2))
             continue
         match = re.fullmatch(r"ExecStart=\S+ -lgc 0,(\d+)", line.strip())
         if match:
@@ -3723,7 +3794,7 @@ def gpu_locked_clock_mhz(smi):
 
 
 def gpu_locked_clocks(smi):
-    result = probe([smi, "--query-gpu=index,clocks.locked.graphics", "--format=csv,noheader,nounits"])
+    result = probe([smi, "--query-gpu=index,uuid,clocks.locked.graphics", "--format=csv,noheader,nounits"])
     if getattr(result, "returncode", 0) or not result.stdout.strip():
         # shortcut: several supported NVIDIA drivers cannot query locked clocks; rollback resets them instead. Upgrade if NVIDIA exposes a reliable query.
         return {}
@@ -3734,23 +3805,34 @@ def gpu_locked_clocks(smi):
         index = numeric_field(parts[0])
         if index is None:
             continue
-        clock = numeric_field(parts[1])
+        if len(parts) >= 3:
+            uuid = parts[1].strip()
+            clock_text = parts[2]
+            selector = uuid if NVIDIA_UUID_RE.fullmatch(uuid) else str(int(index))
+        else:
+            clock_text = parts[1]
+            selector = str(int(index))
+        clock = numeric_field(clock_text)
         if clock is None:
             raise RuntimeError(f"could not parse the locked clock for GPU {int(index)}; rollback would be incomplete")
-        values[str(int(index))] = int(clock)
+        values[selector] = int(clock)
     if not values:
         raise RuntimeError("could not parse current locked GPU clocks; rollback would be incomplete")
     return values
 
 
-def remember_gpu_clock(state, smi, dry_run, selected=None):
+def remember_gpu_clock(state, smi, dry_run, selected=None, rows=None):
     if state is None or not smi or dry_run:
         return
     clocks = gpu_locked_clocks(smi)
     if selected is not None:
+        if rows is None:
+            rows = nvidia_gpu_inventory(smi)
+        selector_by_index = {row["index"]: nvidia_persistent_selector(row) for row in rows}
         wanted = {str(index) for index in selected if index is not None}
+        wanted.update(selector_by_index.get(index, str(index)) for index in selected if index is not None)
         if wanted:
-            clocks = {index: clock for index, clock in clocks.items() if index in wanted}
+            clocks = {selector: clock for selector, clock in clocks.items() if selector in wanted}
     remember_original_mapping(state, "gpu_locked_clocks", clocks)
     if selected is not None:
         selected_indices = [index for index in selected if index is not None]
@@ -3788,7 +3870,7 @@ def apply_gpu_uncapped(dry_run, state=None, gpu_index=None):
     if not smi and not dry_run:
         raise RuntimeError("nvidia-smi was not found")
     indices = selected_gpu_indices(smi, gpu_index, dry_run)
-    remember_gpu_clock(state, smi, dry_run, indices)
+    remember_gpu_clock(state, smi, dry_run, indices, rows=nvidia_gpu_inventory(smi) if smi else [])
     for unit in (GPU_UNIT, LEGACY_GPU_UNIT):
         if unit_exists(unit.name):
             remember(state, f"service.{unit.name}", unit_state(unit.name))
@@ -3835,7 +3917,7 @@ def apply_gpu(mhz, dry_run, state=None, gpu_index=None):
     indices = selected_gpu_indices(smi, gpu_index, dry_run)
     rows = nvidia_gpu_inventory(smi) if smi else []
     validate_clock_rows(rows, indices, mhz, require_reported_max=hardware_kind() == "nvidia-pcie")
-    remember_gpu_clock(state, smi, dry_run, indices)
+    remember_gpu_clock(state, smi, dry_run, indices, rows=rows)
     for unit in (GPU_UNIT, LEGACY_GPU_UNIT):
         if unit_exists(unit.name):
             remember(state, f"service.{unit.name}", unit_state(unit.name))
@@ -3847,20 +3929,23 @@ def apply_gpu(mhz, dry_run, state=None, gpu_index=None):
         command += ["-lgc", f"0,{mhz}"]
         if smi or dry_run:
             run_change(command, dry_run)
-    entries = {index: mhz for index in indices if index is not None}
+    selector_by_index = {row["index"]: nvidia_persistent_selector(row) for row in rows}
+    entries = {selector_by_index.get(index, str(index)): mhz for index in indices if index is not None}
     try:
         existing_text = GPU_UNIT.read_text()
     except OSError:
         existing_text = ""
-    current_indices = {row["index"] for row in rows}
+    current_selectors = set(selector_by_index.values())
     existing_entries = gpu_clock_unit_entries(existing_text)
+    legacy_selectors = {str(index): selector for index, selector in selector_by_index.items()}
+    existing_entries = {legacy_selectors.get(selector, selector): clock for selector, clock in existing_entries.items() if selector is not None} | ({None: existing_entries[None]} if None in existing_entries else {})
     wildcard_clock = existing_entries.pop(None, None)
     if wildcard_clock is not None:
-        for index in current_indices:
-            existing_entries.setdefault(index, wildcard_clock)
-    persisted = {index: clock for index, clock in existing_entries.items() if index in current_indices and index not in entries}
+        for selector in current_selectors:
+            existing_entries.setdefault(selector, wildcard_clock)
+    persisted = {selector: clock for selector, clock in existing_entries.items() if selector in current_selectors and selector not in entries}
     persisted.update(entries)
-    unit_entries = sorted(persisted.items()) if persisted else [(index, mhz) for index in indices]
+    unit_entries = sorted(persisted.items()) if persisted else [(None if index is None else str(index), mhz) for index in indices]
     write_change(GPU_UNIT, gpu_clock_unit_text(unit_entries, smi or "/usr/bin/nvidia-smi"), dry_run)
     run_change(["systemctl", "daemon-reload"], dry_run)
     run_change(["systemctl", "enable", "--now", GPU_UNIT.name], dry_run)
@@ -3931,8 +4016,9 @@ def resolve_power_limit(spec, row):
     return round(base * value / 100, 1)
 
 
-def validate_power_rows(rows, selected, watts_by_index):
+def validate_power_rows(rows, selected, watts_by_index, allow_above_default=False):
     errors = []
+    above_default = []
     for row in rows:
         if row["index"] not in selected:
             continue
@@ -3949,16 +4035,21 @@ def validate_power_rows(rows, selected, watts_by_index):
             errors.append(f"GPU {row['index']} minimum is {fmt_watts(minimum)} W")
         if watts > maximum:
             errors.append(f"GPU {row['index']} maximum is {fmt_watts(maximum)} W")
+        default = row.get("power_default")
+        if default is not None and watts > default and not allow_above_default:
+            above_default.append(f"GPU {row['index']} default is {fmt_watts(default)} W")
     if errors:
         raise SystemExit("error: requested power limit is outside VBIOS constraints: " + "; ".join(errors))
+    if above_default:
+        raise SystemExit("error: requested power limit is above the board default and can increase heat/power use; use --force only if that is intentional: " + "; ".join(above_default))
 
 
 def gpu_power_unit_entries(text):
     entries = {}
     for line in str(text or "").splitlines():
-        match = re.fullmatch(r"ExecStart=\S+ -i (\d+) -pl ([0-9]+(?:\.[0-9]+)?)", line.strip())
+        match = re.fullmatch(r"ExecStart=\S+ -i (\S+) -pl ([0-9]+(?:\.[0-9]+)?)", line.strip())
         if match:
-            entries[int(match.group(1))] = float(match.group(2))
+            entries[match.group(1)] = float(match.group(2))
             continue
         match = re.fullmatch(r"ExecStart=\S+ -pl ([0-9]+(?:\.[0-9]+)?)", line.strip())
         if match:
@@ -3996,24 +4087,27 @@ def apply_power(dry_run, state, args):
     for row in rows:
         if row["index"] in selected:
             watts_by_index[row["index"]] = resolve_power_limit(spec, row)
-    validate_power_rows(rows, selected, watts_by_index)
+    validate_power_rows(rows, selected, watts_by_index, allow_above_default=getattr(args, "force", False))
     if state is not None and not dry_run:
-        remember_original_mapping(state, "gpu_power_limits", {str(row["index"]): row.get("power_limit") for row in rows if row["index"] in selected})
+        remember_original_mapping(state, "gpu_power_limits", {nvidia_persistent_selector(row): row.get("power_limit") for row in rows if row["index"] in selected})
     if unit_exists(GPU_POWER_UNIT.name):
         remember(state, f"service.{GPU_POWER_UNIT.name}", unit_state(GPU_POWER_UNIT.name))
     remember_file_original(state, GPU_POWER_UNIT)
-    entries = dict(sorted(watts_by_index.items()))
+    selector_by_index = {row["index"]: nvidia_persistent_selector(row) for row in rows}
+    entries = {selector_by_index.get(index, str(index)): watts for index, watts in sorted(watts_by_index.items())}
     try:
         existing_text = GPU_POWER_UNIT.read_text()
     except OSError:
         existing_text = ""
-    current_indices = {row["index"] for row in rows}
+    current_selectors = set(selector_by_index.values())
     existing_entries = gpu_power_unit_entries(existing_text)
+    legacy_selectors = {str(index): selector for index, selector in selector_by_index.items()}
+    existing_entries = {legacy_selectors.get(selector, selector): watts for selector, watts in existing_entries.items() if selector is not None} | ({None: existing_entries[None]} if None in existing_entries else {})
     wildcard_watts = existing_entries.pop(None, None)
     if wildcard_watts is not None:
-        for index in current_indices:
-            existing_entries.setdefault(index, wildcard_watts)
-    persisted = {index: watts for index, watts in existing_entries.items() if index in current_indices and index not in entries}
+        for selector in current_selectors:
+            existing_entries.setdefault(selector, wildcard_watts)
+    persisted = {selector: watts for selector, watts in existing_entries.items() if selector in current_selectors and selector not in entries}
     persisted.update(entries)
     unit_entries = sorted(persisted.items())
     for index, watts in entries.items():
@@ -5316,7 +5410,15 @@ def apply_headless(dry_run, state, force=False, strict_validation=False):
     rpms = fan_rpms()
     hottest = hottest_thermal_c()
     if rpms and max(rpms) == 0 and hottest is not None and hottest >= 70:
-        print(f"warning: fan tachometer reads 0 RPM at {hottest:.0f} C; check cooling before headless boot")
+        message = f"fan tachometer reads 0 RPM at {hottest:.0f} C; check cooling before headless boot"
+        if not dry_run and not force:
+            raise RuntimeError(message + "; refusing to switch to headless while cooling is uncertain")
+        print("warning: " + message)
+    if not dry_run and not ssh_recovery_available():
+        message = "no active or enabled SSH service/socket was detected; headless boot can remove the graphical recovery path"
+        if not force:
+            raise RuntimeError(message + "; enable SSH first or rerun with --force only if local-console recovery is acceptable")
+        print("warning: " + message)
     current_result = probe(["systemctl", "get-default"])
     current = current_result.stdout.strip()
     if not dry_run and (current_result.returncode or not current):
@@ -5325,6 +5427,7 @@ def apply_headless(dry_run, state, force=False, strict_validation=False):
         remember(state, "default_target", current)
     run_change(["systemctl", "set-default", "multi-user.target"], dry_run)
     print("note: this takes effect at the next boot; desktop packages remain installed")
+    print("note: recovery without reinstalling: use SSH or Ctrl+Alt+F2, run `sudo aituner reset headless`, then reboot or run `sudo systemctl isolate graphical.target`")
 
 
 def protect_service_content(memory_min="256M"):
@@ -5902,50 +6005,155 @@ def experimental_target_names(targets, args=None):
     return [target for target in targets if target in names]
 
 
+def dashboard_disabled_in_plan(targets, args):
+    return "services" in targets and str(getattr(args, "services", "standard")) in {"standard", "extended"} and not getattr(args, "keep_dashboard", False) and planned_hardware_kind(args) == "gb10"
+
+
+DASHBOARD_UPDATE_WARNING = "DGX Dashboard update checks will be disabled; firmware metadata refresh stays enabled and updates become manual"
+BOOT_RECOVERY_TARGETS = {"display", "headless", "driver", "cppc", "amdmem", "kdump"}
+BOOT_RECOVERY_WARNING = "Boot-affecting selections need reboot and rollback also needs reboot; keep local-console or SSH recovery access before applying"
+CLUSTER_PAYLOAD_WARNING = "Every remote host receives a temporary aituner copy over SSH; it is removed after use, while selected system changes remain persistent as listed"
+HOST_KEY_WARNING = "SSH uses strict existing host-key trust; connect once with normal ssh and verify the fingerprint before using a new manual/relay target"
+
+
+def selected_boot_recovery_targets(targets):
+    return [target for target in targets if target in BOOT_RECOVERY_TARGETS]
+
+
+def ssh_recovery_available():
+    if platform.system() != "Linux":
+        return True
+    for unit in ("ssh.service", "sshd.service"):
+        if unit_exists(unit) and unit_state(unit).get("active") == "active":
+            return True
+    for unit in ("ssh.socket", "sshd.socket"):
+        if unit_exists(unit) and unit_state(unit).get("enabled") in {"enabled", "static", "indirect"}:
+            return True
+    return False
+
+
+def services_affected_text(args):
+    groups = ["Bluetooth", "printing", "Snapd"]
+    mode = str(getattr(args, "services", "standard"))
+    if mode in {"standard", "extended"} and not getattr(args, "keep_dashboard", False) and planned_hardware_kind(args) == "gb10":
+        groups.append("DGX Dashboard")
+    if mode == "extended":
+        groups.extend(["Avahi", "ModemManager", "Apport", "GNOME Remote Desktop"])
+    return ", ".join(groups)
+
+
+def rollback_review_text(targets, args):
+    reversible = [target for target in targets if target != "firmware"]
+    if not reversible:
+        return "Rollback: firmware updates are permanent and are not covered by reset"
+    command = "sudo aituner reset " + " ".join(reversible)
+    if cluster_batch_requested(args) or getattr(args, "host", None):
+        return "Rollback: use reset locally or per host with --host; rollback restores first-recorded settings and is best-effort, not a full machine snapshot"
+    return f"Rollback: `{command}`; rollback restores first-recorded settings and is best-effort, not a full machine snapshot"
+
+
+def review_messages(targets, args, cluster_mode=False):
+    messages = []
+
+    def note(text):
+        messages.append(("note", text))
+
+    def warning(text):
+        messages.append(("warning", text))
+
+    remote = cluster_mode or cluster_batch_requested(args) or getattr(args, "host", None)
+    if args.dry_run:
+        if remote:
+            note("Dry run only: no system changes will be written; read-only probes and a temporary aituner copy still run on remote hosts")
+        else:
+            note("Dry run only: no system changes will be written")
+    if getattr(args, "include_local", False) and not args.dry_run and hasattr(os, "geteuid") and os.geteuid() != 0:
+        warning("Including this machine requires root before apply")
+    experimental = experimental_target_names(targets, args)
+    if experimental:
+        warning("Experimental: " + ", ".join(experimental) + " — evidence emerging, validation limited")
+    if "thp" in targets:
+        mode = str(getattr(args, "thp_mode", "never"))
+        warning(f"THP {mode} mode is workload-dependent; benchmark memory bandwidth, latency, and fragmentation")
+        if mode == "always":
+            warning("THP always is the highest-risk mode: it can increase latency, fragmentation, and memory pressure")
+    if "power" in targets:
+        warning("GPU power limits persist across reboots through systemd until reset; they are board/workload-specific and the 90% starting point is not evidence-backed")
+    if "macgpu" in targets:
+        warning("macgpu can starve macOS/applications of memory if set too high; it resets at reboot")
+    if "macpower" in targets:
+        warning("macpower can increase heat, fan noise, and charger power use")
+    if "amdpower" in targets:
+        warning("amdpower forces higher AMD GPU power/clocks and normally resets at reboot")
+    if "amdpowercap" in targets:
+        warning("amdpowercap can sharply reduce prompt-processing speed if set too low; it normally resets at reboot")
+    if "amdmem" in targets:
+        warning("amdmem changes boot-time shared-memory configuration, increases memory-pressure risk, and needs reboot")
+    if "linuxpower" in targets:
+        warning("linuxpower changes system-wide power/thermal/battery behaviour and desktop policy may retake ownership")
+    if "intelpowercap" in targets:
+        warning("intelpowercap can sharply reduce prompt/generation speed if set too low; it normally resets at reboot/driver reload")
+    if "gpu" in targets and planned_hardware_kind(args) == "nvidia-pcie":
+        warning("PCIe GPU clock ceilings persist across reboots through systemd until reset and remove burst boost")
+    if "driver" in targets or "cppc" in targets:
+        warning("Driver/CPPC experiments regenerate initramfs and need reboot")
+    if "firmware" in targets:
+        warning("Firmware updates can require reboots, have OEM-specific recovery implications, and cannot be rolled back by this tool")
+    if "docker" in targets:
+        warning("Docker hardening may restart Docker and interrupt running containers")
+    if "kdump" in targets:
+        warning("Disabling kdump reduces crash diagnostics and reclaims memory only after reboot")
+    if "oom" in targets:
+        warning("Memory guard may terminate the selected GPU workload")
+    if "display" in targets:
+        warning("Display memory writes a UEFI boot request and applies/rolls back only after reboot")
+    if "headless" in targets:
+        warning("Headless mode disables the graphical desktop at next boot; local terminal/SSH remain available")
+        if planned_hardware_kind(args) == "gb10" and not args.dry_run and not ssh_recovery_available():
+            warning("No active SSH service was detected; headless recovery may require a local terminal such as Ctrl+Alt+F2")
+    boot_targets = selected_boot_recovery_targets(targets)
+    if boot_targets:
+        warning(BOOT_RECOVERY_WARNING + ": " + ", ".join(boot_targets))
+    if remote:
+        if getattr(args, "host", None) or manual_cluster_hosts(args) or getattr(args, "ssh_via", None):
+            warning(HOST_KEY_WARNING)
+        note(CLUSTER_PAYLOAD_WARNING)
+    if cluster_mode and not args.dry_run:
+        warning("Every host is probed first; noninteractive sudo must work or a verified sudo password must be set")
+    if "services" in targets:
+        warning("Services affected: " + services_affected_text(args) + "; they are disabled, not removed")
+    if dashboard_disabled_in_plan(targets, args):
+        warning(DASHBOARD_UPDATE_WARNING)
+    note(rollback_review_text(targets, args))
+
+    def review_priority(item):
+        kind, text = item
+        lower = text.lower()
+        if text.startswith("Dry run only"):
+            return 0
+        if text.startswith("Rollback:"):
+            return 4
+        if kind == "warning" and any(token in lower for token in ("headless", "ssh", "services affected", "dashboard", "remote desktop", "boot-affecting", "uefi", "firmware", "host-key")):
+            return 1
+        if kind == "warning":
+            return 2
+        return 3
+
+    return sorted(messages, key=review_priority)
+
+
 def confirm_plan(targets, args):
     if not targets:
         raise SystemExit("error: nothing selected")
-    print("planned tweaks: " + ", ".join(review_step_label(target, args) for target in targets))
-    if args.dry_run:
-        print("dry run: no system changes will be written")
+    print("planned tweaks:")
+    for detail in review_step_details(targets, args):
+        print("  " + detail)
+    for kind, message in review_messages(targets, args, cluster_mode=cluster_batch_requested(args)):
+        print(f"{kind}: {message}")
     if "headless" in targets or "services" in targets:
         print("note: setup is server-oriented; use --keep-desktop and/or --keep-dashboard to opt out")
     if "memory" in targets:
         print("note: memory installs a gated compaction watchdog; compaction can briefly stall the machine")
-    if "firmware" in targets:
-        print("warning: firmware updates can require reboots and have OEM-specific recovery implications")
-    if "docker" in targets:
-        print("warning: docker hardening may restart Docker and interrupt running containers")
-    if "kdump" in targets:
-        print("warning: disabling kdump reduces crash diagnostics and reclaims memory only after reboot")
-    experimental = experimental_target_names(targets, args)
-    if experimental:
-        print("warning: experimental selections are evidence-emerging and hardware-validation-limited: " + ", ".join(experimental))
-    if "thp" in targets:
-        mode = str(getattr(args, "thp_mode", "never"))
-        print(f"warning: THP {mode} mode is workload-dependent; benchmark memory bandwidth, latency, and fragmentation")
-        if mode == "always":
-            print("warning: THP always is the highest-risk mode and can increase latency, fragmentation, and memory pressure")
-    if "power" in targets:
-        print("warning: GPU power-limit tuning is board/workload-specific; too low can severely reduce inference throughput")
-    if "macgpu" in targets:
-        print("warning: macgpu changes Apple unified-memory pressure immediately; leave enough memory for macOS and applications")
-    if "macpower" in targets:
-        print("warning: macpower changes charger power behaviour and can increase heat, fan noise, and power use")
-    if "amdpower" in targets:
-        print("warning: amdpower forces AMD GPU clocks/power higher and can increase heat, fan noise, and power use")
-    if "amdpowercap" in targets:
-        print("warning: amdpowercap changes AMD GPU power/performance immediately; too low can severely reduce inference throughput")
-    if "amdmem" in targets:
-        print("warning: amdmem writes TTM boot configuration, may regenerate initramfs when required, increases memory-pressure risk, and requires reboot")
-    if "linuxpower" in targets:
-        print("warning: linuxpower changes system-wide power/thermal/battery behaviour; prefer Omarchy/native desktop controls where they own policy")
-    if "intelpowercap" in targets:
-        print("warning: intelpowercap changes Intel GPU power/performance immediately; too low can severely reduce inference throughput")
-    if "gpu" in targets and planned_hardware_kind(args) == "nvidia-pcie":
-        print("warning: PCIe GPU clock locking is board/workload-specific and may reduce boost performance or increase idle power")
-    if "driver" in targets or "cppc" in targets:
-        print("warning: driver/cppc module options regenerate initramfs and require reboot; verify the exact hardware/kernel guidance first")
     if args.dry_run or args.yes:
         return
     if not sys.stdin.isatty():
@@ -5971,6 +6179,17 @@ def wizard_rule():
     print(styled("─" * max(20, min(72, width - 2)), "2"))
 
 
+def terminal_print_width():
+    return max(40, shutil.get_terminal_size((80, 24)).columns - 1)
+
+
+def print_wrapped(text, indent=""):
+    width = terminal_print_width()
+    lines = textwrap.wrap(str(text), width=max(20, width - len(indent)), initial_indent=indent, subsequent_indent=indent) or [indent]
+    for line in lines:
+        print(line)
+
+
 def wizard_intro(args):
     print(styled(f"\n{BRAND_NAME} v{VERSION}", "1"))
     width = shutil.get_terminal_size((80, 24)).columns
@@ -5987,7 +6206,8 @@ def wizard_intro(args):
         print("  • storage  8192 KiB read-ahead for faster model loads")
     if not baseline:
         print("  • none automatic on this platform")
-    print("\nEnter accepts the capitalized answer. Flags can skip or override every choice.")
+    print()
+    print_wrapped("Enter accepts the capitalized answer. Flags can skip or override every choice.")
     if args.skip:
         print("Already skipped: " + ", ".join(split_names(args.skip)))
 
@@ -6101,13 +6321,21 @@ def wizard_target_line(args):
     else:
         description, _, _ = detect_hardware()
         print(f"Platform: {description}")
+    note = platform_capability_note(args)
+    if note:
+        print_wrapped("Capability: " + note)
 
 
 def ask_yes_no(question, default=True):
     suffix = "[Y/n]" if default else "[y/N]"
+    if len(question) + len(suffix) + 2 > terminal_print_width():
+        print_wrapped(question)
+        prompt = suffix + " "
+    else:
+        prompt = f"{question} {suffix} "
     while True:
         try:
-            answer = input(f"{question} {suffix} ").strip().lower()
+            answer = input(prompt).strip().lower()
         except EOFError:
             raise SystemExit("aborted") from None
         if not answer:
@@ -6125,8 +6353,8 @@ def wizard_choice(key, title, benefit, tradeoff, question, skipped, default=True
     print()
     wizard_rule()
     print(styled(title, "1"))
-    print(f"  Benefit:   {benefit}")
-    print(f"  Trade-off: {tradeoff}")
+    print_wrapped(f"Benefit:   {benefit}", "  ")
+    print_wrapped(f"Trade-off: {tradeoff}", "  ")
     return ask_yes_no(question, default)
 
 
@@ -6157,28 +6385,30 @@ def choice_specs(args):
             "value": f"{args.min_free_mb} MiB / scale {args.watermark}",
         },
         {
-            "key": "display",
-            "title": "Display Memory",
-            "benefit": ("Auto adapts; best with monitor" if display_value(args.display) == "auto" else f"{args.display} GB selected; frees unified memory"),
-            "tradeoff": "Next boot; old firmware may ignore",
-            "question": f"Set display memory to {args.display}?",
-            "value": args.display,
-        },
-        {
             "key": "headless",
             "title": "Headless Boot",
             "benefit": "Frees memory and idle power",
-            "tradeoff": "No local desktop; use SSH",
+            "tradeoff": "No graphical desktop; local terminal/SSH remain available",
             "question": "Run headless?",
             "value": "multi-user.target",
+            "default": False,
+        },
+        {
+            "key": "display",
+            "title": "Display Memory",
+            "benefit": ("Auto adapts; best with monitor" if display_value(args.display) == "auto" else f"{args.display} GB selected; frees unified memory"),
+            "tradeoff": "Next boot; old firmware may ignore" + ("; text console only" if display_value(args.display) == "0.5" else ""),
+            "question": f"Set display memory to {args.display}?",
+            "value": args.display,
         },
         {
             "key": "services",
             "title": "Idle Service Reduction",
             "benefit": {"basic": "Lowest risk; least savings", "standard": "Balanced debloat; firmware checks stay", "extended": "Maximum debloat; more breakage"}.get(args.services, "Balanced debloat; firmware checks stay"),
-            "tradeoff": "Bluetooth, printing, snaps stop",
+            "tradeoff": "Bluetooth, printing, snaps stop; firmware metadata refresh stays enabled",
             "question": "Disable idle services?",
             "value": args.services,
+            "default": False,
         },
     ]
     kind = planned_hardware_kind(args)
@@ -6268,7 +6498,7 @@ def experimental_choice_specs(args):
             "experimental": True,
             "evidence": "Vendor-supported mechanism; measured LLM evidence is real but conflicting across RTX boards/workloads",
             "short_evidence": "measured, conflicting",
-            "risk": "Immediate GPU power/performance change; benchmark before keeping it",
+            "risk": "Immediate plus boot-persistent power/performance change until reset; benchmark before keeping it",
         },
     ]
     kind = planned_hardware_kind(args)
@@ -6287,7 +6517,7 @@ def experimental_choice_specs(args):
             capabilities = {
                 "linuxpower": bool(remote_info.get("powerprofiles")) and not remote_info.get("omarchy"),
                 "intelpowercap": bool(remote_info.get("intel_powercap")),
-                "amd_power": bool(remote_info.get("amd_power")),
+                "amd_power": bool(remote_info.get("amd_power") and remote_info.get("amd_integrated")),
                 "amd_powercap": bool(remote_info.get("amd_powercap")),
                 "amdmem": bool(remote_info.get("amd_gpu") and remote_info.get("amd_ttm") and remote_info.get("amd_integrated")),
                 "macgpu": bool(remote_info.get("mac_wired")),
@@ -6298,7 +6528,7 @@ def experimental_choice_specs(args):
             capabilities = {
                 "linuxpower": platform.system() == "Linux" and bool(linux_power_profile()) and not omarchy_detected(),
                 "intelpowercap": platform.system() == "Linux" and bool(intel_power_cap_rows(intel_gpu_inventory())),
-                "amd_power": platform.system() == "Linux" and bool(amd_power_states()),
+                "amd_power": platform.system() == "Linux" and bool(amd_power_states()) and any(row.get("integrated_hint") for row in amd_rows),
                 "amd_powercap": bool(amd_power_cap_rows(amd_rows)),
                 "amdmem": bool(amd_rows and AMD_TTM_PARAM_PATH.exists() and any(row.get("integrated_hint") for row in amd_rows)),
                 "macgpu": platform.system() == "Darwin" and mac_wired_limit_mb() is not None,
@@ -6350,16 +6580,16 @@ def experimental_choice_specs(args):
     if kind == "nvidia-pcie":
         gpu_clock = {
             "key": "gpu",
-            "title": "GPU Clock Lock",
+            "title": "GPU Clock Ceiling",
             "benefit": "May improve efficiency or benchmark consistency on memory-bandwidth-bound inference",
             "tradeoff": "Can reduce peak speed or increase idle power; optimum is board/workload-specific",
-            "question": "Remove the GPU clock lock experimentally?" if str(args.gpu).lower() == "uncapped" else f"Enable an experimental GPU clock lock at {args.gpu} MHz?",
+            "question": "Remove the GPU clock ceiling experimentally?" if str(args.gpu).lower() == "uncapped" else f"Enable an experimental GPU clock ceiling at {args.gpu} MHz?",
             "value": "Uncapped" if str(args.gpu).lower() == "uncapped" else str(args.gpu),
             "default": False,
             "experimental": True,
             "evidence": "Vendor-supported mechanism; local-LLM benefit evidence is measured but conflicting",
             "short_evidence": "measured, conflicting",
-            "risk": "Immediate GPU clock/performance change; benchmark before keeping it",
+            "risk": "Immediate plus boot-persistent clock/performance change until reset; benchmark before keeping it",
         }
         if remote_info:
             clock_available = bool(remote_info.get("nv_clock"))
@@ -6600,7 +6830,12 @@ def interactive_setup(args):
     chosen = baseline_choice_keys(args) - skipped
 
     for spec in choice_specs(args):
-        if wizard_choice(spec["key"], spec["title"], spec["benefit"], spec["tradeoff"], spec["question"], skipped, spec.get("default", True)):
+        if spec["key"] == "display":
+            spec = next(item for item in choice_specs(args) if item["key"] == "display")
+        accepted = wizard_choice(spec["key"], spec["title"], spec["benefit"], spec["tradeoff"], spec["question"], skipped, spec.get("default", True))
+        if spec["key"] == "headless" and not getattr(args, "display_explicit", False) and not getattr(args, "display_touched", False):
+            args.display = "0.5" if accepted else "auto"
+        if accepted:
             chosen.add(spec["key"])
             wizard_customise_value(args, spec["key"])
             if spec["key"] == "services" and args.services in {"standard", "extended"} and not args.keep_dashboard and planned_hardware_kind(args) != "nvidia-pcie":
@@ -6611,19 +6846,20 @@ def interactive_setup(args):
                     "NVIDIA's update path; manual updates required",
                     "Disable DGX Dashboard too?",
                     set(),
+                    False,
                 )
                 args.keep_dashboard = not disable_dashboard
 
     print()
     wizard_rule()
     print(styled("Experimental — evidence emerging, off by default", "1"))
-    print("These techniques may help but are not commonly proven or physically validated here.")
+    print_wrapped("These techniques may help but are not commonly proven or physically validated here.")
     experimental_available = any(spec["key"] not in skipped for spec in experimental_choice_specs(args))
     review_experiments = experimental_available and wizard_choice(
         "experimental-menu",
         "Experimental Optimisations",
         "Promising techniques separated from stable setup",
-        "Higher risk; validation is limited; rollback is best-effort",
+        "Higher risk; validation is limited; rollback uses first-recorded settings, not a snapshot",
         "Review experimental optimisations?",
         set(),
         False,
@@ -6642,21 +6878,11 @@ def interactive_setup(args):
     wizard_rule()
     print(styled("Selected Setup", "1"))
     print("  Target: " + target_review_text(args))
-    print("  Steps:  " + ", ".join(review_step_label(target, args) for target in targets))
-    experimental = experimental_target_names(targets, args)
-    if experimental:
-        print("  Experimental: " + ", ".join(experimental) + " — evidence emerging, validation limited")
-    if "thp" in targets:
-        mode = str(getattr(args, "thp_mode", "never"))
-        print(f"  THP {mode} mode is workload-dependent; benchmark memory bandwidth, latency, and fragmentation")
-        if mode == "always":
-            print("  THP always is the highest-risk mode and can increase latency, fragmentation, and memory pressure")
-    if "intelpowercap" in targets:
-        print("  Intel power caps can sharply reduce prompt/generation speed if set too low")
-    if "gpu" in targets and planned_hardware_kind(args) == "nvidia-pcie":
-        print("  PCIe GPU clock locking can reduce boost performance or increase idle power")
-    if "driver" in targets or "cppc" in targets:
-        print("  Driver/CPPC experiments regenerate initramfs and require reboot")
+    print("  Steps:")
+    for detail in review_step_details(targets, args):
+        print("    " + detail)
+    for kind, message in review_messages(targets, args, cluster_mode=cluster_batch_requested(args)):
+        print_wrapped(f"  {kind.capitalize()}: {message}")
     if not targets:
         raise SystemExit("aborted: nothing selected")
     if not ask_yes_no("Apply this setup now?", False):
@@ -6680,7 +6906,7 @@ def tui_choice_specs(args, skipped):
                 "tradeoff": "NVIDIA update path becomes manual",
                 "question": "Disable DGX Dashboard?",
                 "value": "Requires Services",
-                "enabled": not args.keep_dashboard,
+                "enabled": False,
                 "disabled": args.keep_dashboard,
             }
         )
@@ -7105,7 +7331,7 @@ def dynamic_spec_copy(spec, args):
             copy["benefit"] = "Maximum debloat; more breakage"
         else:
             copy["benefit"] = "Balanced debloat; firmware checks stay"
-        copy["tradeoff"] = "Bluetooth, printing, snaps stop"
+        copy["tradeoff"] = "Bluetooth, printing, snaps stop; firmware metadata refresh stays enabled"
     return copy if copy != spec else spec
 
 
@@ -7172,7 +7398,7 @@ def tui_update_gate(stdscr, args, attrs):
     local_revision = result["local"].get("revision") or "unknown"
     prompt = f"{local_revision[:7]} → {remote_short} on GitHub main"
     while True:
-        draw_update_screen(stdscr, attrs, art_colors, frame, "Update available", (prompt, "U update now · Enter continue with this version"), "updates are syntax-checked before replacing the executable", spinning=False)
+        draw_update_screen(stdscr, attrs, art_colors, frame, "Update available", (prompt, "U update now · Enter continue with this version"), "unsigned GitHub-main build; syntax check is not a signature", spinning=False)
         stdscr.timeout(-1)
         key = stdscr.getch()
         if key in (ord("u"), ord("U"), ord("y"), ord("Y")):
@@ -7218,7 +7444,7 @@ def plain_update_gate(args):
     if result.get("status") != "update":
         return
     try:
-        answer = input(f"update available ({result.get('remote', '')[:7]}); update now? [y/N] ").strip().lower()
+        answer = input(f"update available ({result.get('remote', '')[:7]}); install unsigned GitHub-main build now? [y/N] ").strip().lower()
     except EOFError:
         return None
     if answer not in {"y", "yes"}:
@@ -7290,6 +7516,48 @@ def cluster_review_hosts(args, ssh_targets):
     return hosts
 
 
+TARGET_EFFECT_TAGS = {
+    "time": "persistent /etc/chrony/chrony.conf + service state",
+    "cpu": "applies now + persists /etc/systemd/system/dgxgb10-cpu.service at boot",
+    "gpu": "applies now + persists /etc/systemd/system/dgxgb10-gpu.service at boot",
+    "memory": "persists /etc/sysctl.d/99-dgxgb10-memory.conf + memory watchdog service",
+    "storage": "applies now + persists /etc/udev/rules.d/99-dgxgb10-readahead.rules",
+    "display": "persistent UEFI request; next boot + reboot to undo",
+    "headless": "persistent systemd default target; next boot + reboot/reset to undo",
+    "services": "persists systemd service states + fwupd refresh schedule drop-in",
+    "firmware": "irreversible firmware update; reboot possible",
+    "docker": "persists /etc/docker/daemon.json; may restart Docker",
+    "wifi": "persists /etc/NetworkManager/conf.d/99-sparktuner-wifi-powersave.conf",
+    "persistence": "persists nvidia-persistenced service state",
+    "kdump": "persistent GRUB/service state + reboot to undo",
+    "protect": "persists systemd resource-weight drop-ins",
+    "driver": "persists /etc/modprobe.d config + initramfs; reboot to apply/undo",
+    "cppc": "persists /etc/modprobe.d config + initramfs; reboot to apply/undo",
+    "power": "applies now + persists /etc/systemd/system/aituner-gpu-power.service at boot",
+    "thp": "applies now + persists /etc/tmpfiles.d/sparktuner-thp.conf at boot",
+    "oom": "persists /etc/default/earlyoom + memory watchdog/drop-in policy",
+    "macgpu": "runtime only; resets at reboot",
+    "macpower": "persists charger power preference",
+    "amdpower": "runtime only; resets at reboot",
+    "amdpowercap": "runtime only; resets at reboot",
+    "amdmem": "persists /etc/modprobe.d/ttm.conf + initramfs; reboot to apply/undo",
+    "linuxpower": "persists power-profile policy",
+    "intelpowercap": "runtime only; resets at reboot/driver reload",
+}
+
+
+def target_effect_tag(target):
+    return TARGET_EFFECT_TAGS.get(target, "configuration change")
+
+
+def review_step_detail(target, args):
+    return review_step_label(target, args) + " — " + target_effect_tag(target)
+
+
+def review_step_details(targets, args):
+    return [review_step_detail(target, args) for target in targets]
+
+
 def review_step_label(target, args):
     value = short_value({"key": target, "value": ""}, args)
     parts = [value] if value else []
@@ -7302,10 +7570,30 @@ def review_step_label(target, args):
     return target + (" (" + "; ".join(parts) + ")" if parts else "")
 
 
+def platform_capability_note(args):
+    kind = planned_hardware_kind(args)
+    if kind == "linux-generic":
+        return "generic Linux: GB10/NVIDIA-only stable steps hidden; hardware-specific choices appear only when detected"
+    if kind == "nvidia-pcie":
+        return "PCIe NVIDIA system: GB10/UMA-only steps hidden"
+    if kind == "apple-silicon":
+        return "Apple Silicon: only evidence-labelled macgpu/macpower controls are offered"
+    if kind == "mac-intel":
+        return "Intel macOS: no supported tuning interface detected"
+    if kind == "unknown":
+        return "unrecognised target hardware: unsafe or hardware-specific steps hidden"
+    return ""
+
+
+def review_wrap(text, width):
+    return textwrap.wrap(str(text), width=max(12, width), break_long_words=False, break_on_hyphens=False) or [""]
+
+
 def tui_confirm_apply(stdscr, args, targets, ssh_targets, scan_status=None):
     import curses
 
     attrs = init_tui_colors(curses)
+    scroll = 0
     while True:
         stdscr.erase()
         height, width = stdscr.getmaxyx()
@@ -7316,104 +7604,79 @@ def tui_confirm_apply(stdscr, args, targets, ssh_targets, scan_status=None):
         tui_center(stdscr, y, f"{BRAND_NAME}  v{VERSION}", attrs["accent"] | attrs["bold"])
         tui_center(stdscr, y + 1, title, attrs["primary"] | attrs["bold"])
         tui_center(stdscr, y + 2, "─" * min(width - 8, 66), attrs["muted"])
-        row = y + 4
 
         cluster_mode = cluster_batch_requested(args)
         scan_pending = bool(cluster_mode and scan_status and not scan_status.get("done", True) and getattr(args, "cluster", False))
         hosts = cluster_review_hosts(args, ssh_targets) if cluster_mode else []
         no_cluster_hosts = bool(cluster_mode and not scan_pending and not hosts)
+        lines = []
+
+        def add(text, attr, indent=0, output=lines):
+            output.append((text, attr, indent))
+
         if cluster_mode:
-            tui_write(stdscr, row, x, "Targets", attrs["accent"] | attrs["bold"])
-            row += 1
+            add("Targets", attrs["accent"] | attrs["bold"])
             if hosts:
-                for host in hosts[:3]:
-                    tui_write(stdscr, row, x + 2, "• " + ellipsize(host, content_width - 4), attrs["primary"])
-                    row += 1
-                if len(hosts) > 3:
-                    tui_write(stdscr, row, x + 2, f"… plus {len(hosts) - 3} more", attrs["muted"])
-                    row += 1
+                for line in review_wrap("• " + ", ".join(hosts), content_width - 4):
+                    add(line, attrs["primary"], 2)
             else:
-                tui_write(stdscr, row, x + 2, "No hosts selected yet", attrs["error"] | attrs["bold"])
-                row += 1
-            if scan_status and not scan_status.get("done", True) and getattr(args, "cluster", False):
-                tui_write(stdscr, row, x + 2, "trusted-peer scan is still running", attrs["warn"])
-                row += 1
+                add("• No hosts selected yet", attrs["error"] | attrs["bold"], 2)
+            if scan_pending:
+                add("• trusted-peer scan is still running", attrs["warn"], 2)
         else:
             target = args.host or "local"
-            tui_write(stdscr, row, x, "Target", attrs["accent"] | attrs["bold"])
-            tui_write(stdscr, row, x + 10, ellipsize(target, content_width - 11), attrs["primary"])
-            row += 1
+            add("Target", attrs["accent"] | attrs["bold"])
+            for line in review_wrap(target, content_width - 4):
+                add(line, attrs["primary"], 2)
+            platform_note = platform_capability_note(args)
+            if platform_note:
+                for line in review_wrap(platform_note, content_width - 4):
+                    add(line, attrs["muted"], 2)
 
-        row += 1
-        tui_write(stdscr, row, x, "Steps", attrs["accent"] | attrs["bold"])
-        row += 1
-        for line in clipped_wrap(", ".join(review_step_label(target, args) for target in targets), content_width - 4, 4):
-            tui_write(stdscr, row, x + 2, line, attrs["primary"])
-            row += 1
+        add("", attrs["muted"])
+        add("Steps", attrs["accent"] | attrs["bold"])
+        for target in targets:
+            for line in review_wrap("• " + review_step_detail(target, args), content_width - 4):
+                add(line, attrs["primary"], 2)
 
-        warnings = []
-        if args.dry_run:
-            warnings.append("Dry run only: no system changes will be written")
-        if getattr(args, "include_local", False) and not args.dry_run and hasattr(os, "geteuid") and os.geteuid() != 0:
-            warnings.append("Including this machine requires root before apply")
-        experimental = experimental_target_names(targets, args)
-        if experimental:
-            warnings.append("Experimental: " + ", ".join(experimental) + " — evidence emerging, validation limited")
-        if "thp" in targets:
-            mode = str(getattr(args, "thp_mode", "never"))
-            warnings.append(f"THP {mode} mode is workload-dependent; benchmark memory bandwidth, latency, and fragmentation")
-            if mode == "always":
-                warnings.append("THP always is the highest-risk mode: it can increase latency, fragmentation, and memory pressure")
-        if "power" in targets:
-            warnings.append("GPU power limits are board/workload-specific; benchmark before keeping them")
-        if "macgpu" in targets:
-            warnings.append("macgpu can starve macOS/applications of memory if set too high; it resets at reboot")
-        if "macpower" in targets:
-            warnings.append("macpower can increase heat, fan noise, and charger power use")
-        if "amdpower" in targets:
-            warnings.append("amdpower forces higher AMD GPU power/clocks and normally resets at reboot")
-        if "amdpowercap" in targets:
-            warnings.append("amdpowercap can sharply reduce prompt-processing speed if set too low; it normally resets at reboot")
-        if "amdmem" in targets:
-            warnings.append("amdmem changes boot-time shared-memory configuration, increases memory-pressure risk, and needs reboot")
-        if "linuxpower" in targets:
-            warnings.append("linuxpower changes system-wide power/thermal/battery behaviour and desktop policy may retake ownership")
-        if "intelpowercap" in targets:
-            warnings.append("intelpowercap can sharply reduce prompt/generation speed if set too low; it normally resets at reboot/driver reload")
-        if "gpu" in targets and planned_hardware_kind(args) == "nvidia-pcie":
-            warnings.append("PCIe GPU clock locking removes burst boost and can cost more speed than a power cap")
-        if "driver" in targets or "cppc" in targets:
-            warnings.append("Driver/CPPC experiments regenerate initramfs and need reboot")
-        if "oom" in targets:
-            warnings.append("Memory guard may terminate the selected GPU workload")
-        if "display" in targets:
-            warnings.append("Display memory changes apply at next boot")
-        if "headless" in targets:
-            warnings.append("Headless mode disables the local desktop at next boot")
-        if cluster_mode and not args.dry_run:
-            warnings.append("Every host is probed first; noninteractive sudo must work or a verified sudo password must be set")
-        if "services" in targets:
-            warnings.append("Idle services will be disabled, not removed")
+        warnings = review_messages(targets, args, cluster_mode=cluster_mode)
         if warnings:
+            add("", attrs["muted"])
+            add("Before you continue", attrs["warn"] | attrs["bold"])
+            for kind, warning in warnings:
+                for line in review_wrap("• " + warning, content_width - 4):
+                    add(line, attrs["warn"] if kind == "warning" else attrs["muted"], 2)
+
+        first_row = y + 4
+        visible_rows = max(1, height - first_row - 2)
+        max_scroll = max(0, len(lines) - visible_rows)
+        scroll = min(scroll, max_scroll)
+        row = first_row
+        for text, attr, indent in lines[scroll : scroll + visible_rows]:
+            tui_write(stdscr, row, x + indent, ellipsize(text, content_width - indent), attr)
             row += 1
-            tui_write(stdscr, row, x, "Before you continue", attrs["warn"] | attrs["bold"])
-            row += 1
-            for warning in warnings:
-                for line in clipped_wrap("• " + warning, content_width - 4, 2):
-                    tui_write(stdscr, row, x + 2, line, attrs["warn"])
-                    row += 1
 
         footer = "Trusted-peer scan still running… · Esc/B Back" if scan_pending else ("No cluster hosts selected · Esc/B Back" if no_cluster_hosts else ("Enter Apply · Esc/B Back" if not args.dry_run else "Enter Run dry run · Esc/B Back"))
-        tui_center(stdscr, height - 1, footer, attrs["accent"] | attrs["bold"])
+        if max_scroll:
+            footer = "↑↓ Scroll · " + footer
+        tui_center(stdscr, height - 1, ellipsize(footer, width - 4), attrs["accent"] | attrs["bold"])
         stdscr.refresh()
         key = stdscr.getch()
-        if key in (10, 13, curses.KEY_ENTER, ord("y"), ord("Y")):
+        if key in (curses.KEY_UP, ord("k")) and max_scroll:
+            scroll = max(0, scroll - 1)
+        elif key in (curses.KEY_DOWN, ord("j")) and max_scroll:
+            scroll = min(max_scroll, scroll + 1)
+        elif key == curses.KEY_PPAGE and max_scroll:
+            scroll = max(0, scroll - visible_rows)
+        elif key == curses.KEY_NPAGE and max_scroll:
+            scroll = min(max_scroll, scroll + visible_rows)
+        elif key in (10, 13, curses.KEY_ENTER, ord("y"), ord("Y")):
             if scan_pending or no_cluster_hosts:
                 continue
             if cluster_mode:
                 args.cluster_hosts = tui_cluster_hosts(args, ssh_targets)
             return True
-        if key in (27, ord("b"), ord("B"), ord("q"), ord("Q"), curses.KEY_BACKSPACE):
+        elif key in (27, ord("b"), ord("B"), ord("q"), ord("Q"), curses.KEY_BACKSPACE):
             return False
 
 
@@ -7423,12 +7686,12 @@ def tui_help_screen(stdscr):
     attrs = init_tui_colors(curses)
     stdscr.erase()
     height, width = stdscr.getmaxyx()
-    content_width = min(width - 8, 70)
+    content_width = min(width - 8, 88)
     x = max(2, (width - content_width) // 2)
     y = max(1, height // 2 - 10)
     rows = [
         ("↑ / ↓", "move through recommendations"),
-        ("← / →", "adjust CPU, GPU, memory, OOM, display, services, or power"),
+        ("← / →", "adjust values where the highlighted target offers them"),
         ("Space", "toggle the highlighted recommendation or open Experimental"),
         ("X", "open evidence-labelled experimental optimisations"),
         ("I", "enter one host, a comma-separated host list, or local"),
@@ -7438,7 +7701,7 @@ def tui_help_screen(stdscr):
         ("V", "set an optional SSH relay/bastion host"),
         ("P", "set or clear a remote sudo password for key-authenticated SSH"),
         ("Enter", "review exact targets, warnings, and steps"),
-        ("Ctrl+C", "during apply: stop after the current step and roll back"),
+        ("Ctrl+C", "during apply: stop before the next step and roll back; pressing it again abandons rollback"),
         ("Q / Esc", "quit before mutation or go back from review"),
     ]
     tui_center(stdscr, y, f"{BRAND_NAME} help", attrs["accent"] | attrs["bold"])
@@ -7448,8 +7711,11 @@ def tui_help_screen(stdscr):
         if row >= height - 2:
             break
         tui_write(stdscr, row, x, key, attrs["accent"] | attrs["bold"])
-        tui_write(stdscr, row, x + 10, ellipsize(description, content_width - 11), attrs["primary"])
-        row += 1
+        for line in clipped_wrap(description, content_width - 11, 2):
+            if row >= height - 2:
+                break
+            tui_write(stdscr, row, x + 10, line, attrs["primary"])
+            row += 1
     tui_center(stdscr, height - 1, "press any key to return", attrs["muted"])
     stdscr.refresh()
     stdscr.timeout(-1)
@@ -7470,15 +7736,18 @@ def tui_confirm_experimental(stdscr, spec, attrs, value=None):
         tui_write(stdscr, row, x, spec["title"], attrs["primary"] | attrs["bold"])
         row += 2
         row += write_labeled(stdscr, row, x, "Value", str(value if value is not None else spec.get("value", "")), content_width, attrs["primary"] | attrs["bold"])
+        row += write_labeled(stdscr, row, x, "Effect", target_effect_tag(spec["key"]), content_width, attrs["accent"] | attrs["bold"])
+        if spec["key"] == "thp" and str(value if value is not None else spec.get("value", "")) == "always":
+            row += write_labeled(stdscr, row, x, "Warning", "THP always is high risk: it can increase latency, fragmentation, and memory pressure", content_width, attrs["warn"] | attrs["bold"])
         row += write_labeled(stdscr, row, x, "Benefit", spec["benefit"], content_width, attrs["good"] | attrs["bold"])
         row += write_labeled(stdscr, row, x, "Evidence", spec.get("evidence", "Limited evidence"), content_width, attrs["accent"] | attrs["bold"])
         row += write_labeled(stdscr, row, x, "Risk", spec.get("risk", spec["tradeoff"]), content_width, attrs["warn"] | attrs["bold"])
         row += write_labeled(stdscr, row, x, "Trade-off", spec["tradeoff"], content_width, attrs["warn"] | attrs["bold"])
         row += 1
-        for line in clipped_wrap("Selecting it only adds it to the review. Nothing changes until you approve the final apply screen. Rollback is best-effort.", content_width - 2, 2):
+        for line in clipped_wrap("Selecting it only adds it to the review. Nothing changes until you approve the final apply screen. Rollback uses first-recorded settings; it is best-effort, not a full machine snapshot.", content_width - 2, 2):
             tui_write(stdscr, row, x, line, attrs["muted"])
             row += 1
-        tui_center(stdscr, height - 1, "Y select for review · any other key cancel", attrs["warn"] | attrs["bold"])
+        tui_center(stdscr, height - 1, "Y select for review · N/Esc cancel", attrs["warn"] | attrs["bold"])
         stdscr.refresh()
         while True:
             key = stdscr.getch()
@@ -7505,7 +7774,7 @@ def tui_experimental_menu(stdscr, args, enabled, confirmed):
         y = 2
         tui_center(stdscr, y, "Experimental optimisations", attrs["warn"] | attrs["bold"])
         tui_center(stdscr, y + 1, "promising techniques, not commonly proven", attrs["warn"])
-        tui_center(stdscr, y + 2, "off by default · review required · rollback best-effort", attrs["muted"])
+        tui_center(stdscr, y + 2, "off by default · review required · rollback is not a snapshot", attrs["muted"])
         row = y + 4
         tui_write(stdscr, row, x, "Use  Experiment", attrs["muted"])
         tui_write(stdscr, row, x + content_width - 27, "Value", attrs["muted"])
@@ -7730,7 +7999,10 @@ def tui_loop(stdscr, args, specs, ssh_targets, scan_status=None):
         spec = dynamic_spec_copy(specs[selected], args)
         benefit_y = body_y + 12
         benefit_lines = write_labeled(stdscr, benefit_y, right_x, "Benefit", spec["benefit"], right_width, curses.A_BOLD | good)
-        write_labeled(stdscr, benefit_y + benefit_lines, right_x, "Trade-off", spec["tradeoff"], right_width, curses.A_BOLD | warn)
+        effect_lines = 0
+        if spec["key"] in TARGET_EFFECT_TAGS:
+            effect_lines = write_labeled(stdscr, benefit_y + benefit_lines, right_x, "Effect", target_effect_tag(spec["key"]), right_width, curses.A_BOLD | accent)
+        write_labeled(stdscr, benefit_y + benefit_lines + effect_lines, right_x, "Trade-off", spec["tradeoff"], right_width, curses.A_BOLD | warn)
 
         footer = "↑↓ Move · ←→ Tune · Space Toggle · X Exp · I Host · C Cluster · P Sudo · Enter Review · ? Help"
         if width < 100:
@@ -8024,7 +8296,7 @@ def draw_apply_frame(stdscr, args, targets, statuses, log_lines, spinner, finish
         footer = "Enter/Q close"
         footer_attr = good if not error else error_attr
     else:
-        footer = ("Dry run" if args.dry_run else "Applying") + " — Ctrl+C stops after this step and rolls back"
+        footer = ("Dry run" if args.dry_run else "Applying") + " — Ctrl+C stop/rollback; twice abandons"
         footer_attr = warn
     tui_center(stdscr, height - 1, footer, footer_attr)
     stdscr.refresh()
@@ -8168,7 +8440,7 @@ def tui_setup(args):
         raise SystemExit("aborted")
     applied = result["applied"]
     if not applied["success"]:
-        raise SystemExit("apply failed: " + applied["error"])
+        raise SystemExit("apply failed: " + applied["error"] + "; if rollback was incomplete, run `sudo aituner reset --interrupted-rollback` after checking the machine")
     return result["targets"], True
 
 def record_applied_target(state, target):
@@ -8204,6 +8476,9 @@ def validate_experiment_values(targets, args):
             missing = [device.parent.name for device in amd_device_paths() if device not in controlled_devices]
             if missing:
                 raise SystemExit("error: AMD power-level control is missing for " + ",".join(sorted(missing)) + "; use --amd-device to select only controllable GPUs")
+        amd_rows = amd_gpu_inventory()
+        if amd_rows and not any(row.get("integrated_hint") for row in amd_rows) and not getattr(args, "force", False) and (not args.dry_run or getattr(args, "strict_validation", False)):
+            raise SystemExit("error: amdpower evidence is specific to integrated-memory Ryzen/Strix Point behaviour; discrete/unknown AMD topology requires --force and may only increase heat and power")
     if "amdpowercap" in targets:
         inventory = amd_gpu_inventory()
         rows = amd_power_cap_rows(inventory)
@@ -8222,6 +8497,12 @@ def validate_experiment_values(targets, args):
             raise SystemExit("error: no AMD DRM GPU was detected")
         if amd_rows and not any(row.get("integrated_hint") for row in amd_rows) and (not args.dry_run or getattr(args, "strict_validation", False)):
             raise SystemExit("error: no AMD unified-memory iGPU topology was detected")
+        kernel_status, kernel_detail = amd_rdna35_kernel_status()
+        if kernel_status != "supported" and amd_rows and any(row.get("integrated_hint") for row in amd_rows):
+            message = "AMD RDNA3.5 kernel support is not established: " + kernel_detail
+            if not getattr(args, "force", False) and (not args.dry_run or getattr(args, "strict_validation", False)):
+                raise SystemExit("error: " + message + "; refusing a persistent amdmem boot change without --force")
+            print("warning: " + message)
         raise_for_amd_ttm_shared_topology(amd_rows, args.dry_run, getattr(args, "strict_validation", False))
         if not AMD_TTM_PARAM_PATH.exists() and (not args.dry_run or getattr(args, "strict_validation", False)):
             raise SystemExit("error: /sys/module/ttm/parameters/pages_limit is unavailable")
@@ -8301,7 +8582,7 @@ def validate_experiment_values(targets, args):
         for row in rows:
             if row["index"] in selected:
                 watts_by_index[row["index"]] = resolve_power_limit(spec, row)
-        validate_power_rows(rows, selected, watts_by_index)
+        validate_power_rows(rows, selected, watts_by_index, allow_above_default=getattr(args, "force", False))
 
 
 def target_was_applied(state, target):
@@ -8461,6 +8742,54 @@ def apply_targets(targets, args):
         raise
 
 
+def firmware_command(args):
+    require_root(args.dry_run)
+    check_platform(args)
+    validate_targets_for_platform(["firmware"], args)
+    print("warning: firmware updates can require reboots, have OEM-specific recovery implications, and cannot be rolled back by this tool")
+    print("planned firmware commands: fwupdmgr refresh; fwupdmgr upgrade")
+    if args.dry_run:
+        firmware_update(True)
+        return
+    if not getattr(args, "yes", False):
+        if not sys.stdin.isatty():
+            raise SystemExit("error: refusing firmware update without confirmation; rerun with --yes after reviewing the firmware risk")
+        if not ask_yes_no("Run fwupdmgr refresh and upgrade now?", False):
+            raise SystemExit("aborted")
+    firmware_update(False)
+
+
+def print_apply_completion(targets, args, remote=False):
+    boot_targets = selected_boot_recovery_targets(targets)
+    target_text = ", ".join(boot_targets)
+    reboot_note = "; reboot the remote machine for boot-affecting changes: " + target_text if remote and boot_targets else "; reboot for boot-affecting changes: " + target_text if boot_targets else ""
+    if args.dry_run:
+        print("\nDry run complete; no system changes were written.")
+        return
+    status_command = "aituner status --host " + shlex.quote(args.host) if remote else "aituner status"
+    print(f"\nDone. Run `{status_command}` to verify{reboot_note}.")
+    reversible = [target for target in targets if target != "firmware"]
+    if reversible:
+        rollback_command = "sudo aituner reset " + " ".join(reversible)
+        if remote:
+            rollback_command += " --host " + shlex.quote(args.host)
+        print(f"To roll back reversible changes: `{rollback_command}`")
+
+
+def print_tui_completion_summary(targets, args):
+    if cluster_batch_requested(args):
+        boot_targets = selected_boot_recovery_targets(targets)
+        if args.dry_run:
+            print("\nDry run complete; no system changes were written.")
+        else:
+            print("\nApply finished for targets: " + ", ".join(targets))
+            if boot_targets:
+                print("Reboot required for boot-affecting changes: " + ", ".join(boot_targets))
+            print(rollback_review_text(targets, args))
+        return
+    print_apply_completion(targets, args, remote=bool(getattr(args, "host", None)))
+
+
 def perform_apply(targets, args, line_callback=None):
     if cluster_batch_requested(args):
         perform_cluster_apply(targets, args, line_callback=line_callback)
@@ -8472,8 +8801,7 @@ def perform_apply(targets, args, line_callback=None):
         if not args.dry_run and not probe_info.get("sudo_nopasswd", False) and not sudo_password_value(args) and (line_callback is not None or not sys.stdin.isatty()):
             raise SystemExit("error: noninteractive remote apply requires passwordless sudo or a verified remote sudo password; no changes were made")
         remote_apply(args.host, targets, args, line_callback=line_callback)
-        reboot_note = "; reboot the remote machine for display-memory and headless changes" if any(target in {"display", "headless"} for target in targets) else ""
-        print(f"\nDone. Run `aituner status --host {args.host}` to verify{reboot_note}.")
+        print_apply_completion(targets, args, remote=True)
         return
     if platform.system() not in {"Linux", "Darwin"}:
         raise SystemExit("error: local tuning currently supports Linux and Apple Silicon macOS; use --host user@machine for a supported remote system")
@@ -8482,8 +8810,7 @@ def perform_apply(targets, args, line_callback=None):
         check_platform(args)
     apply_targets(targets, args)
     if not getattr(args, "remote_payload", False):
-        reboot_note = "; reboot for display-memory and headless changes" if any(target in {"display", "headless"} for target in targets) else ""
-        print(f"\nDone. Run `aituner status` to verify{reboot_note}.")
+        print_apply_completion(targets, args)
 
 
 def setup(args):
@@ -8496,6 +8823,7 @@ def setup(args):
     if use_tui:
         targets, applied_in_tui = tui_setup(args)
         if applied_in_tui:
+            print_tui_completion_summary(targets, args)
             return
     elif sys.stdin.isatty() and not args.yes:
         if plain_update_gate(args) == "updated":
@@ -9801,6 +10129,7 @@ def _undo_unlocked(args):
         return
     require_root(args.dry_run)
     state = load_state()
+    print("note: rollback restores the earliest recorded pre-aituner values, not intermediate states")
     originals = state.get("originals", {})
     active_apply = {}
     if getattr(args, "interrupted_rollback", False):
@@ -9820,11 +10149,13 @@ def _undo_unlocked(args):
     else:
         targets = undo_expand_targets([], args)
     completed_undo_targets = []
+    skipped_unapplied_targets = set()
     for target in targets:
         print(f"\n== undo {target} ==")
         if not getattr(args, "interrupted_rollback", False) and not target_was_applied(state, target):
             print(f"skip {target}: no completed apply is recorded")
             completed_undo_targets.append(target)
+            skipped_unapplied_targets.add(target)
             continue
         failures = getattr(args, "_undo_failures", None)
         if failures is None:
@@ -9917,7 +10248,7 @@ def _undo_unlocked(args):
                 clock_map = originals.get("gpu_locked_clocks", {})
                 if isinstance(clock_map, dict) and clock_map:
                     for index, clock in clock_map.items():
-                        if not re.fullmatch(r"\d+", str(index)) or numeric_field(clock) is None or float(clock) < 0:
+                        if not valid_nvidia_selector(index) or numeric_field(clock) is None or float(clock) < 0:
                             print(f"warning: invalid recorded GPU clock for GPU {index}; leaving it unchanged", file=sys.stderr)
                             continue
                         command = [smi or "/usr/bin/nvidia-smi", "-i", str(index)]
@@ -9966,7 +10297,7 @@ def _undo_unlocked(args):
                     if watts is None:
                         print(f"warning: GPU {index} had no recorded power limit; leaving current limit unchanged", file=sys.stderr)
                         continue
-                    if not re.fullmatch(r"\d+", str(index)) or numeric_field(watts) is None or float(watts) <= 0:
+                    if not valid_nvidia_selector(index) or numeric_field(watts) is None or float(watts) <= 0:
                         power_failures.append(f"GPU {index}: invalid recorded power limit {watts!r}")
                         continue
                     if smi or args.dry_run:
@@ -10221,6 +10552,7 @@ def _undo_unlocked(args):
                     if not re.fullmatch(r"[A-Za-z0-9_.@\-]+\.target", str(target_name)):
                         raise RuntimeError(f"invalid recorded systemd default target {target_name!r}")
                     run_change(["systemctl", "set-default", target_name], args.dry_run)
+                    print("note: desktop default restored; reboot or run `sudo systemctl isolate graphical.target` to return to the desktop now")
             elif target == "services":
                 restore_services_or_raise([(unit, originals.get(f"service.{unit}", {})) for unit in reversed(selected_services("extended", False))], args.dry_run)
                 if "fwupd_refresh_dropin" in originals:
@@ -10320,6 +10652,11 @@ def _undo_unlocked(args):
     failures = getattr(args, "_undo_failures", [])
     if failures:
         raise RuntimeError("undo incomplete for: " + "; ".join(failures))
+    boot_undo = [target for target in completed_undo_targets if target in BOOT_RECOVERY_TARGETS and target not in skipped_unapplied_targets]
+    if boot_undo:
+        print("note: reboot required to complete rollback for: " + ", ".join(boot_undo))
+    if "firmware" in state.get("applied_targets", []):
+        print("note: firmware updates are permanent and are not covered by rollback")
     print("\nundo complete; apt packages are intentionally left installed")
 
 
@@ -10392,7 +10729,7 @@ def add_tune_options(parser):
     parser.add_argument("--keep-desktop", action="store_true", help="do not switch to headless boot")
     parser.add_argument("--keep-dashboard", action="store_true", help="do not disable DGX Dashboard")
     parser.add_argument("--allow-non-gb10", action="store_true")
-    parser.add_argument("--force", action="store_true", help="allow unusually low CPU caps")
+    parser.add_argument("--force", action="store_true", help="allow unusually low CPU caps, above-default NVIDIA power limits, headless without detected SSH recovery, or explicitly forced AMD topology/kernel experiments")
     parser.add_argument("--gpu", "--gpu-max-mhz", default="2200", help="GPU ceiling in MHz, or uncapped (default: 2200)")
     parser.add_argument("--cpu", "--cpu-mhz", default="3000", help="P-core ceiling in MHz, or uncapped (default: 3000)")
     parser.add_argument("--governor", default="schedutil", help="CPU governor (default: schedutil)")
@@ -10437,11 +10774,11 @@ def add_tune_options(parser):
 
 
 def build_parser():
-    parser = argparse.ArgumentParser(description=f"{BRAND_NAME} {BRAND_BYLINE}: tune supported NVIDIA, AMD Radeon/Ryzen, Linux, and Apple Silicon local-AI systems with one simple command.")
+    parser = argparse.ArgumentParser(description=f"{BRAND_NAME} {BRAND_BYLINE}: tune supported NVIDIA, AMD Radeon/Ryzen, Linux, and Apple Silicon local-AI systems with one simple command.", epilog="Safest first: aituner doctor; preview: aituner setup --dry-run --yes; apply interactively: sudo aituner setup")
     parser.add_argument("--version", action="version", version=VERSION)
     sub = parser.add_subparsers(dest="command", required=True)
 
-    status_p = sub.add_parser("status", help="show current tuning status")
+    status_p = sub.add_parser("status", help="read-only current tuning status")
     status_p.add_argument("--host", help="SSH target, user@host or a bare IP")
     status_p.add_argument("--ssh-user", help="SSH username when --host is a bare IP address")
     status_p.add_argument("--ssh-via", "--via", dest="ssh_via", help="SSH relay/bastion host used with OpenSSH ProxyJump")
@@ -10462,7 +10799,7 @@ def build_parser():
     doctor_p.add_argument("--allow-non-gb10", action="store_true")
     doctor_p.set_defaults(func=doctor)
 
-    cluster_p = sub.add_parser("cluster", help="detect local fabric topology and trusted SSH peers")
+    cluster_p = sub.add_parser("cluster", help="read-only local fabric topology and trusted SSH peer detection")
     cluster_p.set_defaults(func=cluster)
 
     for name in ("clean", "maintain"):
@@ -10473,7 +10810,8 @@ def build_parser():
     firmware_p = sub.add_parser("firmware", help="refresh and apply LVFS firmware updates")
     firmware_p.add_argument("--dry-run", action="store_true")
     firmware_p.add_argument("--allow-non-gb10", action="store_true")
-    firmware_p.set_defaults(func=lambda args: (require_root(args.dry_run), check_platform(args), validate_targets_for_platform(["firmware"], args), firmware_update(args.dry_run)))
+    firmware_p.add_argument("--yes", action="store_true", help="confirm the irreversible firmware update without an interactive prompt")
+    firmware_p.set_defaults(func=firmware_command)
 
     for name in ("undo", "revert", "reset"):
         undo_p = sub.add_parser(name, help="best-effort rollback of managed changes")
