@@ -15,6 +15,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   - passive ConnectX-7 fabric classification as `standalone-or-unlinked`, `switchless-likely`, `switchless-possible`, `switched-likely`, `unknown`, or `no-connectx`;
   - display EFI-variable capability, fan-controller/daemon state, and CPPC `auto_sel_mode` capability.
 - **`sparktuner doctor`**: read-only diagnostics for GPU throttle symptoms, the USB-PD low-clock latch pattern, firmware/fan state, CPPC state, conservative memory headroom, competing OOM daemons, display support, and direct-fabric MTU warnings.
+- **Basalt Qwen4 prefill advisory**: when a local `Qwen4-Basalt-NVFP4` checkout is detected, `doctor` surfaces the upstream experimental `-- --exp prefill_p2=1` evidence and warns that it is fast-lossy, runtime-owned, and manually opt-in; sparktuner does not edit harness launch files.
 - **`sparktuner cluster`**: local fabric topology summary plus discovery of trusted GB10 peers already present in SSH config/known_hosts.
 - **One-shot multi-Spark apply** through `apply --cluster` or `--hosts`:
   - applies the same explicit target plan to discovered trusted peers and/or comma-separated manual hosts one at a time;

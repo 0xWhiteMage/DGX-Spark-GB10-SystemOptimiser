@@ -75,7 +75,7 @@ Evidence, measurements, exclusions, and source links live in [docs/research.md](
 | 🧠 Unified-memory protection | A non-lethal pressure/fragmentation watchdog is the default memory guard; `oom` becomes explicit opt-in and can enable guarded victim selection with NVML attribution. | Large-model memory pressure is handled more carefully than by a RAM-only earlyoom rule. |
 | 🧯 earlyoom rebalanced | earlyoom is a configurable conventional-memory backstop, with swap-aware 3 GiB TERM / 1.5 GiB KILL defaults and preservation of safe user configuration. | Existing administrator customisations are respected without restoring the unsafe fixed v0.2 policy. |
 | 🔍 Preflight detection | Every apply reports OS/kernel/DGX/driver/firmware capability, ConnectX topology, display EFI support, fan state, and CPPC capability before mutation. | The optimiser adapts to the machine instead of assuming every GB10 system is identical. |
-| 🩺 `doctor` | New read-only health diagnostics cover GPU throttle symptoms, firmware/fans, memory pressure, OOM conflicts, display support, and network fabric warnings. | One command explains common Spark problems before users tune or reboot. |
+| 🩺 `doctor` | New read-only health diagnostics cover GPU throttle symptoms, firmware/fans, memory pressure, OOM conflicts, display support, network fabric warnings, and detected Basalt/Qwen4 experimental-prefill guidance. | One command explains common Spark problems before users tune or reboot. |
 | 🌐 One-shot multi-Spark apply | `sparktuner cluster` detects trusted GB10 SSH peers; `apply --cluster` or `--hosts` green-lights every target first, then applies the same reviewed plan without installing the utility permanently on peers. | Multi-Spark users can reproduce a setup in one shot while keeping trust and failure handling explicit. |
 | 🧰 Optional hardware workarounds | New explicit `protect`, `driver --coherent-mode`, and `cppc` targets are available outside the default setup. | Advanced users can evaluate firmware/driver-specific fixes without making them universal defaults. |
 | 🛡️ Hardware guards | Display memory writes are skipped when firmware lacks the EFI variables; headless mode warns/refuses unmanaged fan-control states; competing tuners are surfaced. | Risky optimisations fail closed or make the trade-off visible. |
@@ -228,7 +228,7 @@ The agent should stop after verification unless you explicitly approve an apply 
 | Command | Meaning |
 | --- | --- |
 | `sparktuner status` | Read-only status report, including firmware/fan/CPPC and ConnectX-7 topology diagnostics; add `--host user@spark` for SSH. |
-| `sparktuner doctor` | Read-only GPU, firmware, memory, fan, OOM, display-support, and network issue checks. |
+| `sparktuner doctor` | Read-only GPU, firmware, memory, fan, OOM, display-support, network, and detected Basalt/Qwen4 guidance checks. |
 | `sparktuner cluster` | Detect local fabric topology and trusted GB10 SSH peers. |
 | `sudo sparktuner` / `sudo sparktuner setup` | Open the guided TUI and apply the chosen setup after review. |
 | `sudo sparktuner apply cpu gpu` | Apply only selected tweaks. |
@@ -251,6 +251,8 @@ Experimental techniques are **separated from the stable setup** and are always o
 | `oom` | New GB10 userspace mitigation; physically unvalidated in this repository | Pressure-aware reclaim and careful workload termination | May terminate the selected GPU workload |
 | `driver` | Community-reported workaround; exact kernel/driver validation required | May avoid specific CUDA weight-loading stalls | Initramfs change and reboot; rollback needs another reboot |
 | `cppc` | Hardware-specific workaround; requires DGX OS/kernel validation | May correct CPU frequency-floor behaviour on affected kernels | Initramfs change and reboot; unsupported kernels are skipped |
+
+Runtime-owned experimental lead: **Basalt Qwen4 `prefill_p2`**. The Aktor Lab Qwen4/Basalt recipe reports a strictly opt-in fast-lossy GB10 prefill mode: on one DGX Spark with a 2,200 MHz cap and engine pin `2564611b5f`, cold 5,598-token prompts improved from 3,597.5 to 5,195.0 server tokens/s (+44.4%) and 11,056-token prompts from 4,374.5 to 5,439.5 tokens/s (+24.3%) in the 16K benchmark; default 128K server runs measured +38.3% and +23.1%. The same receipt reports coherent but divergent greedy wording, no `KL = 0` claim, and an intentional refusal when exact-parity mode is requested. This is harness/runtime-specific and changes numerical behaviour, so `sparktuner` does **not** install or enable it. If you already use that recipe and accept the trade-off, benchmark first and manually append `-- --exp prefill_p2=1` to its `tools/start.sh` invocation; `doctor` prints this advisory when it detects a local `Qwen4-Basalt-NVFP4` checkout. Evidence: [fresh-clone prefill_p2 receipt](https://github.com/aktor-lab/Qwen4-Basalt-NVFP4/tree/main/receipts/gb10-basalt-2564611b5f-prefill-p2-20261213) and [experimental feature matrix](https://github.com/aktor-lab/Qwen4-Basalt-NVFP4/blob/main/docs/EXPERIMENTAL_FEATURES.md). Credit: Aktor Lab equal collaborators Lasse (`Maxrio9`) and Niklas Lenz (`Nipale-ai`), building on Jesus Gulfo's `jesdga95/basalt` and Alibaba's Qwen.
 
 These are not part of normal `setup`. Inspect first, then opt in explicitly, for example:
 

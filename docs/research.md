@@ -255,6 +255,18 @@ Sources:
 - [Geeta Chauhan: Hardening Your DGX Spark for AI Workloads](https://geetachauhan.substack.com/p/hardening-your-dgx-spark-for-ai-workloads)
 - [MiaAI Lab: multi-node fragmentation incident and compaction measurements](https://github.com/MiaAI-Lab/DeepSeek-v4.1-Flash-DGX-Sparks/issues/23)
 
+## Runtime-owned Basalt Qwen4 prefill flag
+
+The public [`aktor-lab/Qwen4-Basalt-NVFP4`](https://github.com/aktor-lab/Qwen4-Basalt-NVFP4) recipe documents `-- --exp prefill_p2=1` as a strictly opt-in Tier-B1 fast-lossy prefill mode for its Basalt/Qwen4 serving stack. The most relevant evidence is a [fresh-clone DGX Spark receipt](https://github.com/aktor-lab/Qwen4-Basalt-NVFP4/tree/main/receipts/gb10-basalt-2564611b5f-prefill-p2-20261213) for engine pin `2564611b5f` on one GB10 system with a 2,200 MHz cap:
+
+- 5,598-token cold prompts: 3,597.5 -> 5,195.0 server tokens/s (+44.4%) in the 16K benchmark;
+- 11,056-token cold prompts: 4,374.5 -> 5,439.5 server tokens/s (+24.3%) in the 16K benchmark;
+- default 128K live-server runs: +38.3% and +23.1% for the same two prompt sizes;
+- greedy outputs remained coherent in the sampled responses but diverged in wording after 50-84 characters, and the receipt explicitly makes no `KL = 0` claim;
+- exact parity mode intentionally refuses the flag, confirming that it is numerically lossy rather than a free system optimisation.
+
+This is real, unusually well-instrumented evidence, but it remains one machine, one engine pin, one model/runtime stack, and workload-limited sampling rather than a universal GB10 result. It also cannot be applied generically by this utility: it belongs in the user's Basalt launch command and may alter generated outputs. `sparktuner` therefore treats it as a read-only experimental advisory, prints it only when a local `Qwen4-Basalt-NVFP4` checkout is detected, and deliberately does not edit `tools/start.sh`, install the recipe, or add a system-level toggle. Credit: Aktor Lab equal collaborators Lasse (`Maxrio9`) and Niklas Lenz (`Nipale-ai`), building on Jesus Gulfo's `jesdga95/basalt` and Alibaba's Qwen.
+
 ## Preflight detection, hardware guards, and cross-Spark sync
 
 Before local or remote apply, the optimiser prints a preflight summary covering OS/kernel/DGX release/driver, detected ConnectX topology, display EFI-variable support, fan-controller state, and CPPC capability. Unsupported or unknown hardware capabilities are skipped or warned rather than treated as universal truths. This matters because GB10 systems are not one homogeneous OEM/firmware/networking population.
