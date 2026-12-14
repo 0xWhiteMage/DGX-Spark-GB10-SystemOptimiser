@@ -972,6 +972,16 @@ class UtilityTests(unittest.TestCase):
             mod.interactive_setup(args)
         self.assertTrue(args.keep_dashboard)
 
+    def test_guided_display_defaults_to_auto_until_headless_is_selected(self):
+        args = self.wizard_args(display=None, keep_desktop=False)
+        args.guided_setup = True
+        mod.validate_tune_options(args)
+        self.assertEqual(args.display, "auto")
+        args = self.wizard_args(display=None, keep_desktop=False)
+        args.guided_setup = False
+        mod.validate_tune_options(args)
+        self.assertEqual(args.display, "0.5")
+
     def test_plain_wizard_asks_headless_before_display_memory(self):
         args = self.wizard_args()
         keys = [spec["key"] for spec in mod.choice_specs(args)]
@@ -1375,9 +1385,11 @@ class UtilityTests(unittest.TestCase):
         self.assertEqual(args.host, "user@spark")
         self.assertTrue(args.ssh_password_auth)
 
-    def test_development_build_skips_main_update_prompt(self):
+    def test_release_build_allows_main_update_prompt_but_dev_skips_it(self):
         args = self.wizard_args(dry_run=False, yes=False, no_update_check=False, remote_payload=False)
-        self.assertFalse(mod.should_check_updates(args))
+        self.assertTrue(mod.should_check_updates(args))
+        with mock.patch.object(mod, "VERSION", "0.3-dev"):
+            self.assertFalse(mod.should_check_updates(args))
 
     def test_sudo_controller_uses_invoking_users_ssh_config_and_known_hosts(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -1735,11 +1747,9 @@ class UtilityTests(unittest.TestCase):
         args.remote_payload = False
         self.assertFalse(mod.should_check_updates(args))
         args.yes = False
+        self.assertTrue(mod.should_check_updates(args))
+        args.no_update_check = True
         self.assertFalse(mod.should_check_updates(args))
-        with mock.patch.object(mod, "VERSION", "0.3"):
-            self.assertTrue(mod.should_check_updates(args))
-            args.no_update_check = True
-            self.assertFalse(mod.should_check_updates(args))
 
     def test_perform_update_installs_validated_script_and_metadata(self):
         revision = "c" * 40
@@ -2134,7 +2144,7 @@ class UtilityTests(unittest.TestCase):
         self.assertEqual(mod.X_URL, "https://x.com/0xWhiteMage")
         self.assertEqual(mod.COMPANY_URL, "https://kearugalabs.com")
         self.assertEqual(mod.CONTACT_EMAIL, "mage@kearugalabs.com")
-        self.assertEqual(mod.VERSION, "0.3-dev")
+        self.assertEqual(mod.VERSION, "0.3.0")
         for art in (mod.WHITEMAGE_ART_MINI, mod.WHITEMAGE_ART_MEDIUM):
             self.assertGreaterEqual(len(art), 10)
             self.assertTrue(any(color is not None for row in art for _, color in row))

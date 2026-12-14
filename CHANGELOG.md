@@ -6,7 +6,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
-> **Status:** development branch. v0.3 is feature-complete enough for focused hardware validation, but it is not yet promoted to `main` or tagged as a stable release.
+## [0.3.0] - 2026-12-14
+
+> **Status:** v0.3.0 release branch. It is not merged into `main` unless the maintainer explicitly promotes it. Physical GB10 and multi-Spark validation remains limited; see the hardware-validation status below.
 
 ### Added
 
@@ -25,7 +27,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   - uses existing key/agent trust and strict host-key checking for discovered peers;
   - supports `--ssh-via`/`--via` OpenSSH ProxyJump relay mode when peers are reachable through one bastion Spark;
   - requires interactive confirmation or `--yes`;
-  - stops after the first host failure and reports completed hosts.
+  - stops after the first host failure, attempts interrupted-host rollback, and rolls back already completed peers best-effort;
+  - freezes the exact reviewed host list before mutation.
 - **Low-friction cluster TUI controls**: `c` toggles trusted cluster mode, `i` accepts comma-separated host/IP lists, `L` controls local-machine inclusion, and `v` configures an optional SSH relay.
 - **Evidence-labelled experimental optimisation menu**:
   - stable recommendations remain separate from experiments in the TUI and fallback wizard;
@@ -37,7 +40,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   - bare `sparktuner` opens the same guided setup as `sparktuner setup`;
   - trusted SSH peer discovery runs in the background instead of blocking menu startup;
   - invalid/empty target and discovery states produce visible notices;
-  - Enter opens a final review of exact target(s), selected steps, and safety warnings instead of applying immediately;
+  - Enter opens a scrollable final review of exact target(s), selected steps, persistent file/service effects, and prioritised safety warnings instead of applying immediately;
+  - headless boot, idle-service reduction, DGX Dashboard disabling, and the OOM guard are explicit opt-ins rather than guided defaults;
+  - completion output repeats verification, reboot, rollback, firmware, and headless recovery instructions after curses exits;
   - the apply screen identifies the current cluster host and explains Ctrl+C stop/rollback behaviour;
   - `?` opens in-TUI key help;
   - fallback prompts and the final plain-text review show exact manual cluster hosts;
@@ -67,7 +72,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   - `kdump`: explicit crashkernel/kdump memory-reclaim option.
 - **Hardware safety guards**:
   - display-memory writes are skipped when NvidiaDispFrm EFI variables are not exposed;
-  - headless boot warns or refuses when a loaded fan-control module has no active fan daemon;
+  - headless boot warns or refuses when a loaded fan-control module has no active fan daemon, when a hot 0-RPM fan state is detected, or when no SSH/socket recovery path is visible unless `--force` is explicit;
+  - standalone firmware update requires interactive confirmation or deliberate `--yes`;
   - high watermarks explain how they change the `MemAvailable` baseline used by memory protection.
 - **Expanded read-only status reporting**:
   - GPU throttle reasons, power, and temperature;
@@ -99,7 +105,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 ### Security
 
 - Cluster discovery is limited to SSH config/known_hosts candidates and does not scan arbitrary networks.
-- Strict host-key checking is used for cluster discovery and subsequent discovered-peer payload transfer after trust has been established. Manual multi-host targets are probed before mutation, and relay mode requires key/agent authentication.
+- Strict existing host-key trust is used for discovered peers, manual SSH targets, and relay mode. New hosts must first be verified through normal SSH use; the error message gives that recovery instruction instead of silently trusting a changed key.
+- Shared remote sudo passwords are prompted once for a multi-host run and kept in memory only. Remote payloads are invoked through `python3` so `noexec` temporary mounts do not silently break application.
+- Rollback state corruption and malformed interrupted-apply journals fail closed with instructions to preserve the rollback originals before moving state aside.
 - Existing earlyoom configuration containing unsafe shell expansion or quoting is rejected instead of being copied into a managed unit environment.
 - `protect` uses resource weighting rather than making SSH or its child process tree effectively unkillable.
 - Password mode remains controller-side only: passwords are not written to rollback state, logs, shell history, or the remote payload.
@@ -164,6 +172,7 @@ The following still require physical GB10 validation before v0.3 is promoted: NV
 - One-shot cache drop and memory compaction.
 - Initial best-effort rollback state.
 
-[Unreleased]: https://github.com/0xWhiteMage/DGX-Spark-GB10-SystemOptimiser/compare/main...v0.3
+[Unreleased]: https://github.com/0xWhiteMage/DGX-Spark-GB10-SystemOptimiser/compare/v0.3.0...v0.3
+[0.3.0]: https://github.com/0xWhiteMage/DGX-Spark-GB10-SystemOptimiser/releases/tag/v0.3.0
 [0.2.0]: https://github.com/0xWhiteMage/DGX-Spark-GB10-SystemOptimiser/tree/main
 [0.1.0]: https://github.com/0xWhiteMage/DGX-Spark-GB10-SystemOptimiser/tree/76155f5

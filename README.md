@@ -1,13 +1,13 @@
 <div align="center">
   <h1>⚡ DGX Spark / GB10 System Optimiser</h1>
   <p>
-    <strong>by thewhitemage.</strong> · <strong>v0.3-dev</strong><br>
+    <strong>by thewhitemage.</strong> · <strong>v0.3.0</strong><br>
     Tune NVIDIA DGX Spark and GB10 systems for more usable memory, lower thermals, and fewer background interruptions — in one guided, reversible setup.
   </p>
   <p>
     <a href="https://github.com/0xWhiteMage/DGX-Spark-GB10-SystemOptimiser/actions/workflows/test.yml"><img src="https://github.com/0xWhiteMage/DGX-Spark-GB10-SystemOptimiser/actions/workflows/test.yml/badge.svg" alt="CI"></a>
     <a href="https://github.com/0xWhiteMage/DGX-Spark-GB10-SystemOptimiser/tree/repobeagle"><img src="https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/0xWhiteMage/DGX-Spark-GB10-SystemOptimiser/repobeagle/badge.json" alt="RepoBeagle security scan"></a>
-    <a href="README.md"><img src="https://img.shields.io/badge/version-v0.3--dev-111111?style=for-the-badge" alt="Version"></a>
+    <a href="README.md"><img src="https://img.shields.io/badge/version-v0.3.0-111111?style=for-the-badge" alt="Version"></a>
     <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-green?style=for-the-badge" alt="License: MIT"></a>
     <a href="sparktuner"><img src="https://img.shields.io/badge/python-stdlib%20only-blue?style=for-the-badge&logo=python&logoColor=white" alt="Python stdlib"></a>
   </p>
@@ -24,6 +24,7 @@
     <a href="#whats-new-v03">New in v0.3</a> ·
     <a href="#quick-start">Quick start</a> ·
     <a href="#safety-first">Safety</a> ·
+    <a href="SECURITY.md">Security</a> ·
     <a href="#guided-tui">TUI</a> ·
     <a href="#linux-and-ssh-targets">SSH</a> ·
     <a href="#verify-with-an-agent-first">Agent audit</a> ·
@@ -68,7 +69,7 @@ Evidence, measurements, exclusions, and source links live in [docs/research.md](
 
 ## 🆕 What is new in v0.3
 
-> **Status:** v0.3 is the development branch and is not yet the stable release. Current `main` remains v0.2. The full, versioned notes are in [CHANGELOG.md](CHANGELOG.md).
+> **Status:** v0.3.0 is packaged as a versioned release branch. `main` remains v0.2 unless the maintainer explicitly promotes it. Physical GB10 and multi-Spark validation is still limited; the full, versioned notes and hardware-validation status are in [CHANGELOG.md](CHANGELOG.md#030---2026-12-14).
 
 | Area | What changes in v0.3 | Why it helps |
 | --- | --- | --- |
@@ -110,7 +111,7 @@ sudo sparktuner setup --yes --skip headless,services     # customise noninteract
 
 `sparktweak` and `dgxgb10tweak` remain compatibility aliases; `sparktuner` is the primary command.
 
-Stable interactive builds open with a brief branded update check against the GitHub `main` commit. If the installed build differs, they ask before downloading the exact approved commit, syntax-checking it, and installing it transactionally. Update payloads are not cryptographically signed yet because no maintainer release-signing key exists; use a manual verified checkout if you require that stronger supply-chain guarantee. Development builds such as `0.3-dev` skip that check because they intentionally differ from stable `main`. Noninteractive `--yes` and dry runs skip it; use `--no-update-check` or `SPARKTUNER_NO_UPDATE_CHECK=1` to opt out.
+Interactive stable builds open with a brief branded update check against the GitHub `main` commit. If the installed build differs, they ask before downloading the exact approved commit, syntax-checking it, and installing it transactionally. Update payloads are not cryptographically signed yet because no maintainer release-signing key exists; use a manual verified checkout if you require that stronger supply-chain guarantee. Builds installed from a non-`main` branch are treated as development/validated-release checkouts rather than downgraded to `main`. Noninteractive `--yes` and dry runs skip the check; use `--no-update-check` or `SPARKTUNER_NO_UPDATE_CHECK=1` to opt out.
 
 <a id="safety-first"></a>
 
@@ -121,17 +122,19 @@ This utility is designed to tune, not damage. The guardrails are:
 | Guardrail | What it means |
 | --- | --- |
 | ✅ Dry run first | `--dry-run` prints the plan without writing changes. |
-| ✅ Explicit high-impact choices | Headless boot, services, display memory, CPU/GPU, memory, and the optional OOM guard are selectable; only `time` and `storage` are baseline. |
+| ✅ Explicit high-impact choices | Headless boot, idle-service reduction, DGX Dashboard disabling, and the OOM guard default off in guided mode; CPU/GPU, memory, and display remain selectable. Only `time` and `storage` are baseline. |
 | ✅ Bounded values | CPU, GPU, memory, watermark, read-ahead, display, and service modes are validated before any mutation. |
 | ✅ No package purges | Services are disabled, not masked; desktop packages are never removed. |
 | ✅ Firmware separated | Firmware is never part of `setup`; it requires a deliberate command. |
 | ✅ Rollback state | First-observed values and managed configuration snapshots are stored owner-only in `/var/lib/dgxgb10tweak/state.json` so rollback can restore them. |
-| ✅ Interrupt rollback | Ctrl+C during apply attempts to undo the interrupted invocation before exiting. |
+| ✅ Interrupt rollback | Ctrl+C during apply attempts to undo the interrupted invocation before exiting; completed cluster peers are rolled back best-effort after a later host fails. |
 | ✅ Uncapped presets | CPU and GPU can be returned to an uncapped state from the same TUI/CLI. |
 | ✅ EFI care | Display-request immutable flags are restored after writing. |
 | ✅ Remote cleanup | Remote copies are temporary and deleted after use. |
 | ✅ Static safety scan | RepoBeagle scans `main`, `v0.3`, tags, and pull requests, then publishes a signed report/badge. |
 | ✅ Consent-based updates | Stable interactive builds check the official GitHub repo, syntax-check the downloaded executable, and never install without approval. Development builds skip that check. |
+| ✅ Strict SSH trust | Existing host keys are required; unknown/changed keys produce recovery instructions instead of being silently trusted. |
+| ✅ Security reporting | Vulnerability reporting and supply-chain notes are documented in [SECURITY.md](SECURITY.md). |
 | ✅ No telemetry | The utility does not collect analytics or upload local system data; see [PRIVACY.md](PRIVACY.md). |
 
 Still read the trade-offs. `headless`, service reduction, the OOM guard, firmware, and display memory can change how you access or update the machine.
@@ -157,7 +160,7 @@ On a normal terminal, `setup` opens the TUI:
 | Enter | Review the exact target(s), warnings, and selected steps before applying |
 | `q` | Quit before mutation |
 
-Trusted SSH peer discovery runs in the background, so the menu opens immediately and updates when discovery finishes. Bare IPs are checked for SSH before prompting for a username/password. Enter never mutates immediately: it opens a final review of the exact target list, warnings, and steps. During apply, an indeterminate spinner, per-step status, current cluster host, and bounded live output replace the raw shell drop; Ctrl+C is explained as stop-after-current-step plus rollback. Colour is used sparingly for hierarchy and state. Small terminals fall back to plain yes/no prompts with the same choices, inline value customisation, and final review.
+Trusted SSH peer discovery runs in the background, so the menu opens immediately and updates when discovery finishes. Bare IPs are checked for SSH before prompting for a username/password. Enter never mutates immediately: it opens a scrollable final review of the exact target list, selected steps, persistent file/service effects, prioritised warnings, and rollback command. During apply, an indeterminate spinner, per-step status, current cluster host, and bounded live output replace the raw shell drop; Ctrl+C is explained as stop-after-current-step plus rollback. After curses exits, the completion summary repeats verification, reboot, rollback, firmware, and headless recovery instructions. Colour is used sparingly for hierarchy and state. Small terminals fall back to plain yes/no prompts with the same choices, inline value customisation, and final review.
 
 <a id="linux-and-ssh-targets"></a>
 
@@ -177,6 +180,8 @@ sparktuner setup --host 192.168.1.20 --ssh-user nvidia --ssh-password
 ```
 
 Password mode requires `sshpass` on the controller only (`sudo apt install sshpass` on Ubuntu). The password is not written to disk, shell history, logs, or the remote copy. Blank password uses keys/agent. Bare-IP detection honours explicit `[host]:port` targets and SSH-config custom ports, warns when SSH is not reachable, and otherwise uses the standard port 22.
+
+For a first-time SSH target, connect once with normal `ssh user@host`, verify the host fingerprint, then rerun sparktuner. The utility deliberately does not silently trust new or changed host keys. For multi-host discovery, only targets already present in SSH config/known_hosts are considered trusted peers.
 
 Remote mode copies `sparktuner` to a temporary file, runs the selected command there with `sudo`, then deletes the copy. In the TUI it uses non-interactive sudo for key auth, or the entered SSH password as the sudo password. If those differ, press `p` in the TUI or pass `--sudo-password` to enter a separate remote sudo password; otherwise run a normal non-TUI apply so sudo can prompt.
 
@@ -201,7 +206,7 @@ sudo -E sparktuner apply cpu gpu memory storage --include-local --hosts spark2,s
 sparktuner apply cpu gpu memory storage --hosts 192.168.100.11,192.168.100.12 --ssh-user nvidia --yes
 ```
 
-Hosts are processed one at a time. The first failure stops the sync and reports which hosts completed. Cluster/multi-host mode uses existing key/agent trust only; use `--host` for password or one-off custom targets. Peer-only runs do not need controller root because the remote payload invokes sudo on each Spark. Noninteractive/TUI runs require passwordless sudo on each target or a verified shared remote sudo password entered with `p`/`--sudo-password`; interactive CLI runs warn when sudo may prompt. `--include-local` does need controller root; if `sudo -E` does not preserve your agent or host trust in your environment, use peer-only mode and apply locally separately.
+Hosts are processed one at a time. The first failure stops the sync, attempts interrupted-host rollback, and rolls back already completed peers best-effort. The exact host list shown in review is frozen before mutation. Cluster/multi-host mode uses existing key/agent trust only; use `--host` for password or one-off custom targets. Peer-only runs do not need controller root because the remote payload invokes sudo on each Spark. Noninteractive/TUI runs require passwordless sudo on each target or a verified shared remote sudo password entered with `p`/`--sudo-password`; interactive CLI runs warn when sudo may prompt. `--include-local` does need controller root; if `sudo -E` does not preserve your agent or host trust in your environment, use peer-only mode and apply locally separately.
 
 If peers are reachable only through one bastion Spark, use OpenSSH ProxyJump relay mode:
 
@@ -235,7 +240,7 @@ The agent should stop after verification unless you explicitly approve an apply 
 | `sudo sparktuner reset cpu` | Restore the recorded original CPU values. |
 | `sudo sparktuner clean` | Drop caches and compact memory once. |
 | `sudo sparktuner undo` | Best-effort rollback of the setup. |
-| `sudo sparktuner firmware` | Refresh and apply LVFS firmware updates. |
+| `sudo sparktuner firmware` | Refresh and apply LVFS firmware updates after explicit confirmation (or deliberate `--yes`). |
 
 `reset`, `undo`, and `revert` are aliases. Remote rollback is available with `--host`, for example `sparktuner reset cpu --host user@spark`.
 
@@ -449,7 +454,7 @@ sudo fwupdmgr upgrade
 sudo reboot
 ```
 
-`sudo sparktuner firmware` covers only the two `fwupdmgr` commands. Firmware is never part of `setup`, because OEM GB10 systems may use different channels and firmware rollback is outside this tool's scope.
+`sudo sparktuner firmware` covers only the two `fwupdmgr` commands and now requires interactive confirmation or deliberate `--yes`. Firmware is never part of `setup`, because OEM GB10 systems may use different channels and firmware rollback is outside this tool's scope.
 
 </details>
 
@@ -468,7 +473,7 @@ This performs `sync`, writes `3` to `drop_caches`, and requests memory compactio
 
 Important caveats:
 
-- `setup` is server-oriented and includes `headless` plus service disabling. Use `--keep-desktop` or `--skip` if that is not what you want.
+- Noninteractive `setup` is server-oriented and includes `headless` plus service disabling. Guided TUI/fallback mode leaves both off until explicitly enabled. Use `--keep-desktop` or `--skip` if that is not what you want.
 - The 2200 MHz GPU default is the recommended balance of throughput, power, and heat. Choose 1800–2000 MHz for maximum efficiency when some prefill slowdown is acceptable, or higher/`uncapped` when compute throughput matters most.
 - The 3000 MHz CPU default is the community P-core efficiency point. E-cores are deliberately not capped.
 - The memory watchdog is intentionally non-lethal unless `oom` is explicitly applied. In dry-run mode it logs the victim it would choose. In kill mode it uses MemAvailable, the GB10-conservative KReclaimable adjustment, MemFree, PSI, allocation-rate projection, and swap-drain rate before acting; it first asks the kernel to reclaim file cache, then uses NVML per-process GPU memory where available with protected-process exclusions, SIGTERM before SIGKILL, cooldowns, and kill-rate limits.
@@ -516,11 +521,11 @@ This utility packages community research; it does not claim those discoveries as
 
 | Release | Status | Notes |
 | --- | --- | --- |
-| v0.3 | Development branch | Adaptive preflight detection, UMA-aware memory guarding, cross-Spark sync, friction-reduced TUI review/apply flow, `doctor`, hardware guards, and opt-in driver/CPPC/protect targets. See [CHANGELOG.md](CHANGELOG.md#unreleased). |
+| v0.3.0 | Release branch | Adaptive preflight detection, UMA-aware memory guarding, cross-Spark sync, scrollable exact review/apply flow, machine-safety hardening, `doctor`, hardware guards, and opt-in driver/CPPC/protect targets. See [CHANGELOG.md](CHANGELOG.md#030---2026-12-14). |
 | v0.2 | Current `main` | Guided TUI, reversible tuning, SSH targets, update checks, rollback hardening, firmware scheduling, and polished documentation. See [CHANGELOG.md](CHANGELOG.md#020---2026-12-10). |
 | v0.1 | Initial release | Dependency-free CLI baseline for clock, memory, display, storage, service, and firmware tuning. See [CHANGELOG.md](CHANGELOG.md#010---2026-12-09). |
 
-The changelog follows the [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) structure. v0.3 entries remain under **Unreleased** until the branch is validated on physical GB10 systems and promoted.
+The changelog follows the [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) structure. v0.3.0 is released as a branch/tag first so users can inspect and pin an exact revision; promotion to `main` remains a separate maintainer decision after physical GB10 and multi-Spark validation.
 
 ## 🧪 Development
 
