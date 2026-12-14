@@ -17,8 +17,8 @@
     "mode": "docker (--network none, read-only)",
     "profile": "balanced",
     "files": 21,
-    "seconds": 8.9,
-    "scanned_at": "2026-12-14T16:31:09Z",
+    "seconds": 6.9,
+    "scanned_at": "2026-12-14T17:00:21Z",
     "tools": {
       "gitleaks": {
         "findings": 0,
@@ -126,7 +126,7 @@
         {
           "value": "forums.developer.nvidia.com",
           "file": "README.md",
-          "line": 515,
+          "line": 517,
           "count": 12,
           "doc": true,
           "test": false,
@@ -136,7 +136,7 @@
         {
           "value": "docs.nvidia.com",
           "file": "README.md",
-          "line": 290,
+          "line": 292,
           "count": 11,
           "doc": true,
           "test": false,
@@ -166,7 +166,7 @@
         {
           "value": "al-engr.com",
           "file": "README.md",
-          "line": 518,
+          "line": 520,
           "count": 4,
           "doc": true,
           "test": false,
@@ -176,7 +176,7 @@
         {
           "value": "technotim.com",
           "file": "README.md",
-          "line": 525,
+          "line": 527,
           "count": 4,
           "doc": true,
           "test": false,
@@ -186,7 +186,7 @@
         {
           "value": "www.junczys.net",
           "file": "README.md",
-          "line": 290,
+          "line": 292,
           "count": 4,
           "doc": true,
           "test": false,
@@ -196,7 +196,7 @@
         {
           "value": "adithya-rajendran.com",
           "file": "README.md",
-          "line": 518,
+          "line": 520,
           "count": 2,
           "doc": true,
           "test": false,
@@ -206,7 +206,7 @@
         {
           "value": "geetachauhan.substack.com",
           "file": "README.md",
-          "line": 521,
+          "line": 523,
           "count": 2,
           "doc": true,
           "test": false,
@@ -216,7 +216,7 @@
         {
           "value": "kearugalabs.com",
           "file": "README.md",
-          "line": 566,
+          "line": 568,
           "count": 2,
           "doc": true,
           "test": false,
@@ -236,7 +236,7 @@
         {
           "value": "kernelsparks.com",
           "file": "README.md",
-          "line": 528,
+          "line": 530,
           "count": 2,
           "doc": true,
           "test": false,
@@ -246,7 +246,7 @@
         {
           "value": "sparkrun.dev",
           "file": "README.md",
-          "line": 528,
+          "line": 530,
           "count": 2,
           "doc": true,
           "test": false,
@@ -256,7 +256,7 @@
         {
           "value": "www.kernel.org",
           "file": "README.md",
-          "line": 290,
+          "line": 292,
           "count": 2,
           "doc": true,
           "test": false,
@@ -379,7 +379,7 @@
         {
           "value": "exec(",
           "file": "tests/test_sparktuner.py",
-          "line": 2167,
+          "line": 2177,
           "count": 1,
           "doc": false,
           "test": true,
@@ -393,8 +393,8 @@
     "coverage": {
       "files_total": 21,
       "files_scanned": 10,
-      "bytes_total": 1767205,
-      "bytes_scanned": 261472,
+      "bytes_total": 1769576,
+      "bytes_scanned": 262660,
       "bytes_scanned_pct": 14.8,
       "skipped": {
         "archive": 0,
@@ -554,9 +554,9 @@
     "image_ref": "ghcr.io/javierbits/repobeagle:v1.205.0",
     "image_digest": "ghcr.io/javierbits/repobeagle@sha256:3c8d2d88be8508a71d4c941e9fcf4b911150b5bd13423e9f95b361ec6f0528f2",
     "toolchain_ref": "04f272460f6c36b5debb90ce8a03b927800a9bae",
-    "run_url": "https://github.com/0xWhiteMage/DGX-Spark-GB10-SystemOptimiser/actions/runs/49335657231",
+    "run_url": "https://github.com/0xWhiteMage/DGX-Spark-GB10-SystemOptimiser/actions/runs/49341941375",
     "scanned_repo": "0xWhiteMage/DGX-Spark-GB10-SystemOptimiser",
-    "scanned_sha": "6ed60f2c24eabcfdfa3fdc29a247be5f20ea5cbc"
+    "scanned_sha": "b25df447c3ba127d2eb951f593c4084dd9a53ba8"
   },
   "privacy_summary": {
     "network": [
@@ -616,7 +616,7 @@
       "severity": "info",
       "rule": "external-endpoint",
       "file": "tests/test_sparktuner.py",
-      "line": 2227,
+      "line": 2237,
       "title": "external-endpoint: kearugalabs.com",
       "snippet": "self.assertEqual(mod.COMPANY_URL, \"https://kearugalabs.com\")",
       "meaning": "Unknown third-party host kearugalabs.com: test fixture URL.",
@@ -628,7 +628,7 @@
       "severity": "info",
       "rule": "external-endpoint",
       "file": "tests/test_sparktuner.py",
-      "line": 2226,
+      "line": 2236,
       "title": "external-endpoint: x.com",
       "snippet": "self.assertEqual(mod.X_URL, \"https://x.com/0xWhiteMage\")",
       "meaning": "Network destination x.com (known platform/infrastructure).",
