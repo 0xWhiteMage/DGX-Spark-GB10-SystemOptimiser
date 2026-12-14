@@ -110,6 +110,21 @@ class UtilityTests(unittest.TestCase):
         self.assertIn(["systemctl", "daemon-reload"], commands)
         self.assertIn(["systemctl", "disable", "--now", mod.FWUPD_REFRESH_TIMER], commands)
 
+    def test_basalt_prefill_p2_detection_is_read_only_advisory(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            recipe = Path(tmp) / "Qwen4-Basalt-NVFP4"
+            (recipe / "tools").mkdir(parents=True)
+            (recipe / "tools" / "start.sh").write_text("#!/bin/sh\n")
+            self.assertEqual(mod.basalt_qwen_recipe_paths(tmp), [recipe])
+            advice = mod.basalt_prefill_p2_advice([recipe])
+            self.assertIn("-- --exp prefill_p2=1", advice)
+            self.assertIn("fast-lossy", advice)
+            self.assertIn("does not edit harness launch files", advice)
+
+    def test_basalt_prefill_p2_detection_ignores_missing_recipe(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            self.assertEqual(mod.basalt_qwen_recipe_paths(tmp), [])
+
     def test_skip_and_keep_desktop(self):
         targets = mod.apply_skips(mod.SETUP, ["services,display"], keep_desktop=True)
         self.assertNotIn("services", targets)

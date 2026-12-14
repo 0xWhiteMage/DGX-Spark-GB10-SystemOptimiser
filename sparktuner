@@ -5923,6 +5923,32 @@ def print_status():
     print("\nchecks: chronyc tracking | grep 'Leap status'; nvidia-smi")
 
 
+BASALT_QWEN_RECIPE = "Qwen4-Basalt-NVFP4"
+
+
+def basalt_qwen_recipe_paths(home=None):
+    home = Path.home() if home is None else Path(home)
+    roots = (home, home / "repos", home / "src", home / "git", Path("/opt"))
+    found = []
+    seen = set()
+    for root in roots:
+        start = root / BASALT_QWEN_RECIPE / "tools" / "start.sh"
+        key = str(start.parent.parent)
+        if start.is_file() and key not in seen:
+            seen.add(key)
+            found.append(start.parent.parent)
+    return found
+
+
+def basalt_prefill_p2_advice(paths):
+    locations = ", ".join(str(path) for path in paths[:2])
+    return (
+        f"Basalt Qwen4 recipe detected at {locations}; optional `-- --exp prefill_p2=1` is a fast-lossy, "
+        "single-system-validated runtime flag for long cold prompts. Benchmark accuracy and speed on your workload, "
+        "then append it manually to the recipe start command; sparktuner does not edit harness launch files."
+    )
+
+
 def doctor(args):
     print_status()
     findings = []
@@ -5970,6 +5996,9 @@ def doctor(args):
     else:
         print("  no obvious issues detected")
     print("  network topology heuristic: " + network_topology_text(topology))
+    basalt_paths = basalt_qwen_recipe_paths()
+    if basalt_paths:
+        print("  note: " + basalt_prefill_p2_advice(basalt_paths))
     if not display_supported():
         print("  note: display EFI variables are absent; the display-memory tweak is unsupported on this firmware.")
     print("  for a load-based GPU throttle test, use: https://github.com/parallelArchitect/spark-gpu-throttle-check")
