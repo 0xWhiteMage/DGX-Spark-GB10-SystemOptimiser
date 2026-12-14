@@ -17,18 +17,18 @@
     "mode": "docker (--network none, read-only)",
     "profile": "balanced",
     "files": 19,
-    "seconds": 7.7,
-    "scanned_at": "2026-12-14T10:53:29Z",
+    "seconds": 9.5,
+    "scanned_at": "2026-12-14T10:58:19Z",
     "tools": {
       "gitleaks": {
         "findings": 0,
-        "seconds": 0.6,
+        "seconds": 0.7,
         "ok": true,
         "version": "8.30.1"
       },
       "semgrep": {
         "findings": 0,
-        "seconds": 2.4,
+        "seconds": 1.9,
         "ok": true,
         "version": "1.188.0"
       },
@@ -40,13 +40,13 @@
       },
       "bandit": {
         "findings": 1,
-        "seconds": 0.9,
+        "seconds": 0.6,
         "ok": true,
         "version": "1.9.4"
       },
       "agent-checks": {
         "findings": 14,
-        "seconds": 2.5,
+        "seconds": 2.2,
         "ok": true,
         "files": 19
       },
@@ -116,8 +116,8 @@
         {
           "value": "github.com",
           "file": "CHANGELOG.md",
-          "line": 125,
-          "count": 44,
+          "line": 139,
+          "count": 45,
           "doc": true,
           "test": false,
           "verified": false,
@@ -216,7 +216,7 @@
         {
           "value": "kearugalabs.com",
           "file": "README.md",
-          "line": 543,
+          "line": 544,
           "count": 2,
           "doc": true,
           "test": false,
@@ -393,9 +393,9 @@
     "coverage": {
       "files_total": 19,
       "files_scanned": 10,
-      "bytes_total": 1083219,
-      "bytes_scanned": 250181,
-      "bytes_scanned_pct": 23.1,
+      "bytes_total": 1084364,
+      "bytes_scanned": 251450,
+      "bytes_scanned_pct": 23.2,
       "skipped": {
         "archive": 0,
         "binary": 0,
@@ -554,9 +554,9 @@
     "image_ref": "ghcr.io/javierbits/repobeagle:v1.205.0",
     "image_digest": "ghcr.io/javierbits/repobeagle@sha256:3c8d2d88be8508a71d4c941e9fcf4b911150b5bd13423e9f95b361ec6f0528f2",
     "toolchain_ref": "04f272460f6c36b5debb90ce8a03b927800a9bae",
-    "run_url": "https://github.com/0xWhiteMage/DGX-Spark-GB10-SystemOptimiser/actions/runs/49269599295",
+    "run_url": "https://github.com/0xWhiteMage/DGX-Spark-GB10-SystemOptimiser/actions/runs/49270416706",
     "scanned_repo": "0xWhiteMage/DGX-Spark-GB10-SystemOptimiser",
-    "scanned_sha": "68f58018fc7fa3c30a69b48000456af00f48ef68"
+    "scanned_sha": "f8b65940763eb9dececb70de3f679ae810044ec1"
   },
   "privacy_summary": {
     "network": [
