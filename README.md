@@ -1,13 +1,13 @@
 <div align="center">
   <h1>⚡ DGX Spark / GB10 System Optimiser</h1>
   <p>
-    <strong>by thewhitemage.</strong> · <strong>v0.3.3</strong><br>
+    <strong>by thewhitemage.</strong> · <strong>v0.3-dev</strong><br>
     Tune NVIDIA DGX Spark and GB10 systems for more usable memory, lower thermals, and fewer background interruptions — in one guided, reversible setup.
   </p>
   <p>
     <a href="https://github.com/0xWhiteMage/DGX-Spark-GB10-SystemOptimiser/actions/workflows/test.yml"><img src="https://github.com/0xWhiteMage/DGX-Spark-GB10-SystemOptimiser/actions/workflows/test.yml/badge.svg" alt="CI"></a>
     <a href="https://github.com/0xWhiteMage/DGX-Spark-GB10-SystemOptimiser/tree/repobeagle"><img src="https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/0xWhiteMage/DGX-Spark-GB10-SystemOptimiser/repobeagle/badge.json" alt="RepoBeagle security scan"></a>
-    <a href="README.md"><img src="https://img.shields.io/badge/version-v0.3.3-111111?style=for-the-badge" alt="Version"></a>
+    <a href="README.md"><img src="https://img.shields.io/badge/version-v0.3--dev-111111?style=for-the-badge" alt="Version"></a>
     <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-green?style=for-the-badge" alt="License: MIT"></a>
     <a href="sparktuner"><img src="https://img.shields.io/badge/python-stdlib%20only-blue?style=for-the-badge&logo=python&logoColor=white" alt="Python stdlib"></a>
   </p>
@@ -69,7 +69,7 @@ Evidence, measurements, exclusions, and source links live in [docs/research.md](
 
 ## 🆕 What is new in v0.3
 
-> **Status:** v0.3.3 is packaged as a versioned release branch. `main` remains v0.2 unless the maintainer explicitly promotes it. Physical GB10 and multi-Spark validation is still limited; the full, versioned notes and hardware-validation status are in [CHANGELOG.md](CHANGELOG.md#033---2026-12-14).
+> **Status:** v0.3 is the active development milestone on the `v0.3` integration branch, and development builds report `v0.3-dev`. `main` remains v0.2 until the v0.3 release PR is approved; no further v0.3.x patch tags are cut while the milestone is unmerged. Physical GB10 and multi-Spark validation is still limited; the consolidated notes and hardware-validation status are in [CHANGELOG.md](CHANGELOG.md#03---unreleased).
 
 | Area | What changes in v0.3 | Why it helps |
 | --- | --- | --- |
@@ -543,14 +543,12 @@ This utility packages community research; it does not claim those discoveries as
 
 | Release | Status | Notes |
 | --- | --- | --- |
-| v0.3.3 | Release branch | v0.3 feature set plus a professional guided-interface polish pass, accurate value-dependent guidance, clearer safety hierarchy, improved narrow-terminal fallback wrapping, and refreshed real-terminal walkthroughs. See [CHANGELOG.md](CHANGELOG.md#033---2026-12-14). |
-| v0.3.2 | Superseded release | v0.3 feature set plus real-terminal experimental/multi-Spark walkthroughs, RepoBeagle v1.205.0 green-scan hygiene, and lower-friction hostname cluster entry. See [CHANGELOG.md](CHANGELOG.md#032---2026-12-14). |
-| v0.3.1 | Superseded release | v0.3.0 feature set plus RepoBeagle v1.205.0 green-scan test hygiene. See [CHANGELOG.md](CHANGELOG.md#031---2026-12-14). |
-| v0.3.0 | Superseded release | Adaptive preflight detection, UMA-aware memory guarding, cross-Spark sync, scrollable exact review/apply flow, machine-safety hardening, `doctor`, hardware guards, and opt-in driver/CPPC/protect targets. See [CHANGELOG.md](CHANGELOG.md#030---2026-12-14). |
+| v0.3-dev | Active development branch | Consolidates the v0.3 milestone: adaptive preflight detection, UMA-aware memory guarding, cross-Spark sync, exact review/apply flow, machine-safety hardening, `doctor`, hardware guards, opt-in driver/CPPC/protect targets, polished guided interface, and explicit recommended-value markers. See [CHANGELOG.md](CHANGELOG.md#03---unreleased). |
+| v0.3.0–v0.3.3 | Deleted preview artifacts | Short-lived public pre-release/scan artifacts deleted on 2026-12-14 after maintainer review. They are consolidated into the v0.3 development line and must not be used or recreated as a patch series. |
 | v0.2 | Current `main` | Guided TUI, reversible tuning, SSH targets, update checks, rollback hardening, firmware scheduling, and polished documentation. See [CHANGELOG.md](CHANGELOG.md#020---2026-12-10). |
 | v0.1 | Initial release | Dependency-free CLI baseline for clock, memory, display, storage, service, and firmware tuning. See [CHANGELOG.md](CHANGELOG.md#010---2026-12-09). |
 
-The changelog follows the [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) structure. v0.3.x is released as a branch/tag first so users can inspect and pin an exact revision; promotion to `main` remains a separate maintainer decision after physical GB10 and multi-Spark validation.
+The changelog follows the [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) structure. v0.3 remains a branch-based development milestone so users can inspect and pin exact revisions without noise from unmerged patch tags; promotion to `main` and a single annotated `v0.3.0` release tag remain separate maintainer decisions after physical GB10 and multi-Spark validation.
 
 ## 🧪 Development
 
@@ -560,7 +558,15 @@ python3 -m unittest discover -s tests -v
 ./sparktuner setup --dry-run --yes --allow-non-gb10
 ```
 
-Evidence, measurements, exclusions, and source links: [docs/research.md](docs/research.md).
+Evidence, measurements, exclusions, and source links: [docs/research.md](docs/research.md). Contribution and review expectations: [CONTRIBUTING.md](CONTRIBUTING.md).
+
+### Branch, PR, and release hygiene
+
+- `main` is the published stable line; `v0.3` is the integration branch for the current v0.3 milestone.
+- Each focused change should land through its own reviewable PR into `v0.3`; large cross-cutting work should be split by semantic layer rather than pushed directly.
+- While v0.3 is unmerged, builds report `v0.3-dev` and no v0.3.x patch release tags are cut.
+- When the milestone is accepted, open one release PR from `v0.3` into `main`, merge only after validation and review, then create the single annotated `v0.3.0` release tag and assets from the merged commit.
+- The deleted v0.3.0–v0.3.3 public pre-releases were preview/scan artifacts, not an ongoing patch series; do not recreate them before the merged release.
 
 ---
 
