@@ -432,6 +432,16 @@ class UtilityTests(unittest.TestCase):
         self.assertTrue(specs["oom"]["experimental"])
 
 
+    def test_thp_mode_parser_and_conf_content_cover_experimental_modes(self):
+        self.assertEqual(mod.parse_thp_mode("madvise"), "madvise")
+        madvise = mod.thp_conf_content("madvise")
+        self.assertIn("enabled - - - - madvise", madvise)
+        self.assertIn("defrag - - - - defer+madvise", madvise)
+        always = mod.thp_conf_content("always")
+        self.assertIn("enabled - - - - always", always)
+        with self.assertRaises(SystemExit):
+            mod.parse_thp_mode("sometimes")
+
     def test_thp_apply_captures_and_changes_experimental_modes(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -448,6 +458,23 @@ class UtilityTests(unittest.TestCase):
             self.assertIn("transparent_hugepage/enabled", conf.read_text())
             self.assertEqual(state["originals"]["thp_enabled"], "madvise")
             self.assertEqual(state["originals"]["thp_defrag"], "defer+madvise")
+
+    def test_thp_apply_madvise_uses_defer_madvise_defrag(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            conf = root / "thp.conf"
+            enabled = root / "enabled"
+            defrag = root / "defrag"
+            enabled.write_text("always madvise [never]\n")
+            defrag.write_text("always defer defer+madvise madvise [never]\n")
+            state = {}
+            args = self.wizard_args(thp_mode="madvise")
+            with mock.patch.object(mod, "THP_CONF", conf), mock.patch.object(mod, "THP_ENABLED_PATH", enabled), mock.patch.object(mod, "THP_DEFRAG_PATH", defrag), contextlib.redirect_stdout(io.StringIO()):
+                mod.apply_thp(False, state, args)
+            self.assertEqual(enabled.read_text(), "madvise")
+            self.assertEqual(defrag.read_text(), "defer+madvise")
+            self.assertIn("enabled - - - - madvise", conf.read_text())
+            self.assertIn("defrag - - - - defer+madvise", conf.read_text())
 
     def test_thp_undo_restores_recorded_modes(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -613,6 +640,36 @@ class UtilityTests(unittest.TestCase):
             self.assertIn("resize-capable", status)
             self.assertIn("32 MiB", status)
 
+    def test_linux_memory_policy_summary_reports_swappiness_zswap_and_zram(self):
+        values = {
+            "/proc/sys/vm/swappiness": "60",
+            "/sys/module/zswap/parameters/enabled": "Y",
+            "/sys/module/zswap/parameters/max_pool_percent": "20",
+        }
+        def meminfo(name):
+            return {"SwapTotal": 2048 * 1024, "SwapFree": 1024 * 1024}.get(name, 0)
+        with mock.patch.object(mod, "sysfs_text", side_effect=lambda path: values.get(str(path), "")), mock.patch.object(mod, "meminfo_value", side_effect=meminfo), mock.patch.object(mod.glob, "glob", return_value=["/sys/block/zram0/disksize"]), mock.patch.object(mod, "sysfs_int", return_value=1073741824):
+            text = mod.linux_memory_policy_summary()
+        self.assertIn("swappiness=60", text)
+        self.assertIn("zswap=Y max_pool=20%", text)
+        self.assertIn("zram0=1024 MiB", text)
+
+    def test_pci_display_numa_rows_and_guidance_cover_gpu_nodes(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            device = root / "0000:03:00.0"
+            device.mkdir()
+            (device / "vendor").write_text("0x10de\n")
+            (device / "class").write_text("0x030000\n")
+            (device / "numa_node").write_text("1\n")
+            rows = mod.pci_display_numa_rows(pci_root=root)
+        self.assertEqual(rows, [{"pci": "0000:03:00.0", "vendor": "NVIDIA", "numa_node": 1}])
+        output = io.StringIO()
+        with mock.patch.object(mod, "numa_node_count", return_value=2), mock.patch.object(mod, "pci_display_numa_rows", return_value=rows), contextlib.redirect_stdout(output):
+            mod.print_numa_topology_guidance()
+        self.assertIn("0000:03:00.0 NVIDIA node=1", output.getvalue())
+        self.assertIn("pin CPUs/memory/IRQ affinity per service", output.getvalue())
+
     def test_intel_gpu_inventory_reads_driver_link_power_and_rebar(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -639,6 +696,9 @@ class UtilityTests(unittest.TestCase):
         self.assertEqual(row["driver"], "xe")
         self.assertEqual(row["power_max"], 190.0)
         self.assertEqual(row["power_rated_max"], 225.0)
+        self.assertEqual(row["power_max_micro"], 190000000)
+        self.assertEqual(row["power_rated_max_micro"], 225000000)
+        self.assertEqual(row["power_max_path"], hwmon / "power1_max")
         self.assertIn("PCIe 16.0 GT/s PCIe x16/max 16.0 GT/s PCIe x16", mod.intel_inventory_line(row))
         self.assertIn("resize-capable", row["rebar"])
 
@@ -992,6 +1052,55 @@ AC Power:
             "integrated_hint": False,
         }
 
+    def intel_cap_row(self, directory, pci="0000:03:00.0"):
+        path = Path(directory) / "power1_max"
+        path.write_text("190000000\n")
+        return {
+            "pci": pci,
+            "driver": "xe",
+            "power_max_path": path,
+            "power_max_micro": 190000000,
+            "power_rated_max_micro": 225000000,
+        }
+
+    def test_intel_power_cap_parser_and_plan_enforce_rated_limit(self):
+        self.assertEqual(mod.parse_intel_power_cap_value("80%")[1], 80.0)
+        self.assertEqual(mod.parse_intel_power_cap_value("default"), ("default", None, None))
+        with self.assertRaisesRegex(SystemExit, "deliberately unsupported"):
+            mod.parse_intel_power_cap_value("0")
+        with tempfile.TemporaryDirectory() as directory:
+            row = self.intel_cap_row(directory)
+            self.assertEqual(mod.intel_power_cap_plan("80%", [row]), {"0000:03:00.0": 180000000})
+            self.assertEqual(mod.intel_power_cap_plan("default", [row]), {"0000:03:00.0": 225000000})
+            with self.assertRaisesRegex(SystemExit, "above its rated power limit"):
+                mod.intel_power_cap_plan("230", [row])
+
+    def test_intel_power_cap_apply_records_original_and_writes_sysfs_value(self):
+        with tempfile.TemporaryDirectory() as directory:
+            row = self.intel_cap_row(directory)
+            state = {"originals": {}}
+            args = self.wizard_args(intel_power_cap="80%", intel_device="03:00.0", dry_run=False)
+            with mock.patch.object(mod, "intel_gpu_inventory", return_value=[row]), contextlib.redirect_stdout(io.StringIO()):
+                mod.apply_intel_power_cap(False, state, args)
+            self.assertEqual(row["power_max_path"].read_text().strip(), "180000000")
+            self.assertEqual(state["originals"]["intel_power_caps"][str(row["power_max_path"])], 190000000)
+
+    def test_intel_power_cap_undo_restores_recorded_micro_watts(self):
+        path = Path("/sys/bus/pci/devices/0000:03:00.0/hwmon/hwmon0/power1_max")
+        state = {"originals": {"intel_power_caps": {str(path): 190000000}}, "applied_targets": ["intelpowercap"]}
+        args = types.SimpleNamespace(host=None, dry_run=False, targets=["intelpowercap"], interrupted_rollback=False)
+        with mock.patch.object(mod, "require_root"), mock.patch.object(mod, "load_state", return_value=state), mock.patch.object(mod, "save_state"), mock.patch.object(mod.Path, "write_text", autospec=True, return_value=9) as write_text, contextlib.redirect_stdout(io.StringIO()):
+            mod._undo_unlocked(args)
+        self.assertEqual(write_text.call_args.args[1], "190000000\n")
+
+    def test_intel_device_selector_accepts_short_pci_address_and_rejects_unknown(self):
+        rows = [{"pci": "0000:03:00.0"}, {"pci": "0001:03:00.0"}]
+        with self.assertRaisesRegex(SystemExit, "ambiguous"):
+            mod.select_intel_rows(rows, "03:00.0")
+        self.assertEqual(mod.select_intel_rows(rows, "0000:03:00.0"), [rows[0]])
+        with self.assertRaisesRegex(SystemExit, "unknown Intel device selector"):
+            mod.select_intel_rows(rows, "04:00.0")
+
     def test_gpu_family_prefers_generation_words_over_ambiguous_workstation_numbers(self):
         self.assertEqual(mod.gpu_family({"name": "NVIDIA RTX 5000 Ada Generation"}), "RTX 40 / Ada")
         self.assertEqual(mod.gpu_family({"name": "NVIDIA RTX 2000 Ada Generation"}), "RTX 40 / Ada")
@@ -1303,6 +1412,13 @@ AC Power:
         index = argv.index("--linux-power")
         self.assertEqual(argv[index + 1], "balanced")
 
+    def test_remote_argv_passes_thp_and_intel_tuning_values(self):
+        args = self.wizard_args(host="user@linux", thp_mode="madvise", intel_power_cap="80%", intel_device="03:00.0")
+        argv = mod.remote_argv(REMOTE_TEST_PATH, ["thp", "intelpowercap"], args)
+        self.assertEqual(argv[argv.index("--thp-mode") + 1], "madvise")
+        self.assertEqual(argv[argv.index("--intel-power-cap") + 1], "80%")
+        self.assertEqual(argv[argv.index("--intel-device") + 1], "03:00.0")
+
     def test_generic_linux_defaults_and_gb10_targets_are_gated(self):
         args = self.wizard_args(remote_hardware_kind="linux-generic")
         self.assertEqual(mod.default_setup_targets(args), ["storage"])
@@ -1313,6 +1429,13 @@ AC Power:
         self.assertEqual(mod.choice_specs(args), [])
         self.assertEqual([spec["key"] for spec in mod.experimental_choice_specs(args)], ["thp"])
         self.assertNotIn("dashboard", [spec["key"] for spec in mod.tui_choice_specs(args, set())])
+
+    def test_tui_adjust_cycles_thp_and_intel_power_values(self):
+        args = self.wizard_args(thp_mode="never", intel_power_cap="90%")
+        self.assertTrue(mod.adjust_setting(args, "thp", 1))
+        self.assertEqual(args.thp_mode, "madvise")
+        self.assertTrue(mod.adjust_setting(args, "intelpowercap", 1))
+        self.assertEqual(args.intel_power_cap, "95%")
 
     def test_nvidia_power_fan_metrics_parse_optional_fields(self):
         smi = "/usr/bin/nvidia-smi"
@@ -1566,6 +1689,11 @@ yes
         sensor = types.SimpleNamespace(returncode=0, stdout=output.replace("amd-device:1506:536870912:33285996544", "amd-device:ffff:536870912:33285996544:yes"), stderr="")
         with mock.patch.object(mod.subprocess, "run", return_value=sensor):
             self.assertTrue(mod.ssh_probe_host("amd-apu.example")["amd_integrated"])
+        intel = types.SimpleNamespace(returncode=0, stdout=output.replace("ttm-pages:yes", "ttm-pages:yes\nintel-powercap:yes"), stderr="")
+        with mock.patch.object(mod.subprocess, "run", return_value=intel):
+            info = mod.ssh_probe_host("intel-arc.example")
+        self.assertTrue(info["intel_powercap"])
+        self.assertNotIn("intel-powercap:", info["description"])
 
     def test_unknown_remote_platform_does_not_offer_controller_linux_or_amd_options(self):
         args = self.wizard_args(host="user@unknown", remote_hardware_kind="unknown")
@@ -1685,6 +1813,14 @@ yes
         missing = dict(base, omarchy=False, powerprofiles=False)
         with mock.patch.object(mod, "sudo_password_value", return_value=None), contextlib.redirect_stdout(io.StringIO()), self.assertRaisesRegex(SystemExit, "power-profiles-daemon"):
             mod.cluster_greenlight([missing], args, require_sudo_nopasswd=True, targets=["linuxpower"])
+
+    def test_cluster_greenlight_checks_intel_power_capability_before_mutation(self):
+        base = {"host": "intel", "linux": True, "detected": True, "python": True, "sudo_nopasswd": True, "description": "Intel Linux", "source": "manual"}
+        args = types.SimpleNamespace(dry_run=False, allow_non_gb10=True, ssh_via=None, hosts="intel")
+        with mock.patch.object(mod, "sudo_password_value", return_value=None), contextlib.redirect_stdout(io.StringIO()), self.assertRaisesRegex(SystemExit, "Intel xe power1_max"):
+            mod.cluster_greenlight([dict(base, intel_powercap=False)], args, require_sudo_nopasswd=True, targets=["intelpowercap"])
+        with mock.patch.object(mod, "sudo_password_value", return_value=None), contextlib.redirect_stdout(io.StringIO()):
+            mod.cluster_greenlight([dict(base, intel_powercap=True)], args, require_sudo_nopasswd=True, targets=["intelpowercap"])
 
     def test_omarchy_detection_checks_invoking_user_install(self):
         with tempfile.TemporaryDirectory() as tmp:
