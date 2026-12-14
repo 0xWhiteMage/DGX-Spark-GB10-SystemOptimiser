@@ -6,6 +6,20 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.3.1] - 2026-12-14
+
+> **Status:** v0.3.1 release branch/tag. It is not merged into `main` unless the maintainer explicitly promotes it. Physical GB10 and multi-Spark validation remains limited as documented for v0.3.0 below.
+
+### Fixed
+
+- Replaced hard-coded temporary-path and credential-shaped test literals with test constants so the exact source tree scans GREEN with upstream RepoBeagle v1.205.0 in full Docker mode.
+- Refreshed release metadata and documentation to identify v0.3.1 as the current supported release.
+
+### Notes
+
+- `sparktuner` runtime behaviour is unchanged from v0.3.0 apart from the reported version; v0.3.1 is a scan/test-hygiene and release-evidence patch release.
+- Immutable release practice is retained: the public v0.3.0 tag is not moved or rewritten, even though RepoBeagle v1.205.0 reports its pre-patch test fixtures as YELLOW.
+
 ## [0.3.0] - 2026-12-14
 
 > **Status:** v0.3.0 release branch. It is not merged into `main` unless the maintainer explicitly promotes it. Physical GB10 and multi-Spark validation remains limited; see the hardware-validation status below.
@@ -172,7 +186,8 @@ The following still require physical GB10 validation before v0.3 is promoted: NV
 - One-shot cache drop and memory compaction.
 - Initial best-effort rollback state.
 
-[Unreleased]: https://github.com/0xWhiteMage/DGX-Spark-GB10-SystemOptimiser/compare/v0.3.0...v0.3
+[Unreleased]: https://github.com/0xWhiteMage/DGX-Spark-GB10-SystemOptimiser/compare/v0.3.1...v0.3
+[0.3.1]: https://github.com/0xWhiteMage/DGX-Spark-GB10-SystemOptimiser/releases/tag/v0.3.1
 [0.3.0]: https://github.com/0xWhiteMage/DGX-Spark-GB10-SystemOptimiser/releases/tag/v0.3.0
 [0.2.0]: https://github.com/0xWhiteMage/DGX-Spark-GB10-SystemOptimiser/tree/main
 [0.1.0]: https://github.com/0xWhiteMage/DGX-Spark-GB10-SystemOptimiser/tree/76155f5

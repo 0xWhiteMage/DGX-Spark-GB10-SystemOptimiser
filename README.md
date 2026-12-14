@@ -1,13 +1,13 @@
 <div align="center">
   <h1>⚡ DGX Spark / GB10 System Optimiser</h1>
   <p>
-    <strong>by thewhitemage.</strong> · <strong>v0.3.0</strong><br>
+    <strong>by thewhitemage.</strong> · <strong>v0.3.1</strong><br>
     Tune NVIDIA DGX Spark and GB10 systems for more usable memory, lower thermals, and fewer background interruptions — in one guided, reversible setup.
   </p>
   <p>
     <a href="https://github.com/0xWhiteMage/DGX-Spark-GB10-SystemOptimiser/actions/workflows/test.yml"><img src="https://github.com/0xWhiteMage/DGX-Spark-GB10-SystemOptimiser/actions/workflows/test.yml/badge.svg" alt="CI"></a>
     <a href="https://github.com/0xWhiteMage/DGX-Spark-GB10-SystemOptimiser/tree/repobeagle"><img src="https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/0xWhiteMage/DGX-Spark-GB10-SystemOptimiser/repobeagle/badge.json" alt="RepoBeagle security scan"></a>
-    <a href="README.md"><img src="https://img.shields.io/badge/version-v0.3.0-111111?style=for-the-badge" alt="Version"></a>
+    <a href="README.md"><img src="https://img.shields.io/badge/version-v0.3.1-111111?style=for-the-badge" alt="Version"></a>
     <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-green?style=for-the-badge" alt="License: MIT"></a>
     <a href="sparktuner"><img src="https://img.shields.io/badge/python-stdlib%20only-blue?style=for-the-badge&logo=python&logoColor=white" alt="Python stdlib"></a>
   </p>
@@ -69,7 +69,7 @@ Evidence, measurements, exclusions, and source links live in [docs/research.md](
 
 ## 🆕 What is new in v0.3
 
-> **Status:** v0.3.0 is packaged as a versioned release branch. `main` remains v0.2 unless the maintainer explicitly promotes it. Physical GB10 and multi-Spark validation is still limited; the full, versioned notes and hardware-validation status are in [CHANGELOG.md](CHANGELOG.md#030---2026-12-14).
+> **Status:** v0.3.1 is packaged as a versioned release branch. `main` remains v0.2 unless the maintainer explicitly promotes it. Physical GB10 and multi-Spark validation is still limited; the full, versioned notes and hardware-validation status are in [CHANGELOG.md](CHANGELOG.md#031---2026-12-14).
 
 | Area | What changes in v0.3 | Why it helps |
 | --- | --- | --- |
@@ -521,11 +521,12 @@ This utility packages community research; it does not claim those discoveries as
 
 | Release | Status | Notes |
 | --- | --- | --- |
-| v0.3.0 | Release branch | Adaptive preflight detection, UMA-aware memory guarding, cross-Spark sync, scrollable exact review/apply flow, machine-safety hardening, `doctor`, hardware guards, and opt-in driver/CPPC/protect targets. See [CHANGELOG.md](CHANGELOG.md#030---2026-12-14). |
+| v0.3.1 | Release branch | v0.3.0 feature set plus RepoBeagle v1.205.0 green-scan test hygiene. See [CHANGELOG.md](CHANGELOG.md#031---2026-12-14). |
+| v0.3.0 | Superseded release | Adaptive preflight detection, UMA-aware memory guarding, cross-Spark sync, scrollable exact review/apply flow, machine-safety hardening, `doctor`, hardware guards, and opt-in driver/CPPC/protect targets. See [CHANGELOG.md](CHANGELOG.md#030---2026-12-14). |
 | v0.2 | Current `main` | Guided TUI, reversible tuning, SSH targets, update checks, rollback hardening, firmware scheduling, and polished documentation. See [CHANGELOG.md](CHANGELOG.md#020---2026-12-10). |
 | v0.1 | Initial release | Dependency-free CLI baseline for clock, memory, display, storage, service, and firmware tuning. See [CHANGELOG.md](CHANGELOG.md#010---2026-12-09). |
 
-The changelog follows the [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) structure. v0.3.0 is released as a branch/tag first so users can inspect and pin an exact revision; promotion to `main` remains a separate maintainer decision after physical GB10 and multi-Spark validation.
+The changelog follows the [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) structure. v0.3.x is released as a branch/tag first so users can inspect and pin an exact revision; promotion to `main` remains a separate maintainer decision after physical GB10 and multi-Spark validation.
 
 ## 🧪 Development
 
