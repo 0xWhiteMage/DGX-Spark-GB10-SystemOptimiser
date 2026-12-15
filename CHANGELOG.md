@@ -197,6 +197,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - Benchmark token results printed on stdout now win over unrelated numeric stderr noise, and zero available-memory telemetry is preserved instead of being dropped as missing.
 - The TUI display-memory copy now refreshes when toggling headless changes its automatic default.
 - The watchdog no longer broadly protects `java` processes by default, which could have hidden runaway inference services from victim selection; spaced `EARLYOOM_ARGS` assignments are also replaced correctly.
+- NVIDIA power/clock writes, CPU frequency restoration, memory sysctls, THP writes, and rollback paths now verify kernel/driver readback; incomplete THP sysfs controls and built-in NVIDIA kernel drivers are rejected instead of producing partial or ineffective experiments.
+- Remote SSH interruption, exceptions, nonzero exits, and timeouts now trigger interrupted-target rollback more consistently; non-streaming remote operations are time-bounded, same-machine/duplicate boot-ID targets are refused, and remote undo no longer takes an irrelevant controller-side lock.
+- Managed-file rollback restores extended attributes before final owner/mode restoration, reapplies permission bits after ownership changes, and refuses files whose xattrs cannot be listed rather than silently losing metadata.
+- The memory watchdog service refuses user-controlled Python interpreters, benchmark shells start in the invoking user's home where possible, the memory-copy benchmark preflights memory headroom, and token parsing prefers explicit token-rate evidence over trailing numeric noise.
+- CLI/service input handling normalises `--display` GB suffixes and whitespace around uncapped CPU/GPU values, and service reduction validates custom fwupd schedule ownership before stopping services.
 - Watchdog compaction startup behaviour, repeat-apply state handling, remote option forwarding, interrupted-apply journaling, managed-file restoration, and target-boundary Ctrl+C handling were hardened across the v0.3 audit.
 - Docker hardening validates merged daemon configuration before writing or restarting Docker.
 - Self-update installation validates downloaded payloads, handles checkout/update failure modes more safely, and records install metadata.

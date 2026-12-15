@@ -669,8 +669,10 @@ def capture_file_original(path):
     meta = {"mode": stat_result.st_mode & 0o7777, "uid": stat_result.st_uid, "gid": stat_result.st_gid}
     try:
         xattr_names = os.listxattr(path, follow_symlinks=False)
-    except (AttributeError, OSError):
+    except AttributeError:
         xattr_names = []
+    except OSError as exc:
+        raise RuntimeError(f"could not list extended attributes on {path}; rollback would drop metadata: {exc}") from exc
     xattrs = {}
     for name in xattr_names:
         xattrs[name] = base64.b64encode(os.getxattr(path, name, follow_symlinks=False)).decode("ascii")
@@ -711,7 +713,8 @@ def write_captured_content(path, content, dry_run, meta=None):
         raise RuntimeError(f"recorded content for {path} is invalid")
     if not isinstance(content, (str, dict)):
         raise RuntimeError(f"recorded content for {path} is invalid")  # noqa: TRY004 - rollback state shape error
-    if isinstance(content, dict) and content.get("kind") == "symlink":
+    restoring_symlink = isinstance(content, dict) and content.get("kind") == "symlink"
+    if restoring_symlink:
         if not isinstance(content.get("target"), str):
             raise RuntimeError(f"recorded symlink target for {path} is invalid")
         print(f"+ restore symlink {path} -> {content['target']}")
@@ -741,15 +744,6 @@ def write_captured_content(path, content, dry_run, meta=None):
             write_change(path, content, dry_run, mode=mode)
     if dry_run or not meta:
         return
-    uid = meta.get("uid", -1)
-    gid = meta.get("gid", -1)
-    if not isinstance(uid, int) or isinstance(uid, bool) or not isinstance(gid, int) or isinstance(gid, bool):
-        print(f"warning: recorded owner/group metadata for {path} is invalid; leaving ownership unchanged", file=sys.stderr)
-    elif uid >= 0 or gid >= 0:
-        try:
-            os.chown(path, uid, gid, follow_symlinks=False)
-        except (AttributeError, PermissionError, OSError) as exc:
-            print(f"warning: could not restore owner/group for {path}: {exc}", file=sys.stderr)
     wanted_xattrs = meta.get("xattrs", {})
     if not isinstance(wanted_xattrs, dict):
         print(f"warning: recorded xattr metadata for {path} is invalid; leaving extended attributes unchanged", file=sys.stderr)
@@ -770,6 +764,20 @@ def write_captured_content(path, content, dry_run, meta=None):
                     print(f"warning: could not remove extra xattr {name} on {path}: {exc}", file=sys.stderr)
     except (AttributeError, PermissionError, OSError):
         pass
+    uid = meta.get("uid", -1)
+    gid = meta.get("gid", -1)
+    if not isinstance(uid, int) or isinstance(uid, bool) or not isinstance(gid, int) or isinstance(gid, bool):
+        print(f"warning: recorded owner/group metadata for {path} is invalid; leaving ownership unchanged", file=sys.stderr)
+    elif uid >= 0 or gid >= 0:
+        try:
+            os.chown(path, uid, gid, follow_symlinks=False)
+            if not dry_run and not restoring_symlink:
+                try:
+                    os.chmod(path, mode, follow_symlinks=False)
+                except (AttributeError, NotImplementedError, PermissionError, OSError) as exc:
+                    print(f"warning: could not restore permission bits after owner/group restoration for {path}: {exc}", file=sys.stderr)
+        except (AttributeError, PermissionError, OSError) as exc:
+            print(f"warning: could not restore owner/group for {path}: {exc}", file=sys.stderr)
 
 
 def restore_file_original(originals, path, dry_run):
@@ -939,6 +947,8 @@ def nvidia_gpu_inventory(smi=None):
         return []
     key_rows = [
         ["index", "name", "compute_cap", "driver_version", "power.limit", "power.min_limit", "power.max_limit", "power.default_limit", "clocks.max.graphics", "pcie.link.gen.current", "pcie.link.width.current", "pcie.link.gen.max", "pcie.link.width.max", "memory.total", "memory.used"],
+        ["index", "name", "compute_cap", "driver_version", "power.limit", "power.min_limit", "power.max_limit", "power.default_limit", "clocks.max.graphics", "memory.total", "memory.used"],
+        ["index", "name", "compute_cap", "driver_version", "power.limit", "power.min_limit", "power.max_limit", "power.default_limit", "clocks.max.graphics"],
         ["index", "name", "compute_cap", "driver_version", "power.limit"],
         ["index", "name", "compute_cap"],
         ["index", "name"],
@@ -1615,8 +1625,33 @@ def validate_ssh_via(args):
         raise SystemExit("error: --ssh-via requires key/agent SSH authentication; password mode is direct-host only")
 
 
+def normalized_boot_id(value):
+    text = str(value or "").strip().lower()
+    return text if re.fullmatch(r"[0-9a-f]{32}|[0-9a-f-]{35,36}", text) else None
+
+
+def local_boot_id():
+    if platform.system() == "Linux":
+        try:
+            return normalized_boot_id(Path("/proc/sys/kernel/random/boot_id").read_text())
+        except OSError:
+            return None
+    if platform.system() == "Darwin":
+        result = probe(["sysctl", "-n", "kern.bootsessionuuid"], timeout=3)
+        if not getattr(result, "returncode", 1):
+            return normalized_boot_id(result.stdout)
+    return None
+
+
+def remote_probe_is_local_machine(info):
+    local = local_boot_id()
+    remote = normalized_boot_id((info or {}).get("boot_id"))
+    return bool(local and remote and local == remote)
+
+
 SSH_PROBE_SCRIPT = (
     "sh -c 'PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:$PATH; export PATH; printf \"__SPARKTUNER_UNAME__\"; uname -s; printf \"\\n--HARDWARE--\\n\"; "
+    "if [ -r /proc/sys/kernel/random/boot_id ]; then echo \"boot-id:$(cat /proc/sys/kernel/random/boot_id 2>/dev/null)\"; elif [ \"$(uname -s)\" = Darwin ]; then bootid=$(sysctl -n kern.bootsessionuuid 2>/dev/null); [ -n \"$bootid\" ] && echo \"boot-id:$bootid\"; fi; "
     "if [ -r /proc/meminfo ]; then while read -r memkey memvalue memrest; do if [ \"$memkey\" = MemTotal: ]; then mem=$memvalue; break; fi; done < /proc/meminfo; case \"$mem\" in \"\"|*[!0-9]*) ;; *) echo \"memtotal-kib:$mem\";; esac; elif [ \"$(uname -s)\" = Darwin ]; then membytes=$(sysctl -n hw.memsize 2>/dev/null); case \"$membytes\" in \"\"|*[!0-9]*) ;; *) echo \"memtotal-kib:$((membytes / 1024))\";; esac; fi; "
     "for f in /proc/device-tree/model /sys/class/dmi/id/product_name /sys/class/dmi/id/sys_vendor; do cat \"$f\" 2>/dev/null; echo; done; "
     "if [ \"$(uname -s)\" = Darwin ]; then sw_vers -productVersion 2>/dev/null; uname -m; sysctl -n machdep.cpu.brand_string 2>/dev/null; sysctl -n hw.model 2>/dev/null; fi; "
@@ -1675,10 +1710,16 @@ def ssh_probe_host(host, connect_timeout=4, password=None, strict_known=False, j
             except ValueError:
                 continue
             break
+    boot_id = None
+    for line in hardware_lines:
+        stripped = line.strip()
+        if stripped.startswith("boot-id:"):
+            boot_id = normalized_boot_id(stripped.split(":", 1)[1])
+            break
     raw_hardware = " ".join(line.strip() for line in hardware_lines if line.strip())
     raw_lower = raw_hardware.lower()
     hardware_parts = []
-    capability_prefixes = ("memtotal-kib:", "amd-dpm:", "amd-cap:", "amd-gpu:", "amd-device:", "ttm-pages:", "nv-powercap:", "nv-powercap-row:", "nv-clock:", "nv-clock-row:", "iogpu-wired:", "pmset:", "omarchy:", "powerprofiles:", "power-policy-conflict:", "intel-powercap:")
+    capability_prefixes = ("memtotal-kib:", "boot-id:", "amd-dpm:", "amd-cap:", "amd-gpu:", "amd-device:", "ttm-pages:", "nv-powercap:", "nv-powercap-row:", "nv-clock:", "nv-clock-row:", "iogpu-wired:", "pmset:", "omarchy:", "powerprofiles:", "power-policy-conflict:", "intel-powercap:")
     for line in hardware_lines:
         stripped = line.strip()
         if not stripped or stripped == "--HARDWARE--" or stripped.startswith(capability_prefixes):
@@ -1745,6 +1786,7 @@ def ssh_probe_host(host, connect_timeout=4, password=None, strict_known=False, j
         "sudo_nopasswd": sudo_nopasswd,
         "python": python_available,
         "uid": uid,
+        "boot_id": boot_id,
         "amd_power": amd_power,
         "amd_gpu": amd_gpu,
         "amd_powercap": amd_powercap,
@@ -1798,6 +1840,8 @@ def validate_remote_target(args):
         raise SystemExit(f"error: remote target {host} is not a supported Linux or Apple Silicon macOS system")
     if not info.get("python", False):
         raise SystemExit(f"error: remote target {host} does not have python3; install python3 before remote tuning")
+    if remote_probe_is_local_machine(info):
+        raise SystemExit(f"error: remote target {host} appears to be this machine; use local apply instead of SSH so rollback state cannot deadlock")
     sudo_secret = sudo_password_value(args)
     if (
         getattr(args, "command", None) != "status"
@@ -2142,6 +2186,17 @@ def validate_remote_plan(host, remote_path, targets, args, password, strict_know
         raise RuntimeError(f"remote plan validation failed on {host} before any tuning changes: {detail}")
 
 
+def remote_apply_timeout(target_group, args):
+    timeout = 900
+    if "firmware" in target_group:
+        timeout = max(timeout, 1800)
+    if benchmark_requested(args):
+        runs = int(getattr(args, "benchmark_runs", 1))
+        inference_timeout = int(getattr(args, "benchmark_timeout", 180))
+        timeout += 2 * (runs * (inference_timeout + 15) + 30)
+    return timeout
+
+
 def remote_apply(host, targets, args, line_callback=None, strict_known=None):
     password = password_value(args)
     if strict_known is None:
@@ -2153,6 +2208,17 @@ def remote_apply(host, targets, args, line_callback=None, strict_known=None):
         sudo_secret = sudo_password_value(args)
         sudo_password = bool(sudo_secret) and not args.dry_run and not remote_probe_is_root(getattr(args, "remote_probe_info", {}))
         completed_targets = []
+
+        def recover_interrupted_target(target_label, detail=None):
+            if args.dry_run:
+                return
+            detail = detail or "the remote apply did not confirm clean completion"
+            print(f"warning: {detail} during {target_label}; attempting interrupted remote rollback", file=sys.stderr, flush=True)
+            try:
+                remote_undo(host, [], args, interrupted=True, strict_known=strict_known)
+            except (KeyboardInterrupt, RuntimeError, OSError, subprocess.CalledProcessError, SystemExit) as recovery_error:
+                print(f"warning: interrupted remote rollback on {host} is incomplete: {exception_text(recovery_error)}", file=sys.stderr)
+
         if not args.dry_run:
             validate_remote_plan(host, remote_path, targets, args, password, strict_known=strict_known, jump=jump)
             args.apply_started = True
@@ -2167,26 +2233,26 @@ def remote_apply(host, targets, args, line_callback=None, strict_known=None):
             target_label = ",".join(target_group)
             argv = remote_argv(remote_path, target_group, args, streaming=streaming, sudo_password=sudo_password)
             remote_command = " ".join(shlex.quote(str(part)) for part in argv)
-            if streaming:
-                if index == 0:
-                    line_callback(f"+ ssh {host}: apply {', '.join(targets)} one target at a time")
-                input_text = sudo_secret + "\n" if sudo_password else None
-                returncode = stream_ssh_lines(host, remote_command, password, line_callback, input_text, strict_known=strict_known, jump=jump, cancel=cancel)
-            else:
-                tty = not sudo_password and not args.dry_run and sys.stdin.isatty()
-                if index == 0:
-                    print(f"+ ssh {host}: apply {', '.join(targets)} one target at a time", flush=True)
-                input_data = (sudo_secret + "\n").encode() if sudo_password else None
-                result = subprocess.run(ssh_command(host, remote_command, tty=tty, password=password, strict_known=strict_known, jump=jump), input=input_data, check=False, **ssh_kwargs(password))
-                returncode = result.returncode
+            try:
+                if streaming:
+                    if index == 0:
+                        line_callback(f"+ ssh {host}: apply {', '.join(targets)} one target at a time")
+                    input_text = sudo_secret + "\n" if sudo_password else None
+                    returncode = stream_ssh_lines(host, remote_command, password, line_callback, input_text, strict_known=strict_known, jump=jump, cancel=cancel)
+                else:
+                    tty = not sudo_password and not args.dry_run and sys.stdin.isatty()
+                    if index == 0:
+                        print(f"+ ssh {host}: apply {', '.join(targets)} one target at a time", flush=True)
+                    input_data = (sudo_secret + "\n").encode() if sudo_password else None
+                    result = subprocess.run(ssh_command(host, remote_command, tty=tty, password=password, strict_known=strict_known, jump=jump), input=input_data, check=False, timeout=remote_apply_timeout(target_group, args), **ssh_kwargs(password))
+                    returncode = result.returncode
+            except BaseException:
+                recover_interrupted_target(target_label)
+                raise
             if returncode:
                 if not args.dry_run:
                     detail = "SSH to the host dropped" if returncode == 255 else "the remote apply exited before confirming clean completion"
-                    print(f"warning: {detail} during {target_label}; attempting interrupted remote rollback", file=sys.stderr, flush=True)
-                    try:
-                        remote_undo(host, [], args, interrupted=True, strict_known=strict_known)
-                    except (KeyboardInterrupt, RuntimeError, OSError, subprocess.CalledProcessError, SystemExit) as recovery_error:
-                        print(f"warning: interrupted remote rollback on {host} is incomplete: {exception_text(recovery_error)}", file=sys.stderr)
+                    recover_interrupted_target(target_label, detail)
                 raise RuntimeError(f"remote apply failed on {host} while applying {target_label} ({returncode})")
             completed_targets.extend(target_group)
         args.apply_started = False
@@ -2235,7 +2301,7 @@ def remote_undo(host, targets, args, interrupted=False, strict_known=None):
             returncode = stream_ssh_lines(host, remote_command, password, lambda line: print(line, flush=True), sudo_secret + "\n", strict_known=strict_known, jump=jump)
         else:
             tty = not args.dry_run and sys.stdin.isatty()
-            result = subprocess.run(ssh_command(host, remote_command, tty=tty, password=password, strict_known=strict_known, jump=jump), check=False, **ssh_kwargs(password))
+            result = subprocess.run(ssh_command(host, remote_command, tty=tty, password=password, strict_known=strict_known, jump=jump), check=False, timeout=1800, **ssh_kwargs(password))
             returncode = result.returncode
         if returncode:
             raise RuntimeError(f"remote undo failed on {host} ({returncode})")
@@ -2413,6 +2479,9 @@ def cluster_greenlight(infos, args, require_sudo_nopasswd=False, targets=None):
         if info.get("error"):
             failures.append(f"{host}: SSH failed: {info['error']}")
             print(f"  ✗ {host} ({source}): SSH failed: {info['error']}")
+        elif host != "local" and remote_probe_is_local_machine(info):
+            failures.append(f"{host}: target is this machine; use local apply instead of SSH")
+            print(f"  ✗ {host} ({source}): target is this machine; use local apply instead of SSH")
         elif not info.get("linux") and not info.get("apple_silicon"):
             failures.append(f"{host}: not a supported Linux/macOS system")
             print(f"  ✗ {host} ({source}): not a supported Linux/macOS system")
@@ -2489,6 +2558,21 @@ def cluster_greenlight(infos, args, require_sudo_nopasswd=False, targets=None):
             if not args.dry_run and not remote_probe_is_root(info) and not info.get("sudo_nopasswd", False):
                 note += "; sudo may prompt"
             print(f"  ✓ {host} ({source}): {note}")
+    boot_owners = {}
+    duplicate_boots = []
+    for info in infos:
+        boot_id = normalized_boot_id(info.get("boot_id"))
+        if not boot_id or info.get("error"):
+            continue
+        owner = boot_owners.get(boot_id)
+        if owner and owner != info.get("host"):
+            duplicate_boots.append(f"{owner} and {info.get('host')} appear to be the same booted machine")
+        else:
+            boot_owners[boot_id] = info.get("host")
+    if duplicate_boots:
+        detail = "; ".join(dict.fromkeys(duplicate_boots))
+        failures.append("duplicate cluster target identity: " + detail)
+        print("  ✗ duplicate target identity: " + detail)
     kinds = {ssh_info_kind(info) for info in infos if (info.get("detected") or info.get("linux")) and not info.get("error")}
     mixed = len(kinds) > 1
     if mixed:
@@ -2532,6 +2616,7 @@ def local_cluster_info(args):
         "powerprofiles": bool(linux_power_profile()),
         "power_policy_conflicts": active_power_policy_conflicts(),
         "memtotal_kib": total_memory_kib(),
+        "boot_id": local_boot_id(),
         "description": description,
         "sudo_nopasswd": hasattr(os, "geteuid") and os.geteuid() == 0,
         "python": True,
@@ -2686,7 +2771,7 @@ def cluster(args):
     print("Use --dry-run first. Every host is probed before any mutation; peers are then processed one at a time and the first failure stops the sync.")
 
 def parse_cpu_value(value, force=False):
-    if str(value).lower() == "uncapped":
+    if str(value).strip().lower() == "uncapped":
         return "uncapped"
     try:
         mhz = int(value)
@@ -2697,7 +2782,7 @@ def parse_cpu_value(value, force=False):
 
 
 def parse_gpu_value(value, pcie=None):
-    if str(value).lower() == "uncapped":
+    if str(value).strip().lower() == "uncapped":
         return "uncapped"
     try:
         mhz = int(value)
@@ -2735,7 +2820,8 @@ def validate_tune_options(args):
         raise SystemExit("error: --readahead must be between 128 and 32768 KiB")
     if args.disk is not None and not valid_block_name(args.disk):
         raise SystemExit("error: invalid --disk name")
-    if args.display.lower() not in DISPLAY_CODES:
+    args.display = display_value(args.display)
+    if args.display not in DISPLAY_CODES:
         raise SystemExit("error: --display must be auto, 0.5, 1, 2, or 4")
     if args.services not in {"basic", "standard", "extended"}:
         raise SystemExit("error: --services must be basic, standard, or extended")
@@ -4074,6 +4160,15 @@ def apply_gpu(mhz, dry_run, state=None, gpu_index=None):
         if smi or dry_run:
             run_change(command, dry_run)
     selector_by_index = {row["index"]: nvidia_persistent_selector(row) for row in rows}
+    if not dry_run and smi:
+        applied_clocks = gpu_locked_clocks(smi)
+        for index in indices:
+            if index is None:
+                continue
+            selector = selector_by_index.get(index, str(index))
+            actual = applied_clocks.get(selector, applied_clocks.get(str(index)))
+            if actual is not None and int(float(actual)) != int(mhz):
+                print(f"warning: GPU {index} driver reported locked clock {actual} MHz after writing {mhz} MHz; the driver may clamp or quantise clock limits")
     entries = {selector_by_index.get(index, str(index)): mhz for index in indices if index is not None}
     try:
         existing_text = GPU_UNIT.read_text()
@@ -4258,8 +4353,16 @@ def apply_power(dry_run, state, args):
     persisted = {selector: watts for selector, watts in existing_entries.items() if selector in current_selectors and selector not in entries}
     persisted.update(entries)
     unit_entries = sorted(persisted.items())
-    for index, watts in entries.items():
+    for index, watts in sorted(watts_by_index.items()):
         run_change([smi or "/usr/bin/nvidia-smi", "-i", str(index), "-pl", fmt_watts(watts)], dry_run)
+    if not dry_run:
+        refreshed = {row["index"]: row.get("power_limit") for row in nvidia_gpu_inventory(smi)}
+        for index, watts in sorted(watts_by_index.items()):
+            actual = refreshed.get(index)
+            if actual is None:
+                raise RuntimeError(f"could not verify the NVIDIA power limit written to GPU {index}")
+            if abs(actual - watts) > 0.05:
+                print(f"warning: GPU {index} firmware/driver reported {fmt_watts(actual)} W after writing {fmt_watts(watts)} W; the driver may clamp or quantise power limits")
     write_change(GPU_POWER_UNIT, gpu_power_unit_text(unit_entries, smi or "/usr/bin/nvidia-smi"), dry_run)
     run_change(["systemctl", "daemon-reload"], dry_run)
     run_change(["systemctl", "enable", GPU_POWER_UNIT.name], dry_run)
@@ -4288,6 +4391,9 @@ for p in "$SYS"/policy*; do
                 if ! printf '%s' "$GOVERNOR" > "$p/scaling_governor" 2>/dev/null; then
                     echo "dgxgb10-cpu-cap: failed to write $p/scaling_governor" >&2
                     governor_failed=$((governor_failed + 1))
+                elif [ "$(cat "$p/scaling_governor" 2>/dev/null)" != "$GOVERNOR" ]; then
+                    echo "dgxgb10-cpu-cap: $p/scaling_governor did not verify as $GOVERNOR" >&2
+                    governor_failed=$((governor_failed + 1))
                 fi
                 ;;
             *)
@@ -4302,11 +4408,14 @@ for p in "$SYS"/policy*; do
         if [ "$minnow" -gt "$TARGET_KHZ" ]; then
             cat "$p/cpuinfo_min_freq" > "$p/scaling_min_freq" 2>/dev/null || true
         fi
-        if printf '%s' "$TARGET_KHZ" > "$p/scaling_max_freq" 2>/dev/null; then
-            applied=$((applied + 1))
-        else
+        if ! printf '%s' "$TARGET_KHZ" > "$p/scaling_max_freq" 2>/dev/null; then
             echo "dgxgb10-cpu-cap: failed to write $p/scaling_max_freq" >&2
             failed=$((failed + 1))
+        elif [ "$(cat "$p/scaling_max_freq" 2>/dev/null)" != "$TARGET_KHZ" ]; then
+            echo "dgxgb10-cpu-cap: $p/scaling_max_freq did not verify as $TARGET_KHZ" >&2
+            failed=$((failed + 1))
+        else
+            applied=$((applied + 1))
         fi
     fi
 done
@@ -4388,6 +4497,12 @@ def apply_cpu_uncapped(dry_run, state):
                 continue
             try:
                 path.write_text(str(row["hardware_max"]))
+                try:
+                    actual = int(path.read_text().strip())
+                except (OSError, ValueError):
+                    actual = None
+                if actual != row["hardware_max"]:
+                    failures.append(f"{path}: kernel reported {actual!r} after restoring {row['hardware_max']}")
             except OSError as exc:
                 failures.append(f"{path}: {exc}")
                 print(f"warning: could not restore {path}: {exc}", file=sys.stderr)
@@ -4793,7 +4908,7 @@ def nvidia_descriptor_present(pid):
 def scan_nvidia_fallback():
     rows = []
     try:
-        entries = list(Path("/proc").iterdir())
+        entries = sorted(Path("/proc").iterdir(), key=lambda entry: int(entry.name) if entry.name.isdigit() else -1)
     except OSError:
         return rows
     for entry in entries:
@@ -4983,8 +5098,24 @@ if __name__ == "__main__":
         pass
 """
 
+def root_owned_python3():
+    candidates = ["/usr/bin/python3", "/usr/local/bin/python3", sys.executable or "", shutil.which("python3") or ""]
+    seen = set()
+    for candidate in candidates:
+        if not candidate or candidate in seen:
+            continue
+        seen.add(candidate)
+        try:
+            path = Path(candidate)
+            if path.is_file() and os.access(path, os.X_OK) and path.stat().st_uid == 0:
+                return candidate
+        except OSError:
+            continue
+    raise RuntimeError("no root-owned executable python3 was found for the memory watchdog service")
+
+
 def memory_watchdog_unit_text():
-    python_path = sys.executable or shutil.which("python3") or "/usr/bin/python3"
+    python_path = root_owned_python3()
     if any(char.isspace() for char in python_path):
         raise RuntimeError(f"python3 path {python_path!r} contains whitespace and cannot be used safely in the watchdog service")
     if any(not char.isprintable() for char in python_path) or "%" in python_path:
@@ -5063,6 +5194,15 @@ def apply_memory(min_free_mb, watermark, dry_run, state, strict_validation=False
     write_change(MEMORY_SYSCTL, memory_sysctl_text(min_free_mb, watermark), dry_run)
     for key, value in settings.items():
         run_change(["sysctl", "-w", f"{key}={value}"], dry_run)
+    if not dry_run:
+        mismatches = []
+        for key, value in settings.items():
+            current_result = probe(["sysctl", "-n", key])
+            current = current_result.stdout.strip()
+            if current_result.returncode or current != value:
+                mismatches.append(f"{key}: kernel reported {current!r} after writing {value}")
+        if mismatches:
+            raise RuntimeError("memory sysctl verification incomplete: " + "; ".join(mismatches))
     apply_memory_watchdog(dry_run, state)
 
 
@@ -5423,6 +5563,7 @@ def apply_storage(kb, device, dry_run, state, strict=False):
         current = None
     if strict and not sysfs.exists():
         raise RuntimeError(f"{sysfs} does not exist")
+    print(f"+ set {sysfs} to {kb} KiB")
     if not dry_run:
         if not sysfs.exists():
             raise RuntimeError(f"{sysfs} does not exist")
@@ -5435,7 +5576,6 @@ def apply_storage(kb, device, dry_run, state, strict=False):
             actual = None
         if actual != kb:
             print(f"warning: kernel reported {actual if actual is not None else 'an unreadable value'} KiB after writing {kb} KiB to {sysfs}; the device or block layer may clamp readahead")
-    print(f"+ set {sysfs} to {kb} KiB")
     content = (
         "# Managed by systemoptimiser. Remove with: systemoptimiser undo storage\n"
         f'ACTION=="add|change", SUBSYSTEM=="block", KERNEL=="{name}", ATTR{{queue/read_ahead_kb}}="{kb}"\n'
@@ -5451,7 +5591,7 @@ DISPLAY_NAMES = {0: "Auto", 1: "0.5 GB", 2: "1 GB", 3: "2 GB", 5: "4 GB"}
 
 
 def display_value(value):
-    return str(value).lower().removesuffix("gb")
+    return str(value).strip().lower().removesuffix("gb")
 
 
 def display_status():
@@ -5534,7 +5674,7 @@ def display_supported():
 
 
 def apply_display(mode_name, dry_run, state):
-    key = mode_name.lower()
+    key = display_value(mode_name)
     if key not in DISPLAY_CODES:
         raise SystemExit("error: --display must be auto, 0.5, 1, 2, or 4")
     if not display_supported():
@@ -5699,6 +5839,9 @@ def apply_thp(dry_run, state, args=None):
     if not available:
         print("skip THP experiment: transparent hugepage sysfs controls are unavailable")
         return False
+    if len(available) != len(paths) and not dry_run:
+        missing = [str(path) for _key, path, _desired in paths if not path.exists()]
+        raise RuntimeError("transparent hugepage sysfs controls are incomplete; refusing a partial THP experiment (missing: " + ", ".join(missing) + ")")
     if not dry_run:
         unreadable = []
         unknown = []
@@ -5721,7 +5864,11 @@ def apply_thp(dry_run, state, args=None):
             failures.append(f"{path}: {exc}")
             continue
         if current is None:
-            print(f"skip {path}: could not determine the active THP mode")
+            message = f"{path}: could not determine the active THP mode"
+            if dry_run:
+                print(f"skip {path}: could not determine the active THP mode")
+            else:
+                failures.append(message)
             continue
         remember(state, key, current)
         if current == desired:
@@ -5731,6 +5878,9 @@ def apply_thp(dry_run, state, args=None):
         if not dry_run:
             try:
                 path.write_text(desired)
+                verified = thp_mode_from_sysfs(path.read_text())
+                if verified != desired:
+                    failures.append(f"{path}: kernel reported {verified!r} after writing {desired!r}")
             except OSError as exc:
                 failures.append(f"{path}: {exc}")
                 print(f"warning: could not write {path}: {exc}", file=sys.stderr)
@@ -5742,6 +5892,8 @@ def apply_thp(dry_run, state, args=None):
 def apply_driver(mode, dry_run, state):
     if mode not in {"numa", "driver"}:
         raise SystemExit("error: apply driver requires --coherent-mode numa or driver")
+    if module_builtin_in_kernel("nvidia") and not dry_run:
+        raise SystemExit("error: the NVIDIA kernel driver is built into this kernel; modprobe.d options cannot apply to built-in modules")
     conflicts = conflicting_module_option_configs("nvidia", "NVreg_CoherentGPUMemoryMode", COHERENT_CONF)
     if conflicts and not dry_run:
         raise SystemExit("error: conflicting NVIDIA coherent-memory configuration exists in " + ", ".join(str(path) for path in conflicts))
@@ -5847,9 +5999,21 @@ def apply_firmware_refresh(refresh_time, dry_run, state):
         print("note: firmware metadata refresh remains on the vendor fwupd timer")
 
 
+def validate_firmware_refresh_choice(refresh_time, dry_run):
+    if refresh_time != "vendor" or dry_run or not FWUPD_REFRESH_DROPIN.exists():
+        return
+    try:
+        existing = FWUPD_REFRESH_DROPIN.read_text()
+    except (OSError, UnicodeDecodeError) as exc:
+        raise RuntimeError(f"could not inspect {FWUPD_REFRESH_DROPIN}; refusing service changes before rollback-safe firmware schedule removal: {exc}") from exc
+    if not managed_by_optimiser(existing):
+        raise SystemExit(f"error: {FWUPD_REFRESH_DROPIN} is not managed by this utility; refusing to remove a custom fwupd schedule")
+
+
 def apply_services(mode, keep_dashboard, refresh_time, dry_run, state):
     if mode not in {"basic", "standard", "extended"}:
         raise SystemExit("error: --services must be basic, standard, or extended")
+    validate_firmware_refresh_choice(refresh_time, dry_run)
     for unit in selected_services(mode, keep_dashboard):
         if not unit_exists(unit):
             print(f"skip {unit}: not installed")
@@ -6235,13 +6399,11 @@ BENCHMARK_DELAYED_TARGETS = {"time", "display", "headless", "driver", "cppc", "a
 
 
 def parse_tokens_per_second(text):
-    for line in reversed(str(text or "").splitlines()):
-        stripped = line.strip()
-        if not stripped:
-            continue
-        if stripped.startswith("{"):
+    lines = [line.strip() for line in str(text or "").splitlines() if line.strip()]
+    for line in reversed(lines):
+        if line.startswith("{"):
             try:
-                payload = json.loads(stripped)
+                payload = json.loads(line)
             except json.JSONDecodeError:
                 payload = None
             if isinstance(payload, dict):
@@ -6250,11 +6412,12 @@ def parse_tokens_per_second(text):
                     if value is not None and value > 0:
                         return value
         for pattern in (TOKEN_RATE_JSON_RE, TOKEN_RATE_LABEL_RE, TOKEN_RATE_NUMBER_RE):
-            match = pattern.search(stripped)
+            match = pattern.search(line)
             if match:
                 return float(match.group(1))
-        if re.fullmatch(r"[0-9]+(?:\.[0-9]+)?", stripped):
-            return float(stripped)
+    for line in reversed(lines):
+        if re.fullmatch(r"[0-9]+(?:\.[0-9]+)?", line):
+            return float(line)
     return None
 
 
@@ -6269,10 +6432,23 @@ def benchmark_shell_argv(command):
 BENCHMARK_OUTPUT_TAIL_BYTES = 256 * 1024
 
 
+def benchmark_shell_cwd():
+    user = os.environ.get("SUDO_USER", "")
+    if not (hasattr(os, "geteuid") and os.geteuid() == 0 and user and user != "root"):
+        return None
+    try:
+        import pwd
+
+        home = pwd.getpwnam(user).pw_dir
+    except (ImportError, KeyError):
+        return None
+    return home if home and Path(home).is_dir() else None
+
+
 def run_benchmark_shell(command, timeout, cancel=None):
     argv = benchmark_shell_argv(command)
     try:
-        process = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True)
+        process = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True, cwd=benchmark_shell_cwd())
     except OSError as exc:
         return subprocess.CompletedProcess(argv, 127, "", str(exc))
     stdout_tail = bytearray()
@@ -6566,6 +6742,10 @@ def memory_copy_benchmark(size_mib=64, min_seconds=0.5, max_passes=10000, cancel
 
 
 def run_builtin_benchmark(size_mib=64, cancel=None):
+    available_kib = meminfo_value("MemAvailable", None) if platform.system() == "Linux" else None
+    required_kib = int(size_mib) * 2 * 1024 + 256 * 1024
+    if available_kib is not None and available_kib < required_kib:
+        return {"ok": False, "error": f"insufficient available memory for a safe memory-copy benchmark: need about {required_kib // 1024} MiB, have {available_kib // 1024} MiB"}
     try:
         result, samples, _elapsed, sampler_errors = run_monitored(lambda: memory_copy_benchmark(size_mib, cancel=cancel))
     except (MemoryError, OSError, RuntimeError) as exc:
@@ -9385,6 +9565,9 @@ def validate_experiment_values(targets, args):
         mode = getattr(args, "coherent_mode", None)
         if mode not in {"numa", "driver"}:
             raise SystemExit("error: apply driver requires --coherent-mode numa or driver")
+        strict_check = not args.dry_run or getattr(args, "strict_validation", False)
+        if module_builtin_in_kernel("nvidia") and strict_check:
+            raise SystemExit("error: the NVIDIA kernel driver is built into this kernel; modprobe.d options cannot apply to built-in modules")
         conflicts = conflicting_module_option_configs("nvidia", "NVreg_CoherentGPUMemoryMode", COHERENT_CONF)
         if conflicts and (not args.dry_run or getattr(args, "strict_validation", False)):
             raise SystemExit("error: conflicting NVIDIA coherent-memory configuration exists in " + ", ".join(str(path) for path in conflicts))
@@ -11512,9 +11695,15 @@ def _undo_unlocked(args):
                         thp_failures.append(f"{path}: invalid recorded mode {value!r}")
                         continue
                     print(f"+ restore {path} to {value}")
-                    if not args.dry_run and path.exists():
+                    if not args.dry_run:
+                        if not path.exists():
+                            thp_failures.append(f"{path}: transparent hugepage knob disappeared")
+                            continue
                         try:
                             path.write_text(str(value))
+                            verified = thp_mode_from_sysfs(path.read_text())
+                            if verified != str(value):
+                                thp_failures.append(f"{path}: kernel reported {verified!r} after restoring {value!r}")
                         except OSError as exc:
                             thp_failures.append(f"{path}: {exc}")
                             print(f"warning: could not restore {path}: {exc}", file=sys.stderr)
@@ -11778,6 +11967,9 @@ def _undo_unlocked(args):
 
 
 def undo(args):
+    if getattr(args, "host", None):
+        _undo_unlocked(args)
+        return
     with state_lock(args.dry_run):
         _undo_unlocked(args)
 
