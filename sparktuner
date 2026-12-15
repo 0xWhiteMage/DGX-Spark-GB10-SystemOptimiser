@@ -83,6 +83,7 @@ DISPLAY_STATUS = Path("/sys/firmware/efi/efivars/NvidiaDispFrmStatus-284e19b9-23
 FWUPD_REFRESH_TIMER = "fwupd-refresh.timer"
 FWUPD_REFRESH_DROPIN = Path("/etc/systemd/system/fwupd-refresh.timer.d/10-sparktuner-schedule.conf")
 PROTECT_SSH_DROPIN = Path("/etc/systemd/system/ssh.service.d/10-sparktuner-protect.conf")
+PROTECT_SSHD_DROPIN = Path("/etc/systemd/system/sshd.service.d/10-sparktuner-protect.conf")
 PROTECT_JOURNALD_DROPIN = Path("/etc/systemd/system/systemd-journald.service.d/10-sparktuner-protect.conf")
 PROTECT_USER_SLICE_DROPIN = Path("/etc/systemd/system/user.slice.d/10-sparktuner-protect.conf")
 COHERENT_CONF = Path("/etc/modprobe.d/zz-dgxgb10-coherent.conf")
@@ -109,7 +110,7 @@ MANAGED_FILES = {
     "docker": (DOCKER_DAEMON_JSON,),
     "wifi": (WIFI_POWERSAVE_CONF,),
     "kdump": (GRUB_MAIN, KDUMP_GRUB_DROPIN),
-    "protect": (PROTECT_SSH_DROPIN, PROTECT_JOURNALD_DROPIN, PROTECT_USER_SLICE_DROPIN),
+    "protect": (PROTECT_SSH_DROPIN, PROTECT_SSHD_DROPIN, PROTECT_JOURNALD_DROPIN, PROTECT_USER_SLICE_DROPIN),
     "driver": (COHERENT_CONF,),
     "cppc": (CPPC_CONF,),
     "amdmem": (AMD_TTM_CONF,),
@@ -3360,6 +3361,8 @@ def apply_amd_power(dry_run, state, args):
     fallback_card = selected_cards[0] if selected_cards else "card0"
     for name in sorted(states or {f"/sys/class/drm/{fallback_card}/device/power_dpm_force_performance_level": "auto"}):
         write_change(Path(name), mode + "\n", dry_run)
+        if not dry_run and sysfs_text(name) != mode:
+            raise RuntimeError(f"AMD power level at {name} did not verify as {mode}")
     print("note: AMD GPU performance level is immediate and normally resets at reboot; validate thermals and power draw")
 
 
@@ -3467,6 +3470,15 @@ def apply_amd_power_cap(dry_run, state, args):
     for row in selected:
         write_change(row["power_cap_path"], str(plan[row["card"]]) + "\n", dry_run)
         print(f"note: {row['card']} AMD power cap target is {plan[row['card']] / 1_000_000:g} W")
+        if not dry_run:
+            try:
+                actual = sysfs_int(row["power_cap_path"])
+            except OSError:
+                actual = None
+            if actual is None:
+                raise RuntimeError(f"could not verify the AMD power cap written to {row['power_cap_path']}")
+            if actual != plan[row["card"]]:
+                print(f"warning: {row['card']} firmware/driver reported {actual / 1_000_000:g} W after writing {plan[row['card']] / 1_000_000:g} W; the driver may clamp or quantise power1_cap")
         if row.get("integrated_hint"):
             print(f"note: {row['card']} appears integrated; power1_cap may constrain the APU/SoC rather than only the graphics engine")
     print("note: AMD power cap is immediate and normally resets at reboot; measure prompt eval, generation, watts, temperature, and output stability before keeping it")
@@ -5548,13 +5560,15 @@ def protect_user_slice_content():
 
 
 def apply_protect(dry_run, state):
-    if unit_exists("ssh.service"):
-        remember_file_original(state, PROTECT_SSH_DROPIN)
-        write_change(PROTECT_SSH_DROPIN, protect_service_content("128M"), dry_run)
-        if unit_state("ssh.service").get("active") != "active":
-            print("note: ssh.service is not active; if ssh.socket is enabled, new sessions may still be socket-activated")
+    ssh_units = [(unit, path) for unit, path in (("ssh.service", PROTECT_SSH_DROPIN), ("sshd.service", PROTECT_SSHD_DROPIN)) if unit_exists(unit)]
+    if ssh_units:
+        unit, path = ssh_units[0]
+        remember_file_original(state, path)
+        write_change(path, protect_service_content("128M"), dry_run)
+        if unit_state(unit).get("active") != "active":
+            print(f"note: {unit} is not active; if an SSH socket is enabled, new sessions may still be socket-activated")
     else:
-        print("skip ssh.service: not installed")
+        print("skip SSH service protection: neither ssh.service nor sshd.service is installed")
     if unit_exists("systemd-journald.service"):
         remember_file_original(state, PROTECT_JOURNALD_DROPIN)
         write_change(PROTECT_JOURNALD_DROPIN, protect_service_content("256M"), dry_run)
@@ -6125,7 +6139,7 @@ def ssh_recovery_available():
     for unit in ("ssh.service", "sshd.service"):
         if unit_exists(unit):
             state = unit_state(unit)
-            if state.get("active") == "active" or state.get("enabled") in {"enabled", "static", "indirect"}:
+            if state.get("enabled") in {"enabled", "static", "indirect"}:
                 return True
     for unit in ("ssh.socket", "sshd.socket"):
         if unit_exists(unit) and unit_state(unit).get("enabled") in {"enabled", "static", "indirect"}:
@@ -6213,21 +6227,22 @@ def run_benchmark_shell(command, timeout, cancel=None):
 
     deadline = time.monotonic() + timeout
     try:
-        while process.poll() is None:
-            if cancel is not None and cancel.is_set():
-                terminate()
-                raise KeyboardInterrupt
-            if time.monotonic() >= deadline:
-                stdout, stderr = terminate()
-                stderr = (stderr or "") + f"\nbenchmark timed out after {timeout}s"
-                return subprocess.CompletedProcess(argv, 124, stdout, stderr)
-            time.sleep(0.1)
+        while True:
+            try:
+                stdout, stderr = process.communicate(timeout=0.1)
+                return subprocess.CompletedProcess(argv, process.returncode, stdout, stderr)
+            except subprocess.TimeoutExpired:
+                if cancel is not None and cancel.is_set():
+                    terminate()
+                    raise KeyboardInterrupt
+                if time.monotonic() >= deadline:
+                    stdout, stderr = terminate()
+                    stderr = (stderr or "") + f"\nbenchmark timed out after {timeout}s"
+                    return subprocess.CompletedProcess(argv, 124, stdout, stderr)
     except BaseException:
         if process.poll() is None:
             terminate()
         raise
-    stdout, stderr = process.communicate()
-    return subprocess.CompletedProcess(argv, process.returncode, stdout, stderr)
 
 
 def nvidia_load_metrics(smi):
@@ -6537,6 +6552,20 @@ def execute_benchmark(args):
     return result
 
 
+def merge_successful_benchmark_measurement(current, measurement):
+    if current is None:
+        return measurement
+    if not isinstance(measurement, dict):
+        return current
+    merged = dict(current)
+    for key in ("memory_copy", "inference"):
+        latest = measurement.get(key)
+        if isinstance(latest, dict) and latest.get("ok"):
+            merged[key] = latest
+    merged["ok"] = any(isinstance(merged.get(key), dict) and merged[key].get("ok") for key in ("memory_copy", "inference"))
+    return merged
+
+
 def benchmark_requested(args):
     return bool(getattr(args, "benchmark", False) or getattr(args, "benchmark_command", None))
 
@@ -6667,6 +6696,8 @@ def print_benchmark_target_result(entry):
         print(f"benchmark {target}: {detail}")
     elif entry.get("errors"):
         print(f"benchmark {target}: " + "; ".join(entry["errors"]))
+    elif isinstance(entry.get("after"), dict) and entry["after"]:
+        print(f"benchmark {target}: after " + benchmark_metric_brief(entry["after"]) + "; no before/after delta is available")
     else:
         print(f"benchmark {target}: no parseable benchmark metric")
 
@@ -6689,7 +6720,9 @@ def load_benchmark_reports(path=None):
 
 @contextlib.contextmanager
 def benchmark_file_lock(path):
-    lock_path = Path(path).with_name(Path(path).name + ".lock")
+    path = Path(path)
+    mkdir_persistently(path.parent)
+    lock_path = path.with_name(path.name + ".lock")
     fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
     try:
         fcntl.flock(fd, fcntl.LOCK_EX)
@@ -9442,8 +9475,7 @@ def _apply_targets_unlocked(targets, args):
                         warnings = benchmark_warnings(measurement)
                         if warnings:
                             entry["warnings"] = warnings
-                        if measurement.get("ok"):
-                            current_measurement = measurement
+                        current_measurement = merge_successful_benchmark_measurement(current_measurement, measurement)
                     benchmark_report["targets"].append(entry)
                     print_benchmark_target_result(entry)
                     save_benchmark_report(benchmark_report, replace=True)
@@ -10654,12 +10686,9 @@ def benchmark_metric_brief(metrics):
     return ", ".join(pieces) or "no parseable metrics"
 
 
-def print_benchmark_evidence(path=None):
-    reports = load_benchmark_reports(path)
-    if not reports:
-        return
-    report = reports[-1]
-    print("\nbenchmark evidence:")
+def print_benchmark_report(report):
+    label = "apply" if report.get("kind") == "apply" else "standalone"
+    print(f"\nbenchmark evidence ({label}):")
     print("  latest: " + str(report.get("started_utc", "unknown time")) + "; sequential measurements are noisy and not independent proof of causation")
     if report.get("kind") == "apply" and not report.get("finished_utc"):
         print("  status: interrupted or incomplete; only completed target evidence is shown")
@@ -10692,7 +10721,14 @@ def print_benchmark_evidence(path=None):
             if row.get("status") == "skipped":
                 print(f"  {target}: skipped")
                 continue
-            detail = row.get("delta_text") if isinstance(row.get("delta_text"), str) and row.get("delta_text") else benchmark_metric_brief(row.get("after", {}))
+            before_metrics = row.get("before", {}) if isinstance(row.get("before"), dict) else {}
+            after_metrics = row.get("after", {}) if isinstance(row.get("after"), dict) else {}
+            if before_metrics or after_metrics:
+                detail = "before " + benchmark_metric_brief(before_metrics) + "; after " + benchmark_metric_brief(after_metrics)
+                if isinstance(row.get("delta_text"), str) and row.get("delta_text"):
+                    detail += "; delta " + row["delta_text"]
+            else:
+                detail = row.get("delta_text") if isinstance(row.get("delta_text"), str) and row.get("delta_text") else benchmark_metric_brief(after_metrics)
             row_errors = row.get("errors", [])
             if isinstance(row_errors, list) and row_errors:
                 detail += "; errors: " + "; ".join(str(error) for error in row_errors[:2])
@@ -10709,6 +10745,21 @@ def print_benchmark_evidence(path=None):
     warnings = report.get("warnings", [])
     if isinstance(warnings, list) and warnings:
         print("  warnings: " + "; ".join(str(warning) for warning in warnings[:3]))
+
+
+def print_benchmark_evidence(path=None):
+    reports = load_benchmark_reports(path)
+    if not reports:
+        return
+    latest_apply = next((report for report in reversed(reports) if report.get("kind") == "apply"), None)
+    latest_standalone = next((report for report in reversed(reports) if report.get("kind") == "standalone"), None)
+    shown = []
+    for report in (latest_apply, latest_standalone):
+        if report is not None and all(report is not existing for existing in shown):
+            shown.append(report)
+            print_benchmark_report(report)
+    if not shown:
+        print_benchmark_report(reports[-1])
 
 
 def bench(args):
@@ -11021,7 +11072,7 @@ def clear_completed_undo_originals(state, target):
         exact.add("service.kdump-tools.service")
         prefixes.update({"file./etc/default/grub", "filemeta./etc/default/grub"})
     elif target == "protect":
-        exact.update(file_keys(PROTECT_SSH_DROPIN, PROTECT_JOURNALD_DROPIN, PROTECT_USER_SLICE_DROPIN))
+        exact.update(file_keys(PROTECT_SSH_DROPIN, PROTECT_SSHD_DROPIN, PROTECT_JOURNALD_DROPIN, PROTECT_USER_SLICE_DROPIN))
     elif target == "driver":
         exact.update(file_keys(COHERENT_CONF))
     elif target == "cppc":

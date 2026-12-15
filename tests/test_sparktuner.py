@@ -138,6 +138,27 @@ class UtilityTests(unittest.TestCase):
         self.assertTrue(result["ok"])
         self.assertIn("telemetry broke", result["sampler_error"])
 
+    def test_benchmark_shell_drains_large_output_before_timeout(self):
+        command = "python3 -c 'import sys; sys.stdout.write(\"x\" * 200000); print(\"tokens_per_second=3\")'"
+        completed = mod.run_benchmark_shell(command, 5)
+        self.assertEqual(completed.returncode, 0)
+        self.assertIn("tokens_per_second=3", completed.stdout)
+
+    def test_benchmark_measurement_merge_keeps_last_successful_metric_independently(self):
+        baseline = {
+            "memory_copy": {"ok": True, "copy_mib_s": 100.0},
+            "inference": {"ok": True, "tokens_per_second": 20.0},
+        }
+        partial = {
+            "memory_copy": {"ok": False, "error": "interrupted"},
+            "inference": {"ok": True, "tokens_per_second": 22.0},
+        }
+        merged = mod.merge_successful_benchmark_measurement(baseline, partial)
+        self.assertEqual(mod.benchmark_metric_values(merged), {"memory_copy_mib_s": 100.0, "tokens_per_second": 22.0})
+        failed = {"memory_copy": {"ok": False, "error": "interrupted"}, "inference": {"ok": False, "error": "failed"}}
+        merged = mod.merge_successful_benchmark_measurement(merged, failed)
+        self.assertEqual(mod.benchmark_metric_values(merged), {"memory_copy_mib_s": 100.0, "tokens_per_second": 22.0})
+
     def test_benchmark_shell_uses_sudo_invoking_user_when_available(self):
         with mock.patch.object(mod.os, "geteuid", return_value=0), mock.patch.dict(mod.os.environ, {"SUDO_USER": "alice"}), mock.patch.object(mod.shutil, "which", return_value="/usr/bin/sudo"):
             argv = mod.benchmark_shell_argv("printf ok")
@@ -178,15 +199,29 @@ class UtilityTests(unittest.TestCase):
         self.assertIn("inference telemetry warning: gpu probe failed", warnings)
 
     def test_benchmark_shell_kills_child_on_direct_keyboard_interrupt(self):
+        real_popen = mod.subprocess.Popen
         real_sleep = mod.time.sleep
         with tempfile.TemporaryDirectory() as td:
             pid_path = Path(td) / "pid"
 
-            def interrupt_sleep(duration):
-                real_sleep(0.2)
-                raise KeyboardInterrupt
+            def popen(*args, **kwargs):
+                process = real_popen(*args, **kwargs)
+                real_communicate = process.communicate
+                raised = {"value": False}
 
-            with mock.patch.object(mod.time, "sleep", side_effect=interrupt_sleep), self.assertRaises(KeyboardInterrupt):
+                def communicating(timeout=None):
+                    if not raised["value"]:
+                        deadline = mod.time.monotonic() + 2
+                        while not pid_path.exists() and mod.time.monotonic() < deadline:
+                            real_sleep(0.01)
+                        raised["value"] = True
+                        raise KeyboardInterrupt
+                    return real_communicate(timeout=timeout)
+
+                process.communicate = communicating
+                return process
+
+            with mock.patch.object(mod.subprocess, "Popen", side_effect=popen), self.assertRaises(KeyboardInterrupt):
                 mod.run_benchmark_shell(f"echo $$ > {pid_path}; sleep 30", 10)
             self.assertTrue(pid_path.exists())
             with self.assertRaises(ProcessLookupError):
@@ -284,12 +319,26 @@ class UtilityTests(unittest.TestCase):
         self.assertEqual(argv[argv.index("--benchmark-runs") + 1], "2")
         self.assertEqual(argv[argv.index("--benchmark-command") + 1], "printf 'tokens_per_second=1'")
 
+    def test_benchmark_target_result_shows_after_metrics_when_delta_is_unavailable(self):
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            mod.print_benchmark_target_result({"target": "cpu", "after": {"memory_copy_mib_s": 120.0}})
+        self.assertIn("after memory 120 MiB/s", output.getvalue())
+        self.assertIn("no before/after delta", output.getvalue())
+
     def test_benchmark_report_round_trip(self):
         with tempfile.TemporaryDirectory() as temp:
             path = Path(temp) / "benchmarks.json"
             report = {"kind": "standalone", "started_utc": "2026-01-01T00:00:00Z", "metrics": {"memory_copy_mib_s": 100}}
             mod.save_benchmark_report(report, path)
             self.assertEqual(mod.load_benchmark_reports(path), [report])
+
+    def test_benchmark_report_save_creates_missing_state_directory(self):
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / "missing" / "benchmarks.json"
+            mod.save_benchmark_report({"kind": "standalone", "report_id": "new"}, path)
+            self.assertTrue(path.exists())
+            self.assertEqual(mod.load_benchmark_reports(path)[0]["report_id"], "new")
 
     def test_benchmark_report_replace_updates_in_progress_report(self):
         with tempfile.TemporaryDirectory() as td:
@@ -321,7 +370,7 @@ class UtilityTests(unittest.TestCase):
                 "kind": "apply",
                 "started_utc": "2026-01-01T00:00:00Z",
                 "baseline": {"metrics": {"memory_copy_mib_s": 100, "tokens_per_second": 10}, "telemetry": {"max_thermal_c": 45}},
-                "targets": [{"target": "power", "after": {"memory_copy_mib_s": 110, "tokens_per_second": 11}, "delta_text": "memory +10%", "telemetry": {"max_thermal_c": 55}}],
+                "targets": [{"target": "power", "before": {"memory_copy_mib_s": 100, "tokens_per_second": 10}, "after": {"memory_copy_mib_s": 110, "tokens_per_second": 11}, "delta_text": "memory +10%", "telemetry": {"max_thermal_c": 55}}],
             }
             mod.save_benchmark_report(report, path)
             output = io.StringIO()
@@ -330,8 +379,25 @@ class UtilityTests(unittest.TestCase):
         text = output.getvalue()
         self.assertIn("baseline: memory 100 MiB/s, 10.00 tokens/s", text)
         self.assertIn("telemetry: max temp 45.0 C", text)
-        self.assertIn("power: memory +10%", text)
+        self.assertIn("power: before memory 100 MiB/s, 10.00 tokens/s; after memory 110 MiB/s, 11.00 tokens/s; delta memory +10%", text)
         self.assertIn("max temp 55.0 C", text)
+
+    def test_print_benchmark_evidence_shows_latest_apply_and_standalone_reports(self):
+        reports = [
+            {"kind": "apply", "started_utc": "apply-time", "baseline": {"metrics": {"memory_copy_mib_s": 100}}, "targets": [{"target": "cpu", "delta_text": "memory +5%"}]},
+            {"kind": "standalone", "started_utc": "standalone-time", "metrics": {"memory_copy_mib_s": 120}},
+        ]
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / "benchmarks.json"
+            path.write_text(json.dumps({"version": 1, "reports": reports}))
+            output = io.StringIO()
+            with contextlib.redirect_stdout(output):
+                mod.print_benchmark_evidence(path)
+        text = output.getvalue()
+        self.assertIn("benchmark evidence (apply)", text)
+        self.assertIn("cpu: memory +5%", text)
+        self.assertIn("benchmark evidence (standalone)", text)
+        self.assertIn("standalone bench: memory 120 MiB/s", text)
 
     def test_apply_benchmark_records_per_target_delta(self):
         args = types.SimpleNamespace(dry_run=False, benchmark=True, benchmark_command=None, benchmark_runs=1, benchmark_timeout=10, benchmark_memory_mib=16, strict_validation=True, cancel_apply=None, cpu="3000", governor="schedutil", force=False)
@@ -1365,7 +1431,7 @@ AC Power:
         args = types.SimpleNamespace(amd_power="high")
         paths = {"/sys/class/drm/card0/device/power_dpm_force_performance_level": "auto"}
         writes = []
-        with mock.patch.object(mod, "amd_power_states", return_value=paths), mock.patch.object(mod, "write_change", side_effect=lambda path, text, dry: writes.append((str(path), text))), contextlib.redirect_stdout(io.StringIO()):
+        with mock.patch.object(mod, "amd_power_states", return_value=paths), mock.patch.object(mod, "sysfs_text", return_value="high"), mock.patch.object(mod, "write_change", side_effect=lambda path, text, dry: writes.append((str(path), text))), contextlib.redirect_stdout(io.StringIO()):
             mod.apply_amd_power(False, state, args)
         self.assertEqual(state["originals"]["amd_power_levels"], paths)
         self.assertEqual(writes, [("/sys/class/drm/card0/device/power_dpm_force_performance_level", "high\n")])
@@ -1557,12 +1623,18 @@ AC Power:
         with self.assertRaisesRegex(SystemExit, "rounds to zero microW"):
             mod.amd_power_cap_plan("0.0000001", [floorless])
 
+    def test_amd_power_apply_rejects_unverified_power_level_write(self):
+        state = {"originals": {}}
+        paths = {"/sys/class/drm/card0/device/power_dpm_force_performance_level": "auto"}
+        with mock.patch.object(mod, "amd_power_states", return_value=paths), mock.patch.object(mod, "sysfs_text", return_value="auto"), mock.patch.object(mod, "write_change"), contextlib.redirect_stdout(io.StringIO()), self.assertRaisesRegex(RuntimeError, "did not verify"):
+            mod.apply_amd_power(False, state, types.SimpleNamespace(amd_power="high"))
+
     def test_amd_power_cap_apply_and_undo_restore_recorded_sysfs_values(self):
         row = self.amd_cap_row()
         state = {"originals": {}}
         args = types.SimpleNamespace(amd_power_cap="90%", amd_device="card0")
         writes = []
-        with mock.patch.object(mod, "amd_gpu_inventory", return_value=[row]), mock.patch.object(mod, "write_change", side_effect=lambda path, text, dry: writes.append((str(path), text))), contextlib.redirect_stdout(io.StringIO()):
+        with mock.patch.object(mod, "amd_gpu_inventory", return_value=[row]), mock.patch.object(mod, "sysfs_int", return_value=272700000), mock.patch.object(mod, "write_change", side_effect=lambda path, text, dry: writes.append((str(path), text))), contextlib.redirect_stdout(io.StringIO()):
             mod.apply_amd_power_cap(False, state, args)
         cap_path = str(row["power_cap_path"])
         self.assertEqual(state["originals"]["amd_power_caps"], {cap_path: 303000000})
@@ -1575,6 +1647,15 @@ AC Power:
         call = write_text.call_args
         self.assertEqual(str(call.args[0]), cap_path)
         self.assertEqual(call.args[1], "303000000\n")
+
+    def test_amd_power_cap_apply_warns_when_driver_clamps_written_value(self):
+        row = self.amd_cap_row()
+        state = {"originals": {}}
+        args = types.SimpleNamespace(amd_power_cap="90%", amd_device="card0")
+        output = io.StringIO()
+        with mock.patch.object(mod, "amd_gpu_inventory", return_value=[row]), mock.patch.object(mod, "sysfs_int", return_value=250000000), mock.patch.object(mod, "write_change"), contextlib.redirect_stdout(output):
+            mod.apply_amd_power_cap(False, state, args)
+        self.assertIn("reported 250 W after writing 272.7 W", output.getvalue())
 
     def test_amd_memory_limit_validation_and_config_generation(self):
         gib, pages = mod.parse_amd_memory_limit("65%", 131072, 4096)
@@ -1603,13 +1684,13 @@ AC Power:
         state = {"originals": {}}
         args = types.SimpleNamespace(amd_power="high", amd_device="card1")
         writes = []
-        with mock.patch.object(mod, "amd_power_states", return_value=states), mock.patch.object(mod, "write_change", side_effect=lambda path, text, dry: writes.append((str(path), text))), contextlib.redirect_stdout(io.StringIO()):
+        with mock.patch.object(mod, "amd_power_states", return_value=states), mock.patch.object(mod, "sysfs_text", return_value="high"), mock.patch.object(mod, "write_change", side_effect=lambda path, text, dry: writes.append((str(path), text))), contextlib.redirect_stdout(io.StringIO()):
             mod.apply_amd_power(False, state, args)
         self.assertEqual(writes, [("/sys/class/drm/card1/device/power_dpm_force_performance_level", "high\n")])
         self.assertEqual(state["originals"]["amd_power_levels"], {"/sys/class/drm/card1/device/power_dpm_force_performance_level": "low"})
 
         state = {"originals": {}}
-        with mock.patch.object(mod, "amd_power_states", return_value=states), mock.patch.object(mod, "write_change"), contextlib.redirect_stdout(io.StringIO()):
+        with mock.patch.object(mod, "amd_power_states", return_value=states), mock.patch.object(mod, "sysfs_text", return_value="high"), mock.patch.object(mod, "write_change"), contextlib.redirect_stdout(io.StringIO()):
             mod.apply_amd_power(False, state, types.SimpleNamespace(amd_power="high", amd_device="card0"))
             mod.apply_amd_power(False, state, types.SimpleNamespace(amd_power="high", amd_device="card1"))
         self.assertEqual(
@@ -2711,6 +2792,13 @@ yes
         self.assertIn("CPUWeight=1000", content)
         self.assertNotIn("OOMScoreAdjust", content)
         self.assertNotIn("-1000", content)
+
+    def test_apply_protect_supports_sshd_service_unit_names(self):
+        state = {"originals": {}}
+        with mock.patch.object(mod, "unit_exists", side_effect=lambda unit: unit in {"sshd.service", "systemd-journald.service"}), mock.patch.object(mod, "unit_state", return_value={"active": "active"}), mock.patch.object(mod, "write_change") as write, mock.patch.object(mod, "run_change"):
+            mod.apply_protect(True, state)
+        self.assertIn(mod.PROTECT_SSHD_DROPIN, [call.args[0] for call in write.call_args_list])
+        self.assertNotIn(mod.PROTECT_SSH_DROPIN, [call.args[0] for call in write.call_args_list])
 
     def test_cluster_apply_processes_peers_sequentially_and_restores_host(self):
         args = self.wizard_args(host=None, cluster=True, yes=True, ssh_password_auth=False, ssh_user=None)
@@ -4205,6 +4293,11 @@ yes
         states = {"ssh.service": {"enabled": "enabled", "active": "inactive"}}
         with mock.patch.object(mod, "unit_exists", side_effect=lambda unit: unit in states), mock.patch.object(mod, "unit_state", side_effect=lambda unit: states.get(unit, {})):
             self.assertTrue(mod.ssh_recovery_available())
+
+    def test_ssh_recovery_rejects_active_but_boot_disabled_service(self):
+        states = {"ssh.service": {"enabled": "disabled", "active": "active"}}
+        with mock.patch.object(mod, "unit_exists", side_effect=lambda unit: unit in states), mock.patch.object(mod, "unit_state", side_effect=lambda unit: states.get(unit, {})):
+            self.assertFalse(mod.ssh_recovery_available())
 
     def test_undo_power_restores_unit_file_before_service_state(self):
         originals = {
