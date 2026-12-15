@@ -187,7 +187,7 @@ def run_change(cmd, dry_run=False, check=True, passthrough=False, timeout=120, e
         stdout_file = files.enter_context(tempfile.TemporaryFile()) if not passthrough else None
         stderr_file = files.enter_context(tempfile.TemporaryFile()) if not passthrough else None
         try:
-            process = subprocess.Popen(cmd, stdout=stdout_file, stderr=stderr_file, env=env, start_new_session=not passthrough)
+            process = subprocess.Popen(cmd, stdout=stdout_file, stderr=stderr_file, env=env, start_new_session=True)
         except OSError as exc:
             raise RuntimeError(f"could not start command: {q(cmd)}: {exc}") from exc
 
@@ -1547,7 +1547,7 @@ def sudo_password_value(args):
 
 
 def clear_remote_passwords(args, preserve_sudo=False):
-    sudo_password = getattr(args, "sudo_password_text", None) if preserve_sudo else None
+    sudo_password = sudo_password_value(args) if preserve_sudo else None
     args.ssh_password_text = None
     args.ssh_password_auth = False
     args.sudo_password_text = sudo_password
@@ -1624,7 +1624,7 @@ SSH_PROBE_SCRIPT = (
     "for d in /sys/class/drm/card[0-9]*/device; do if [ -r \"$d/vendor\" ] && [ \"$(cat \"$d/vendor\" 2>/dev/null)\" = 0x1002 ]; then echo amd-gpu:yes; pci=$(sed -n \"s/^PCI_ID=.*://p\" \"$d/uevent\" 2>/dev/null | head -n 1); vram=$(cat \"$d/mem_info_vram_total\" 2>/dev/null); gtt=$(cat \"$d/mem_info_gtt_total\" 2>/dev/null); apu=no; for label in \"$d\"/hwmon/hwmon*/in*_label; do if [ -r \"$label\" ] && [ \"$(cat \"$label\" 2>/dev/null)\" = vddnb ]; then apu=yes; fi; done; echo \"amd-device:${pci:-unknown}:${vram}:${gtt}:${apu}\"; fi; done; "
     "for d in /sys/bus/pci/devices/*; do if [ -r \"$d/vendor\" ] && [ \"$(cat \"$d/vendor\" 2>/dev/null)\" = 0x8086 ]; then for f in \"$d\"/hwmon/hwmon*/power1_max; do if [ -r \"$f\" ] && [ -r \"${f%power1_max}power1_rated_max\" ]; then echo intel-powercap:yes; fi; done; fi; done; "
     "for f in /sys/class/drm/card[0-9]*/device/hwmon/hwmon*/power1_cap; do if [ -r \"$f\" ] && [ -r \"${f}_default\" ] && [ -r \"${f}_min\" ] && [ -r \"${f}_max\" ]; then cap=$(cat \"$f\" 2>/dev/null); def=$(cat \"${f}_default\" 2>/dev/null); min=$(cat \"${f}_min\" 2>/dev/null); max=$(cat \"${f}_max\" 2>/dev/null); case \"$cap\" in \"\"|*[!0-9]*) continue;; esac; case \"$def\" in \"\"|*[!0-9]*) continue;; esac; case \"$min\" in \"\"|*[!0-9]*) continue;; esac; case \"$max\" in \"\"|*[!0-9]*) continue;; esac; if [ \"$def\" -gt 0 ] && [ \"$max\" -gt 0 ]; then echo \"amd-cap:$f\"; fi; fi; done; if [ -e /sys/module/ttm/parameters/pages_limit ]; then echo ttm-pages:yes; fi; "
-    "if command -v omarchy >/dev/null 2>&1 || [ -x \"$HOME/.local/share/omarchy/bin/omarchy\" ] || [ -x \"$HOME/.local/share/omarchy/omarchy\" ]; then echo omarchy:yes; fi; if command -v powerprofilesctl >/dev/null 2>&1; then pp=$(powerprofilesctl get 2>/dev/null); case \"$pp\" in performance|balanced|power-saver) echo powerprofiles:yes;; esac; fi; "
+    "if command -v omarchy >/dev/null 2>&1 || [ -x \"$HOME/.local/share/omarchy/bin/omarchy\" ] || [ -x \"$HOME/.local/share/omarchy/omarchy\" ]; then echo omarchy:yes; fi; if command -v powerprofilesctl >/dev/null 2>&1; then pp=$(powerprofilesctl get 2>/dev/null); case \"$pp\" in performance|balanced|power-saver) echo powerprofiles:yes;; esac; fi; if command -v systemctl >/dev/null 2>&1; then for unit in tuned.service auto-cpufreq.service tlp.service; do if systemctl is-active --quiet \"$unit\" 2>/dev/null; then echo \"power-policy-conflict:$unit\"; fi; done; fi; "
     "if [ \"$(uname -s)\" = Darwin ]; then if sysctl -n iogpu.wired_limit_mb >/dev/null 2>&1; then echo iogpu-wired:yes; fi; if command -v pmset >/dev/null 2>&1; then echo pmset:yes; fi; fi; "
     "printf \"\\n--SUDO--\\n\"; if sudo -n true 2>/dev/null; then echo yes; else echo no; fi; "
     "printf \"\\n--PYTHON--\\n\"; if python3 -c \"import sys; raise SystemExit(sys.version_info < (3, 9))\" >/dev/null 2>&1; then echo yes; else echo no; fi'"
@@ -1667,7 +1667,7 @@ def ssh_probe_host(host, connect_timeout=4, password=None, strict_known=False, j
     raw_hardware = " ".join(line.strip() for line in hardware_lines if line.strip())
     raw_lower = raw_hardware.lower()
     hardware_parts = []
-    capability_prefixes = ("memtotal-kib:", "amd-dpm:", "amd-cap:", "amd-gpu:", "amd-device:", "ttm-pages:", "nv-powercap:", "nv-powercap-row:", "nv-clock:", "nv-clock-row:", "iogpu-wired:", "pmset:", "omarchy:", "powerprofiles:", "intel-powercap:")
+    capability_prefixes = ("memtotal-kib:", "amd-dpm:", "amd-cap:", "amd-gpu:", "amd-device:", "ttm-pages:", "nv-powercap:", "nv-powercap-row:", "nv-clock:", "nv-clock-row:", "iogpu-wired:", "pmset:", "omarchy:", "powerprofiles:", "power-policy-conflict:", "intel-powercap:")
     for line in hardware_lines:
         stripped = line.strip()
         if not stripped or stripped == "--HARDWARE--" or stripped.startswith(capability_prefixes):
@@ -1711,6 +1711,7 @@ def ssh_probe_host(host, connect_timeout=4, password=None, strict_known=False, j
     mac_pmset = "pmset:yes" in raw_lower
     omarchy = "omarchy:yes" in raw_lower
     powerprofiles = "powerprofiles:yes" in raw_lower
+    power_policy_conflicts = [line.strip().split(":", 1)[1] for line in hardware_lines if line.strip().startswith("power-policy-conflict:")]
     intel_powercap = "intel-powercap:yes" in raw_lower
     powercap_rows = [line.strip().split(":", 1)[1] for line in hardware_lines if line.strip().lower().startswith("nv-powercap-row:")]
     clock_rows = [line.strip().split(":", 1)[1] for line in hardware_lines if line.strip().lower().startswith("nv-clock-row:")]
@@ -1741,6 +1742,7 @@ def ssh_probe_host(host, connect_timeout=4, password=None, strict_known=False, j
         "mac_pmset": mac_pmset,
         "omarchy": omarchy,
         "powerprofiles": powerprofiles,
+        "power_policy_conflicts": power_policy_conflicts,
         "intel_powercap": intel_powercap,
         "memtotal_kib": memtotal_kib,
         "error": "",
@@ -1938,7 +1940,7 @@ def copy_remote_script(host, password=None, strict_known=False, jump=None):
         error = result.stderr.decode(errors="ignore").strip()
         raise RuntimeError(f"could not copy systemoptimiser to {host}: {error or 'unexpected ssh response'}")
     remote_path = marker.removeprefix("__SPARKTUNER_TMP__")
-    if not re.fullmatch(r"/[^\s]+", remote_path):
+    if not re.fullmatch(r"/[^\r\n]+", remote_path):
         raise RuntimeError(f"could not copy systemoptimiser to {host}: remote temporary path had an unexpected shape")
     return remote_path
 
@@ -1978,6 +1980,10 @@ def remote_argv(remote_path, targets, args, streaming=False, sudo_password=False
         argv.extend(["--benchmark-runs", str(getattr(args, "benchmark_runs", 1)), "--benchmark-timeout", str(getattr(args, "benchmark_timeout", 180)), "--benchmark-memory-mib", str(getattr(args, "benchmark_memory_mib", 64))])
         if getattr(args, "benchmark_command", None):
             argv.extend(["--benchmark-command", str(args.benchmark_command)])
+        if getattr(args, "benchmark_report_id", None):
+            argv.extend(["--benchmark-report-id", str(args.benchmark_report_id)])
+        if getattr(args, "benchmark_final", False):
+            argv.append("--benchmark-final")
     argv.extend(["--readahead", str(args.readahead), "--min-free-mb", str(args.min_free_mb), "--watermark", str(args.watermark)])
     argv.extend(["--display", args.display, "--services", args.services])
     argv.extend(["--oom-policy", args.oom_policy])
@@ -2009,7 +2015,7 @@ def remote_argv(remote_path, targets, args, streaming=False, sudo_password=False
     return argv
 
 
-def stream_ssh_lines(host, remote_command, password, line_callback, input_text=None, strict_known=False, jump=None):
+def stream_ssh_lines(host, remote_command, password, line_callback, input_text=None, strict_known=False, jump=None, cancel=None):
     command = ssh_command(host, remote_command, tty=False, password=password, strict_known=strict_known, jump=jump)
     kwargs = ssh_kwargs(password)
     process = subprocess.Popen(
@@ -2030,22 +2036,61 @@ def stream_ssh_lines(host, remote_command, password, line_callback, input_text=N
         except BrokenPipeError:
             pass
     assert process.stdout is not None
-    try:
-        for line in process.stdout:
-            line_callback(line.rstrip("\r\n"))
-        return process.wait()
-    except BaseException:
+    lines = queue.Queue(maxsize=1000)
+
+    def reader():
         try:
-            os.killpg(process.pid, signal.SIGKILL)
+            for line in process.stdout:
+                lines.put(line)
+        finally:
+            try:
+                process.stdout.close()
+            except OSError:
+                pass
+            lines.put(None)
+
+    reader_thread = threading.Thread(target=reader, daemon=True)
+    reader_thread.start()
+
+    def stop_process():
+        try:
+            os.killpg(process.pid, signal.SIGTERM)
         except (ProcessLookupError, PermissionError, OSError):
             try:
-                process.kill()
+                process.terminate()
             except ProcessLookupError:
                 pass
         try:
-            process.wait(timeout=5)
+            process.wait(timeout=1)
         except subprocess.TimeoutExpired:
-            pass
+            try:
+                os.killpg(process.pid, signal.SIGKILL)
+            except (ProcessLookupError, PermissionError, OSError):
+                try:
+                    process.kill()
+                except ProcessLookupError:
+                    pass
+            try:
+                process.wait(timeout=1)
+            except subprocess.TimeoutExpired:
+                pass
+        reader_thread.join(timeout=1)
+
+    try:
+        while True:
+            if cancel is not None and cancel.is_set():
+                stop_process()
+                raise KeyboardInterrupt
+            try:
+                line = lines.get(timeout=0.2)
+            except queue.Empty:
+                continue
+            if line is None:
+                return process.wait()
+            line_callback(line.rstrip("\r\n"))
+    except BaseException:
+        if process.poll() is None:
+            stop_process()
         raise
 
 
@@ -2095,7 +2140,10 @@ def remote_apply(host, targets, args, line_callback=None, strict_known=None):
             args.apply_started = True
         cancel = getattr(args, "cancel_apply", None)
         target_groups = [targets] if args.dry_run else [[target] for target in targets]
+        if benchmark_requested(args) and not args.dry_run:
+            args.benchmark_report_id = getattr(args, "benchmark_report_id", None) or f"{os.getpid()}-{time.time_ns()}"
         for index, target_group in enumerate(target_groups):
+            args.benchmark_final = index == len(target_groups) - 1
             if cancel is not None and cancel.is_set():
                 raise KeyboardInterrupt
             target_label = ",".join(target_group)
@@ -2105,7 +2153,7 @@ def remote_apply(host, targets, args, line_callback=None, strict_known=None):
                 if index == 0:
                     line_callback(f"+ ssh {host}: apply {', '.join(targets)} one target at a time")
                 input_text = sudo_secret + "\n" if sudo_password else None
-                returncode = stream_ssh_lines(host, remote_command, password, line_callback, input_text, strict_known=strict_known, jump=jump)
+                returncode = stream_ssh_lines(host, remote_command, password, line_callback, input_text, strict_known=strict_known, jump=jump, cancel=cancel)
             else:
                 tty = not sudo_password and not args.dry_run and sys.stdin.isatty()
                 if index == 0:
@@ -2382,6 +2430,10 @@ def cluster_greenlight(infos, args, require_sudo_nopasswd=False, targets=None):
         elif "linuxpower" in (targets or []) and info.get("omarchy"):
             failures.append(f"{host}: Omarchy owns power profiles; use native omarchy powerprofiles")
             print(f"  ✗ {host} ({source}): Omarchy owns power profiles; use native omarchy powerprofiles")
+        elif "linuxpower" in (targets or []) and info.get("power_policy_conflicts"):
+            conflict_text = ", ".join(info.get("power_policy_conflicts", []))
+            failures.append(f"{host}: active power policy service(s) own tuning: {conflict_text}")
+            print(f"  ✗ {host} ({source}): active power policy service(s) own tuning: {conflict_text}")
         elif "linuxpower" in (targets or []) and not info.get("powerprofiles"):
             failures.append(f"{host}: power-profiles-daemon interface not detected")
             print(f"  ✗ {host} ({source}): power-profiles-daemon interface not detected")
@@ -2458,6 +2510,7 @@ def local_cluster_info(args):
         "mac_pmset": bool(shutil.which("pmset")),
         "omarchy": omarchy_detected(),
         "powerprofiles": bool(linux_power_profile()),
+        "power_policy_conflicts": active_power_policy_conflicts(),
         "memtotal_kib": total_memory_kib(),
         "description": description,
         "sudo_nopasswd": hasattr(os, "geteuid") and os.geteuid() == 0,
@@ -2505,6 +2558,39 @@ def rollback_completed_cluster_peers(completed, targets, args, infos):
                 print(f"warning: manual recovery command: systemoptimiser reset {' '.join(targets)} --host {completed_host}", file=sys.stderr)
 
 
+def validate_remote_plans(infos, targets, args):
+    remote_infos = [info for info in infos if info["host"] != "local"]
+    if not remote_infos:
+        return
+
+    def validate_one(info):
+        password = password_value(args)
+        strict_known = info.get("source") == "discovered"
+        jump = effective_ssh_jump(args, info["host"])
+        remote_path = copy_remote_script(info["host"], password, strict_known=strict_known, jump=jump)
+        try:
+            validate_remote_plan(info["host"], remote_path, targets, args, password, strict_known=strict_known, jump=jump)
+        finally:
+            cleanup_remote_script(info["host"], remote_path, password, strict_known=strict_known, jump=jump)
+
+    if len(remote_infos) == 1:
+        validate_one(remote_infos[0])
+        return
+    failures = {}
+    with ThreadPoolExecutor(max_workers=min(8, len(remote_infos))) as pool:
+        results = {pool.submit(validate_one, info): info for info in remote_infos}
+        for future in as_completed(results):
+            info = results[future]
+            try:
+                future.result()
+            except Exception as exc:  # noqa: BLE001 - report the host before aborting the green-light phase
+                failures[info["host"]] = exc
+    if failures:
+        first = next(info["host"] for info in remote_infos if info["host"] in failures)
+        detail = exception_text(failures[first])
+        raise RuntimeError(f"remote plan validation failed for {first}: {detail}")
+
+
 def perform_cluster_apply(targets, args, line_callback=None):
     validate_cluster_request(args)
     validate_ssh_via(args)
@@ -2525,17 +2611,7 @@ def perform_cluster_apply(targets, args, line_callback=None):
     infos.extend(probe_cluster_candidates(entries, args))
     cluster_greenlight(infos, args, require_sudo_nopasswd=line_callback is not None or not sys.stdin.isatty(), targets=targets)
     if not args.dry_run:
-        for info in infos:
-            if info["host"] == "local":
-                continue
-            password = password_value(args)
-            strict_known = info.get("source") == "discovered"
-            jump = effective_ssh_jump(args, info["host"])
-            remote_path = copy_remote_script(info["host"], password, strict_known=strict_known, jump=jump)
-            try:
-                validate_remote_plan(info["host"], remote_path, targets, args, password, strict_known=strict_known, jump=jump)
-            finally:
-                cleanup_remote_script(info["host"], remote_path, password, strict_known=strict_known, jump=jump)
+        validate_remote_plans(infos, targets, args)
     hosts = [info["host"] for info in infos]
     confirm_cluster_apply(hosts, args, tui=line_callback is not None)
     completed = []
@@ -3357,6 +3433,8 @@ def amd_power_cap_plan(value, rows):
         else:
             target_watts = watts
         micro = round(target_watts * 1_000_000)
+        if micro <= 0:
+            raise SystemExit(f"error: {row['card']} power cap {target_watts:g} W rounds to zero microW; use a positive supported limit")
         maximum = row.get("power_cap_max")
         if minimum is not None and micro < round(minimum * 1_000_000):
             raise SystemExit(f"error: {row['card']} power cap {target_watts:g} W is below the driver minimum {minimum:g} W")
@@ -3477,6 +3555,8 @@ def intel_power_cap_plan(value, rows):
         else:
             target_watts = watts
         micro = round(target_watts * 1_000_000)
+        if micro <= 0:
+            raise SystemExit(f"error: {row['pci']} power limit {target_watts:g} W rounds to zero microW; 0 disables the protection limit and is deliberately unsupported")
         if micro > rated_micro:
             raise SystemExit(f"error: refusing to raise {row['pci']} above its rated power limit {rated_micro / 1_000_000:g} W")
         plan[row["pci"]] = micro
@@ -4489,13 +4569,17 @@ class NvmlSampler:
             self.error = error
 
     def run(self):
+        failures = 0
         while not self.stop_event.is_set():
             try:
                 self.publish(query_nvml_processes())
+                failures = 0
             except Exception as exc:
+                failures += 1
                 with self.lock:
                     self.error = str(exc)
-            self.stop_event.wait(1.0)
+            delay = 1.0 if failures == 0 else min(60.0, 2.0 ** min(failures - 1, 6))
+            self.stop_event.wait(delay)
 
 
 NVML_LIB = None
@@ -4612,7 +4696,7 @@ def process_info(pid):
         oom_adj = int(Path(f"/proc/{pid}/oom_score_adj").read_text().strip())
     except (OSError, ValueError):
         oom_adj = 0
-    return {"pid": pid, "comm": comm, "cmdline": cmdline, "rss": values["VmRSS"] * 1024, "vmsize": values["VmSize"] * 1024, "oom_adj": oom_adj}
+    return {"pid": pid, "comm": comm, "cmdline": cmdline, "rss": values["VmRSS"] * 1024, "vmsize": values["VmSize"] * 1024, "oom_adj": oom_adj, "start": process_start_time(pid)}
 
 
 def process_start_time(pid):
@@ -4812,7 +4896,7 @@ def main():
                         last_note = now
                 else:
                     score, pid, gpu_bytes, info, source = victim
-                    start_time = process_start_time(pid)
+                    start_time = info.get("start")
                     if start_time is not None:
                         text = (
                             f"pid {pid} ({info['comm']}) source={source} gpu={gpu_bytes // (1024 * 1024)} MiB "
@@ -5698,7 +5782,7 @@ def apply_services(mode, keep_dashboard, refresh_time, dry_run, state):
             continue
         prior = unit_state(unit)
         remember(state, f"service.{unit}", prior)
-        if prior.get("enabled") in {"static", "indirect", "generated", "transient"}:
+        if prior.get("enabled") in {"static", "indirect", "generated", "transient", "masked"}:
             result = run_change(["systemctl", "stop", unit], dry_run, check=False)
         else:
             result = run_change(["systemctl", "disable", "--now", unit], dry_run, check=False)
@@ -6039,8 +6123,10 @@ def ssh_recovery_available():
     if platform.system() != "Linux":
         return True
     for unit in ("ssh.service", "sshd.service"):
-        if unit_exists(unit) and unit_state(unit).get("active") == "active":
-            return True
+        if unit_exists(unit):
+            state = unit_state(unit)
+            if state.get("active") == "active" or state.get("enabled") in {"enabled", "static", "indirect"}:
+                return True
     for unit in ("ssh.socket", "sshd.socket"):
         if unit_exists(unit) and unit_state(unit).get("enabled") in {"enabled", "static", "indirect"}:
             return True
@@ -6103,6 +6189,17 @@ def run_benchmark_shell(command, timeout, cancel=None):
 
     def terminate():
         try:
+            os.killpg(process.pid, signal.SIGTERM)
+        except (ProcessLookupError, PermissionError, OSError):
+            try:
+                process.terminate()
+            except ProcessLookupError:
+                pass
+        try:
+            return process.communicate(timeout=1)
+        except subprocess.TimeoutExpired:
+            pass
+        try:
             os.killpg(process.pid, signal.SIGKILL)
         except (ProcessLookupError, PermissionError, OSError):
             try:
@@ -6110,7 +6207,7 @@ def run_benchmark_shell(command, timeout, cancel=None):
             except ProcessLookupError:
                 pass
         try:
-            return process.communicate(timeout=2)
+            return process.communicate(timeout=1)
         except subprocess.TimeoutExpired:
             return "", ""
 
@@ -6247,7 +6344,7 @@ def run_monitored(operation):
     finally:
         elapsed = time.perf_counter() - started
         stop.set()
-        thread.join(timeout=2)
+        thread.join()
         try:
             samples.append(benchmark_telemetry_snapshot())
         except Exception as exc:  # noqa: BLE001
@@ -6282,6 +6379,9 @@ def benchmark_telemetry_summary(samples):
                         continue
                     label = "max_" + key
                     aggregate[label] = max(value, numeric_field(aggregate.get(label)) if aggregate.get(label) is not None else value)
+                    if key == "graphics_clock_mhz":
+                        min_label = "min_" + key
+                        aggregate[min_label] = min(value, numeric_field(aggregate.get(min_label)) if aggregate.get(min_label) is not None else value)
         if vendor_rows:
             summary[vendor] = vendor_rows
     return summary
@@ -6311,7 +6411,10 @@ def combine_telemetry_summaries(summaries):
                         numeric = numeric_field(value)
                         if numeric is None:
                             continue
-                        aggregate[key] = max(numeric, numeric_field(aggregate.get(key)) if aggregate.get(key) is not None else numeric)
+                        if key.startswith("min_"):
+                            aggregate[key] = min(numeric, numeric_field(aggregate.get(key)) if aggregate.get(key) is not None else numeric)
+                        else:
+                            aggregate[key] = max(numeric, numeric_field(aggregate.get(key)) if aggregate.get(key) is not None else numeric)
     for vendor in ("nvidia", "amd"):
         if not combined.get(vendor):
             combined.pop(vendor, None)
@@ -6387,7 +6490,7 @@ def median_positive(values):
 def run_inference_benchmark(command, runs, timeout, cancel=None):
     print(f"benchmark inference: running {runs} measurement{'s' if runs != 1 else ''} with a {timeout}s timeout")
     measurements = [run_inference_once(command, timeout, cancel=cancel) for _ in range(runs)]
-    value = median_positive(row.get("tokens_per_second") for row in measurements)
+    value = median_positive(row.get("tokens_per_second") for row in measurements if row.get("ok"))
     result = {"ok": value is not None, "measurements": measurements}
     failures = sum(1 for row in measurements if row.get("error"))
     if value is not None:
@@ -6397,6 +6500,24 @@ def run_inference_benchmark(command, runs, timeout, cancel=None):
     else:
         result["error"] = next((row.get("error") for row in measurements if row.get("error")), "benchmark did not produce a parseable result")
     return result
+
+
+def benchmark_report_for_apply(args):
+    report_id = getattr(args, "benchmark_report_id", None) or f"{os.getpid()}-{time.time_ns()}"
+    existing = None
+    if getattr(args, "benchmark_report_id", None):
+        existing = next((report for report in reversed(load_benchmark_reports()) if report.get("kind") == "apply" and report.get("report_id") == report_id), None)
+    if isinstance(existing, dict):
+        report = copy.deepcopy(existing)
+        if not isinstance(report.get("targets"), list):
+            report["targets"] = []
+        return report
+    return {
+        "kind": "apply",
+        "report_id": report_id,
+        "started_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        "targets": [],
+    }
 
 
 def execute_benchmark(args):
@@ -6455,10 +6576,21 @@ def benchmark_errors(measurement):
 
 
 def benchmark_warnings(measurement):
-    inference = measurement.get("inference", {}) if isinstance(measurement, dict) else {}
-    if isinstance(inference, dict) and inference.get("warning"):
-        return ["inference warning: " + str(inference["warning"])]
-    return []
+    warnings = []
+    if not isinstance(measurement, dict):
+        return warnings
+    memory = measurement.get("memory_copy", {})
+    if isinstance(memory, dict) and memory.get("sampler_error"):
+        warnings.append("memory telemetry warning: " + str(memory["sampler_error"]))
+    inference = measurement.get("inference", {})
+    if isinstance(inference, dict):
+        if inference.get("warning"):
+            warnings.append("inference warning: " + str(inference["warning"]))
+        rows = inference.get("measurements", [])
+        if isinstance(rows, list) and any(isinstance(row, dict) and row.get("sampler_error") for row in rows):
+            sampler_error = next(str(row["sampler_error"]) for row in rows if isinstance(row, dict) and row.get("sampler_error"))
+            warnings.append("inference telemetry warning: " + sampler_error)
+    return warnings
 
 
 def benchmark_telemetry_brief(summary):
@@ -6480,10 +6612,11 @@ def benchmark_telemetry_brief(summary):
         if isinstance(rows, dict):
             gpu_rows.extend(row for row in rows.values() if isinstance(row, dict))
     if gpu_rows:
-        for key, label, unit in (("max_power_draw", "GPU max power", " W"), ("max_gpu_utilization", "GPU max utilisation", "%"), ("max_temperature_c", "GPU max temp", " C"), ("max_graphics_clock_mhz", "GPU max clock", " MHz"), ("max_memory_used_mib", "GPU max memory used", " MiB"), ("max_fan_speed", "GPU max fan", "%"), ("max_vram_used_mib", "AMD GPU max VRAM used", " MiB"), ("max_gtt_used_mib", "AMD GPU max GTT used", " MiB")):
+        for key, label, unit in (("max_power_draw", "GPU max power", " W"), ("max_gpu_utilization", "GPU max utilisation", "%"), ("max_temperature_c", "GPU max temp", " C"), ("max_graphics_clock_mhz", "GPU max clock", " MHz"), ("min_graphics_clock_mhz", "GPU min clock", " MHz"), ("max_memory_used_mib", "GPU max memory used", " MiB"), ("max_fan_speed", "GPU max fan", "%"), ("max_vram_used_mib", "AMD GPU max VRAM used", " MiB"), ("max_gtt_used_mib", "AMD GPU max GTT used", " MiB")):
             values = [numeric_field(row.get(key)) for row in gpu_rows if numeric_field(row.get(key)) is not None]
             if values:
-                pieces.append(f"{label} {max(values):.0f}{unit}")
+                reduced = min(values) if key.startswith("min_") else max(values)
+                pieces.append(f"{label} {reduced:.0f}{unit}")
     return "; ".join(pieces)
 
 
@@ -6554,22 +6687,37 @@ def load_benchmark_reports(path=None):
     return [report for report in reports if isinstance(report, dict)]
 
 
+@contextlib.contextmanager
+def benchmark_file_lock(path):
+    lock_path = Path(path).with_name(Path(path).name + ".lock")
+    fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        finally:
+            os.close(fd)
+
+
 def save_benchmark_report(report, path=None, replace=False):
     path = BENCHMARK_PATH if path is None else Path(path)
     try:
-        reports = load_benchmark_reports(path)
-        report_id = report.get("report_id")
-        replaced = False
-        if replace and report_id:
-            for index in range(len(reports) - 1, -1, -1):
-                if reports[index].get("report_id") == report_id:
-                    reports[index] = report
-                    replaced = True
-                    break
-        if not replaced:
-            reports.append(report)
-        payload = {"version": 1, "reports": reports[-10:]}
-        atomic_write_bytes(Path(path), (json.dumps(payload, indent=2, sort_keys=True) + "\n").encode(), 0o644)
+        with benchmark_file_lock(path):
+            reports = load_benchmark_reports(path)
+            report_id = report.get("report_id")
+            replaced = False
+            if replace and report_id:
+                for index in range(len(reports) - 1, -1, -1):
+                    if reports[index].get("report_id") == report_id:
+                        reports[index] = report
+                        replaced = True
+                        break
+            if not replaced:
+                reports.append(report)
+            payload = {"version": 1, "reports": reports[-10:]}
+            atomic_write_bytes(Path(path), (json.dumps(payload, indent=2, sort_keys=True) + "\n").encode(), 0o644)
     except (OSError, TypeError, ValueError) as exc:
         print(f"warning: could not save benchmark evidence: {exc}", file=sys.stderr)
 
@@ -7051,7 +7199,7 @@ def experimental_choice_specs(args):
     else:
         if remote_info:
             capabilities = {
-                "linuxpower": bool(remote_info.get("powerprofiles")) and not remote_info.get("omarchy"),
+                "linuxpower": bool(remote_info.get("powerprofiles")) and not remote_info.get("omarchy") and not remote_info.get("power_policy_conflicts"),
                 "intelpowercap": bool(remote_info.get("intel_powercap")),
                 "amd_power": bool(remote_info.get("amd_power") and remote_info.get("amd_integrated")),
                 "amd_powercap": bool(remote_info.get("amd_powercap")),
@@ -7062,7 +7210,7 @@ def experimental_choice_specs(args):
         else:
             amd_rows = amd_gpu_inventory() if platform.system() == "Linux" else []
             capabilities = {
-                "linuxpower": platform.system() == "Linux" and bool(linux_power_profile()) and not omarchy_detected(),
+                "linuxpower": platform.system() == "Linux" and bool(linux_power_profile()) and not omarchy_detected() and not active_power_policy_conflicts(),
                 "intelpowercap": platform.system() == "Linux" and bool(intel_power_cap_rows(intel_gpu_inventory())),
                 "amd_power": platform.system() == "Linux" and bool(amd_power_states()) and any(row.get("integrated_hint") for row in amd_rows),
                 "amd_powercap": bool(amd_power_cap_rows(amd_rows)),
@@ -9181,7 +9329,6 @@ def _apply_targets_unlocked(targets, args):
     cancel = getattr(args, "cancel_apply", None)
     global ACTIVE_CANCEL_EVENT
     previous_cancel_event = ACTIVE_CANCEL_EVENT
-    ACTIVE_CANCEL_EVENT = cancel
     watchdog_planned = False
     benchmark_report = None
     current_measurement = None
@@ -9190,27 +9337,24 @@ def _apply_targets_unlocked(targets, args):
             print("note: benchmark measurement is requested but dry runs do not execute benchmark load")
         else:
             validate_benchmark_options(args)
-            benchmark_report = {
-                "kind": "apply",
-                "report_id": f"{os.getpid()}-{time.time_ns()}",
-                "started_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-                "targets": [],
-            }
+            benchmark_report = benchmark_report_for_apply(args)
             if getattr(args, "benchmark_command", None):
                 benchmark_report["inference_command_sha256"] = benchmark_command_digest(args.benchmark_command)
             print("\nbenchmark baseline: sequential measurements are noisy and show thermal/power state, not independent causation")
             if not getattr(args, "benchmark_command", None):
                 print("note: no inference command supplied, so tokens/s is not measured; use --benchmark-command or TUI B for real decode evidence")
             current_measurement = execute_benchmark(args)
-            benchmark_report["baseline"] = {
-                "metrics": benchmark_metric_values(current_measurement),
-                "telemetry": current_measurement.get("telemetry", {}),
-                "errors": benchmark_errors(current_measurement),
-                "warnings": benchmark_warnings(current_measurement),
-            }
+            if "baseline" not in benchmark_report:
+                benchmark_report["baseline"] = {
+                    "metrics": benchmark_metric_values(current_measurement),
+                    "telemetry": current_measurement.get("telemetry", {}),
+                    "errors": benchmark_errors(current_measurement),
+                    "warnings": benchmark_warnings(current_measurement),
+                }
             print_benchmark_measurement("baseline", current_measurement)
-            save_benchmark_report(benchmark_report)
+            save_benchmark_report(benchmark_report, replace=True)
             args.benchmark_report = benchmark_report
+    ACTIVE_CANCEL_EVENT = cancel
     try:
         for target in targets:
             if cancel is not None and cancel.is_set():
@@ -9306,7 +9450,8 @@ def _apply_targets_unlocked(targets, args):
             finally:
                 save_state(state, args.dry_run)
         if benchmark_report is not None:
-            benchmark_report["finished_utc"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+            if not getattr(args, "benchmark_report_id", None) or getattr(args, "benchmark_final", False):
+                benchmark_report["finished_utc"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
             save_benchmark_report(benchmark_report, replace=True)
             args.benchmark_report = benchmark_report
         completed = True
@@ -9404,7 +9549,10 @@ def print_apply_completion(targets, args, remote=False):
             rollback_command += " --host " + shlex.quote(args.host)
         print(f"To roll back reversible changes: `{rollback_command}`")
     if getattr(args, "benchmark_report", None):
-        print("Benchmark evidence was recorded; run `systemoptimiser doctor` to compare the measured before/after values. Sequential results are noisy, so repeat important measurements before rollback decisions.")
+        if remote:
+            print("Benchmark evidence was recorded on the target host; run `systemoptimiser doctor` there to compare the measured before/after values. Sequential results are noisy, so repeat important measurements before rollback decisions.")
+        else:
+            print("Benchmark evidence was recorded; run `systemoptimiser doctor` to compare the measured before/after values. Sequential results are noisy, so repeat important measurements before rollback decisions.")
 
 
 def print_tui_completion_summary(targets, args):
@@ -10948,19 +11096,22 @@ def _undo_unlocked(args):
                         raise RuntimeError(f"invalid recorded chrony snippet path {snippet_name!r}")
                     restore_file_original(originals, snippet_path, args.dry_run)
                 chrony_unit = "chronyd.service" if "service.chronyd.service" in originals else "chrony.service"
-                chrony_prior = originals.get(f"service.{chrony_unit}", {})
-                restore_services_or_raise([
-                    ("systemd-timesyncd.service", originals.get("service.systemd-timesyncd.service", {})),
-                    (chrony_unit, chrony_prior),
-                ], args.dry_run)
+                chrony_key = f"service.{chrony_unit}"
+                chrony_prior = originals.get(chrony_key, {})
+                if chrony_key in originals:
+                    restore_services_or_raise([
+                        ("systemd-timesyncd.service", originals.get("service.systemd-timesyncd.service", {})),
+                        (chrony_unit, chrony_prior),
+                    ], args.dry_run)
+                else:
+                    restore_services_or_raise([
+                        ("systemd-timesyncd.service", originals.get("service.systemd-timesyncd.service", {})),
+                    ], args.dry_run)
+                    run_change(["systemctl", "disable", "--now", chrony_unit_name()], args.dry_run, check=False)
                 if chrony_prior.get("active") == "active":
                     run_change(["systemctl", "restart", chrony_unit], args.dry_run)
             elif target == "cpu":
                 cpu_prior = originals.get(f"service.{CPU_UNIT.name}", {})
-                if cpu_prior:
-                    restore_services_or_raise([(CPU_UNIT.name, cpu_prior)], args.dry_run)
-                else:
-                    run_change(["systemctl", "disable", "--now", CPU_UNIT.name], args.dry_run, check=False)
                 cpu_recorded = "cpu_policies" in originals or file_original_key(CPU_UNIT) in originals or file_original_key(CPU_HELPER) in originals
                 for path in (CPU_UNIT, CPU_HELPER):
                     if not restore_file_original(originals, path, args.dry_run):
@@ -10968,6 +11119,11 @@ def _undo_unlocked(args):
                             remove_path(path, args.dry_run)
                         else:
                             print(f"no recorded cpu apply for {path}; leaving current file unchanged")
+                run_change(["systemctl", "daemon-reload"], args.dry_run)
+                if cpu_prior:
+                    restore_services_or_raise([(CPU_UNIT.name, cpu_prior)], args.dry_run)
+                else:
+                    run_change(["systemctl", "disable", "--now", CPU_UNIT.name], args.dry_run, check=False)
                 cpu_failures = []
                 for name, row in originals.get("cpu_policies", {}).items():
                     if not re.fullmatch(r"policy\d+", str(name)) or not isinstance(row, dict):
@@ -10992,21 +11148,21 @@ def _undo_unlocked(args):
                                 print(f"warning: could not restore {path}: {exc}", file=sys.stderr)
                 if cpu_failures:
                     raise RuntimeError("CPU undo incomplete: " + "; ".join(cpu_failures))
-                run_change(["systemctl", "daemon-reload"], args.dry_run)
             elif target == "gpu":
                 gpu_recorded = "gpu_locked_clock" in originals or "gpu_locked_clocks" in originals or any(file_original_key(unit) in originals for unit in (GPU_UNIT, LEGACY_GPU_UNIT))
                 for unit in (GPU_UNIT, LEGACY_GPU_UNIT):
-                    prior = originals.get(f"service.{unit.name}", {})
-                    if prior:
-                        restore_services_or_raise([(unit.name, prior)], args.dry_run)
-                    else:
-                        run_change(["systemctl", "disable", "--now", unit.name], args.dry_run, check=False)
                     if not restore_file_original(originals, unit, args.dry_run):
                         if gpu_recorded:
                             remove_path(unit, args.dry_run)
                         else:
                             print(f"no recorded gpu apply for {unit}; leaving current file unchanged")
                 run_change(["systemctl", "daemon-reload"], args.dry_run)
+                for unit in (GPU_UNIT, LEGACY_GPU_UNIT):
+                    prior = originals.get(f"service.{unit.name}", {})
+                    if prior:
+                        restore_services_or_raise([(unit.name, prior)], args.dry_run)
+                    else:
+                        run_change(["systemctl", "disable", "--now", unit.name], args.dry_run, check=False)
                 smi = shutil.which("nvidia-smi")
                 if (originals.get("gpu_locked_clock") is not None or originals.get("gpu_locked_clocks")) and not smi and not args.dry_run:
                     raise RuntimeError("nvidia-smi is unavailable; persistent clock rollback completed but current runtime clocks could not be restored")
@@ -11044,13 +11200,13 @@ def _undo_unlocked(args):
                         run_change(command, args.dry_run)
             elif target == "power":
                 power_prior = originals.get(f"service.{GPU_POWER_UNIT.name}", {})
+                if not restore_file_original(originals, GPU_POWER_UNIT, args.dry_run):
+                    print(f"no recorded power apply for {GPU_POWER_UNIT}; leaving current file unchanged")
+                run_change(["systemctl", "daemon-reload"], args.dry_run)
                 if power_prior:
                     restore_services_or_raise([(GPU_POWER_UNIT.name, power_prior)], args.dry_run)
                 else:
                     run_change(["systemctl", "disable", "--now", GPU_POWER_UNIT.name], args.dry_run, check=False)
-                if not restore_file_original(originals, GPU_POWER_UNIT, args.dry_run):
-                    print(f"no recorded power apply for {GPU_POWER_UNIT}; leaving current file unchanged")
-                run_change(["systemctl", "daemon-reload"], args.dry_run)
                 smi = shutil.which("nvidia-smi")
                 power_originals = originals.get("gpu_power_limits", {})
                 if not isinstance(power_originals, dict):
@@ -11492,6 +11648,8 @@ def add_benchmark_options(parser, include_enable=False):
     parser.add_argument("--benchmark-runs", type=int, default=1, help="inference benchmark repetitions per measurement, 1-5 (default: 1)")
     parser.add_argument("--benchmark-timeout", type=int, default=180, help="inference benchmark timeout in seconds, 10-900 (default: 180)")
     parser.add_argument("--benchmark-memory-mib", type=int, default=64, help="built-in memory-copy benchmark size in MiB, 16-512 (default: 64)")
+    parser.add_argument("--benchmark-report-id", default=None, help=argparse.SUPPRESS)
+    parser.add_argument("--benchmark-final", action="store_true", help=argparse.SUPPRESS)
 
 
 def add_tune_options(parser):
