@@ -2610,7 +2610,7 @@ yes
             memguard_hard_gib=3,
         )
         result = types.SimpleNamespace(returncode=255)
-        with mock.patch.object(mod, "copy_remote_script", return_value="/tmp/sparktuner.x"), mock.patch.object(mod, "cleanup_remote_script"), mock.patch.object(mod, "validate_remote_plan"), mock.patch.object(mod, "remote_undo") as undo, mock.patch.object(mod.subprocess, "run", return_value=result), self.assertRaisesRegex(RuntimeError, "remote apply failed"):
+        with mock.patch.object(mod, "copy_remote_script", return_value=REMOTE_TEST_PATH), mock.patch.object(mod, "cleanup_remote_script"), mock.patch.object(mod, "validate_remote_plan"), mock.patch.object(mod, "remote_undo") as undo, mock.patch.object(mod.subprocess, "run", return_value=result), self.assertRaisesRegex(RuntimeError, "remote apply failed"):
             mod.remote_apply("user@spark", ["cpu"], args)
         undo.assert_called_once_with("user@spark", [], args, interrupted=True, strict_known=False)
 
@@ -2633,11 +2633,11 @@ yes
 
     def test_interrupted_cluster_apply_preserves_sudo_secret_for_rollback(self):
         args = self.wizard_args(hosts="user@spark-b", host=None, yes=True, ssh_password_auth=False, dry_run=False)
-        args.sudo_password_text = "sudosecret"
+        args.sudo_password_text = TEST_ONLY_CREDENTIAL
         infos = [{"host": "user@spark-b", "linux": True, "detected": True, "description": "DGX Spark", "sudo_nopasswd": True, "python": True, "error": "", "source": "manual"}]
-        with mock.patch.object(mod, "probe_cluster_candidates", return_value=infos), mock.patch.object(mod, "copy_remote_script", return_value="/tmp/remote"), mock.patch.object(mod, "validate_remote_plan"), mock.patch.object(mod, "cleanup_remote_script"), mock.patch.object(mod, "remote_apply", side_effect=KeyboardInterrupt), self.assertRaises(KeyboardInterrupt), contextlib.redirect_stdout(io.StringIO()):
+        with mock.patch.object(mod, "probe_cluster_candidates", return_value=infos), mock.patch.object(mod, "copy_remote_script", return_value=REMOTE_TEST_PATH), mock.patch.object(mod, "validate_remote_plan"), mock.patch.object(mod, "cleanup_remote_script"), mock.patch.object(mod, "remote_apply", side_effect=KeyboardInterrupt), self.assertRaises(KeyboardInterrupt), contextlib.redirect_stdout(io.StringIO()):
             mod.perform_cluster_apply(["cpu"], args)
-        self.assertEqual(args.sudo_password_text, "sudosecret")
+        self.assertEqual(args.sudo_password_text, TEST_ONLY_CREDENTIAL)
 
     def test_noninteractive_cluster_apply_requires_passwordless_sudo_before_mutation(self):
         args = self.wizard_args(hosts="user@spark-b", host=None, yes=True, ssh_password_auth=False, dry_run=False)
@@ -2649,7 +2649,7 @@ yes
 
     def test_cluster_preflight_can_verify_explicit_sudo_password_before_mutation(self):
         args = self.wizard_args(dry_run=False)
-        args.sudo_password_text = "sudosecret"
+        args.sudo_password_text = TEST_ONLY_CREDENTIAL
         infos = [{"host": "user@spark-b", "linux": True, "detected": True, "description": "DGX Spark", "sudo_nopasswd": False, "python": True, "error": "", "source": "manual"}]
         with mock.patch.object(mod, "ssh_probe_sudo_with_password", return_value=True) as probe, contextlib.redirect_stdout(io.StringIO()) as output:
             mod.cluster_greenlight(infos, args, require_sudo_nopasswd=True)
@@ -2667,7 +2667,7 @@ yes
             events.append("validate:" + host)
         def apply(host, *args, **kwargs):
             events.append("apply:" + host)
-        with mock.patch.object(mod, "probe_cluster_candidates", return_value=infos), mock.patch.object(mod, "copy_remote_script", return_value="/tmp/remote"), mock.patch.object(mod, "validate_remote_plan", side_effect=validate), mock.patch.object(mod, "cleanup_remote_script"), mock.patch.object(mod, "remote_apply", side_effect=apply), contextlib.redirect_stdout(io.StringIO()):
+        with mock.patch.object(mod, "probe_cluster_candidates", return_value=infos), mock.patch.object(mod, "copy_remote_script", return_value=REMOTE_TEST_PATH), mock.patch.object(mod, "validate_remote_plan", side_effect=validate), mock.patch.object(mod, "cleanup_remote_script"), mock.patch.object(mod, "remote_apply", side_effect=apply), contextlib.redirect_stdout(io.StringIO()):
             mod.perform_cluster_apply(["storage"], args)
         self.assertEqual(events, ["validate:user@one", "validate:user@two", "apply:user@one", "apply:user@two"])
 
@@ -2943,24 +2943,24 @@ yes
 
     def test_remote_apply_uses_explicit_sudo_password_without_ssh_password(self):
         args = self.wizard_args(host="user@spark", dry_run=False)
-        args.sudo_password_text = "sudosecret"
+        args.sudo_password_text = TEST_ONLY_CREDENTIAL
         seen = {}
         def stream(host, command, password, callback, input_text=None, **kwargs):
             seen["command"] = command
             seen["ssh_password"] = password
             seen["input_text"] = input_text
             return 0
-        with mock.patch.object(mod, "copy_remote_script", return_value="/tmp/sparktuner"), mock.patch.object(mod, "validate_remote_plan"), mock.patch.object(mod, "stream_ssh_lines", side_effect=stream), mock.patch.object(mod, "cleanup_remote_script"):
+        with mock.patch.object(mod, "copy_remote_script", return_value=str(REMOTE_TEST_INSTALL_PATH)), mock.patch.object(mod, "validate_remote_plan"), mock.patch.object(mod, "stream_ssh_lines", side_effect=stream), mock.patch.object(mod, "cleanup_remote_script"):
             mod.remote_apply("user@spark", ["cpu"], args, line_callback=lambda line: None)
         self.assertIn("sudo -S", seen["command"])
         self.assertIsNone(seen["ssh_password"])
-        self.assertEqual(seen["input_text"], "sudosecret\n")
+        self.assertEqual(seen["input_text"], TEST_ONLY_CREDENTIAL + "\n")
 
 
     def test_remote_apply_runs_targets_separately_and_rolls_back_completed_targets(self):
         args = self.wizard_args(host="user@spark", dry_run=False)
         returns = iter([0, 0, 1])
-        with mock.patch.object(mod, "copy_remote_script", return_value="/tmp/sparktuner"), mock.patch.object(mod, "validate_remote_plan"), mock.patch.object(mod, "stream_ssh_lines", side_effect=lambda *args_, **kwargs: next(returns)) as stream, mock.patch.object(mod, "remote_undo") as undo, mock.patch.object(mod, "cleanup_remote_script"), self.assertRaisesRegex(RuntimeError, "memory"):
+        with mock.patch.object(mod, "copy_remote_script", return_value=str(REMOTE_TEST_INSTALL_PATH)), mock.patch.object(mod, "validate_remote_plan"), mock.patch.object(mod, "stream_ssh_lines", side_effect=lambda *args_, **kwargs: next(returns)) as stream, mock.patch.object(mod, "remote_undo") as undo, mock.patch.object(mod, "cleanup_remote_script"), self.assertRaisesRegex(RuntimeError, "memory"):
             mod.remote_apply("user@spark", ["cpu", "gpu", "memory"], args, line_callback=lambda line: None)
         self.assertEqual(stream.call_count, 3)
         undo.assert_called_once_with("user@spark", ["cpu", "gpu"], args, strict_known=False)
@@ -2969,7 +2969,7 @@ yes
     def test_remote_ssh_drop_rolls_back_interrupted_and_completed_targets(self):
         args = self.wizard_args(host="user@spark", dry_run=False)
         returns = iter([0, 255])
-        with mock.patch.object(mod, "copy_remote_script", return_value="/tmp/sparktuner"), mock.patch.object(mod, "validate_remote_plan"), mock.patch.object(mod, "stream_ssh_lines", side_effect=lambda *args_, **kwargs: next(returns)), mock.patch.object(mod, "remote_undo") as undo, mock.patch.object(mod, "cleanup_remote_script"), self.assertRaisesRegex(RuntimeError, "remote apply failed"):
+        with mock.patch.object(mod, "copy_remote_script", return_value=str(REMOTE_TEST_INSTALL_PATH)), mock.patch.object(mod, "validate_remote_plan"), mock.patch.object(mod, "stream_ssh_lines", side_effect=lambda *args_, **kwargs: next(returns)), mock.patch.object(mod, "remote_undo") as undo, mock.patch.object(mod, "cleanup_remote_script"), self.assertRaisesRegex(RuntimeError, "remote apply failed"):
             mod.remote_apply("user@spark", ["cpu", "gpu"], args, line_callback=lambda line: None)
         self.assertEqual(undo.call_args_list[0], mock.call("user@spark", [], args, interrupted=True, strict_known=False))
         self.assertEqual(undo.call_args_list[1], mock.call("user@spark", ["cpu"], args, strict_known=False))
@@ -2977,13 +2977,13 @@ yes
     def test_remote_validation_uses_strict_dry_run_checks(self):
         args = self.wizard_args(host="user@spark", dry_run=True)
         args.strict_validation = True
-        argv = mod.remote_argv("/tmp/sparktuner", ["amdmem"], args)
+        argv = mod.remote_argv(str(REMOTE_TEST_INSTALL_PATH), ["amdmem"], args)
         self.assertIn("--strict-validation", argv)
         self.assertIn("--dry-run", argv)
 
     def test_remote_dry_run_uses_one_payload_invocation(self):
         args = self.wizard_args(host="user@spark", dry_run=True)
-        with mock.patch.object(mod, "copy_remote_script", return_value="/tmp/sparktuner"), mock.patch.object(mod, "stream_ssh_lines", return_value=0) as stream, mock.patch.object(mod, "cleanup_remote_script"):
+        with mock.patch.object(mod, "copy_remote_script", return_value=str(REMOTE_TEST_INSTALL_PATH)), mock.patch.object(mod, "stream_ssh_lines", return_value=0) as stream, mock.patch.object(mod, "cleanup_remote_script"):
             mod.remote_apply("user@spark", ["cpu", "gpu"], args, line_callback=lambda line: None)
         self.assertEqual(stream.call_count, 1)
         self.assertIn("apply cpu gpu", stream.call_args.args[1])
@@ -2994,7 +2994,7 @@ yes
         def cancel_after_first(*args_, **kwargs):
             args.cancel_apply.set()
             return 0
-        with mock.patch.object(mod, "copy_remote_script", return_value="/tmp/sparktuner"), mock.patch.object(mod, "validate_remote_plan"), mock.patch.object(mod, "stream_ssh_lines", side_effect=cancel_after_first) as stream, mock.patch.object(mod, "remote_undo") as undo, mock.patch.object(mod, "cleanup_remote_script"), self.assertRaises(KeyboardInterrupt):
+        with mock.patch.object(mod, "copy_remote_script", return_value=str(REMOTE_TEST_INSTALL_PATH)), mock.patch.object(mod, "validate_remote_plan"), mock.patch.object(mod, "stream_ssh_lines", side_effect=cancel_after_first) as stream, mock.patch.object(mod, "remote_undo") as undo, mock.patch.object(mod, "cleanup_remote_script"), self.assertRaises(KeyboardInterrupt):
             mod.remote_apply("user@spark", ["cpu", "gpu"], args, line_callback=lambda line: None)
         self.assertEqual(stream.call_count, 1)
         undo.assert_called_once_with("user@spark", ["cpu"], args, strict_known=False)
@@ -4199,7 +4199,7 @@ yes
 
     def test_restore_managed_files_rejects_malformed_legacy_snapshot_cleanly(self):
         with self.assertRaisesRegex(RuntimeError, "malformed managed-file snapshot"):
-            mod.restore_managed_files({"/tmp/example": {"mode": 0o644}}, False)
+            mod.restore_managed_files({str(REMOTE_TEST_ROOT / "example"): {"mode": 0o644}}, False)
 
     def test_branding_links_are_present(self):
         self.assertEqual(mod.BRAND_NAME, "Local AI System Optimiser")
@@ -4322,7 +4322,7 @@ class RemotePlanValidationTests(unittest.TestCase):
             memguard_hard_gib=3, firmware_refresh_time="06:00", coherent_mode=None, disk=None, skip=None,
             ssh_password_text=None, sudo_password_text=None,
         )
-        with mock.patch.object(mod, "copy_remote_script", return_value="/tmp/sparktuner"), mock.patch.object(mod, "validate_remote_plan", side_effect=RuntimeError("bad plan")), mock.patch.object(mod, "stream_ssh_lines") as stream, mock.patch.object(mod, "remote_undo") as undo, mock.patch.object(mod, "cleanup_remote_script"), self.assertRaisesRegex(RuntimeError, "bad plan"):
+        with mock.patch.object(mod, "copy_remote_script", return_value=str(REMOTE_TEST_INSTALL_PATH)), mock.patch.object(mod, "validate_remote_plan", side_effect=RuntimeError("bad plan")), mock.patch.object(mod, "stream_ssh_lines") as stream, mock.patch.object(mod, "remote_undo") as undo, mock.patch.object(mod, "cleanup_remote_script"), self.assertRaisesRegex(RuntimeError, "bad plan"):
             mod.remote_apply("user@spark", ["cpu", "gpu"], args, line_callback=lambda line: None)
         stream.assert_not_called()
         undo.assert_not_called()
@@ -4336,7 +4336,7 @@ class PlatformCorrectnessRegressionTests(unittest.TestCase):
 
     def test_module_option_conflict_parser_ignores_comments(self):
         real_path = mod.Path
-        managed = real_path("/tmp/managed.conf")
+        managed = real_path(REMOTE_TEST_ROOT / "managed.conf")
         with tempfile.TemporaryDirectory() as directory:
             conflict = real_path(directory) / "z.conf"
             conflict.write_text("# options nvidia NVreg_CoherentGPUMemoryMode=driver\noptions nvidia NVreg_CoherentGPUMemoryMode=numa\n")
@@ -4544,7 +4544,7 @@ class PlatformCorrectnessRegressionTests(unittest.TestCase):
 
     def test_malformed_managed_snapshot_raises_controlled_rollback_error(self):
         with self.assertRaisesRegex(RuntimeError, "malformed managed-file snapshot"):
-            mod.restore_managed_files({"/tmp/example": 42}, True)
+            mod.restore_managed_files({str(REMOTE_TEST_ROOT / "example"): 42}, True)
 
     def test_interrupted_remote_undo_skips_platform_target_validation(self):
         args = types.SimpleNamespace(host="user@spark", targets=[], dry_run=True, interrupted_rollback=True, skip=None, keep_desktop=False)
@@ -4633,7 +4633,7 @@ class PlatformCorrectnessRegressionTests(unittest.TestCase):
             "active_apply": {
                 "targets": ["firmware"],
                 "preexisting_applied": [],
-                "files": {"/tmp/example": {"unexpected": True}},
+                "files": {str(REMOTE_TEST_ROOT / "example"): {"unexpected": True}},
                 "originals": {"service.example.service": {"enabled": "enabled", "active": "active"}},
             },
             "originals": {},
@@ -4658,7 +4658,7 @@ class PlatformCorrectnessRegressionTests(unittest.TestCase):
         def remote_undo(host, targets, args, **kwargs):
             calls.append((host, targets))
 
-        with mock.patch.object(mod, "probe_cluster_candidates", return_value=infos), mock.patch.object(mod, "copy_remote_script", return_value="/tmp/remote"), mock.patch.object(mod, "validate_remote_plan"), mock.patch.object(mod, "cleanup_remote_script"), mock.patch.object(mod, "remote_apply", side_effect=remote_apply), mock.patch.object(mod, "remote_undo", side_effect=remote_undo), self.assertRaises(KeyboardInterrupt):
+        with mock.patch.object(mod, "probe_cluster_candidates", return_value=infos), mock.patch.object(mod, "copy_remote_script", return_value=REMOTE_TEST_PATH), mock.patch.object(mod, "validate_remote_plan"), mock.patch.object(mod, "cleanup_remote_script"), mock.patch.object(mod, "remote_apply", side_effect=remote_apply), mock.patch.object(mod, "remote_undo", side_effect=remote_undo), self.assertRaises(KeyboardInterrupt):
             mod.perform_cluster_apply(["storage"], args)
         self.assertEqual(calls, [("user@one", ["storage"])])
 
@@ -4677,7 +4677,7 @@ class PlatformCorrectnessRegressionTests(unittest.TestCase):
         def remote_undo(host, targets, args, **kwargs):
             calls.append((host, targets))
 
-        with mock.patch.object(mod, "probe_cluster_candidates", return_value=infos), mock.patch.object(mod, "copy_remote_script", return_value="/tmp/remote"), mock.patch.object(mod, "validate_remote_plan"), mock.patch.object(mod, "cleanup_remote_script"), mock.patch.object(mod, "remote_apply", side_effect=remote_apply), mock.patch.object(mod, "remote_undo", side_effect=remote_undo), self.assertRaisesRegex(RuntimeError, "rolled back best-effort"):
+        with mock.patch.object(mod, "probe_cluster_candidates", return_value=infos), mock.patch.object(mod, "copy_remote_script", return_value=REMOTE_TEST_PATH), mock.patch.object(mod, "validate_remote_plan"), mock.patch.object(mod, "cleanup_remote_script"), mock.patch.object(mod, "remote_apply", side_effect=remote_apply), mock.patch.object(mod, "remote_undo", side_effect=remote_undo), self.assertRaisesRegex(RuntimeError, "rolled back best-effort"):
             mod.perform_cluster_apply(["storage"], args)
         self.assertEqual(calls, [("user@one", ["storage"])])
 
