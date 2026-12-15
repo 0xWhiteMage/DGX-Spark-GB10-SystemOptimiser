@@ -52,7 +52,7 @@ CHRONY_CONF_D = Path("/etc/chrony/conf.d")
 EARLYOOM_DEFAULT = Path("/etc/default/earlyoom")
 GPU_UNIT = Path("/etc/systemd/system/dgxgb10-gpu.service")
 GPU_POWER_UNIT = Path("/etc/systemd/system/systemoptimiser-gpu-power.service")
-MANAGED_BY_MARKERS = ("Managed by systemoptimiser", "Managed by sparktuner")
+MANAGED_BY_MARKERS = ("Managed by systemoptimiser", "Managed by sparktuner", "Managed by dgxgb10tweak")
 
 
 def managed_by_optimiser(text):
@@ -2744,11 +2744,11 @@ def prepare_target(args):
 def disable_rtcsync_text(original):
     replacement, count = re.subn(
         r"(?m)^\s*rtcsync\b.*$",
-        "# rtcsync  # dgxgb10tweak: keep STA_UNSYNC set so the kernel does not write the EFI RTC",
+        "# rtcsync  # systemoptimiser: keep STA_UNSYNC set so the kernel does not write the EFI RTC",
         original,
     )
-    if count == 0 and "dgxgb10tweak" not in original:
-        replacement = original.rstrip() + "\n\n# rtcsync is intentionally absent: dgxgb10tweak avoids kernel writes to the EFI RTC\n"
+    if count == 0 and not any(marker in original for marker in ("dgxgb10tweak", "sparktuner", "systemoptimiser")):
+        replacement = original.rstrip() + "\n\n# rtcsync is intentionally absent: systemoptimiser avoids kernel writes to the EFI RTC\n"
     return replacement
 
 
@@ -3491,7 +3491,7 @@ def intel_power_cap_rows(rows):
         if row.get("driver") == "xe"
         and row.get("power_max_path")
         and row.get("power_max_micro") is not None
-        and row.get("power_max_micro") >= 0
+        and row.get("power_max_micro") > 0
         and (row.get("power_rated_max_micro") or 0) > 0
     ]
 
@@ -3558,8 +3558,8 @@ def intel_power_cap_plan(value, rows):
         rated_micro = row.get("power_rated_max_micro")
         if rated_micro is None or rated_micro <= 0:
             raise SystemExit(f"error: {row['pci']} does not expose a positive rated power limit; refusing because the safe ceiling cannot be verified")
-        if row.get("power_max_micro") is None or row.get("power_max_micro") < 0:
-            raise SystemExit(f"error: {row['pci']} current power limit is unavailable; refusing because rollback cannot be recorded")
+        if row.get("power_max_micro") is None or row.get("power_max_micro") <= 0:
+            raise SystemExit(f"error: {row['pci']} current power limit is unavailable or zero; refusing because rollback cannot be recorded without disabling protection")
         if text == "default":
             target_watts = rated_micro / 1_000_000
         elif percent is not None:
@@ -4379,7 +4379,7 @@ def apply_cpu(mhz, governor, force, dry_run, state, strict_validation=False):
 
 
 def memory_sysctl_text(min_free_mb, watermark):
-    return f"""# Managed by dgxgb10tweak. Larger, steadier free-memory watermarks let kswapd prepare for UMA GPU allocations.
+    return f"""# Managed by systemoptimiser. Larger, steadier free-memory watermarks let kswapd prepare for UMA GPU allocations.
 vm.min_free_kbytes={min_free_mb * 1024}
 vm.watermark_scale_factor={watermark}
 vm.watermark_boost_factor=0
@@ -5217,10 +5217,10 @@ def earlyoom_config_text(original, args=None):
     line = f'EARLYOOM_ARGS="{escaped_arguments}"'
     policy, term, kill, _prefer, _avoid = validate_oom_options(args or types.SimpleNamespace())
     swap = "ignore swap" if policy == "ram-only" else "require low swap too"
-    managed_comment = f"# Managed by dgxgb10tweak: {policy}; SIGTERM at {term} MiB, SIGKILL at {kill} MiB; {swap}."
+    managed_comment = f"# Managed by systemoptimiser: {policy}; SIGTERM at {term} MiB, SIGKILL at {kill} MiB; {swap}."
     lines = [
         ln for ln in original.splitlines()
-        if not re.match(r"^\s*EARLYOOM_ARGS=", ln) and not ln.strip().startswith("# Managed by dgxgb10tweak:")
+        if not re.match(r"^\s*EARLYOOM_ARGS=", ln) and not ln.strip().startswith(("# Managed by systemoptimiser:", "# Managed by sparktuner:", "# Managed by dgxgb10tweak:"))
     ]
     while lines and not lines[-1].strip():
         lines.pop()
@@ -5376,6 +5376,12 @@ def apply_storage(kb, device, dry_run, state, strict=False):
         if current is None:
             raise RuntimeError(f"could not read {sysfs}; rollback would be incomplete")
         sysfs.write_text(str(kb))
+        try:
+            actual = int(sysfs.read_text().strip())
+        except (OSError, ValueError):
+            actual = None
+        if actual != kb:
+            print(f"warning: kernel reported {actual if actual is not None else 'an unreadable value'} KiB after writing {kb} KiB to {sysfs}; the device or block layer may clamp readahead")
     print(f"+ set {sysfs} to {kb} KiB")
     content = (
         "# Managed by systemoptimiser. Remove with: systemoptimiser undo storage\n"
@@ -6159,6 +6165,7 @@ def services_affected_text(args):
 
 
 TOKEN_RATE_LABEL_RE = re.compile(r"(?:tokens?[_ -]*(?:per[_ -]*second|/s)|tok/s)\s*[:=]?\s*([0-9]+(?:\.[0-9]+)?)", re.IGNORECASE)
+TOKEN_RATE_JSON_RE = re.compile(r'"(?:tokens_per_second|tokens_per_sec|decode_tokens_per_second|tps)"\s*:\s*([0-9]+(?:\.[0-9]+)?)', re.IGNORECASE)
 TOKEN_RATE_NUMBER_RE = re.compile(r"([0-9]+(?:\.[0-9]+)?)\s*(?:tokens?/s|tok/s|tokens?\s+per\s+second)", re.IGNORECASE)
 BENCHMARK_DELAYED_TARGETS = {"time", "display", "headless", "driver", "cppc", "amdmem", "kdump", "protect", "firmware"}
 
@@ -6178,7 +6185,7 @@ def parse_tokens_per_second(text):
                     value = numeric_field(payload.get(key))
                     if value is not None and value > 0:
                         return value
-        for pattern in (TOKEN_RATE_LABEL_RE, TOKEN_RATE_NUMBER_RE):
+        for pattern in (TOKEN_RATE_JSON_RE, TOKEN_RATE_LABEL_RE, TOKEN_RATE_NUMBER_RE):
             match = pattern.search(stripped)
             if match:
                 return float(match.group(1))
@@ -6195,12 +6202,37 @@ def benchmark_shell_argv(command):
     return ["/bin/sh", "-c", command]
 
 
+BENCHMARK_OUTPUT_TAIL_BYTES = 256 * 1024
+BENCHMARK_OUTPUT_DISCARD_NOTICE_BYTES = 2 * 1024 * 1024
+
+
 def run_benchmark_shell(command, timeout, cancel=None):
     argv = benchmark_shell_argv(command)
     try:
-        process = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, errors="replace", start_new_session=True)
+        process = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True)
     except OSError as exc:
         return subprocess.CompletedProcess(argv, 127, "", str(exc))
+    stdout_tail = bytearray()
+    stderr_tail = bytearray()
+    byte_counts = {"stdout": 0, "stderr": 0}
+
+    def drain(pipe, tail, count_key):
+        while True:
+            chunk = pipe.read(65536)
+            if not chunk:
+                break
+            byte_counts[count_key] += len(chunk)
+            tail.extend(chunk)
+            if len(tail) > BENCHMARK_OUTPUT_TAIL_BYTES:
+                del tail[: len(tail) - BENCHMARK_OUTPUT_TAIL_BYTES]
+        pipe.close()
+
+    readers = [
+        threading.Thread(target=drain, args=(process.stdout, stdout_tail, "stdout"), daemon=True),
+        threading.Thread(target=drain, args=(process.stderr, stderr_tail, "stderr"), daemon=True),
+    ]
+    for reader in readers:
+        reader.start()
 
     def terminate():
         try:
@@ -6211,7 +6243,8 @@ def run_benchmark_shell(command, timeout, cancel=None):
             except ProcessLookupError:
                 pass
         try:
-            return process.communicate(timeout=1)
+            process.wait(timeout=1)
+            return
         except subprocess.TimeoutExpired:
             pass
         try:
@@ -6222,28 +6255,39 @@ def run_benchmark_shell(command, timeout, cancel=None):
             except ProcessLookupError:
                 pass
         try:
-            return process.communicate(timeout=1)
+            process.wait(timeout=1)
         except subprocess.TimeoutExpired:
-            return "", ""
+            pass
 
     deadline = time.monotonic() + timeout
+    timed_out = False
     try:
-        while True:
-            try:
-                stdout, stderr = process.communicate(timeout=0.1)
-                return subprocess.CompletedProcess(argv, process.returncode, stdout, stderr)
-            except subprocess.TimeoutExpired:
-                if cancel is not None and cancel.is_set():
-                    terminate()
-                    raise KeyboardInterrupt
-                if time.monotonic() >= deadline:
-                    stdout, stderr = terminate()
-                    stderr = (stderr or "") + f"\nbenchmark timed out after {timeout}s"
-                    return subprocess.CompletedProcess(argv, 124, stdout, stderr)
+        while process.poll() is None:
+            if cancel is not None and cancel.is_set():
+                terminate()
+                raise KeyboardInterrupt
+            if time.monotonic() >= deadline:
+                terminate()
+                timed_out = True
+                break
+            time.sleep(0.05)
     except BaseException:
         if process.poll() is None:
             terminate()
         raise
+    finally:
+        for reader in readers:
+            reader.join(timeout=1)
+
+    stdout = bytes(stdout_tail).decode(errors="replace")
+    stderr = bytes(stderr_tail).decode(errors="replace")
+    discarded = sum(byte_counts.values()) - len(stdout_tail) - len(stderr_tail)
+    if discarded > 0 and sum(byte_counts.values()) > BENCHMARK_OUTPUT_DISCARD_NOTICE_BYTES:
+        stderr += f"\nbenchmark output exceeded {BENCHMARK_OUTPUT_DISCARD_NOTICE_BYTES // (1024 * 1024)} MiB; only the final output tail was retained"
+    if timed_out:
+        stderr += f"\nbenchmark timed out after {timeout}s"
+        return subprocess.CompletedProcess(argv, 124, stdout, stderr)
+    return subprocess.CompletedProcess(argv, process.returncode, stdout, stderr)
 
 
 def nvidia_load_metrics(smi):
@@ -11142,7 +11186,7 @@ def _undo_unlocked(args):
                         write_captured_content(CHRONY_CONF, original, args.dry_run, originals.get("chrony_conf_meta", {}))
                 elif CHRONY_CONF.exists() and not args.dry_run:
                     text = CHRONY_CONF.read_text()
-                    text = re.sub(r"(?m)^#\s*rtcsync\s+# dgxgb10tweak.*$", "rtcsync", text)
+                    text = re.sub(r"(?m)^#\s*rtcsync\s+# (?:dgxgb10tweak|sparktuner|systemoptimiser).*$", "rtcsync", text)
                     write_change(CHRONY_CONF, text, args.dry_run)
                 else:
                     print(f"+ restore rtcsync in {CHRONY_CONF}")
@@ -11351,7 +11395,7 @@ def _undo_unlocked(args):
                 failures = []
                 for name, micro in caps.items():
                     path = Path(str(name))
-                    if not re.fullmatch(r"/sys/bus/pci/devices/[0-9a-f]{4}:[0-9a-f]{2}:[0-9a-f]{2}\.[0-7]/hwmon/hwmon\d+/power1_max", str(path)) or not isinstance(micro, int) or isinstance(micro, bool) or micro < 0:
+                    if not re.fullmatch(r"/sys/bus/pci/devices/[0-9a-f]{4}:[0-9a-f]{2}:[0-9a-f]{2}\.[0-7]/hwmon/hwmon\d+/power1_max", str(path)) or not isinstance(micro, int) or isinstance(micro, bool) or micro <= 0:
                         failures.append(f"{path}: invalid recorded power cap")
                         continue
                     print(f"+ restore {path} to {micro} microW")

@@ -175,8 +175,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - Final review now shows exact tuned values and device/GPU selectors across the TUI, fallback wizard, and noninteractive confirmation.
 - Apply help no longer crashes when formatting the `%` power-limit default.
 - Power rollback now merges first-observed limits across separate per-GPU applications instead of forgetting later GPUs.
-- Benchmark evidence now drains noisy benchmark pipes without deadlock, preserves independent successful metrics across partial failures, shows absolute before/after values, survives first-use state-directory creation, and keeps apply evidence visible beside later standalone results.
+- Benchmark evidence now drains noisy benchmark pipes without deadlock, preserves independent successful metrics across partial failures, shows absolute before/after values, survives first-use state-directory creation, keeps apply evidence visible beside later standalone results, parses pretty-printed JSON token-rate fields, and retains only a bounded output tail for very noisy commands.
 - AMD power/cap writes are read back so driver clamping or silent non-application is visible.
+- Storage readahead writes are read back so kernel/device clamping is visible.
+- Intel xe power-cap mutation now rejects a recorded/current zero limit because zero disables protection rather than representing a safe rollback value.
+- New managed-file comments use the primary `systemoptimiser` name while rollback/idempotence continues to recognise legacy `sparktuner`/`dgxgb10tweak` markers.
 - Headless recovery detection now requires boot-persistent SSH activation rather than merely a currently running but disabled service, and `protect` supports both `ssh.service` and `sshd.service` naming.
 - GPU rollback recognises systems where only the newer per-GPU clock map exists.
 

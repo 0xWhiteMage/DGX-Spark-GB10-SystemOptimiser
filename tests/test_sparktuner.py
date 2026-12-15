@@ -78,6 +78,7 @@ class UtilityTests(unittest.TestCase):
     def test_benchmark_token_parser_variants(self):
         self.assertEqual(mod.parse_tokens_per_second("tokens_per_second=42.5"), 42.5)
         self.assertEqual(mod.parse_tokens_per_second('{"tokens_per_second": 43.5}'), 43.5)
+        self.assertEqual(mod.parse_tokens_per_second('{\n  "tokens_per_second": 31.25\n}'), 31.25)
         self.assertEqual(mod.parse_tokens_per_second("decode 44.5 tokens/s"), 44.5)
         self.assertEqual(mod.parse_tokens_per_second("45.5"), 45.5)
         self.assertIsNone(mod.parse_tokens_per_second("noise only"))
@@ -149,11 +150,43 @@ class UtilityTests(unittest.TestCase):
         self.assertTrue(result["ok"])
         self.assertIn("telemetry broke", result["sampler_error"])
 
+    def test_storage_apply_warns_when_kernel_clamps_readahead_write(self):
+        state = {}
+        writes = []
+        original_exists = mod.Path.exists
+        original_read_text = mod.Path.read_text
+
+        def fake_exists(path):
+            return True if str(path) == "/sys/block/sda/queue/read_ahead_kb" else original_exists(path)
+
+        def fake_read_text(path, *args, **kwargs):
+            if str(path) == "/sys/block/sda/queue/read_ahead_kb":
+                return "64\n" if writes else "128\n"
+            return original_read_text(path, *args, **kwargs)
+
+        def fake_write_text(path, data, *args, **kwargs):
+            if str(path) == "/sys/block/sda/queue/read_ahead_kb":
+                writes.append(str(data))
+                return len(str(data))
+            return len(str(data))
+
+        with mock.patch.object(mod.Path, "exists", fake_exists), mock.patch.object(mod.Path, "read_text", fake_read_text), mock.patch.object(mod.Path, "write_text", fake_write_text), mock.patch.object(mod, "remember_file_original"), mock.patch.object(mod, "write_change"), mock.patch.object(mod, "run_change"), contextlib.redirect_stdout(io.StringIO()) as out:
+            mod.apply_storage(256, "sda", False, state)
+        self.assertIn("kernel reported 64 KiB", out.getvalue())
+
     def test_benchmark_shell_drains_large_output_before_timeout(self):
         command = "python3 -c 'import sys; sys.stdout.write(\"x\" * 200000); print(\"tokens_per_second=3\")'"
         completed = mod.run_benchmark_shell(command, 5)
         self.assertEqual(completed.returncode, 0)
         self.assertIn("tokens_per_second=3", completed.stdout)
+
+    def test_benchmark_shell_retains_only_bounded_output_tail(self):
+        command = "python3 -c 'import sys; sys.stdout.write(\"x\" * 3000000); print(\"tokens_per_second=3\")'"
+        completed = mod.run_benchmark_shell(command, 5)
+        self.assertEqual(completed.returncode, 0)
+        self.assertLessEqual(len(completed.stdout), mod.BENCHMARK_OUTPUT_TAIL_BYTES)
+        self.assertIn("tokens_per_second=3", completed.stdout)
+        self.assertIn("only the final output tail was retained", completed.stderr)
 
     def test_benchmark_measurement_merge_keeps_last_successful_metric_independently(self):
         baseline = {
@@ -210,33 +243,22 @@ class UtilityTests(unittest.TestCase):
         self.assertIn("inference telemetry warning: gpu probe failed", warnings)
 
     def test_benchmark_shell_kills_child_on_direct_keyboard_interrupt(self):
-        real_popen = mod.subprocess.Popen
-        real_sleep = mod.time.sleep
-        with tempfile.TemporaryDirectory() as td:
-            pid_path = Path(td) / "pid"
+        process = mock.Mock()
+        process.pid = 99999999
+        process.stdout = io.BytesIO(b"")
+        process.stderr = io.BytesIO(b"")
+        process.returncode = None
+        process.poll.return_value = None
+        process.wait.return_value = 0
 
-            def popen(*args, **kwargs):
-                process = real_popen(*args, **kwargs)
-                real_communicate = process.communicate
-                raised = {"value": False}
+        def terminate():
+            process.returncode = -15
+            process.poll.return_value = -15
 
-                def communicating(timeout=None):
-                    if not raised["value"]:
-                        deadline = mod.time.monotonic() + 2
-                        while not pid_path.exists() and mod.time.monotonic() < deadline:
-                            real_sleep(0.01)
-                        raised["value"] = True
-                        raise KeyboardInterrupt
-                    return real_communicate(timeout=timeout)
-
-                process.communicate = communicating
-                return process
-
-            with mock.patch.object(mod.subprocess, "Popen", side_effect=popen), self.assertRaises(KeyboardInterrupt):
-                mod.run_benchmark_shell(f"echo $$ > {pid_path}; sleep 30", 10)
-            self.assertTrue(pid_path.exists())
-            with self.assertRaises(ProcessLookupError):
-                os.kill(int(pid_path.read_text()), 0)
+        process.terminate.side_effect = terminate
+        with mock.patch.object(mod.subprocess, "Popen", return_value=process), mock.patch.object(mod.time, "sleep", side_effect=KeyboardInterrupt), self.assertRaises(KeyboardInterrupt):
+            mod.run_benchmark_shell("sleep 30", 10)
+        process.terminate.assert_called_once()
 
     def test_benchmark_shell_honours_cancellation(self):
         cancel = threading.Event()
@@ -1525,6 +1547,12 @@ AC Power:
             with self.assertRaisesRegex(SystemExit, "rounds to zero microW"):
                 mod.intel_power_cap_plan("0.0000001", [row])
 
+    def test_intel_power_cap_rows_reject_zero_current_limit_because_it_disables_protection(self):
+        row = {"driver": "xe", "pci": "0000:03:00.0", "power_max_path": Path("/sys/bus/pci/devices/0000:03:00.0/hwmon/hwmon1/power1_max"), "power_max_micro": 0, "power_rated_max_micro": 225000000}
+        self.assertEqual(mod.intel_power_cap_rows([row]), [])
+        with self.assertRaisesRegex(SystemExit, "zero"):
+            mod.intel_power_cap_plan("80%", [row])
+
     def test_intel_power_cap_apply_records_original_and_writes_sysfs_value(self):
         with tempfile.TemporaryDirectory() as directory:
             row = self.intel_cap_row(directory)
@@ -2775,8 +2803,10 @@ yes
     def test_disable_rtcsync_is_idempotent(self):
         original = "pool ntp.ubuntu.com iburst\nrtcsync\n"
         once = mod.disable_rtcsync_text(original)
-        self.assertIn("# rtcsync  # dgxgb10tweak", once)
+        self.assertIn("# rtcsync  # systemoptimiser", once)
         self.assertEqual(mod.disable_rtcsync_text(once), once)
+        legacy = once.replace("# systemoptimiser", "# dgxgb10tweak")
+        self.assertEqual(mod.disable_rtcsync_text(legacy), legacy)
 
     def test_earlyoom_config_preserves_unrelated_lines(self):
         text = mod.earlyoom_config_text("# local note\nOTHER=1\nEARLYOOM_ARGS=\"old\"\n")
@@ -2791,7 +2821,12 @@ yes
         once = mod.earlyoom_config_text("OTHER=1\n")
         twice = mod.earlyoom_config_text(once)
         self.assertEqual(twice, once)
-        self.assertEqual(twice.count("# Managed by dgxgb10tweak"), 1)
+        self.assertEqual(twice.count("# Managed by systemoptimiser"), 1)
+
+    def test_earlyoom_config_removes_legacy_managed_comments(self):
+        text = mod.earlyoom_config_text("# Managed by dgxgb10tweak: old\nEARLYOOM_ARGS=\"-r 30\"\n")
+        self.assertNotIn("Managed by dgxgb10tweak", text)
+        self.assertEqual(text.count("EARLYOOM_ARGS="), 1)
 
     def test_earlyoom_preserves_custom_user_flags_and_regexes(self):
         original = 'EARLYOOM_ARGS="-r 30 -m 5,3 -s 100,100 --prefer \'my-vllm$\' --avoid \'critical$\' --sort-by-rss -g"\nOTHER=1\n'

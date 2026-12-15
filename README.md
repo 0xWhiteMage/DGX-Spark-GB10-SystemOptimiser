@@ -591,7 +591,7 @@ sudo systemoptimiser apply oom --oom-term-mib 4096 --oom-kill-mib 2048 \
 
 # Expert RAM-only mode for GPU allocations that cannot swap. Read the caveats first.
 sudo systemoptimiser apply oom --oom-policy ram-only \
-  --oom-prefer 'vllm|VLLM|llama-server|ollama|tensorfold' \
+  --oom-prefer 'my-inference-server|my-model-runner' \
   --oom-avoid 'systemd|sshd|dockerd|containerd|dbus|NetworkManager|pipewire|wireplumber'
 
 # Inspect readiness without changing anything.
