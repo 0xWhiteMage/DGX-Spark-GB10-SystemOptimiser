@@ -3,9 +3,14 @@ name: repobeagle
 
 on:
   push:
-    branches: [main]
+    branches: [main, v0.3]
     tags: ["v*"]
+  pull_request:
   workflow_dispatch:
+
+concurrency:
+  group: repobeagle-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
   scan:
