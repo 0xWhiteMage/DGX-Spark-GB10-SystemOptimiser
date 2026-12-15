@@ -183,7 +183,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - Headless recovery detection now requires boot-persistent SSH activation rather than merely a currently running but disabled service, and `protect` supports both `ssh.service` and `sshd.service` naming.
 - GPU rollback recognises systems where only the newer per-GPU clock map exists.
 
-- earlyoom package defaults can no longer run briefly with unmanaged settings: configuration and protection drop-ins are written before package installation.
+- earlyoom package defaults can no longer run briefly with unmanaged settings: configuration and protection drop-ins are written before package installation, and installation is still triggered when an unmanaged binary exists without `earlyoom.service`.
+- Root SSH targets now run the remote payload directly without requiring sudo semantics or piping an unneeded sudo password into the apply process.
+- Read-only remote `status` no longer verifies a sudo password it does not need.
+- Benchmark output truncation is disclosed whenever output is discarded, and stale partial metrics from a prior target are no longer merged into a newer after-measurement as if they were fresh evidence.
+- The `core` alias now remains a low-impact baseline on PCIe NVIDIA systems instead of inheriting high-impact headless/service-reduction setup targets.
+- Persistent multi-GPU NVIDIA clock/power units now attempt every selected GPU even when one command fails, report failure accurately, and remain parseable for later subset merges.
 - Watchdog compaction startup behaviour, repeat-apply state handling, remote option forwarding, interrupted-apply journaling, managed-file restoration, and target-boundary Ctrl+C handling were hardened across the v0.3 audit.
 - Docker hardening validates merged daemon configuration before writing or restarting Docker.
 - Self-update installation validates downloaded payloads, handles checkout/update failure modes more safely, and records install metadata.

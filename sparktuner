@@ -1628,7 +1628,7 @@ SSH_PROBE_SCRIPT = (
     "if command -v omarchy >/dev/null 2>&1 || [ -x \"$HOME/.local/share/omarchy/bin/omarchy\" ] || [ -x \"$HOME/.local/share/omarchy/omarchy\" ]; then echo omarchy:yes; fi; if command -v powerprofilesctl >/dev/null 2>&1; then pp=$(powerprofilesctl get 2>/dev/null); case \"$pp\" in performance|balanced|power-saver) echo powerprofiles:yes;; esac; fi; if command -v systemctl >/dev/null 2>&1; then for unit in tuned.service auto-cpufreq.service tlp.service; do if systemctl is-active --quiet \"$unit\" 2>/dev/null; then echo \"power-policy-conflict:$unit\"; fi; done; fi; "
     "if [ \"$(uname -s)\" = Darwin ]; then if sysctl -n iogpu.wired_limit_mb >/dev/null 2>&1; then echo iogpu-wired:yes; fi; if command -v pmset >/dev/null 2>&1; then echo pmset:yes; fi; fi; "
     "printf \"\\n--SUDO--\\n\"; if sudo -n true 2>/dev/null; then echo yes; else echo no; fi; "
-    "printf \"\\n--PYTHON--\\n\"; if python3 -c \"import sys; raise SystemExit(sys.version_info < (3, 9))\" >/dev/null 2>&1; then echo yes; else echo no; fi'"
+    "printf \"\\n--PYTHON--\\n\"; if python3 -c \"import sys; raise SystemExit(sys.version_info < (3, 9))\" >/dev/null 2>&1; then echo yes; else echo no; fi; printf \"\\n--UID--\\n\"; id -u 2>/dev/null || echo unknown'"
 )
 
 
@@ -1662,9 +1662,19 @@ def ssh_probe_host(host, connect_timeout=4, password=None, strict_known=False, j
         end = lines.index("--PYTHON--") if "--PYTHON--" in lines else len(lines)
         sudo_nopasswd = any(line.strip() == "yes" for line in lines[marker + 1:end])
         hardware_lines = lines[hardware_start:marker]
+    uid = None
     if "--PYTHON--" in lines:
         marker = lines.index("--PYTHON--")
-        python_available = any(line.strip() == "yes" for line in lines[marker + 1:])
+        end = lines.index("--UID--") if "--UID--" in lines else len(lines)
+        python_available = any(line.strip() == "yes" for line in lines[marker + 1:end])
+    if "--UID--" in lines:
+        marker = lines.index("--UID--")
+        for line in lines[marker + 1:]:
+            try:
+                uid = int(line.strip())
+            except ValueError:
+                continue
+            break
     raw_hardware = " ".join(line.strip() for line in hardware_lines if line.strip())
     raw_lower = raw_hardware.lower()
     hardware_parts = []
@@ -1734,6 +1744,7 @@ def ssh_probe_host(host, connect_timeout=4, password=None, strict_known=False, j
         "description": hardware or "unknown",
         "sudo_nopasswd": sudo_nopasswd,
         "python": python_available,
+        "uid": uid,
         "amd_power": amd_power,
         "amd_gpu": amd_gpu,
         "amd_powercap": amd_powercap,
@@ -1769,6 +1780,10 @@ def prepare_ssh_connection(args):
     return password
 
 
+def remote_probe_is_root(info):
+    return isinstance(info, dict) and info.get("uid") == 0
+
+
 def validate_remote_target(args):
     if getattr(args, "targets", None):
         expand_targets(args.targets, args)
@@ -1785,8 +1800,10 @@ def validate_remote_target(args):
         raise SystemExit(f"error: remote target {host} does not have python3; install python3 before remote tuning")
     sudo_secret = sudo_password_value(args)
     if (
-        not getattr(args, "dry_run", False)
+        getattr(args, "command", None) != "status"
+        and not getattr(args, "dry_run", False)
         and sudo_secret
+        and not remote_probe_is_root(info)
         and not info.get("sudo_nopasswd", False)
         and not ssh_probe_sudo_with_password(host, sudo_secret, jump=effective_ssh_jump(args, host), password=password)
     ):
@@ -2006,7 +2023,7 @@ def remote_argv(remote_path, targets, args, streaming=False, sudo_password=False
         argv.extend(["--disk", args.disk])
     for skip in args.skip or []:
         argv.extend(["--skip", skip])
-    if not args.dry_run:
+    if not args.dry_run and not remote_probe_is_root(getattr(args, "remote_probe_info", {})):
         if sudo_password:
             argv = ["sudo", "-S", "-p", ""] + argv
         elif streaming:
@@ -2134,7 +2151,7 @@ def remote_apply(host, targets, args, line_callback=None, strict_known=None):
     try:
         streaming = line_callback is not None
         sudo_secret = sudo_password_value(args)
-        sudo_password = bool(sudo_secret) and not args.dry_run
+        sudo_password = bool(sudo_secret) and not args.dry_run and not remote_probe_is_root(getattr(args, "remote_probe_info", {}))
         completed_targets = []
         if not args.dry_run:
             validate_remote_plan(host, remote_path, targets, args, password, strict_known=strict_known, jump=jump)
@@ -2193,7 +2210,7 @@ def remote_undo_argv(remote_path, targets, args, interrupted=False, sudo_passwor
         argv.append("--dry-run")
     if getattr(args, "allow_non_gb10", False):
         argv.append("--allow-non-gb10")
-    if not args.dry_run:
+    if not args.dry_run and not remote_probe_is_root(getattr(args, "remote_probe_info", {})):
         if sudo_password:
             argv = ["sudo", "-S", "-p", ""] + argv
         else:
@@ -2450,7 +2467,7 @@ def cluster_greenlight(infos, args, require_sudo_nopasswd=False, targets=None):
         elif not info.get("python", False):
             failures.append(f"{host}: python3 unavailable")
             print(f"  ✗ {host} ({source}): python3 unavailable")
-        elif not args.dry_run and not info.get("sudo_nopasswd", False) and (require_sudo_nopasswd or sudo_secret):
+        elif not args.dry_run and not remote_probe_is_root(info) and not info.get("sudo_nopasswd", False) and (require_sudo_nopasswd or sudo_secret):
             if sudo_secret:
                 jump = effective_ssh_jump(args, host)
                 sudo_verified[host] = ssh_probe_sudo_with_password(host, sudo_secret, strict_known=info.get("source") == "discovered", jump=jump)
@@ -2467,7 +2484,7 @@ def cluster_greenlight(infos, args, require_sudo_nopasswd=False, targets=None):
             note = (info.get("description") or "unknown hardware") + f" [{ssh_info_kind(info)}]"
             if not info.get("detected"):
                 note += " (allowed by --allow-non-gb10)"
-            if not args.dry_run and not info.get("sudo_nopasswd", False):
+            if not args.dry_run and not remote_probe_is_root(info) and not info.get("sudo_nopasswd", False):
                 note += "; sudo may prompt"
             print(f"  ✓ {host} ({source}): {note}")
     kinds = {ssh_info_kind(info) for info in infos if (info.get("detected") or info.get("linux")) and not info.get("error")}
@@ -2550,7 +2567,9 @@ def rollback_completed_cluster_peers(completed, targets, args, infos):
                 undo(rollback_args)
             else:
                 completed_info = next((info for info in infos if info.get("host") == completed_host), {})
-                remote_undo(completed_host, list(targets), args, strict_known=completed_info.get("source") == "discovered")
+                rollback_args = copy.copy(args)
+                rollback_args.remote_probe_info = completed_info
+                remote_undo(completed_host, list(targets), rollback_args, strict_known=completed_info.get("source") == "discovered")
         except (KeyboardInterrupt, RuntimeError, OSError, subprocess.CalledProcessError, SystemExit) as rollback_error:
             print(f"warning: rollback of completed cluster peer {completed_host} is incomplete: {exception_text(rollback_error)}", file=sys.stderr)
             if completed_host == "local":
@@ -2570,7 +2589,9 @@ def validate_remote_plans(infos, targets, args):
         jump = effective_ssh_jump(args, info["host"])
         remote_path = copy_remote_script(info["host"], password, strict_known=strict_known, jump=jump)
         try:
-            validate_remote_plan(info["host"], remote_path, targets, args, password, strict_known=strict_known, jump=jump)
+            plan_args = copy.copy(args)
+            plan_args.remote_probe_info = info
+            validate_remote_plan(info["host"], remote_path, targets, plan_args, password, strict_known=strict_known, jump=jump)
         finally:
             cleanup_remote_script(info["host"], remote_path, password, strict_known=strict_known, jump=jump)
 
@@ -2626,6 +2647,7 @@ def perform_cluster_apply(targets, args, line_callback=None):
                 apply_targets(targets, args)
             else:
                 args.host = current
+                args.remote_probe_info = info
                 clear_remote_passwords(args, preserve_sudo=True)
                 remote_apply(current, targets, args, line_callback=line_callback, strict_known=info.get("source") == "discovered")
             completed.append(current)
@@ -3847,12 +3869,22 @@ def apply_time(dry_run, state):
     print("note: an already-latched EC is not cleared by software; shut down, remove AC power for 1-5 minutes, then boot")
 
 
+def shell_exec_all_line(commands):
+    actions = [f"{command} && applied=$((applied + 1)) || failed=$((failed + 1))" for command in commands]
+    shell = "applied=0; failed=0; " + "; ".join(actions) + '; [ "$applied" -gt 0 ] && [ "$failed" -eq 0 ]'
+    return "/bin/sh -c " + shlex.quote(shell)
+
+
 def gpu_clock_unit_text(entries, smi_path="/usr/bin/nvidia-smi"):
-    starts = ""
     stops = ""
+    commands = []
     for index, mhz in entries:
         selector = f" -i {index}" if index is not None else ""
-        starts += f"ExecStart={smi_path}{selector} -lgc 0,{mhz}\n"
+        argv = [smi_path]
+        if index is not None:
+            argv.extend(["-i", str(index)])
+        argv.extend(["-lgc", f"0,{mhz}"])
+        commands.append(shlex.join(argv))
         stops += f"ExecStop=-{smi_path}{selector} -rgc\n"
     clock_summary = "/".join(str(value) for value in sorted({clock for _index, clock in entries}))
     return f"""[Unit]
@@ -3862,14 +3894,14 @@ StartLimitIntervalSec=0
 
 [Service]
 Type=oneshot
-{starts}{stops}RemainAfterExit=yes
+ExecStart={shell_exec_all_line(commands)}
+{stops}RemainAfterExit=yes
 TimeoutStartSec=60
 TimeoutStopSec=30
 
 [Install]
 WantedBy=multi-user.target
 """
-
 
 def gpu_unit_text(mhz, indices=None, smi_path="/usr/bin/nvidia-smi"):
     indices = indices or [None]
@@ -3879,15 +3911,18 @@ def gpu_unit_text(mhz, indices=None, smi_path="/usr/bin/nvidia-smi"):
 def gpu_clock_unit_entries(text):
     entries = {}
     for line in str(text or "").splitlines():
-        match = re.fullmatch(r"ExecStart=\S+ -i (\S+) -lgc 0,(\d+)", line.strip())
-        if match:
-            entries[match.group(1)] = int(match.group(2))
+        stripped = line.strip()
+        if not stripped.startswith("ExecStart="):
             continue
-        match = re.fullmatch(r"ExecStart=\S+ -lgc 0,(\d+)", line.strip())
-        if match:
-            entries[None] = int(match.group(1))
+        indexed = re.findall(r"(?:^|\s)-i\s+([^\s;]+)\s+-lgc\s+0,(\d+)", stripped)
+        if indexed:
+            for selector, mhz in indexed:
+                entries[selector] = int(mhz)
+            continue
+        wildcard = re.findall(r"(?:^|\s)-lgc\s+0,(\d+)", stripped)
+        if wildcard:
+            entries[None] = int(wildcard[0])
     return entries
-
 
 def gpu_locked_clock_mhz(smi):
     result = probe([smi, "--query-gpu=clocks.locked.graphics", "--format=csv,noheader,nounits"])
@@ -4154,18 +4189,22 @@ def validate_power_rows(rows, selected, watts_by_index, allow_above_default=Fals
 def gpu_power_unit_entries(text):
     entries = {}
     for line in str(text or "").splitlines():
-        match = re.fullmatch(r"ExecStart=\S+ -i (\S+) -pl ([0-9]+(?:\.[0-9]+)?)", line.strip())
-        if match:
-            entries[match.group(1)] = float(match.group(2))
+        stripped = line.strip()
+        if not stripped.startswith("ExecStart="):
             continue
-        match = re.fullmatch(r"ExecStart=\S+ -pl ([0-9]+(?:\.[0-9]+)?)", line.strip())
+        indexed = re.findall(r"(?:^|\s)-i\s+([^\s;]+)\s+-pl\s+([0-9]+(?:\.[0-9]+)?)", stripped)
+        if indexed:
+            for selector, watts in indexed:
+                entries[selector] = float(watts)
+            continue
+        match = re.fullmatch(r"ExecStart=\S+ -pl ([0-9]+(?:\.[0-9]+)?)", stripped)
         if match:
             entries[None] = float(match.group(1))
     return entries
 
 
 def gpu_power_unit_text(entries, smi_path="/usr/bin/nvidia-smi"):
-    commands = "".join(f"ExecStart={smi_path} -i {index} -pl {fmt_watts(watts)}\n" for index, watts in entries)
+    commands = [shlex.join([smi_path, "-i", str(index), "-pl", fmt_watts(watts)]) for index, watts in entries]
     return f"""[Unit]
 Description=Local AI GPU power limit
 After=nvidia-persistenced.service
@@ -4173,13 +4212,13 @@ StartLimitIntervalSec=0
 
 [Service]
 Type=oneshot
-{commands}RemainAfterExit=yes
+ExecStart={shell_exec_all_line(commands)}
+RemainAfterExit=yes
 TimeoutStartSec=60
 
 [Install]
 WantedBy=multi-user.target
 """
-
 
 def apply_power(dry_run, state, args):
     spec = parse_power_limit(getattr(args, "power_limit", None))
@@ -5274,13 +5313,8 @@ def apply_oom(dry_run, state, args=None, install_watchdog=True):
     policy, term, kill, _prefer, _avoid = validate_oom_options(args)
     if unit_exists("earlyoom.service"):
         remember(state, "service.earlyoom.service", unit_state("earlyoom.service"))
-    need_install = not (shutil.which("earlyoom") or Path("/usr/sbin/earlyoom").exists())
-    if unit_exists(MEMORY_WATCHDOG_UNIT.name):
-        remember(state, f"service.{MEMORY_WATCHDOG_UNIT.name}", unit_state(MEMORY_WATCHDOG_UNIT.name))
-    if install_watchdog:
-        apply_memory_watchdog(dry_run, state)
-    if need_install:
-        apt_install(["earlyoom"], dry_run)
+    earlyoom_unit_present = unit_exists("earlyoom.service")
+    need_install = not earlyoom_unit_present or not (shutil.which("earlyoom") or Path("/usr/sbin/earlyoom").exists())
     original = None
     if not dry_run:
         original, _earlyoom_meta = capture_file_original(EARLYOOM_DEFAULT)
@@ -5289,8 +5323,20 @@ def apply_oom(dry_run, state, args=None, install_watchdog=True):
         if _earlyoom_meta:
             remember(state, "earlyoom_default_meta", _earlyoom_meta)
     write_change(EARLYOOM_DEFAULT, earlyoom_config_text(original or "", args), dry_run)
+    earlyoom_dropin = OOM_PROTECT_DROPINS.get("earlyoom.service")
+    if earlyoom_dropin and (need_install or earlyoom_unit_present):
+        remember_file_original(state, earlyoom_dropin)
+        write_change(earlyoom_dropin, oom_protection_dropin_text("earlyoom.service"), dry_run)
+    if unit_exists(MEMORY_WATCHDOG_UNIT.name):
+        remember(state, f"service.{MEMORY_WATCHDOG_UNIT.name}", unit_state(MEMORY_WATCHDOG_UNIT.name))
+    if install_watchdog:
+        apply_memory_watchdog(dry_run, state)
+    if need_install:
+        apt_install(["earlyoom"], dry_run)
     for unit, path in OOM_PROTECT_DROPINS.items():
-        installed = unit_exists(unit) or unit == "earlyoom.service"
+        if unit == "earlyoom.service":
+            continue
+        installed = unit_exists(unit)
         if not installed:
             print(f"skip OOM protection for {unit}: not installed")
             continue
@@ -6078,6 +6124,17 @@ def canonical_name(name):
     return ALIASES.get(name, name)
 
 
+def core_targets(args=None):
+    kind = planned_hardware_kind(args)
+    if kind == "gb10":
+        return list(CORE)
+    if kind == "nvidia-pcie":
+        return ["storage", "persistence"]
+    if kind == "linux-generic":
+        return ["storage"]
+    return []
+
+
 def expand_targets(targets, args=None):
     setup_targets = default_setup_targets(args)
     if not targets:
@@ -6090,7 +6147,7 @@ def expand_targets(targets, args=None):
         if name in {"setup", "recommended"}:
             expanded.extend(setup_targets)
         elif name == "core":
-            expanded.extend(CORE if planned_hardware_kind(args) == "gb10" else setup_targets)
+            expanded.extend(core_targets(args))
         elif name in SIMPLE_TWEAKS:
             expanded.append(name)
         else:
@@ -6203,7 +6260,6 @@ def benchmark_shell_argv(command):
 
 
 BENCHMARK_OUTPUT_TAIL_BYTES = 256 * 1024
-BENCHMARK_OUTPUT_DISCARD_NOTICE_BYTES = 2 * 1024 * 1024
 
 
 def run_benchmark_shell(command, timeout, cancel=None):
@@ -6282,8 +6338,8 @@ def run_benchmark_shell(command, timeout, cancel=None):
     stdout = bytes(stdout_tail).decode(errors="replace")
     stderr = bytes(stderr_tail).decode(errors="replace")
     discarded = sum(byte_counts.values()) - len(stdout_tail) - len(stderr_tail)
-    if discarded > 0 and sum(byte_counts.values()) > BENCHMARK_OUTPUT_DISCARD_NOTICE_BYTES:
-        stderr += f"\nbenchmark output exceeded {BENCHMARK_OUTPUT_DISCARD_NOTICE_BYTES // (1024 * 1024)} MiB; only the final output tail was retained"
+    if discarded > 0:
+        stderr += f"\nbenchmark output exceeded the {BENCHMARK_OUTPUT_TAIL_BYTES // 1024} KiB retained-output limit; only the final output tail was retained"
     if timed_out:
         stderr += f"\nbenchmark timed out after {timeout}s"
         return subprocess.CompletedProcess(argv, 124, stdout, stderr)
@@ -6595,20 +6651,6 @@ def execute_benchmark(args):
     if not result["memory_copy"].get("ok") and not result.get("inference", {}).get("ok"):
         result["ok"] = False
     return result
-
-
-def merge_successful_benchmark_measurement(current, measurement):
-    if current is None:
-        return measurement
-    if not isinstance(measurement, dict):
-        return current
-    merged = dict(current)
-    for key in ("memory_copy", "inference"):
-        latest = measurement.get(key)
-        if isinstance(latest, dict) and latest.get("ok"):
-            merged[key] = latest
-    merged["ok"] = any(isinstance(merged.get(key), dict) and merged[key].get("ok") for key in ("memory_copy", "inference"))
-    return merged
 
 
 def benchmark_requested(args):
@@ -9520,7 +9562,7 @@ def _apply_targets_unlocked(targets, args):
                         warnings = benchmark_warnings(measurement)
                         if warnings:
                             entry["warnings"] = warnings
-                        current_measurement = merge_successful_benchmark_measurement(current_measurement, measurement)
+                        current_measurement = measurement
                     benchmark_report["targets"].append(entry)
                     print_benchmark_target_result(entry)
                     save_benchmark_report(benchmark_report, replace=True)
@@ -9657,7 +9699,7 @@ def perform_apply(targets, args, line_callback=None):
         # Probe again immediately before mutation; interactive review can make the first capability/sudo probe stale.
         validate_remote_target(args)
         probe_info = getattr(args, "remote_probe_info", {}) or {}
-        if not args.dry_run and not probe_info.get("sudo_nopasswd", False) and not sudo_password_value(args) and (line_callback is not None or not sys.stdin.isatty()):
+        if not args.dry_run and not remote_probe_is_root(probe_info) and not probe_info.get("sudo_nopasswd", False) and not sudo_password_value(args) and (line_callback is not None or not sys.stdin.isatty()):
             raise SystemExit("error: noninteractive remote apply requires passwordless sudo or a verified remote sudo password; no changes were made")
         remote_apply(args.host, targets, args, line_callback=line_callback)
         print_apply_completion(targets, args, remote=True)
@@ -11134,7 +11176,10 @@ def clear_completed_undo_originals(state, target):
 def _undo_unlocked(args):
     if args.host:
         if getattr(args, "interrupted_rollback", False):
-            prepare_ssh_connection(args)
+            password = prepare_ssh_connection(args)
+            probe = ssh_probe_host(args.host, password=password, jump=effective_ssh_jump(args, args.host))
+            if not probe.get("error"):
+                args.remote_probe_info = probe
         else:
             validate_remote_target(args)
         targets = list(args.targets or [])

@@ -179,6 +179,7 @@ class UtilityTests(unittest.TestCase):
         completed = mod.run_benchmark_shell(command, 5)
         self.assertEqual(completed.returncode, 0)
         self.assertIn("tokens_per_second=3", completed.stdout)
+        self.assertNotIn("retained-output limit", completed.stderr)
 
     def test_benchmark_shell_retains_only_bounded_output_tail(self):
         command = "python3 -c 'import sys; sys.stdout.write(\"x\" * 3000000); print(\"tokens_per_second=3\")'"
@@ -188,20 +189,17 @@ class UtilityTests(unittest.TestCase):
         self.assertIn("tokens_per_second=3", completed.stdout)
         self.assertIn("only the final output tail was retained", completed.stderr)
 
-    def test_benchmark_measurement_merge_keeps_last_successful_metric_independently(self):
-        baseline = {
-            "memory_copy": {"ok": True, "copy_mib_s": 100.0},
-            "inference": {"ok": True, "tokens_per_second": 20.0},
-        }
-        partial = {
+    def test_benchmark_metrics_do_not_reuse_stale_failed_metric_values(self):
+        before = {"memory_copy_mib_s": 100.0, "tokens_per_second": 20.0}
+        partial_after = {
             "memory_copy": {"ok": False, "error": "interrupted"},
             "inference": {"ok": True, "tokens_per_second": 22.0},
         }
-        merged = mod.merge_successful_benchmark_measurement(baseline, partial)
-        self.assertEqual(mod.benchmark_metric_values(merged), {"memory_copy_mib_s": 100.0, "tokens_per_second": 22.0})
-        failed = {"memory_copy": {"ok": False, "error": "interrupted"}, "inference": {"ok": False, "error": "failed"}}
-        merged = mod.merge_successful_benchmark_measurement(merged, failed)
-        self.assertEqual(mod.benchmark_metric_values(merged), {"memory_copy_mib_s": 100.0, "tokens_per_second": 22.0})
+        after = mod.benchmark_metric_values(partial_after)
+        self.assertEqual(after, {"tokens_per_second": 22.0})
+        delta = mod.benchmark_delta_text(before, after)
+        self.assertIn("tokens/s 20.00→22.00", delta)
+        self.assertNotIn("memory 100.00→100.00", delta)
 
     def test_benchmark_shell_uses_sudo_invoking_user_when_available(self):
         with mock.patch.object(mod.os, "geteuid", return_value=0), mock.patch.dict(mod.os.environ, {"SUDO_USER": "alice"}), mock.patch.object(mod.shutil, "which", return_value="/usr/bin/sudo"):
@@ -827,6 +825,37 @@ class UtilityTests(unittest.TestCase):
             self.assertIn(path, written)
             self.assertIn(mod.file_original_key(path), state["originals"])
 
+    def test_apply_oom_writes_config_and_protection_before_package_install(self):
+        state = {}
+        events = []
+
+        def write(path, *_args, **_kwargs):
+            events.append("write:" + str(path))
+
+        def apt(_packages, _dry_run):
+            events.append("apt")
+
+        real_exists = mod.Path.exists
+
+        def exists(path):
+            return False if str(path) == "/usr/sbin/earlyoom" else real_exists(path)
+
+        with mock.patch.object(mod, "unit_exists", return_value=False), mock.patch.object(mod, "capture_file_original", return_value=(None, None)), mock.patch.object(mod, "write_change", side_effect=write), mock.patch.object(mod, "apt_install", side_effect=apt), mock.patch.object(mod, "run_change"), mock.patch.object(mod.shutil, "which", return_value=None), mock.patch.object(mod.Path, "exists", autospec=True, side_effect=exists), contextlib.redirect_stdout(io.StringIO()):
+            mod.apply_oom(False, state)
+        self.assertIn("apt", events)
+        self.assertLess(events.index("write:" + str(mod.EARLYOOM_DEFAULT)), events.index("apt"))
+        self.assertLess(events.index("write:" + str(mod.OOM_PROTECT_DROPINS["earlyoom.service"])), events.index("apt"))
+
+    def test_apply_oom_installs_package_when_binary_exists_without_unit(self):
+        events = []
+
+        def apt(_packages, _dry_run):
+            events.append("apt")
+
+        with mock.patch.object(mod, "unit_exists", return_value=False), mock.patch.object(mod, "capture_file_original", return_value=(None, None)), mock.patch.object(mod, "write_change"), mock.patch.object(mod, "apt_install", side_effect=apt), mock.patch.object(mod, "run_change"), mock.patch.object(mod.shutil, "which", return_value="/usr/local/bin/earlyoom"), contextlib.redirect_stdout(io.StringIO()):
+            mod.apply_oom(False, {})
+        self.assertEqual(events, ["apt"])
+
     def test_apply_oom_enables_memory_guard_kill_mode(self):
         state = {}
         args = self.wizard_args()
@@ -1295,7 +1324,7 @@ class UtilityTests(unittest.TestCase):
             self.assertEqual(state["originals"]["gpu_power_limits"], {"0": 350.0})
             self.assertEqual(state["originals"]["service." + unit.name], {"enabled": "enabled", "active": "active"})
             self.assertIn(mod.file_original_key(unit), state["originals"])
-            self.assertIn("ExecStart=/usr/bin/nvidia-smi -i 0 -pl 280", unit.read_text())
+            self.assertIn("/usr/bin/nvidia-smi -i 0 -pl 280", unit.read_text())
             self.assertIn(["/usr/bin/nvidia-smi", "-i", "0", "-pl", "280"], commands)
 
 
@@ -1315,7 +1344,7 @@ class UtilityTests(unittest.TestCase):
             self.assertEqual(state["originals"]["gpu_locked_clock_indices"], [1])
             self.assertIn(["/usr/bin/nvidia-smi", "-i", "1", "-lgc", "0,1800"], commands)
             self.assertNotIn(["/usr/bin/nvidia-smi", "-i", "0", "-lgc", "0,1800"], commands)
-            self.assertIn("ExecStart=/usr/bin/nvidia-smi -i 1 -lgc 0,1800", unit.read_text())
+            self.assertIn("/usr/bin/nvidia-smi -i 1 -lgc 0,1800", unit.read_text())
             self.assertIn(mod.file_original_key(unit), state["originals"])
             with mock.patch.object(mod, "GPU_UNIT", unit), mock.patch.object(mod.shutil, "which", return_value="/usr/bin/nvidia-smi"), mock.patch.object(mod, "nvidia_gpu_inventory", return_value=rows), mock.patch.object(mod, "gpu_locked_clocks", return_value={"0": 0, "1": 2100}), mock.patch.object(mod, "run_change"), contextlib.redirect_stdout(io.StringIO()):
                 mod.apply_gpu(1800, False, state, gpu_index="0")
@@ -1409,6 +1438,34 @@ class UtilityTests(unittest.TestCase):
             text = unit.read_text()
             self.assertIn("-i 0 -pl 280", text)
             self.assertIn("-i 1 -pl 300", text)
+
+    def test_gpu_clock_unit_shell_attempts_every_gpu_before_reporting_failure(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            bindir = Path(tmp) / "bin"
+            bindir.mkdir()
+            log = Path(tmp) / "calls.log"
+            fake = bindir / "nvidia-smi"
+            fake.write_text("#!/bin/sh\nprintf '%s\\n' \"$*\" >> " + shlex.quote(str(log)) + "\ncase \"$*\" in *GPU-a*) exit 1;; esac\n")
+            fake.chmod(0o755)
+            text = mod.gpu_clock_unit_text([("GPU-a", 1800), ("GPU-b", 2200)], smi_path=str(fake))
+            self.assertEqual(text.count("ExecStart="), 1)
+            self.assertEqual(mod.gpu_clock_unit_entries(text), {"GPU-a": 1800, "GPU-b": 2200})
+            line = next(line for line in text.splitlines() if line.startswith("ExecStart="))
+            argv = shlex.split(line.removeprefix("ExecStart="))
+            completed = subprocess.run(argv, check=False, capture_output=True, text=True)
+            self.assertNotEqual(completed.returncode, 0)
+            calls = log.read_text()
+        self.assertIn("-i GPU-a -lgc 0,1800", calls)
+        self.assertIn("-i GPU-b -lgc 0,2200", calls)
+
+    def test_power_unit_entries_round_trip_multi_gpu_shell_format(self):
+        text = mod.gpu_power_unit_text([("GPU-one", 280), ("GPU-two", 300)])
+        self.assertEqual(text.count("ExecStart="), 1)
+        self.assertEqual(mod.gpu_power_unit_entries(text), {"GPU-one": 280.0, "GPU-two": 300.0})
+        first = text.index("GPU-one")
+        second = text.index("GPU-two")
+        self.assertLess(text.index("|| failed="), second)
+        self.assertLess(first, second)
 
     def test_power_unit_persists_gpu_uuid_when_available(self):
         uuid = "GPU-12345678-1234-1234-1234-123456789abc"
@@ -3144,6 +3201,12 @@ yes
         remote.assert_not_called()
 
 
+    def test_cluster_preflight_accepts_remote_root_without_passwordless_sudo(self):
+        args = types.SimpleNamespace(allow_non_gb10=False, dry_run=False)
+        info = {"host": "root@spark", "linux": True, "detected": True, "description": "DGX Spark", "sudo_nopasswd": False, "python": True, "uid": 0, "error": "", "source": "manual"}
+        with contextlib.redirect_stdout(io.StringIO()):
+            mod.cluster_greenlight([info], args, require_sudo_nopasswd=True)
+
     def test_cluster_preflight_can_verify_explicit_sudo_password_before_mutation(self):
         args = self.wizard_args(dry_run=False)
         args.sudo_password_text = TEST_ONLY_CREDENTIAL
@@ -3445,6 +3508,10 @@ yes
         argv = mod.remote_argv(REMOTE_TEST_PATH, ["cpu"], args)
         self.assertEqual(argv[0], "sudo")
         self.assertIn("--cpu", argv)
+        args.remote_probe_info = {"uid": 0}
+        argv = mod.remote_argv(REMOTE_TEST_PATH, ["cpu"], args)
+        self.assertEqual(argv[0], "python3")
+        self.assertNotIn("sudo", argv)
 
     def test_streaming_remote_argv_uses_noninteractive_or_stdin_sudo(self):
         args = self.wizard_args(host="user@dgx", dry_run=False)
@@ -3453,6 +3520,20 @@ yes
         argv = mod.remote_argv(REMOTE_TEST_PATH, ["cpu"], args, streaming=True, sudo_password=True)
         self.assertEqual(argv[:6], ["sudo", "-S", "-p", "", "python3", REMOTE_TEST_PATH])
 
+
+    def test_remote_apply_does_not_pipe_sudo_password_to_root_target(self):
+        args = self.wizard_args(host="root@spark", dry_run=False)
+        args.sudo_password_text = TEST_ONLY_CREDENTIAL
+        args.remote_probe_info = {"uid": 0}
+        seen = {}
+        def stream(host, command, password, callback, input_text=None, **kwargs):
+            seen["command"] = command
+            seen["input_text"] = input_text
+            return 0
+        with mock.patch.object(mod, "copy_remote_script", return_value=str(REMOTE_TEST_INSTALL_PATH)), mock.patch.object(mod, "validate_remote_plan"), mock.patch.object(mod, "stream_ssh_lines", side_effect=stream), mock.patch.object(mod, "cleanup_remote_script"):
+            mod.remote_apply("root@spark", ["cpu"], args, line_callback=lambda line: None)
+        self.assertNotIn("sudo -S", seen["command"])
+        self.assertIsNone(seen["input_text"])
 
     def test_remote_apply_uses_explicit_sudo_password_without_ssh_password(self):
         args = self.wizard_args(host="user@spark", dry_run=False)
@@ -3705,6 +3786,9 @@ yes
         args.dry_run = False
         argv = mod.remote_undo_argv(REMOTE_TEST_PATH, ["gpu"], args)
         self.assertEqual(argv, ["sudo", "python3", REMOTE_TEST_PATH, "undo", "gpu", "--allow-non-gb10"])
+        args.remote_probe_info = {"uid": 0}
+        argv = mod.remote_undo_argv(REMOTE_TEST_PATH, ["gpu"], args)
+        self.assertEqual(argv, ["python3", REMOTE_TEST_PATH, "undo", "gpu", "--allow-non-gb10"])
 
     def test_cpu_tui_copy_tracks_the_selected_clock(self):
         args = self.wizard_args(cpu=2808)
@@ -3756,7 +3840,17 @@ yes
         self.assertTrue(info["detected"])
         self.assertTrue(info["sudo_nopasswd"])
         self.assertTrue(info["python"])
+        self.assertIsNone(info["uid"])
         self.assertNotIn("yes", info["description"])
+
+    def test_ssh_probe_parses_remote_root_uid(self):
+        output = "__SPARKTUNER_UNAME__Linux\n--HARDWARE--\nnvidia-gpu:NVIDIA GB10\n--SUDO--\nno\n--PYTHON--\nyes\n--UID--\n0\n"
+        result = types.SimpleNamespace(returncode=0, stdout=output, stderr="")
+        with mock.patch.object(mod.subprocess, "run", return_value=result):
+            info = mod.ssh_probe_host("root@dgx")
+        self.assertEqual(info["uid"], 0)
+        self.assertTrue(info["python"])
+        self.assertTrue(mod.remote_probe_is_root(info))
 
     def test_ssh_probe_parses_pcie_rtx_as_supported_not_gb10(self):
         result = types.SimpleNamespace(returncode=0, stdout="__SPARKTUNER_UNAME__Linux\n--HARDWARE--\nnvidia-gpu:NVIDIA GeForce RTX 4090\n--SUDO--\nyes\n--PYTHON--\nyes\n", stderr="")
@@ -4818,6 +4912,14 @@ yes
         with mock.patch.object(mod, "prepare_ssh_connection", return_value=None), mock.patch.object(mod, "ssh_probe_host", return_value=info), mock.patch.object(mod, "ssh_probe_sudo_with_password", return_value=False), self.assertRaisesRegex(SystemExit, "sudo password"):
             mod.validate_remote_target(args)
 
+    def test_remote_status_does_not_verify_unneeded_sudo_password(self):
+        args = self.wizard_args(host="user@spark", dry_run=False)
+        args.command = "status"
+        args.sudo_password_text = "test-only"
+        info = {"error": "", "linux": True, "apple_silicon": False, "python": True, "sudo_nopasswd": False, "detected": True, "gb10": True, "nvidia": True, "description": "DGX Spark"}
+        with mock.patch.object(mod, "prepare_ssh_connection", return_value=None), mock.patch.object(mod, "ssh_probe_host", return_value=info), mock.patch.object(mod, "ssh_probe_sudo_with_password", side_effect=AssertionError("sudo probe should not run")), contextlib.redirect_stdout(io.StringIO()):
+            mod.validate_remote_target(args)
+
     def test_nvidia_driver_major_parses_three_part_versions(self):
         self.assertEqual(mod.nvidia_driver_major("565.77.05"), 565)
         self.assertEqual(mod.nvidia_driver_major("570.86.15"), 570)
@@ -5134,6 +5236,10 @@ class PlatformCorrectnessRegressionTests(unittest.TestCase):
     def test_core_expansion_is_adaptive_on_generic_linux(self):
         args = types.SimpleNamespace(host="user@host", remote_hardware_kind="linux-generic")
         self.assertEqual(mod.expand_targets(["core"], args), ["storage"])
+
+    def test_core_expansion_excludes_high_impact_pcie_services(self):
+        args = types.SimpleNamespace(host="user@host", remote_hardware_kind="nvidia-pcie")
+        self.assertEqual(mod.expand_targets(["core"], args), ["storage", "persistence"])
 
     def test_display_apply_records_prior_pending_efi_payload(self):
         original = b"\x07\x00\x00\x00\x01"
