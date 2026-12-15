@@ -2,11 +2,11 @@
 
 All notable changes to DGX Spark / GB10 System Optimiser are documented here.
 
-The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and published releases intend to follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html). `v0.3` is the current milestone label while its development builds report `v0.3-dev`. Dates use UTC.
+The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and published releases intend to follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html). `v0.3` is the current release-candidate label. Dates use UTC.
 
 ## [0.3] - Unreleased
 
-> **Status:** active development milestone on the `v0.3` integration branch; builds report `v0.3-dev`. It is not merged into `main` unless the maintainer explicitly promotes it. The short-lived v0.3.0–v0.3.3 public pre-release tags/releases were deleted on 2026-12-14 and are retained below only as historical implementation notes, not as supported releases. Physical GB10 and multi-Spark validation remains limited as documented in the detailed v0.3.0 notes below.
+> **Status:** release candidate on the `v0.3` integration branch; builds report `v0.3`. It is not merged into `main` unless the maintainer explicitly promotes it. The short-lived v0.3.0–v0.3.3 public pre-release tags/releases were deleted on 2026-12-14 and are retained below only as historical implementation notes, not as supported releases. Physical GB10 and multi-Spark validation remains limited as documented in the detailed v0.3.0 notes below.
 
 ### Added
 
@@ -195,7 +195,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Credits
 
-- **malvavisc0** — diagnostics, firmware/fan guards, CPPC/coherent-memory research, earlyoom-preservation prototype, and competing-tuner detection in [PR #25](https://github.com/0xWhiteMage/DGX-Spark-GB10-SystemOptimiser/pull/25). The v0.3 implementation adapts that work to the post-issue-#17 memory architecture.
+- **malvavisc0** ([@minimalvavisco](https://x.com/minimalvavisco)) — diagnostics, firmware/fan guards, CPPC/coherent-memory research, earlyoom-preservation prototype, and competing-tuner detection in [PR #25](https://github.com/0xWhiteMage/DGX-Spark-GB10-SystemOptimiser/pull/25). The v0.3 implementation adapts that work to the post-issue-#17 memory architecture.
 - **javierbits** — cross-Spark detection/sync idea in [issue #26](https://github.com/0xWhiteMage/DGX-Spark-GB10-SystemOptimiser/issues/26).
 - Existing community optimisation credits remain in the README and `docs/research.md`.
 

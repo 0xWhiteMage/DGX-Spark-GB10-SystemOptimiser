@@ -1,13 +1,13 @@
 <div align="center">
   <h1>⚡ DGX Spark / GB10 System Optimiser</h1>
   <p>
-    <strong>by thewhitemage.</strong> · <strong>v0.3-dev</strong><br>
+    <strong>by thewhitemage.</strong> · <strong>v0.3</strong><br>
     Tune NVIDIA DGX Spark and GB10 systems for more usable memory, lower thermals, and fewer background interruptions — in one guided, reversible setup.
   </p>
   <p>
     <a href="https://github.com/0xWhiteMage/DGX-Spark-GB10-SystemOptimiser/actions/workflows/test.yml"><img src="https://github.com/0xWhiteMage/DGX-Spark-GB10-SystemOptimiser/actions/workflows/test.yml/badge.svg" alt="CI"></a>
     <a href="https://github.com/0xWhiteMage/DGX-Spark-GB10-SystemOptimiser/tree/repobeagle"><img src="https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/0xWhiteMage/DGX-Spark-GB10-SystemOptimiser/repobeagle/badge.json" alt="RepoBeagle security scan"></a>
-    <a href="README.md"><img src="https://img.shields.io/badge/version-v0.3--dev-111111?style=for-the-badge" alt="Version"></a>
+    <a href="README.md"><img src="https://img.shields.io/badge/version-v0.3-111111?style=for-the-badge" alt="Version"></a>
     <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-green?style=for-the-badge" alt="License: MIT"></a>
     <a href="sparktuner"><img src="https://img.shields.io/badge/python-stdlib%20only-blue?style=for-the-badge&logo=python&logoColor=white" alt="Python stdlib"></a>
   </p>
@@ -69,7 +69,7 @@ Evidence, measurements, exclusions, and source links live in [docs/research.md](
 
 ## 🆕 What is new in v0.3
 
-> **Status:** v0.3 is the active development milestone on the `v0.3` integration branch, and development builds report `v0.3-dev`. `main` remains v0.2 until the v0.3 release PR is approved; no further v0.3.x patch tags are cut while the milestone is unmerged. Physical GB10 and multi-Spark validation is still limited; the consolidated notes and hardware-validation status are in [CHANGELOG.md](CHANGELOG.md#03---unreleased).
+> **Status:** v0.3 is the release candidate on the `v0.3` integration branch, and release-candidate builds report `v0.3`. `main` remains v0.2 until the v0.3 release PR is approved; no v0.3.x patch tags are cut while the milestone is unmerged. Physical GB10 and multi-Spark validation is still limited; the consolidated notes and hardware-validation status are in [CHANGELOG.md](CHANGELOG.md#03---unreleased).
 
 | Area | What changes in v0.3 | Why it helps |
 | --- | --- | --- |
@@ -521,7 +521,7 @@ This utility packages community research; it does not claim those discoveries as
 | earlyoom backstop tuning | Adithya Rajendran · Shahizat | [gb10-hardening](https://github.com/Adithya-Rajendran/gb10-hardening) · [Mitigating OOM freezes](https://forums.developer.nvidia.com/t/mitigating-oom-system-freezes-on-uma-based-single-board-computers/362769) |
 | GB10 pressure detection and NVML victim attribution design | X1X1010 memguard | [memguard](https://github.com/X1X1010/memguard) |
 | Critical-service OOM protection | Geeta Chauhan | [Hardening Your DGX Spark for AI Workloads](https://geetachauhan.substack.com/p/hardening-your-dgx-spark-for-ai-workloads) |
-| Diagnostics, firmware/fan guards, CPPC/coherent-memory research | malvavisc0 | [PR #25 research and implementation](https://github.com/0xWhiteMage/DGX-Spark-GB10-SystemOptimiser/pull/25) |
+| Diagnostics, firmware/fan guards, CPPC/coherent-memory research | malvavisc0 ([@minimalvavisco](https://x.com/minimalvavisco)) | [PR #25 research and implementation](https://github.com/0xWhiteMage/DGX-Spark-GB10-SystemOptimiser/pull/25) |
 | Cross-Spark detection/sync idea | javierbits | [issue #26](https://github.com/0xWhiteMage/DGX-Spark-GB10-SystemOptimiser/issues/26) |
 | Fragmentation compaction watchdog | MiaAI Lab community incident analysis | [DeepSeek multi-node fragmentation issue](https://github.com/MiaAI-Lab/DeepSeek-v4.1-Flash-DGX-Sparks/issues/23) |
 | Docker runtime, log, and ulimit hardening | eous · Techno Tim ([@TechnoTimLive](https://x.com/TechnoTimLive)) | [dgx-spark-tune](https://github.com/eous/dgx-spark-tune) · [Ubuntu Server on DGX Spark](https://technotim.com/posts/ubuntu-gb10/) |
@@ -543,12 +543,12 @@ This utility packages community research; it does not claim those discoveries as
 
 | Release | Status | Notes |
 | --- | --- | --- |
-| v0.3-dev | Active development branch | Consolidates the v0.3 milestone: adaptive preflight detection, UMA-aware memory guarding, cross-Spark sync, exact review/apply flow, machine-safety hardening, `doctor`, hardware guards, opt-in driver/CPPC/protect targets, polished guided interface, and explicit recommended-value markers. See [CHANGELOG.md](CHANGELOG.md#03---unreleased). |
-| v0.3.0–v0.3.3 | Deleted preview artifacts | Short-lived public pre-release/scan artifacts deleted on 2026-12-14 after maintainer review. They are consolidated into the v0.3 development line and must not be used or recreated as a patch series. |
+| v0.3 | Release candidate | Consolidates the v0.3 milestone: adaptive preflight detection, UMA-aware memory guarding, cross-Spark sync, exact review/apply flow, machine-safety hardening, `doctor`, hardware guards, opt-in driver/CPPC/protect targets, polished guided interface, and explicit recommended-value markers. See [CHANGELOG.md](CHANGELOG.md#03---unreleased). |
+| v0.3.0–v0.3.3 | Deleted preview artifacts | Short-lived public pre-release/scan artifacts deleted on 2026-12-14 after maintainer review. They are consolidated into the v0.3 release candidate and must not be used or recreated as a patch series. |
 | v0.2 | Current `main` | Guided TUI, reversible tuning, SSH targets, update checks, rollback hardening, firmware scheduling, and polished documentation. See [CHANGELOG.md](CHANGELOG.md#020---2026-12-10). |
 | v0.1 | Initial release | Dependency-free CLI baseline for clock, memory, display, storage, service, and firmware tuning. See [CHANGELOG.md](CHANGELOG.md#010---2026-12-09). |
 
-The changelog follows the [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) structure. v0.3 remains a branch-based development milestone so users can inspect and pin exact revisions without noise from unmerged patch tags; promotion to `main` and a single annotated `v0.3.0` release tag remain separate maintainer decisions after physical GB10 and multi-Spark validation.
+The changelog follows the [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) structure. v0.3 remains a branch-based release candidate so users can inspect and pin exact revisions without noise from unmerged patch tags; promotion to `main` and a single annotated `v0.3.0` release tag remain separate maintainer decisions after physical GB10 and multi-Spark validation.
 
 ## 🧪 Development
 
@@ -562,9 +562,9 @@ Evidence, measurements, exclusions, and source links: [docs/research.md](docs/re
 
 ### Branch, PR, and release hygiene
 
-- `main` is the published stable line; `v0.3` is the integration branch for the current v0.3 milestone.
+- `main` is the published stable line; `v0.3` is the integration branch for the current v0.3 release candidate.
 - Each focused change should land through its own reviewable PR into `v0.3`; large cross-cutting work should be split by semantic layer rather than pushed directly.
-- While v0.3 is unmerged, builds report `v0.3-dev` and no v0.3.x patch release tags are cut.
+- Release-candidate builds report `v0.3`; no v0.3.x patch release tags are cut while the milestone is unmerged.
 - When the milestone is accepted, open one release PR from `v0.3` into `main`, merge only after validation and review, then create the single annotated `v0.3.0` release tag and assets from the merged commit.
 - The deleted v0.3.0–v0.3.3 public pre-releases were preview/scan artifacts, not an ongoing patch series; do not recreate them before the merged release.
 

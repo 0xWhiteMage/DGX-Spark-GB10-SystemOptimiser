@@ -3,10 +3,10 @@
 ## Current milestone flow
 
 - `main` is the published stable line.
-- `v0.3` is the integration branch for the active v0.3 milestone.
+- `v0.3` is the integration branch for the current v0.3 release candidate.
 - Focused changes should be developed on short-lived branches and opened as pull requests into `v0.3`.
 - Split broad work by semantic layer: interface copy/layout, behaviour/safety, documentation/media, then release hygiene. Do not mix unrelated fixes merely because they touch the same file.
-- Do not push release tags or version bumps for every unmerged iteration. While the milestone is open, builds report `v0.3-dev` and changes accumulate in the consolidated v0.3 changelog section.
+- Do not push release tags or version bumps for every unmerged iteration. While the milestone is open, release-candidate builds report `v0.3` and changes accumulate in the consolidated v0.3 changelog section.
 
 ## Evidence gate
 
