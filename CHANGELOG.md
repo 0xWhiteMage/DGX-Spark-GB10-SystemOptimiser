@@ -12,6 +12,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 - Adaptive OS/kernel/DGX/driver/firmware preflight detection, passive ConnectX topology classification, display EFI capability, fan-controller state, and CPPC capability detection.
 - Read-only `doctor` diagnostics for throttle symptoms, firmware/fans, memory pressure, OOM conflicts, display support, direct-fabric MTU warnings, and detected Basalt/Qwen4 experimental-prefill guidance.
+- Additional read-only GB10 diagnostics for CPPC delivered-frequency samples, NVIDIA kernel/userspace driver mismatch, recent Xid/fallen-off-bus/GSP kernel-log evidence, cgroup `dmem` device-memory registration, swappiness/page-cluster/swap/zswap policy, RoCE MTU exposure, core-dump readiness, 64 KiB-kernel mmap caveats, and narrowly scoped `kho=off` multi-node validation guidance.
 - UMA-aware memory-pressure guarding, configurable earlyoom backstop, one-shot multi-Spark apply, explicit opt-in `protect`, `driver`, `cppc`, and evidence-labelled experimental paths.
 - Scrollable exact target/step/warning review, in-TUI apply progress, trusted-peer discovery, strict SSH host-key trust, relay support, frozen reviewed targets, interrupted-host rollback, and completed-peer rollback.
 - Explicit `rec` markers for research-backed default values: CPU 3000 MHz, GPU 2200 MHz, memory 512 MiB/watermark 100, and contextual display memory (`Auto` desktop or 0.5 GB headless).
@@ -25,6 +26,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Fixed
 
+- `driver`/`cppc` now refuse conflicting external modprobe configuration instead of guessing precedence, CPPC writes persistence even when already enabled at runtime, and built-in `cppc_cpufreq` kernels are rejected rather than receiving a non-functional modprobe option.
 - Narrow terminals no longer hard-break wizard rules, prompts, review paths, help text, input prompts, recommendation titles, or continuation indentation.
 - Hostname-only comma-separated cluster entry no longer prompts for a redundant bare-IP SSH username.
 - RepoBeagle v1.205.0 scan hygiene is green for the current source tree.

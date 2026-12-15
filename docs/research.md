@@ -220,6 +220,16 @@ The service adds `OOMScoreAdjust=-1000`, small `MemoryMin`, CPU weight, and IO w
 
 This design is still a userspace mitigation, not a correctness proof. It cannot guarantee victory over a multi-GiB/s allocation ramp, NVML can stall while another process is inside an allocation ioctl, and the fallback cannot perfectly reconstruct process trees or containers. The right long-term fixes are NVIDIA cgroup/dmem accounting plus application-level memory budgets. Until those are available in the shipping GB10 stack, physical workload validation is mandatory before trusting kill mode on a production machine.
 
+### Device-memory accounting and forensic readiness
+
+The unified-memory containment problem is now independently documented by several adjacent projects. `gpu-oom-guard` describes a real 128 GB GB10 incident in which driver allocations reached 98.5% of RAM while only about 65 MiB remained as ordinary anonymous memory; the kernel OOM killer did not fire, swap thrashed, remote access died, and the machine required a power cycle. `blackbox` measured a PyTorch CUDA allocation of 7 GiB increasing the process cgroup's `memory.current` by only about 15 MiB on its GB10 stack. Alan Turing Institute's `preflight` project independently treats NVIDIA allocation failure and cache-first reclaim as operational risks rather than solved problems.
+
+Linux 6.17 documents the cgroup v2 `dmem` controller for device-memory regions. This is the right long-term shape: registered device memory can be accounted and limited separately from ordinary RAM. The measured caveat is important: `blackbox` reports that kernel `6.17.0-1032-nvidia` exposed `dmem`, but NVIDIA driver `580.178.04` registered no regions in root `dmem.capacity` on its test host. Newer NVIDIA open-driver source contains `dmem` registration/charging paths, and `blackbox` prototyped a patched 580 module with successful accounting in one system, but that is not a shipping NVIDIA GB10 guarantee and is not something this utility patches or installs.
+
+`sparktuner` therefore exposes `dmem` registration as read-only diagnostics. When the controller exists but no regions are registered, users are warned that ordinary cgroup, systemd, Docker, or container memory limits may not contain CUDA allocations on that kernel/driver stack. This explains why the userspace watchdog remains necessary without pretending a container memory limit is sufficient.
+
+The same failure literature shows why diagnostics matter before mutation: one GUI failure left no root cause because core dumps were not captured, and NVIDIA issue threads often end without Xid, PCIe/AER, or crash evidence. `doctor` now reports `core_pattern`/`systemd-coredump` readiness and recent NVIDIA Xid, fallen-off-bus, and GSP kernel-log indicators. It does not install coredump services, increase dump sizes, or change hardware-watchdog policy automatically because those choices have storage, privacy, reboot, and fleet-support trade-offs.
+
 ### Cache drop and memory compaction
 
 ```bash
@@ -411,7 +421,9 @@ Cluster measurements show generic TCP/BBR tuning is not the primary GB10 network
 - distinct subnets per rail;
 - cable validation under heat/load, because a marginal cable can pass idle tests and fail when the GPU warms the NIC.
 
-Changing MTU, netplan, routes, or rail subnets automatically can lock out SSH users and break clusters in topology-specific ways. The utility therefore implements read-only diagnostics in `status`/`doctor`: it lists mlx5 interfaces with MTU and operational state, warns when MTU differs from 9000, and notes when only one mlx5 interface is visible. It intentionally performs no network mutation.
+Changing MTU, netplan, routes, or rail subnets automatically can lock out SSH users and break clusters in topology-specific ways. The utility therefore implements read-only diagnostics in `status`/`doctor`: it lists mlx5 interfaces with MTU and operational state, warns when MTU differs from 9000, notes when only one mlx5 interface is visible, and exposes the kernel's RDMA/RoCE MTU rows where sysfs provides them. `kindling-spark-os` explains the relationship that motivates this visibility: RoCE uses the largest InfiniBand MTU that fits inside the Ethernet MTU minus encapsulation overhead, so an Ethernet 1500 MTU can leave RoCE at 1024 while the usual high-throughput configuration uses 4096 with a larger Ethernet MTU. Peer and switch consistency remain mandatory.
+
+Newer adjacent evidence is intentionally not turned into automatic boot or driver policy. Christopher Owen's multi-node networking repository reports kernel `7.0.0-1019-nvidia` with `kho=off` as a prerequisite because `ibv_reg_mr` otherwise failed with ENOMEM under memory pressure in its test architecture. A separate production recipe reports avoiding the `610.43.02`/`7.0.0-1019-nvidia` combination and instead using `580.178.04`/`7.0.0-1025-nvidia`. Those statements are not necessarily contradictory — they concern different kernel handover, driver, topology, and workload combinations — but they are not a safe universal rule. `doctor` therefore surfaces a narrowly scoped validation note only when the machine is on the named 1019 kernel and RDMA devices exist; it never edits kernel command lines, installs kernels, or upgrades drivers.
 
 `sparktuner` also classifies passive evidence as `standalone-or-unlinked`, `switchless-likely`, `switchless-possible`, `switched-likely`, or `unknown`. The heuristic uses link state, neighbour count, and point-to-point-sized subnets; it is deliberately conservative because a quiet switch can look like a direct cable. The result is surfaced in preflight and diagnostics, but it does not automatically rewrite MTU, routes, or netplan.
 
@@ -423,6 +435,9 @@ Sources:
 - [sparkrun networking guide](https://sparkrun.dev/getting-started/networking/)
 - [kernelsparks: DGX Spark cluster ports, cables, and topologies](https://kernelsparks.com/posts/dgx-spark-cluster-ports-cables-topologies/)
 - [Kdurazzo dual-DGX Spark configuration guide](https://github.com/Kdurazzo/dual-dgx-spark-config-guide)
+- [christopherowen/dgx-spark-networking](https://github.com/christopherowen/dgx-spark-networking)
+- [kindlingai/kindling-spark-os](https://github.com/kindlingai/kindling-spark-os)
+- [Reederey87 GLM production DGX Spark notes](https://github.com/Reederey87/glm53-flash-fp4-b12x-2x-dgx-spark)
 
 ## 9. Firmware and OS updates
 
@@ -482,9 +497,11 @@ The `gb10-hardening` work suggests protecting critical login/service infrastruct
 
 Masking packagekit, fwupd, telemetry, or udisks2 can reduce background activity but also changes update and support behavior. Masking is stronger than disabling and easier to forget. The conservative utility does not do it.
 
-### Zswap/zram/swap design
+### Zswap/zram/swap/page-cluster design
 
-Swap behavior on a UMA GPU box is complicated. More swap can delay failure but increase thrashing; too little can make allocation failure sharper. There is not enough workload-independent evidence for a universal default.
+Swap behavior on a UMA GPU box is complicated. More swap can delay failure but increase thrashing; too little can make allocation failure sharper. Chiron Courseworks' swap-tuning project proposes a coherent experimental design: persistent 48 GiB swap, `vm.page-cluster=0` to avoid one-page-at-a-time readahead, zswap enabled with zstd and a small bounded pool, and cgroup `memory.reclaim` using `swappiness=max` for user-session anonymous memory. It is useful evidence that the community is converging on controlled reclaim rather than blind cache dropping, but it remains a single-project configuration with workload and latency trade-offs. NVIDIA has not published recommended values.
+
+The utility exposes current swappiness, page-cluster, swap, and zswap state as read-only diagnostics. It does not resize swap, change page-cluster, redesign zswap, or apply user-cgroup reclaim policy automatically. Those are promising experimental/fleet-policy candidates, not universal one-click defaults.
 
 ### Experimental transparent-hugepage mode
 
@@ -492,7 +509,7 @@ Swap behavior on a UMA GPU box is complicated. More swap can delay failure but i
 
 ### Automatic 64 KiB kernel, memory-saver, and display-carveout reclaim
 
-NVIDIA's 64 KiB kernel packages, Christopher Owen's patched `nvidia-uvm` memory saver, and display-carveout reclaim projects can each recover meaningful memory. They also carry kernel/module compatibility, Secure Boot signing, exact firmware-layout, bandwidth, or boot-failure risk. They remain documented research leads, not automated targets in this utility. They may also overlap with the existing UEFI display-reservation strategy and should not be stacked without physical validation.
+NVIDIA's 64 KiB kernel packages, Christopher Owen's patched `nvidia-uvm` memory saver, and display-carveout reclaim projects can each recover meaningful memory. They also carry kernel/module compatibility, Secure Boot signing, exact firmware-layout, bandwidth, or boot-failure risk. `kindling-spark-os` additionally documents a serious behavioural caveat: on its 64 KiB kernel stack, CUDA could hang while copying from a file-backed `mmap` to the GPU, leaving a stock vLLM load stuck before runtime-specific workarounds. That does not prove every 64 KiB kernel is broken, but it means a custom kernel must be validated with the exact loader/model/driver combination. These remain documented research leads, not automated targets in this utility. They may also overlap with the existing UEFI display-reservation strategy and should not be stacked without physical validation.
 
 ### CPU isolation, IRQ affinity, and automatic fan control
 
