@@ -39,6 +39,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   - automatic discovery is limited to positively identified local-AI platforms and excludes unknown/generic Linux machines; manual hosts may still be generic where the selected targets are compatible;
   - mixed GB10/PCIe batches are refused for platform-specific plans and limited to clearly generic targets.
 - **GB10 CPPC feedback diagnostics** using kernel-documented `acpi_cppc` reference/delivered counters, with an explicit warning that idle samples are low and users should run `doctor` during inference.
+- **Generic Linux device-memory/forensics diagnostics** for cgroup `dmem` registration and core-dump readiness, using Linux kernel documentation plus blackbox/gpu-oom-guard unified-memory incident evidence. No driver patching, core-dump installation, or hardware-watchdog mutation is automated.
 - **Evidence matrix** at `docs/v0.4-local-ai-evidence.md`, separating vendor-documented mechanisms, measured community evidence, weak evidence, advisory-only decisions, and techniques that must not be automated.
 - **UX and machine-safety hardening from a seven-specialist review swarm**:
   - every CLI, fallback-wizard, TUI, and cluster review now shares the same target-specific warning generator, including persistence, reboot, service/update, recovery-access, rollback, experimental, host-key, and remote-payload consequences;

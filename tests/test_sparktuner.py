@@ -4681,6 +4681,23 @@ class PlatformCorrectnessRegressionTests(unittest.TestCase):
             mod.perform_cluster_apply(["storage"], args)
         self.assertEqual(calls, [("user@one", ["storage"])])
 
+    def test_dmem_status_parser(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            (root / "cgroup.controllers").write_text("cpuset cpu memory dmem\n")
+            (root / "dmem.capacity").write_text("drm/0000:03:00.0/vram0 8514437120\n")
+            status = mod.dmem_status(root)
+            self.assertTrue(status["controller"])
+            self.assertEqual(len(status["capacity"]), 1)
+            self.assertIn("1 device-memory", mod.dmem_status_text(status))
+
+    def test_dmem_empty_capacity_means_no_registered_regions(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            (root / "cgroup.controllers").write_text("memory dmem\n")
+            (root / "dmem.capacity").write_text("")
+            self.assertIn("no device-memory regions", mod.dmem_status_text(mod.dmem_status(root)))
+
     def test_platform_rebuild_preserves_overlapping_tui_selection(self):
         # The rebuild closure is embedded in the curses loop; validate the state-merge rule directly.
         previous = {"cpu": False, "memory": True}

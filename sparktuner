@@ -9588,6 +9588,32 @@ def linux_power_snapshot():
     return snapshot
 
 
+def dmem_status(root=Path("/sys/fs/cgroup")):
+    root = Path(root)
+    controllers = sysfs_text(root / "cgroup.controllers")
+    capacity_text = sysfs_text(root / "dmem.capacity")
+    capacity = [line for line in capacity_text.splitlines() if line.strip()]
+    return {
+        "controller": "dmem" in controllers.split() or (root / "dmem.capacity").exists(),
+        "capacity": capacity,
+    }
+
+
+def dmem_status_text(status):
+    if not status.get("controller"):
+        return "unavailable"
+    capacity = status.get("capacity") or []
+    if not capacity:
+        return "available; no device-memory regions registered"
+    return f"{len(capacity)} device-memory region(s) registered"
+
+
+def coredump_summary():
+    pattern = sysfs_text(Path("/proc/sys/kernel/core_pattern")) or "unknown"
+    helper = shutil.which("systemd-coredump") or Path("/usr/lib/systemd/systemd-coredump").exists()
+    return f"core_pattern={pattern}; systemd-coredump={'present' if helper else 'absent'}"
+
+
 def linux_memory_policy_summary():
     pieces = []
     swappiness = sysfs_text(Path("/proc/sys/vm/swappiness"))
@@ -9673,6 +9699,11 @@ def print_linux_ai_guidance():
     memory_policy = linux_memory_policy_summary()
     if memory_policy:
         print("  memory policy: " + memory_policy)
+    dmem = dmem_status()
+    if dmem.get("controller"):
+        print("  cgroup dmem: " + dmem_status_text(dmem))
+        if not dmem.get("capacity"):
+            print("  note: no device-memory regions are registered by current drivers, so ordinary cgroup/container memory limits may not contain device allocations on this stack")
         print("  memory-policy advisory: compressed RAM swap/zswap can avoid slow disk I/O, while disabling it or changing swappiness/cache pressure is workload-specific and not automated")
     print_numa_topology_guidance()
     print("  measurement: compare pp/tg tokens/s, TTFT/TPOT, CPU/GPU frequency, temperature, power, swap, and memory bandwidth before changing kernels, THP, zram, affinity, or runtime flags")
@@ -9934,6 +9965,8 @@ def doctor(args):
         print("  network topology heuristic: " + network_topology_text(topology))
     if kind == "gb10" and not display_supported():
         print("  note: display EFI variables are absent; the display-memory tweak is unsupported on this firmware.")
+    if platform.system() == "Linux":
+        print("  forensics: " + coredump_summary())
     if kind == "gb10":
         print("  for a load-based GPU throttle test, use: https://github.com/parallelArchitect/spark-gpu-throttle-check")
 
