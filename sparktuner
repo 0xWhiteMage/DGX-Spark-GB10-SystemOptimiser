@@ -10,6 +10,7 @@ import ctypes
 import fcntl
 import getpass
 import glob
+import hashlib
 import ipaddress
 import json
 import math
@@ -44,6 +45,7 @@ REPO_URL = f"https://github.com/{REPO_SLUG}"
 RAW_URL = f"https://raw.githubusercontent.com/{REPO_SLUG}"
 STATE_DIR = Path("/var/db/systemoptimiser") if platform.system() == "Darwin" else Path("/var/lib/dgxgb10tweak")
 STATE_PATH = STATE_DIR / "state.json"
+BENCHMARK_PATH = STATE_DIR / "benchmarks.json"
 UPDATE_METADATA = STATE_DIR / "install.json"
 CHRONY_CONF = Path("/etc/chrony/chrony.conf")
 CHRONY_CONF_D = Path("/etc/chrony/conf.d")
@@ -1970,6 +1972,12 @@ def remote_argv(remote_path, targets, args, streaming=False, sudo_password=False
     argv.extend(["--intel-device", str(getattr(args, "intel_device", "all"))])
     if getattr(args, "gpu_index", None):
         argv.extend(["--gpu-index", str(args.gpu_index)])
+    if benchmark_requested(args):
+        if getattr(args, "benchmark", False):
+            argv.append("--benchmark")
+        argv.extend(["--benchmark-runs", str(getattr(args, "benchmark_runs", 1)), "--benchmark-timeout", str(getattr(args, "benchmark_timeout", 180)), "--benchmark-memory-mib", str(getattr(args, "benchmark_memory_mib", 64))])
+        if getattr(args, "benchmark_command", None):
+            argv.extend(["--benchmark-command", str(args.benchmark_command)])
     argv.extend(["--readahead", str(args.readahead), "--min-free-mb", str(args.min_free_mb), "--watermark", str(args.watermark)])
     argv.extend(["--display", args.display, "--services", args.services])
     argv.extend(["--oom-policy", args.oom_policy])
@@ -2631,6 +2639,7 @@ def validate_tune_options(args):
     if args.services not in {"basic", "standard", "extended"}:
         raise SystemExit("error: --services must be basic, standard, or extended")
     validate_oom_options(args)
+    validate_benchmark_options(args)
     parse_mac_power(getattr(args, "mac_power", "high"))
     parse_amd_power(getattr(args, "amd_power", "high"))
     parse_linux_power(getattr(args, "linux_power", "performance"))
@@ -6048,6 +6057,523 @@ def services_affected_text(args):
     return ", ".join(groups)
 
 
+TOKEN_RATE_LABEL_RE = re.compile(r"(?:tokens?[_ -]*(?:per[_ -]*second|/s)|tok/s)\s*[:=]?\s*([0-9]+(?:\.[0-9]+)?)", re.IGNORECASE)
+TOKEN_RATE_NUMBER_RE = re.compile(r"([0-9]+(?:\.[0-9]+)?)\s*(?:tokens?/s|tok/s|tokens?\s+per\s+second)", re.IGNORECASE)
+BENCHMARK_DELAYED_TARGETS = {"time", "display", "headless", "driver", "cppc", "amdmem", "kdump", "protect", "firmware"}
+
+
+def parse_tokens_per_second(text):
+    for line in reversed(str(text or "").splitlines()):
+        stripped = line.strip()
+        if not stripped:
+            continue
+        if stripped.startswith("{"):
+            try:
+                payload = json.loads(stripped)
+            except json.JSONDecodeError:
+                payload = None
+            if isinstance(payload, dict):
+                for key in ("tokens_per_second", "tokens_per_sec", "decode_tokens_per_second", "tps"):
+                    value = numeric_field(payload.get(key))
+                    if value is not None and value > 0:
+                        return value
+        for pattern in (TOKEN_RATE_LABEL_RE, TOKEN_RATE_NUMBER_RE):
+            match = pattern.search(stripped)
+            if match:
+                return float(match.group(1))
+        if re.fullmatch(r"[0-9]+(?:\.[0-9]+)?", stripped):
+            return float(stripped)
+    return None
+
+
+def benchmark_shell_argv(command):
+    user = os.environ.get("SUDO_USER", "")
+    sudo = shutil.which("sudo")
+    if hasattr(os, "geteuid") and os.geteuid() == 0 and user and user != "root" and sudo:
+        return [sudo, "-n", "-H", "-u", user, "/bin/sh", "-c", command]
+    return ["/bin/sh", "-c", command]
+
+
+def run_benchmark_shell(command, timeout, cancel=None):
+    argv = benchmark_shell_argv(command)
+    try:
+        process = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, errors="replace", start_new_session=True)
+    except OSError as exc:
+        return subprocess.CompletedProcess(argv, 127, "", str(exc))
+
+    def terminate():
+        try:
+            os.killpg(process.pid, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError, OSError):
+            try:
+                process.kill()
+            except ProcessLookupError:
+                pass
+        try:
+            return process.communicate(timeout=2)
+        except subprocess.TimeoutExpired:
+            return "", ""
+
+    deadline = time.monotonic() + timeout
+    try:
+        while process.poll() is None:
+            if cancel is not None and cancel.is_set():
+                terminate()
+                raise KeyboardInterrupt
+            if time.monotonic() >= deadline:
+                stdout, stderr = terminate()
+                stderr = (stderr or "") + f"\nbenchmark timed out after {timeout}s"
+                return subprocess.CompletedProcess(argv, 124, stdout, stderr)
+            time.sleep(0.1)
+    except BaseException:
+        if process.poll() is None:
+            terminate()
+        raise
+    stdout, stderr = process.communicate()
+    return subprocess.CompletedProcess(argv, process.returncode, stdout, stderr)
+
+
+def nvidia_load_metrics(smi):
+    if not smi:
+        return {}
+    key_rows = (
+        ["index", "power.draw", "utilization.gpu", "temperature.gpu", "clocks.current.graphics", "memory.used", "fan.speed"],
+        ["index", "power.draw", "utilization.gpu", "temperature.gpu", "clocks.current.graphics", "memory.used"],
+        ["index", "power.draw", "utilization.gpu", "memory.used"],
+    )
+    for keys in key_rows:
+        result = probe([smi, "--query-gpu=" + ",".join(keys), "--format=csv,noheader,nounits"], timeout=5)
+        if getattr(result, "returncode", 0) or not result.stdout.strip():
+            continue
+        rows = {}
+        for parts in csv.reader(result.stdout.strip().splitlines()):
+            if len(parts) < len(keys):
+                continue
+            index = numeric_field(parts[0])
+            if index is None:
+                continue
+
+            def value_for(field, parts=parts, keys=keys):
+                position = keys.index(field)
+                return numeric_field(parts[position]) if len(parts) > position else None
+
+            rows[int(index)] = {
+                "power_draw": value_for("power.draw"),
+                "gpu_utilization": value_for("utilization.gpu"),
+                "temperature_c": value_for("temperature.gpu") if "temperature.gpu" in keys else None,
+                "graphics_clock_mhz": value_for("clocks.current.graphics") if "clocks.current.graphics" in keys else None,
+                "memory_used_mib": value_for("memory.used"),
+                "fan_speed": value_for("fan.speed") if "fan.speed" in keys else None,
+            }
+        return rows
+    return {}
+
+
+def amd_current_clock_mhz(device):
+    try:
+        lines = (device / "pp_dpm_sclk").read_text(errors="ignore").splitlines()
+    except OSError:
+        return None
+    for line in lines:
+        if "*" not in line:
+            continue
+        match = re.search(r"([0-9]+(?:\.[0-9]+)?)\s*MHz", line, re.IGNORECASE)
+        if match:
+            return float(match.group(1))
+    return None
+
+
+def amd_load_metrics():
+    rows = {}
+    if platform.system() != "Linux":
+        return rows
+    for row in amd_gpu_inventory():
+        power = numeric_field(row.get("power_average"))
+        if power is None:
+            power = numeric_field(row.get("power_input"))
+        rows[str(row.get("card") or row.get("pci") or len(rows))] = {
+            "power_draw": power,
+            "gpu_utilization": numeric_field(row.get("busy_percent")),
+            "temperature_c": numeric_field(row.get("temp_c")),
+            "graphics_clock_mhz": amd_current_clock_mhz(row.get("device")) if row.get("device") else None,
+            "vram_used_mib": numeric_field(row.get("vram_used_mib")),
+            "gtt_used_mib": numeric_field(row.get("gtt_used_mib")),
+        }
+    return rows
+
+
+def benchmark_telemetry_snapshot():
+    snapshot = {}
+    if platform.system() == "Linux":
+        available = meminfo_value("MemAvailable")
+        if available:
+            snapshot["memory_available_mb"] = available // 1024
+        thermal = hottest_thermal_c()
+        if thermal is not None:
+            snapshot["thermal_c"] = thermal
+        rpms = fan_rpms()
+        if rpms:
+            snapshot["fan_rpm_max"] = max(rpms)
+    nvidia = nvidia_load_metrics(shutil.which("nvidia-smi"))
+    if nvidia:
+        snapshot["nvidia"] = nvidia
+    amd = amd_load_metrics()
+    if amd:
+        snapshot["amd"] = amd
+    return snapshot
+
+
+def run_monitored(operation):
+    samples = []
+    sampler_errors = []
+    try:
+        samples.append(benchmark_telemetry_snapshot())
+    except Exception as exc:  # noqa: BLE001 - telemetry must not break the benchmark
+        sampler_errors.append(str(exc))
+    stop = threading.Event()
+
+    def poll():
+        while not stop.wait(1.0):
+            try:
+                samples.append(benchmark_telemetry_snapshot())
+            except Exception as exc:  # noqa: BLE001 - telemetry must not break the benchmark
+                sampler_errors.append(str(exc))
+
+    thread = threading.Thread(target=poll, daemon=True)
+    thread.start()
+    started = time.perf_counter()
+    try:
+        result = operation()
+    finally:
+        elapsed = time.perf_counter() - started
+        stop.set()
+        thread.join(timeout=2)
+        try:
+            samples.append(benchmark_telemetry_snapshot())
+        except Exception as exc:  # noqa: BLE001
+            sampler_errors.append(str(exc))
+    return result, samples, elapsed, sampler_errors
+
+
+def benchmark_telemetry_summary(samples):
+    summary = {}
+    temps = [sample.get("thermal_c") for sample in samples if numeric_field(sample.get("thermal_c")) is not None]
+    if temps:
+        summary["max_thermal_c"] = max(temps)
+    memory_values = [sample.get("memory_available_mb") for sample in samples if numeric_field(sample.get("memory_available_mb")) is not None]
+    if memory_values:
+        summary["min_memory_available_mb"] = min(memory_values)
+    fan_values = [sample.get("fan_rpm_max") for sample in samples if numeric_field(sample.get("fan_rpm_max")) is not None]
+    if fan_values:
+        summary["max_fan_rpm"] = max(fan_values)
+    for vendor in ("nvidia", "amd"):
+        vendor_rows = {}
+        for sample in samples:
+            rows = sample.get(vendor, {})
+            if not isinstance(rows, dict):
+                continue
+            for index, row in rows.items():
+                if not isinstance(row, dict):
+                    continue
+                aggregate = vendor_rows.setdefault(str(index), {})
+                for key in ("power_draw", "gpu_utilization", "temperature_c", "graphics_clock_mhz", "memory_used_mib", "vram_used_mib", "gtt_used_mib", "fan_speed"):
+                    value = numeric_field(row.get(key))
+                    if value is None:
+                        continue
+                    label = "max_" + key
+                    aggregate[label] = max(value, numeric_field(aggregate.get(label)) if aggregate.get(label) is not None else value)
+        if vendor_rows:
+            summary[vendor] = vendor_rows
+    return summary
+
+
+def combine_telemetry_summaries(summaries):
+    combined = {}
+    for summary in summaries:
+        if not isinstance(summary, dict):
+            continue
+        for key in ("max_thermal_c", "max_fan_rpm"):
+            value = numeric_field(summary.get(key))
+            if value is not None:
+                combined[key] = max(value, numeric_field(combined.get(key)) if combined.get(key) is not None else value)
+        value = numeric_field(summary.get("min_memory_available_mb"))
+        if value is not None:
+            combined["min_memory_available_mb"] = min(value, numeric_field(combined.get("min_memory_available_mb")) if combined.get("min_memory_available_mb") is not None else value)
+        for vendor in ("nvidia", "amd"):
+            rows = summary.get(vendor, {})
+            if isinstance(rows, dict):
+                target_rows = combined.setdefault(vendor, {})
+                for index, row in rows.items():
+                    if not isinstance(row, dict):
+                        continue
+                    aggregate = target_rows.setdefault(str(index), {})
+                    for key, value in row.items():
+                        numeric = numeric_field(value)
+                        if numeric is None:
+                            continue
+                        aggregate[key] = max(numeric, numeric_field(aggregate.get(key)) if aggregate.get(key) is not None else numeric)
+    for vendor in ("nvidia", "amd"):
+        if not combined.get(vendor):
+            combined.pop(vendor, None)
+    return combined
+
+
+def memory_copy_benchmark(size_mib=64, min_seconds=0.5, max_passes=10000, cancel=None):
+    size = int(size_mib) * 1024 * 1024
+    source = bytearray(size)
+    destination = bytearray(size)
+    for offset in range(0, size, 4096):
+        source[offset] = 1
+        destination[offset] = 1
+    started = time.perf_counter()
+    passes = 0
+    while passes < max_passes:
+        if cancel is not None and cancel.is_set():
+            raise KeyboardInterrupt
+        destination[:] = source
+        passes += 1
+        if time.perf_counter() - started >= min_seconds:
+            break
+    elapsed = max(time.perf_counter() - started, 0.000001)
+    copied = size * passes
+    return {"ok": True, "copy_mib_s": copied / elapsed / (1024 * 1024), "seconds": elapsed, "passes": passes, "size_mib": int(size_mib)}
+
+
+def run_builtin_benchmark(size_mib=64, cancel=None):
+    try:
+        result, samples, _elapsed, sampler_errors = run_monitored(lambda: memory_copy_benchmark(size_mib, cancel=cancel))
+    except (MemoryError, OSError, RuntimeError) as exc:
+        return {"ok": False, "error": str(exc)}
+    result["telemetry"] = benchmark_telemetry_summary(samples)
+    if sampler_errors:
+        result["sampler_error"] = sampler_errors[-1]
+    return result
+
+
+def run_inference_once(command, timeout, cancel=None):
+    try:
+        completed, samples, elapsed, sampler_errors = run_monitored(lambda: run_benchmark_shell(command, timeout, cancel=cancel))
+    except (OSError, RuntimeError) as exc:
+        return {"ok": False, "error": str(exc)}
+    combined = (completed.stdout or "") + "\n" + (completed.stderr or "")
+    tokens = parse_tokens_per_second(combined)
+    row = {
+        "returncode": completed.returncode,
+        "seconds": elapsed,
+        "tokens_per_second": tokens,
+        "telemetry": benchmark_telemetry_summary(samples),
+    }
+    if sampler_errors:
+        row["sampler_error"] = sampler_errors[-1]
+    if completed.returncode:
+        row["error"] = f"benchmark command exited {completed.returncode}"
+    elif tokens is None:
+        row["error"] = "could not parse tokens/s; print tokens_per_second=NUMBER, JSON, or a bare number"
+    row["ok"] = not row.get("error")
+    return row
+
+
+def median_positive(values):
+    converted = [numeric_field(value) for value in values]
+    values = sorted(value for value in converted if value is not None and value > 0)
+    if not values:
+        return None
+    middle = len(values) // 2
+    if len(values) % 2:
+        return values[middle]
+    return (values[middle - 1] + values[middle]) / 2
+
+
+def run_inference_benchmark(command, runs, timeout, cancel=None):
+    print(f"benchmark inference: running {runs} measurement{'s' if runs != 1 else ''} with a {timeout}s timeout")
+    measurements = [run_inference_once(command, timeout, cancel=cancel) for _ in range(runs)]
+    value = median_positive(row.get("tokens_per_second") for row in measurements)
+    result = {"ok": value is not None, "measurements": measurements}
+    failures = sum(1 for row in measurements if row.get("error"))
+    if value is not None:
+        result["tokens_per_second"] = value
+        if failures:
+            result["warning"] = f"{failures}/{len(measurements)} inference runs failed; median uses successful runs only"
+    else:
+        result["error"] = next((row.get("error") for row in measurements if row.get("error")), "benchmark did not produce a parseable result")
+    return result
+
+
+def execute_benchmark(args):
+    cancel = getattr(args, "cancel_apply", None)
+    result = {"ok": True}
+    result["memory_copy"] = run_builtin_benchmark(getattr(args, "benchmark_memory_mib", 64), cancel=cancel)
+    telemetry_sources = [result["memory_copy"].get("telemetry", {})]
+    command = getattr(args, "benchmark_command", None)
+    if command:
+        result["inference"] = run_inference_benchmark(command, getattr(args, "benchmark_runs", 1), getattr(args, "benchmark_timeout", 180), cancel=cancel)
+        telemetry_sources.extend(row.get("telemetry", {}) for row in result["inference"].get("measurements", []) if isinstance(row, dict))
+    telemetry = combine_telemetry_summaries(telemetry_sources)
+    if telemetry:
+        result["telemetry"] = telemetry
+    if not result["memory_copy"].get("ok") and not result.get("inference", {}).get("ok"):
+        result["ok"] = False
+    return result
+
+
+def benchmark_requested(args):
+    return bool(getattr(args, "benchmark", False) or getattr(args, "benchmark_command", None))
+
+
+def validate_benchmark_options(args):
+    if not (1 <= int(getattr(args, "benchmark_runs", 1)) <= 5):
+        raise SystemExit("error: --benchmark-runs must be between 1 and 5")
+    if not (10 <= int(getattr(args, "benchmark_timeout", 180)) <= 900):
+        raise SystemExit("error: --benchmark-timeout must be between 10 and 900 seconds")
+    if not (16 <= int(getattr(args, "benchmark_memory_mib", 64)) <= 512):
+        raise SystemExit("error: --benchmark-memory-mib must be between 16 and 512")
+    command = getattr(args, "benchmark_command", None)
+    if command and ("\n" in command or "\r" in command):
+        raise SystemExit("error: --benchmark-command must be a single shell command line")
+
+
+def benchmark_metric_values(measurement):
+    values = {}
+    memory = measurement.get("memory_copy", {}) if isinstance(measurement, dict) else {}
+    if numeric_field(memory.get("copy_mib_s")) is not None:
+        values["memory_copy_mib_s"] = memory.get("copy_mib_s")
+    inference = measurement.get("inference", {}) if isinstance(measurement, dict) else {}
+    if numeric_field(inference.get("tokens_per_second")) is not None:
+        values["tokens_per_second"] = inference.get("tokens_per_second")
+    return values
+
+
+def benchmark_errors(measurement):
+    errors = []
+    memory = measurement.get("memory_copy", {}) if isinstance(measurement, dict) else {}
+    if not memory.get("ok"):
+        errors.append("memory test: " + str(memory.get("error", "unavailable")))
+    inference = measurement.get("inference", {}) if isinstance(measurement, dict) else {}
+    if inference and not inference.get("ok"):
+        errors.append("inference test: " + str(inference.get("error", "unavailable")))
+    return errors
+
+
+def benchmark_warnings(measurement):
+    inference = measurement.get("inference", {}) if isinstance(measurement, dict) else {}
+    if isinstance(inference, dict) and inference.get("warning"):
+        return ["inference warning: " + str(inference["warning"])]
+    return []
+
+
+def benchmark_telemetry_brief(summary):
+    if not isinstance(summary, dict):
+        return ""
+    pieces = []
+    max_thermal = numeric_field(summary.get("max_thermal_c"))
+    if max_thermal is not None:
+        pieces.append(f"max temp {max_thermal:.1f} C")
+    min_memory = numeric_field(summary.get("min_memory_available_mb"))
+    if min_memory is not None:
+        pieces.append(f"min available memory {min_memory:.0f} MiB")
+    max_fan = numeric_field(summary.get("max_fan_rpm"))
+    if max_fan is not None:
+        pieces.append(f"max fan {max_fan:.0f} RPM")
+    gpu_rows = []
+    for vendor in ("nvidia", "amd"):
+        rows = summary.get(vendor, {})
+        if isinstance(rows, dict):
+            gpu_rows.extend(row for row in rows.values() if isinstance(row, dict))
+    if gpu_rows:
+        for key, label, unit in (("max_power_draw", "GPU max power", " W"), ("max_gpu_utilization", "GPU max utilisation", "%"), ("max_temperature_c", "GPU max temp", " C"), ("max_graphics_clock_mhz", "GPU max clock", " MHz"), ("max_memory_used_mib", "GPU max memory used", " MiB"), ("max_fan_speed", "GPU max fan", "%"), ("max_vram_used_mib", "AMD GPU max VRAM used", " MiB"), ("max_gtt_used_mib", "AMD GPU max GTT used", " MiB")):
+            values = [numeric_field(row.get(key)) for row in gpu_rows if numeric_field(row.get(key)) is not None]
+            if values:
+                pieces.append(f"{label} {max(values):.0f}{unit}")
+    return "; ".join(pieces)
+
+
+def print_benchmark_measurement(label, measurement):
+    parts = []
+    memory = measurement.get("memory_copy", {}) if isinstance(measurement, dict) else {}
+    if numeric_field(memory.get("copy_mib_s")) is not None:
+        parts.append(f"memory copy {memory['copy_mib_s']:.0f} MiB/s")
+    inference = measurement.get("inference", {}) if isinstance(measurement, dict) else {}
+    if numeric_field(inference.get("tokens_per_second")) is not None:
+        parts.append(f"inference {inference['tokens_per_second']:.2f} tokens/s")
+    telemetry = benchmark_telemetry_brief(measurement.get("telemetry", memory.get("telemetry", {}) if isinstance(memory, dict) else {}) if isinstance(measurement, dict) else {})
+    if telemetry:
+        parts.append(telemetry)
+    parts.extend(benchmark_errors(measurement))
+    parts.extend(benchmark_warnings(measurement))
+    if not parts:
+        parts.append("no benchmark metrics available")
+    print(f"benchmark {label}: " + "; ".join(parts))
+
+
+def benchmark_delta_text(before, after):
+    pieces = []
+    for key, label, unit in (("memory_copy_mib_s", "memory", " MiB/s"), ("tokens_per_second", "tokens/s", "")):
+        first = numeric_field((before or {}).get(key))
+        second = numeric_field((after or {}).get(key))
+        if first is None or second is None or first <= 0:
+            continue
+        delta = (second - first) / first * 100
+        pieces.append(f"{label} {first:.2f}→{second:.2f}{unit} ({delta:+.1f}%)")
+    return "; ".join(pieces)
+
+
+def print_benchmark_target_result(entry):
+    target = entry.get("target", "target")
+    if entry.get("status") == "skipped":
+        print(f"benchmark {target}: target skipped; no after measurement")
+    elif entry.get("status") == "delayed":
+        print(f"benchmark {target}: service restart or reboot required before a meaningful after measurement")
+    elif entry.get("delta_text"):
+        detail = entry["delta_text"]
+        errors = entry.get("errors", [])
+        if isinstance(errors, list) and errors:
+            detail += "; " + "; ".join(str(item) for item in errors[:2])
+        warnings = entry.get("warnings", [])
+        if isinstance(warnings, list) and warnings:
+            detail += "; " + "; ".join(str(item) for item in warnings[:2])
+        print(f"benchmark {target}: {detail}")
+    elif entry.get("errors"):
+        print(f"benchmark {target}: " + "; ".join(entry["errors"]))
+    else:
+        print(f"benchmark {target}: no parseable benchmark metric")
+
+
+def benchmark_command_digest(command):
+    return hashlib.sha256(str(command).encode()).hexdigest()[:16]
+
+
+def load_benchmark_reports(path=None):
+    path = BENCHMARK_PATH if path is None else Path(path)
+    try:
+        payload = json.loads(Path(path).read_text())
+    except (OSError, json.JSONDecodeError, UnicodeDecodeError):
+        return []
+    reports = payload.get("reports") if isinstance(payload, dict) else None
+    if not isinstance(reports, list):
+        return []
+    return [report for report in reports if isinstance(report, dict)]
+
+
+def save_benchmark_report(report, path=None, replace=False):
+    path = BENCHMARK_PATH if path is None else Path(path)
+    try:
+        reports = load_benchmark_reports(path)
+        report_id = report.get("report_id")
+        replaced = False
+        if replace and report_id:
+            for index in range(len(reports) - 1, -1, -1):
+                if reports[index].get("report_id") == report_id:
+                    reports[index] = report
+                    replaced = True
+                    break
+        if not replaced:
+            reports.append(report)
+        payload = {"version": 1, "reports": reports[-10:]}
+        atomic_write_bytes(Path(path), (json.dumps(payload, indent=2, sort_keys=True) + "\n").encode(), 0o644)
+    except (OSError, TypeError, ValueError) as exc:
+        print(f"warning: could not save benchmark evidence: {exc}", file=sys.stderr)
+
+
 def rollback_review_text(targets, args):
     reversible = [target for target in targets if target != "firmware"]
     if not reversible:
@@ -6075,6 +6601,10 @@ def review_messages(targets, args, cluster_mode=False):
             note("Dry run only: no system changes will be written")
     if getattr(args, "include_local", False) and not args.dry_run and hasattr(os, "geteuid") and os.geteuid() != 0:
         warning("Including this machine requires root before apply")
+    if benchmark_requested(args) and not args.dry_run:
+        warning("Benchmarking adds load before and after each target; results are sequential and noisy, not independent proof of causation")
+        if getattr(args, "benchmark_command", None):
+            warning("The inference benchmark command runs as the sudo-invoking user when available, otherwise with systemoptimiser privileges; use a trusted command and do not embed secrets; it may be visible in process lists while running")
     experimental = experimental_target_names(targets, args)
     if experimental:
         warning("Experimental: " + ", ".join(experimental) + " — evidence emerging, validation limited")
@@ -6879,11 +7409,22 @@ def interactive_setup(args):
 
     if "driver" in chosen and not getattr(args, "coherent_mode", None):
         args.coherent_mode = "numa"
+    if ask_yes_no("Measure before/after each target with the lightweight benchmark?", False):
+        args.benchmark = True
+        try:
+            command = input("Inference benchmark command; no secrets (blank = memory/telemetry only): ").strip()
+        except EOFError:
+            raise SystemExit("aborted") from None
+        args.benchmark_command = command or None
     targets = [target for target in TUI_TARGET_ORDER if target in chosen]
     print()
     wizard_rule()
     print(styled("Selected Setup", "1"))
     print("  Target: " + target_review_text(args))
+    if benchmark_requested(args):
+        print("  Benchmark: memory/telemetry before and after each immediate target")
+        if getattr(args, "benchmark_command", None):
+            print_wrapped("  Inference command: " + args.benchmark_command)
     print("  Steps:")
     for detail in review_step_details(targets, args):
         print("    " + detail)
@@ -7639,6 +8180,16 @@ def tui_confirm_apply(stdscr, args, targets, ssh_targets, scan_status=None):
                 for line in review_wrap(platform_note, content_width - 4):
                     add(line, attrs["muted"], 2)
 
+        if benchmark_requested(args) and not args.dry_run:
+            add("", attrs["muted"])
+            add("Benchmark", attrs["accent"] | attrs["bold"])
+            for line in review_wrap("• memory/telemetry before and after each immediate target", content_width - 4):
+                add(line, attrs["primary"], 2)
+            command = getattr(args, "benchmark_command", None)
+            if command:
+                for line in review_wrap("• inference command: " + command, content_width - 4):
+                    add(line, attrs["warn"], 2)
+
         add("", attrs["muted"])
         add("Steps", attrs["accent"] | attrs["bold"])
         for target in targets:
@@ -7700,6 +8251,7 @@ def tui_help_screen(stdscr):
         ("← / →", "adjust values where the highlighted target offers them"),
         ("Space", "toggle the highlighted recommendation or open Experimental"),
         ("X", "open evidence-labelled experimental optimisations"),
+        ("B", "toggle per-step memory/telemetry benchmarks and optionally add your inference command"),
         ("I", "enter one host, a comma-separated host list, or local"),
         ("T", "cycle local and trusted discovered SSH targets"),
         ("C", "toggle multi-host cluster mode"),
@@ -7958,6 +8510,8 @@ def tui_loop(stdscr, args, specs, ssh_targets, scan_status=None):
             note_parts.append("Sudo password")
         if getattr(args, "ssh_via", None):
             note_parts.append("Via " + ellipsize(args.ssh_via, 14))
+        if benchmark_requested(args):
+            note_parts.append("Bench+tokens" if getattr(args, "benchmark_command", None) else "Bench")
         target_note = " · ".join(note_parts)
         note_width = len(target_note) + 2 if target_note else 0
         host_width = max(4, count_x - right_x - len("Target: ") - note_width - 1)
@@ -8010,9 +8564,9 @@ def tui_loop(stdscr, args, specs, ssh_targets, scan_status=None):
             effect_lines = write_labeled(stdscr, benefit_y + benefit_lines, right_x, "Effect", target_effect_tag(spec["key"]), right_width, curses.A_BOLD | accent)
         write_labeled(stdscr, benefit_y + benefit_lines + effect_lines, right_x, "Trade-off", spec["tradeoff"], right_width, curses.A_BOLD | warn)
 
-        footer = "↑↓ Move · ←→ Tune · Space Toggle · X Exp · I Host · C Cluster · P Sudo · Enter Review · ? Help"
+        footer = "↑↓ Move · ←→ Tune · Space · X Exp · I Host · C Cluster · B Bench · P Sudo · Enter Review · ? Help"
         if width < 100:
-            footer = "↑↓ Move · ←→ Tune · Space · X Exp · Enter Review · ? Help"
+            footer = "↑↓ Move · ←→ Tune · Space · X Exp · B Bench · Enter Review · ? Help"
         if notice["text"] and time.monotonic() < notice["until"]:
             notice_attr = attrs["error"] if notice["error"] else attrs["good"]
             tui_center(stdscr, height - 2, ellipsize(notice["text"], width - 8), notice_attr | curses.A_BOLD)
@@ -8199,6 +8753,19 @@ def tui_loop(stdscr, args, specs, ssh_targets, scan_status=None):
             else:
                 args.sudo_password_text = password or None
                 set_notice("remote sudo password set" if password else "remote sudo password cleared")
+        elif key in (ord("b"), ord("B")):
+            if benchmark_requested(args):
+                args.benchmark = False
+                args.benchmark_command = None
+                set_notice("benchmarks off")
+            else:
+                command = tui_text_input(stdscr, "Inference benchmark command; no secrets (blank = memory/telemetry only)")
+                if command is None:
+                    set_notice("benchmarks unchanged")
+                else:
+                    args.benchmark = True
+                    args.benchmark_command = command or None
+                    set_notice("benchmarks on with inference command" if command else "benchmarks on: memory/telemetry only")
         elif key in (ord("x"), ord("X")):
             if experimental_choice_specs(args):
                 tui_experimental_menu(stdscr, args, enabled, confirmed_experimental)
@@ -8616,6 +9183,34 @@ def _apply_targets_unlocked(targets, args):
     previous_cancel_event = ACTIVE_CANCEL_EVENT
     ACTIVE_CANCEL_EVENT = cancel
     watchdog_planned = False
+    benchmark_report = None
+    current_measurement = None
+    if benchmark_requested(args):
+        if args.dry_run:
+            print("note: benchmark measurement is requested but dry runs do not execute benchmark load")
+        else:
+            validate_benchmark_options(args)
+            benchmark_report = {
+                "kind": "apply",
+                "report_id": f"{os.getpid()}-{time.time_ns()}",
+                "started_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                "targets": [],
+            }
+            if getattr(args, "benchmark_command", None):
+                benchmark_report["inference_command_sha256"] = benchmark_command_digest(args.benchmark_command)
+            print("\nbenchmark baseline: sequential measurements are noisy and show thermal/power state, not independent causation")
+            if not getattr(args, "benchmark_command", None):
+                print("note: no inference command supplied, so tokens/s is not measured; use --benchmark-command or TUI B for real decode evidence")
+            current_measurement = execute_benchmark(args)
+            benchmark_report["baseline"] = {
+                "metrics": benchmark_metric_values(current_measurement),
+                "telemetry": current_measurement.get("telemetry", {}),
+                "errors": benchmark_errors(current_measurement),
+                "warnings": benchmark_warnings(current_measurement),
+            }
+            print_benchmark_measurement("baseline", current_measurement)
+            save_benchmark_report(benchmark_report)
+            args.benchmark_report = benchmark_report
     try:
         for target in targets:
             if cancel is not None and cancel.is_set():
@@ -8684,8 +9279,36 @@ def _apply_targets_unlocked(targets, args):
                         journal.pop()
                 else:
                     record_applied_target(state, target)
+                if benchmark_report is not None:
+                    before = benchmark_metric_values(current_measurement) if current_measurement else {}
+                    entry = {"target": target, "before": before}
+                    if result is False:
+                        entry["status"] = "skipped"
+                    elif target in BENCHMARK_DELAYED_TARGETS:
+                        entry["status"] = "delayed"
+                    else:
+                        measurement = execute_benchmark(args)
+                        after = benchmark_metric_values(measurement)
+                        entry["after"] = after
+                        entry["telemetry"] = measurement.get("telemetry", {})
+                        entry["delta_text"] = benchmark_delta_text(before, after)
+                        errors = benchmark_errors(measurement)
+                        if errors:
+                            entry["errors"] = errors
+                        warnings = benchmark_warnings(measurement)
+                        if warnings:
+                            entry["warnings"] = warnings
+                        if measurement.get("ok"):
+                            current_measurement = measurement
+                    benchmark_report["targets"].append(entry)
+                    print_benchmark_target_result(entry)
+                    save_benchmark_report(benchmark_report, replace=True)
             finally:
                 save_state(state, args.dry_run)
+        if benchmark_report is not None:
+            benchmark_report["finished_utc"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+            save_benchmark_report(benchmark_report, replace=True)
+            args.benchmark_report = benchmark_report
         completed = True
     finally:
         ACTIVE_CANCEL_EVENT = previous_cancel_event
@@ -8780,6 +9403,8 @@ def print_apply_completion(targets, args, remote=False):
         if remote:
             rollback_command += " --host " + shlex.quote(args.host)
         print(f"To roll back reversible changes: `{rollback_command}`")
+    if getattr(args, "benchmark_report", None):
+        print("Benchmark evidence was recorded; run `systemoptimiser doctor` to compare the measured before/after values. Sequential results are noisy, so repeat important measurements before rollback decisions.")
 
 
 def print_tui_completion_summary(targets, args):
@@ -9868,6 +10493,106 @@ def print_pcie_ai_guidance(rows, cuda_version=None):
     print("  not automated: vBIOS/ReBAR changes, kernel-module unlocks, undervolt/overclock offsets, IOMMU weakening, universal wattage presets, persistent memory-clock locks, memory overclocking, ASPM/boot-flag changes, or GSP firmware changes")
 
 
+def benchmark_metric_brief(metrics):
+    if not isinstance(metrics, dict):
+        metrics = {}
+    pieces = []
+    memory = numeric_field(metrics.get("memory_copy_mib_s"))
+    if memory is not None:
+        pieces.append(f"memory {memory:.0f} MiB/s")
+    tokens = numeric_field(metrics.get("tokens_per_second"))
+    if tokens is not None:
+        pieces.append(f"{tokens:.2f} tokens/s")
+    return ", ".join(pieces) or "no parseable metrics"
+
+
+def print_benchmark_evidence(path=None):
+    reports = load_benchmark_reports(path)
+    if not reports:
+        return
+    report = reports[-1]
+    print("\nbenchmark evidence:")
+    print("  latest: " + str(report.get("started_utc", "unknown time")) + "; sequential measurements are noisy and not independent proof of causation")
+    if report.get("kind") == "apply" and not report.get("finished_utc"):
+        print("  status: interrupted or incomplete; only completed target evidence is shown")
+    if report.get("inference_command_sha256"):
+        print("  inference command: sha256:" + str(report["inference_command_sha256"]))
+    if report.get("kind") == "standalone":
+        print("  standalone bench: " + benchmark_metric_brief(report.get("metrics", {})))
+        telemetry = benchmark_telemetry_brief(report.get("telemetry", {}))
+        if telemetry:
+            print("  telemetry: " + telemetry)
+    else:
+        baseline = report.get("baseline", {}) if isinstance(report.get("baseline"), dict) else {}
+        print("  baseline: " + benchmark_metric_brief(baseline.get("metrics", {})))
+        baseline_telemetry = benchmark_telemetry_brief(baseline.get("telemetry", {}))
+        if baseline_telemetry:
+            print("    telemetry: " + baseline_telemetry)
+        baseline_errors = baseline.get("errors", [])
+        if isinstance(baseline_errors, list) and baseline_errors:
+            print("    errors: " + "; ".join(str(error) for error in baseline_errors[:2]))
+        baseline_warnings = baseline.get("warnings", [])
+        if isinstance(baseline_warnings, list) and baseline_warnings:
+            print("    warnings: " + "; ".join(str(warning) for warning in baseline_warnings[:2]))
+        for row in report.get("targets", []):
+            if not isinstance(row, dict):
+                continue
+            target = str(row.get("target", "target"))
+            if row.get("status") == "delayed":
+                print(f"  {target}: service restart or reboot required before measurement")
+                continue
+            if row.get("status") == "skipped":
+                print(f"  {target}: skipped")
+                continue
+            detail = row.get("delta_text") if isinstance(row.get("delta_text"), str) and row.get("delta_text") else benchmark_metric_brief(row.get("after", {}))
+            row_errors = row.get("errors", [])
+            if isinstance(row_errors, list) and row_errors:
+                detail += "; errors: " + "; ".join(str(error) for error in row_errors[:2])
+            row_warnings = row.get("warnings", [])
+            if isinstance(row_warnings, list) and row_warnings:
+                detail += "; warnings: " + "; ".join(str(warning) for warning in row_warnings[:2])
+            print(f"  {target}: {detail}")
+            telemetry = benchmark_telemetry_brief(row.get("telemetry", {}))
+            if telemetry:
+                print(f"    telemetry: {telemetry}")
+    errors = report.get("errors", [])
+    if isinstance(errors, list) and errors:
+        print("  errors: " + "; ".join(str(error) for error in errors[:3]))
+    warnings = report.get("warnings", [])
+    if isinstance(warnings, list) and warnings:
+        print("  warnings: " + "; ".join(str(warning) for warning in warnings[:3]))
+
+
+def bench(args):
+    validate_benchmark_options(args)
+    print("benchmark: running the lightweight memory-copy test; this creates short CPU/memory load but writes no tuning configuration")
+    if hasattr(os, "geteuid") and os.geteuid() != 0:
+        print("note: running without sudo; results print here but are not saved for doctor")
+    if getattr(args, "benchmark_command", None):
+        print("benchmark: running the supplied inference command; use a trusted command and do not embed secrets; it may be visible in process lists while running")
+    measurement = execute_benchmark(args)
+    print_benchmark_measurement("result", measurement)
+    report = {
+        "kind": "standalone",
+        "report_id": f"{os.getpid()}-{time.time_ns()}",
+        "started_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        "metrics": benchmark_metric_values(measurement),
+        "telemetry": measurement.get("telemetry", {}),
+        "errors": benchmark_errors(measurement),
+        "warnings": benchmark_warnings(measurement),
+    }
+    if getattr(args, "benchmark_command", None):
+        report["inference_command_sha256"] = benchmark_command_digest(args.benchmark_command)
+    if hasattr(os, "geteuid") and os.geteuid() == 0:
+        save_benchmark_report(report)
+        print("benchmark evidence saved; run `systemoptimiser doctor` to review the latest result")
+    if not getattr(args, "benchmark_command", None):
+        print("note: no inference command supplied, so tokens/s was not measured; use --benchmark-command 'your inference benchmark command'")
+    errors = benchmark_errors(measurement)
+    if errors:
+        raise SystemExit("benchmark incomplete: " + "; ".join(errors))
+
+
 def doctor(args):
     print_status()
     inventory = nvidia_gpu_inventory()
@@ -9973,6 +10698,7 @@ def doctor(args):
         print("  note: display EFI variables are absent; the display-memory tweak is unsupported on this firmware.")
     if platform.system() == "Linux":
         print("  forensics: " + coredump_summary())
+    print_benchmark_evidence()
     if kind == "gb10":
         print("  for a load-based GPU throttle test, use: https://github.com/parallelArchitect/spark-gpu-throttle-check")
 
@@ -10759,6 +11485,15 @@ def install_remote_termination_handlers():
             signal.signal(signum, interrupt)
 
 
+def add_benchmark_options(parser, include_enable=False):
+    if include_enable:
+        parser.add_argument("--benchmark", action="store_true", help="measure each applied target with the lightweight built-in memory/telemetry benchmark")
+    parser.add_argument("--benchmark-command", help="optional inference benchmark shell command; it must print tokens_per_second=NUMBER, JSON, or a bare number")
+    parser.add_argument("--benchmark-runs", type=int, default=1, help="inference benchmark repetitions per measurement, 1-5 (default: 1)")
+    parser.add_argument("--benchmark-timeout", type=int, default=180, help="inference benchmark timeout in seconds, 10-900 (default: 180)")
+    parser.add_argument("--benchmark-memory-mib", type=int, default=64, help="built-in memory-copy benchmark size in MiB, 16-512 (default: 64)")
+
+
 def add_tune_options(parser):
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--yes", "-y", action="store_true", help="accept recommended answers without prompting")
@@ -10802,6 +11537,7 @@ def add_tune_options(parser):
     parser.add_argument("--intel-power-cap", default="90%", help="Intel xe sustained power limit for apply intelpowercap: watts, percent of rated limit, or default (default: 90%%)")
     parser.add_argument("--intel-device", default="all", help="comma-separated Intel PCI addresses such as 0000:03:00.0 or 03:00.0 for apply intelpowercap (default: all)")
     parser.add_argument("--gpu-index", default=None, help="comma-separated NVIDIA GPU indices for power/clock operations (default: all detected)")
+    add_benchmark_options(parser, include_enable=True)
     parser.add_argument("--cluster", action="store_true", help="apply the same explicit plan sequentially to discovered trusted SSH peers")
     parser.add_argument("--hosts", help="comma-separated SSH targets or IPs to include in a multi-host apply; bare IPs use --ssh-user or the current user")
     parser.add_argument("--include-local", action="store_true", help="include this machine as the first target in a cluster/multi-host apply")
@@ -10833,6 +11569,10 @@ def build_parser():
     apply_p.add_argument("--remote-payload", action="store_true", help=argparse.SUPPRESS)
     apply_p.add_argument("--strict-validation", action="store_true", help=argparse.SUPPRESS)
     apply_p.set_defaults(func=apply)
+
+    bench_p = sub.add_parser("bench", help="run the lightweight memory/telemetry benchmark, optionally with your own inference benchmark command")
+    add_benchmark_options(bench_p)
+    bench_p.set_defaults(func=bench)
 
     doctor_p = sub.add_parser("doctor", help="read-only GPU, firmware, memory, fan, and network diagnostics")
     doctor_p.add_argument("--allow-non-gb10", action="store_true")

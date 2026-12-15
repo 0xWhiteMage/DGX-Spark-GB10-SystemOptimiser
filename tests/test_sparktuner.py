@@ -63,6 +63,230 @@ class UtilityTests(unittest.TestCase):
         with self.assertRaises(SystemExit):
             mod.validate_tune_options(args)
 
+    def test_benchmark_token_parser_variants(self):
+        self.assertEqual(mod.parse_tokens_per_second("tokens_per_second=42.5"), 42.5)
+        self.assertEqual(mod.parse_tokens_per_second('{"tokens_per_second": 43.5}'), 43.5)
+        self.assertEqual(mod.parse_tokens_per_second("decode 44.5 tokens/s"), 44.5)
+        self.assertEqual(mod.parse_tokens_per_second("45.5"), 45.5)
+        self.assertIsNone(mod.parse_tokens_per_second("noise only"))
+
+    def test_benchmark_median_accepts_numeric_strings(self):
+        self.assertEqual(mod.median_positive(["10", 20.0, 30]), 20.0)
+        self.assertIsNone(mod.median_positive([None, "noise", 0]))
+
+    def test_benchmark_telemetry_combination_keeps_peak_and_floor(self):
+        combined = mod.combine_telemetry_summaries([
+            {"max_thermal_c": 50, "min_memory_available_mb": 1000, "nvidia": {"0": {"max_power_draw": 100}}},
+            {"max_thermal_c": 60, "min_memory_available_mb": 800, "nvidia": {"0": {"max_power_draw": 120}}},
+        ])
+        self.assertEqual(combined["max_thermal_c"], 60)
+        self.assertEqual(combined["min_memory_available_mb"], 800)
+        self.assertEqual(combined["nvidia"]["0"]["max_power_draw"], 120)
+
+    def test_nvidia_load_metrics_reads_memory_from_fallback_columns(self):
+        def fake_probe(cmd, timeout=5):
+            query = cmd[1]
+            if "fan.speed" in query:
+                return subprocess.CompletedProcess(cmd, 1, "", "unsupported")
+            return subprocess.CompletedProcess(cmd, 0, "0, 120, 80, 65, 2100, 4096\n", "")
+
+        with mock.patch.object(mod, "probe", side_effect=fake_probe):
+            metrics = mod.nvidia_load_metrics("/usr/bin/nvidia-smi")
+        self.assertEqual(metrics[0]["memory_used_mib"], 4096.0)
+        self.assertEqual(metrics[0]["graphics_clock_mhz"], 2100.0)
+        self.assertIsNone(metrics[0]["fan_speed"])
+
+    def test_amd_load_metrics_uses_power_temperature_and_busy(self):
+        rows = [{"card": "card0", "power_average": 85.0, "power_input": 90.0, "busy_percent": 70, "temp_c": 61.0, "vram_used_mib": 2048, "gtt_used_mib": 4096}]
+        with mock.patch.object(mod.platform, "system", return_value="Linux"), mock.patch.object(mod, "amd_gpu_inventory", return_value=rows):
+            metrics = mod.amd_load_metrics()
+        self.assertEqual(metrics["card0"]["power_draw"], 85.0)
+        self.assertEqual(metrics["card0"]["gpu_utilization"], 70)
+        self.assertEqual(metrics["card0"]["temperature_c"], 61.0)
+        self.assertEqual(metrics["card0"]["vram_used_mib"], 2048.0)
+        self.assertEqual(metrics["card0"]["gtt_used_mib"], 4096.0)
+
+    def test_amd_current_clock_mhz_reads_active_dpm_state(self):
+        with tempfile.TemporaryDirectory() as td:
+            device = Path(td)
+            (device / "pp_dpm_sclk").write_text("0: 500Mhz\n1: 1200Mhz *\n")
+            self.assertEqual(mod.amd_current_clock_mhz(device), 1200.0)
+
+    def test_memory_copy_benchmark_small_pass(self):
+        result = mod.memory_copy_benchmark(1, min_seconds=0, max_passes=1)
+        self.assertTrue(result["ok"])
+        self.assertGreater(result["copy_mib_s"], 0)
+        self.assertEqual(result["passes"], 1)
+
+    def test_builtin_benchmark_survives_telemetry_failure(self):
+        with mock.patch.object(mod, "benchmark_telemetry_snapshot", side_effect=RuntimeError("telemetry broke")):
+            result = mod.run_builtin_benchmark(16)
+        self.assertTrue(result["ok"])
+        self.assertIn("telemetry broke", result["sampler_error"])
+
+    def test_benchmark_shell_uses_sudo_invoking_user_when_available(self):
+        with mock.patch.object(mod.os, "geteuid", return_value=0), mock.patch.dict(mod.os.environ, {"SUDO_USER": "alice"}), mock.patch.object(mod.shutil, "which", return_value="/usr/bin/sudo"):
+            argv = mod.benchmark_shell_argv("printf ok")
+        self.assertEqual(argv[:5], ["/usr/bin/sudo", "-n", "-H", "-u", "alice"])
+        with mock.patch.object(mod.os, "geteuid", return_value=1000), mock.patch.dict(mod.os.environ, {"SUDO_USER": "alice"}):
+            self.assertEqual(mod.benchmark_shell_argv("printf ok"), ["/bin/sh", "-c", "printf ok"])
+
+    def test_run_inference_benchmark_parses_shell_output(self):
+        result = mod.run_inference_benchmark("printf 'tokens_per_second=12.5\\n'", 1, 10)
+        self.assertTrue(result["ok"])
+        self.assertEqual(result["tokens_per_second"], 12.5)
+
+    def test_run_inference_benchmark_rejects_unparseable_output(self):
+        result = mod.run_inference_benchmark("printf 'noise\\n'", 1, 10)
+        self.assertFalse(result["ok"])
+        self.assertIn("could not parse", result["error"])
+
+    def test_run_inference_benchmark_warns_when_some_runs_fail(self):
+        rows = [
+            {"tokens_per_second": 10.0, "telemetry": {}},
+            {"tokens_per_second": None, "error": "failed", "telemetry": {}},
+        ]
+        with mock.patch.object(mod, "run_inference_once", side_effect=rows):
+            result = mod.run_inference_benchmark("command", 2, 10)
+        self.assertTrue(result["ok"])
+        self.assertEqual(result["tokens_per_second"], 10.0)
+        self.assertIn("1/2 inference runs failed", result["warning"])
+        self.assertEqual(mod.benchmark_errors({"memory_copy": {"ok": True}, "inference": result}), [])
+        self.assertIn("inference warning", mod.benchmark_warnings({"memory_copy": {"ok": True}, "inference": result})[0])
+
+    def test_benchmark_shell_kills_child_on_direct_keyboard_interrupt(self):
+        real_sleep = mod.time.sleep
+        with tempfile.TemporaryDirectory() as td:
+            pid_path = Path(td) / "pid"
+
+            def interrupt_sleep(duration):
+                real_sleep(0.2)
+                raise KeyboardInterrupt
+
+            with mock.patch.object(mod.time, "sleep", side_effect=interrupt_sleep), self.assertRaises(KeyboardInterrupt):
+                mod.run_benchmark_shell(f"echo $$ > {pid_path}; sleep 30", 10)
+            self.assertTrue(pid_path.exists())
+            with self.assertRaises(ProcessLookupError):
+                os.kill(int(pid_path.read_text()), 0)
+
+    def test_benchmark_shell_honours_cancellation(self):
+        cancel = threading.Event()
+        cancel.set()
+        started = mod.time.monotonic()
+        with self.assertRaises(KeyboardInterrupt):
+            mod.run_benchmark_shell("sleep 5", 10, cancel=cancel)
+        self.assertLess(mod.time.monotonic() - started, 2)
+
+    def test_memory_copy_benchmark_honours_cancellation(self):
+        cancel = threading.Event()
+        cancel.set()
+        with self.assertRaises(KeyboardInterrupt):
+            mod.memory_copy_benchmark(16, cancel=cancel)
+
+    def test_print_benchmark_measurement_shows_errors_even_with_memory_metric(self):
+        measurement = {"memory_copy": {"ok": True, "copy_mib_s": 100.0}, "inference": {"ok": False, "error": "failed"}}
+        buf = io.StringIO()
+        with mock.patch("sys.stdout", buf):
+            mod.print_benchmark_measurement("result", measurement)
+        self.assertIn("memory copy 100 MiB/s", buf.getvalue())
+        self.assertIn("inference test: failed", buf.getvalue())
+
+    def test_benchmark_delta_text(self):
+        text = mod.benchmark_delta_text({"memory_copy_mib_s": 100, "tokens_per_second": 10}, {"memory_copy_mib_s": 110, "tokens_per_second": 9})
+        self.assertIn("memory 100.00→110.00 MiB/s (+10.0%)", text)
+        self.assertIn("tokens/s 10.00→9.00 (-10.0%)", text)
+
+    def test_benchmark_option_validation(self):
+        args = mod.build_parser().parse_args(["apply", "cpu", "--benchmark", "--benchmark-runs", "2", "--benchmark-timeout", "30", "--benchmark-memory-mib", "32"])
+        mod.validate_benchmark_options(args)
+        args.benchmark_runs = 6
+        with self.assertRaises(SystemExit):
+            mod.validate_benchmark_options(args)
+
+    def test_remote_argv_passes_benchmark_options(self):
+        args = self.wizard_args(host="user@dgx", benchmark=True, benchmark_command="printf 'tokens_per_second=1'", benchmark_runs=2, benchmark_timeout=30, benchmark_memory_mib=32)
+        argv = mod.remote_argv(REMOTE_TEST_PATH, ["cpu"], args)
+        self.assertIn("--benchmark", argv)
+        self.assertEqual(argv[argv.index("--benchmark-runs") + 1], "2")
+        self.assertEqual(argv[argv.index("--benchmark-command") + 1], "printf 'tokens_per_second=1'")
+
+    def test_benchmark_report_round_trip(self):
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "benchmarks.json"
+            report = {"kind": "standalone", "started_utc": "2026-01-01T00:00:00Z", "metrics": {"memory_copy_mib_s": 100}}
+            mod.save_benchmark_report(report, path)
+            self.assertEqual(mod.load_benchmark_reports(path), [report])
+
+    def test_benchmark_report_replace_updates_in_progress_report(self):
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / "benchmarks.json"
+            report = {"kind": "apply", "report_id": "test-report", "targets": []}
+            mod.save_benchmark_report(report, path)
+            report["targets"].append({"target": "storage"})
+            mod.save_benchmark_report(report, path, replace=True)
+            reports = mod.load_benchmark_reports(path)
+            self.assertEqual(len(reports), 1)
+            self.assertEqual(reports[0]["targets"], [{"target": "storage"}])
+
+    def test_print_benchmark_evidence_accepts_numeric_strings_without_crashing(self):
+        report = {"kind": "standalone", "started_utc": "now", "metrics": {"memory_copy_mib_s": "100", "tokens_per_second": "42"}, "telemetry": {"max_thermal_c": "50", "min_memory_available_mb": "1000"}, "errors": []}
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / "benchmarks.json"
+            path.write_text(json.dumps({"version": 1, "reports": [report]}))
+            buf = io.StringIO()
+            with mock.patch("sys.stdout", buf):
+                mod.print_benchmark_evidence(path)
+        self.assertIn("memory 100 MiB/s", buf.getvalue())
+        self.assertIn("42.00 tokens/s", buf.getvalue())
+        self.assertIn("max temp 50.0 C", buf.getvalue())
+
+    def test_print_benchmark_evidence_shows_apply_deltas_and_telemetry(self):
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "benchmarks.json"
+            report = {
+                "kind": "apply",
+                "started_utc": "2026-01-01T00:00:00Z",
+                "baseline": {"metrics": {"memory_copy_mib_s": 100, "tokens_per_second": 10}, "telemetry": {"max_thermal_c": 45}},
+                "targets": [{"target": "power", "after": {"memory_copy_mib_s": 110, "tokens_per_second": 11}, "delta_text": "memory +10%", "telemetry": {"max_thermal_c": 55}}],
+            }
+            mod.save_benchmark_report(report, path)
+            output = io.StringIO()
+            with contextlib.redirect_stdout(output):
+                mod.print_benchmark_evidence(path)
+        text = output.getvalue()
+        self.assertIn("baseline: memory 100 MiB/s, 10.00 tokens/s", text)
+        self.assertIn("telemetry: max temp 45.0 C", text)
+        self.assertIn("power: memory +10%", text)
+        self.assertIn("max temp 55.0 C", text)
+
+    def test_apply_benchmark_records_per_target_delta(self):
+        args = types.SimpleNamespace(dry_run=False, benchmark=True, benchmark_command=None, benchmark_runs=1, benchmark_timeout=10, benchmark_memory_mib=16, strict_validation=True, cancel_apply=None, cpu="3000", governor="schedutil", force=False)
+        measurements = [
+            {"ok": True, "memory_copy": {"ok": True, "copy_mib_s": 100.0, "telemetry": {}}, "telemetry": {}},
+            {"ok": True, "memory_copy": {"ok": True, "copy_mib_s": 110.0, "telemetry": {}}, "telemetry": {}},
+        ]
+        with mock.patch.object(mod, "validate_targets_for_platform"), mock.patch.object(mod, "validate_experiment_values"), mock.patch.object(mod, "print_preflight"), mock.patch.object(mod, "load_state", return_value={}), mock.patch.object(mod, "save_state"), mock.patch.object(mod, "snapshot_managed_files"), mock.patch.object(mod, "apply_cpu", return_value=True), mock.patch.object(mod, "execute_benchmark", side_effect=measurements) as execute, mock.patch.object(mod, "save_benchmark_report") as save, contextlib.redirect_stdout(io.StringIO()):
+            mod._apply_targets_unlocked(["cpu"], args)
+        self.assertEqual(execute.call_count, 2)
+        entry = save.call_args.args[0]["targets"][0]
+        self.assertEqual(entry["before"]["memory_copy_mib_s"], 100.0)
+        self.assertEqual(entry["after"]["memory_copy_mib_s"], 110.0)
+        self.assertIn("+10.0%", entry["delta_text"])
+
+    def test_apply_benchmark_keeps_completed_target_evidence_after_failure(self):
+        args = types.SimpleNamespace(dry_run=False, benchmark=True, benchmark_command=None, benchmark_runs=1, benchmark_timeout=10, benchmark_memory_mib=16, strict_validation=True, cancel_apply=None, cpu="3000", governor="schedutil", force=False, gpu=2200, gpu_index=None)
+        measurements = [
+            {"ok": True, "memory_copy": {"ok": True, "copy_mib_s": 100.0, "telemetry": {}}, "telemetry": {}},
+            {"ok": True, "memory_copy": {"ok": True, "copy_mib_s": 110.0, "telemetry": {}}, "telemetry": {}},
+        ]
+        with tempfile.TemporaryDirectory() as td, mock.patch.object(mod, "BENCHMARK_PATH", Path(td) / "benchmarks.json"), mock.patch.object(mod, "validate_targets_for_platform"), mock.patch.object(mod, "validate_experiment_values"), mock.patch.object(mod, "print_preflight"), mock.patch.object(mod, "load_state", return_value={}), mock.patch.object(mod, "save_state"), mock.patch.object(mod, "snapshot_managed_files"), mock.patch.object(mod, "apply_cpu", return_value=True), mock.patch.object(mod, "apply_gpu", side_effect=RuntimeError("gpu failed")), mock.patch.object(mod, "execute_benchmark", side_effect=measurements), contextlib.redirect_stdout(io.StringIO()):
+            with self.assertRaises(RuntimeError):
+                mod._apply_targets_unlocked(["cpu", "gpu"], args)
+            reports = mod.load_benchmark_reports(Path(td) / "benchmarks.json")
+        self.assertEqual(len(reports), 1)
+        self.assertEqual([entry["target"] for entry in reports[0]["targets"]], ["cpu"])
+        self.assertNotIn("finished_utc", reports[0])
+
     def test_remote_argv_passes_firmware_refresh_time(self):
         args = self.wizard_args(host="user@dgx", firmware_refresh_time="06:30")
         argv = mod.remote_argv(REMOTE_TEST_PATH, ["services"], args)
@@ -2792,6 +3016,22 @@ yes
         self.assertIn("Low-impact baseline", output.getvalue())
         self.assertIn("Trade-off:", output.getvalue())
         self.assertIn("Selected Setup", output.getvalue())
+
+    def test_interactive_can_enable_benchmark_command(self):
+        args = self.wizard_args()
+
+        def answer(prompt=""):
+            if "Measure before/after each target" in prompt or "Apply this setup now?" in prompt:
+                return "y"
+            if "Inference benchmark command" in prompt:
+                return "printf 'tokens_per_second=42\\n'"
+            return ""
+
+        with mock.patch("builtins.input", side_effect=answer), contextlib.redirect_stdout(io.StringIO()) as output:
+            mod.interactive_setup(args)
+        self.assertTrue(args.benchmark)
+        self.assertEqual(args.benchmark_command, "printf 'tokens_per_second=42\\n'")
+        self.assertIn("Inference command: printf", output.getvalue())
 
     def test_interactive_can_explicitly_enable_oom(self):
         args = self.wizard_args()

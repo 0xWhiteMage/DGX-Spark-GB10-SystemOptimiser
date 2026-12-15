@@ -20,6 +20,8 @@ OpenSSH keys and agents remain under OpenSSH's control. If a password is entered
 
 Rollback and update metadata are stored locally under `/var/lib/dgxgb10tweak` on Linux or `/var/db/systemoptimiser` on macOS with restrictive permissions where the platform permits it. This state records system values needed for undo operations, snapshots of managed configuration files, and the installed Git revision; those snapshots can include local service or network configuration details. It does not store SSH passwords. It is retained until the user runs `undo`, applies another optimisation that refreshes it, or deletes it manually.
 
+Benchmark evidence is stored separately in `benchmarks.json` in the same directory when a benchmark runs with sufficient permission. It records measurement timestamps, an internal report identifier, memory-copy/tokens-per-second values, hardware telemetry such as temperature/power/utilisation/memory headroom/GPU memory use, target names, and a shortened SHA-256 hash of any user-supplied benchmark command. It does not store the benchmark command itself; users should still avoid embedding secrets in that command because it is executed locally by the shell and may be visible in process lists while running. The file is local-only, is not uploaded, and can be deleted manually without affecting rollback state.
+
 ## Uploads and retention
 
 The utility has no server-side upload surface and no author-operated data store. There is therefore no remote retention period to configure. Local rollback state remains on the machine until the user removes or replaces it as described above.

@@ -27,6 +27,7 @@
     <a href="#guided-tui">TUI</a> ·
     <a href="#linux-and-ssh-targets">SSH</a> ·
     <a href="#verify-with-an-agent-first">Agent audit</a> ·
+    <a href="#benchmark-evidence">Benchmarks</a> ·
     <a href="#tuning-reference">Reference</a> ·
     <a href="#restore-or-uncap">Restore</a> ·
     <a href="#release-notes">Release notes</a>
@@ -62,6 +63,7 @@
 | 🧹 Fewer background interruptions | Safe reduction of idle desktop and background services without purging packages. |
 | 🌐 Control across your network | Run locally or target machines by name/IP over SSH with keys, agent, or optional password authentication; existing SSH host-key trust is required for safety. |
 | 🛟 Confidence to experiment | Dry-run mode, evidence labels, visible trade-offs, live in-TUI progress, safe value bounds, `uncapped`, and best-effort `reset`. |
+| 📈 Evidence instead of guesswork | Optional per-target memory/telemetry and user-supplied tokens/s measurements, saved for read-only review in `doctor`. |
 
 Evidence, measurements, exclusions, and source links live in [docs/research.md](docs/research.md) and the [v0.4 evidence matrix](docs/v0.4-local-ai-evidence.md).
 
@@ -69,11 +71,12 @@ Evidence, measurements, exclusions, and source links live in [docs/research.md](
 
 ## 🆕 What is new in v0.4
 
-> **Status:** v0.4 is the development branch and is not yet the stable release. Current `main` remains v0.2; v0.3 is still the GB10-focused validation branch. The full, versioned notes are in [CHANGELOG.md](CHANGELOG.md).
+> **Status:** v0.4 is the development branch and is not yet the stable release. Current `main` is v0.3.0; v0.4 generalises that GB10 work across local-AI hardware. The full, versioned notes are in [CHANGELOG.md](CHANGELOG.md).
 
 | Area | What changes in v0.4 | Why it helps |
 | --- | --- | --- |
 | 🧭 Generic local-AI positioning | The project becomes **Local AI System Optimiser**, with `systemoptimiser` as the primary installed command and `aituner`/`sparktuner` retained as compatibility aliases. | The utility is no longer conceptually limited to DGX Spark while remaining backwards-compatible for existing users. |
+| 📈 Benchmark evidence | New `bench` workflow combines a lightweight memory-copy test, thermal/power/utilisation/memory telemetry, and an optional user-supplied inference command; `apply --benchmark` records per-target before/after evidence for `doctor`. | Users can see whether a change earned its place instead of trusting universal tuning claims, without the optimiser choosing a model runtime for them. |
 | 🔍 NVIDIA hardware inventory | `status`, `doctor`, and preflight report GPU name, RTX/GB10 family, compute capability, driver/CUDA capability, VRAM use, power constraints, clocks, memory clocks/temperature, kernel PCI Resizable BAR state, driver/kernel-module consistency, and PCIe generation/width where exposed. | Recommendations are based on the installed GPU instead of a one-size-fits-all preset. |
 | 🎮 RTX 20/30/40/50 awareness | Turing, Ampere, Ada, and consumer Blackwell receive datatype-capability guidance: FP16/INT8 on Turing, BF16 plus runtime-dependent W8A8 INT8 prefill paths on Ampere, FP8 software dependencies on Ada/Blackwell, and R570+/CUDA 12.8 Blackwell baselines and CUDA 12.9+ caveats for FP8 block scaling. | Users see which AI runtime paths are plausible without the tool pretending model-format choice is a system tweak. |
 | ⚡ PCIe power experiments | New explicit `power` target validates user-selected watts or percentage against each GPU's reported VBIOS power range and refuses cards that do not report that range, applies per-GPU limits, persists them through systemd using stable GPU UUID/PCI selectors where available, and restores first-observed limits on rollback. | Performance-per-watt, thermal, acoustic, and sustained-throughput experiments become reversible without hard-coding a universal wattage. |
@@ -240,6 +243,7 @@ On a normal terminal, `setup` opens the TUI:
 | ↑ / ↓ | Move through recommendations |
 | ← / → | Tune CPU, GPU, memory, OOM policy, display, service, or power values |
 | Space | Toggle a recommendation |
+| `b` | Toggle per-step memory/telemetry benchmarks and optionally enter your inference command |
 | `t` | Cycle detected SSH GB10 targets |
 | `c` | Toggle cluster mode using trusted discovered peers and/or typed hosts |
 | `i` | Type one host, a comma-separated host/IP list, or `local` |
@@ -323,7 +327,8 @@ The agent should stop after verification unless you explicitly approve an apply 
 | Command | Meaning |
 | --- | --- |
 | `systemoptimiser status` | Read-only hardware/platform status, GPU inventory/capability, firmware/fan/CPPC on GB10, and ConnectX-7 topology diagnostics; add `--host user@spark` for SSH. |
-| `systemoptimiser doctor` | Read-only GPU, PCIe-link, AI-capability, firmware, memory, fan, OOM, display-support, and network issue checks. |
+| `systemoptimiser doctor` | Read-only GPU, PCIe-link, AI-capability, firmware, memory, fan, OOM, display-support, network issue checks, and saved benchmark evidence. |
+| `systemoptimiser bench` | Run the lightweight memory-copy/telemetry benchmark, optionally wrapping your own inference benchmark command. |
 | `systemoptimiser cluster` | Detect local fabric topology and trusted GB10 SSH peers. |
 | `sudo systemoptimiser` / `sudo systemoptimiser setup` | Open the guided TUI and apply the chosen setup after review. |
 | `sudo systemoptimiser apply cpu gpu` | Apply only selected tweaks. |
@@ -335,6 +340,38 @@ The agent should stop after verification unless you explicitly approve an apply 
 `reset`, `undo`, and `revert` are aliases. Remote rollback is available with `--host`, for example `systemoptimiser reset cpu --host user@spark`.
 
 Rollback is baseline restoration rather than generation-by-generation undo: reapplying a target does not stack intermediate states, and resetting it restores the earliest recorded pre-systemoptimiser values. This conservative behaviour is intentional because later overlapping memory/OOM ownership cannot always be attributed safely.
+
+<a id="benchmark-evidence"></a>
+
+## 📈 Benchmark evidence
+
+`bench` is a separate lightweight measurement workflow rather than part of read-only `doctor`. It always runs a small memory-copy test and samples available telemetry such as system temperature, fan speed, memory headroom, and NVIDIA/AMD GPU power/temperature/utilisation/clock/memory use when the driver exposes them. It does not pretend that memory-copy bandwidth is LLM decode throughput.
+
+For real tokens/s, supply your own inference benchmark command. The optimiser deliberately does not choose llama.cpp, Ollama, vLLM, MLX, ROCm, or another runtime for you. The command should print one of these forms:
+
+```text
+tokens_per_second=42.5
+{"tokens_per_second": 42.5}
+42.5
+```
+
+Examples:
+
+```bash
+# Lightweight built-in memory/telemetry measurement only; unsaved without sudo.
+systemoptimiser bench
+
+# Built-in telemetry plus one user-supplied inference run, saved for doctor.
+sudo systemoptimiser bench --benchmark-command 'your-inference-benchmark-command'
+
+# Measure immediately before and after each applied target.
+sudo systemoptimiser apply power --benchmark --benchmark-command 'your-inference-benchmark-command'
+
+# Review the latest saved evidence without changing anything.
+systemoptimiser doctor
+```
+
+Use `--benchmark-runs 3` when the inference command is short enough; noisy single runs should not decide rollback. Benchmarking adds load. A command supplied to `bench` or `apply` runs as the sudo-invoking user when available and otherwise inherits the optimiser's privileges, so use a trusted command and do not embed secrets; the command may be visible in process lists while running. sudo may use a restricted `PATH`; if your benchmark tool lives in a user-local directory, use its absolute path or prefix the command with `PATH="$HOME/.local/bin:$PATH"`. Only the command hash and measurements are saved. Completed target measurements are saved incrementally so an interrupted apply still leaves usable evidence; evidence is historical and is not automatically invalidated by later rollback or manual changes. Boot-, power-cycle-, or service-restart-dependent targets such as RTC/time-latch prevention, display memory, headless boot, coherent-memory mode, CPPC, AMD memory, kdump, service protection, and firmware are marked honestly rather than given a misleading immediate after-measurement. Sequential before/after numbers are evidence, not proof: thermals, memory pressure, runtime state, and previous targets can confound attribution. On SSH/multi-host applies, evidence is stored on each target rather than aggregated on the controller; because remote targets are applied in separate safety invocations, remote `doctor` may show the latest target report rather than one combined multi-target report.
 
 ## 🧪 Experimental optimisations
 

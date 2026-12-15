@@ -12,6 +12,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 #### v0.4 local-AI generalisation
 
+- **Harness-agnostic benchmark evidence workflow**:
+  - new `systemoptimiser bench` command runs a lightweight memory-copy benchmark while sampling available temperature, fan, memory-headroom, and NVIDIA/AMD GPU power/utilisation/clock/memory telemetry;
+  - optional `--benchmark-command` wraps the user's own inference benchmark without choosing llama.cpp/Ollama/vLLM/MLX/ROCm for them, parsing explicit `tokens_per_second`/JSON/bare-number output;
+  - `setup`/`apply --benchmark` can measure immediately before and after each target, print per-target deltas, mark reboot-dependent targets honestly, and save the latest evidence for read-only `doctor` review; the guided TUI exposes the same workflow through `B` with exact command review before apply;
+  - only a hash of the user command is persisted, completed target evidence is saved incrementally across interruptions, and the interface warns that sequential measurements are noisy evidence rather than independent proof of causation.
 - **Local AI System Optimiser positioning** with `systemoptimiser` as the primary installed command; `aituner`, `sparktuner`, `sparktweak`, and `dgxgb10tweak` remain compatibility aliases.
 - **NVIDIA GPU inventory and capability classification** for GB10 and PCIe NVIDIA systems:
   - GPU name, RTX 20/30/40/50 or GB10 family, compute capability, driver version, CUDA driver API, VRAM use, power constraints, maximum clocks, optional memory clocks/temperature, Resizable BAR state, and PCIe current/maximum generation/width where exposed by the driver;

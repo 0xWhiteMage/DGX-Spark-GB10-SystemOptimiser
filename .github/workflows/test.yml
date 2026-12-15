@@ -29,6 +29,7 @@ jobs:
       - run: ./sparktweak --help >/dev/null
       - run: ./dgxgb10tweak --help >/dev/null
       - run: ./sparktuner setup --dry-run --yes --allow-non-gb10 >/dev/null
+      - run: ./systemoptimiser bench --benchmark-memory-mib 16 --benchmark-timeout 10 --benchmark-command "printf 'tokens_per_second=42.5\\n'" >/dev/null
       - run: ./sparktuner apply docker wifi kdump protect linuxpower --dry-run --yes --allow-non-gb10 >/dev/null
       - name: verify platform-specific mutation is refused on generic CI hardware
         run: |
