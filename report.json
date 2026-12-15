@@ -17,18 +17,18 @@
     "mode": "docker (--network none, read-only)",
     "profile": "balanced",
     "files": 23,
-    "seconds": 8.1,
-    "scanned_at": "2026-12-15T06:40:38Z",
+    "seconds": 8.0,
+    "scanned_at": "2026-12-15T12:36:03Z",
     "tools": {
       "gitleaks": {
         "findings": 0,
-        "seconds": 1.0,
+        "seconds": 0.9,
         "ok": true,
         "version": "8.30.1"
       },
       "semgrep": {
         "findings": 0,
-        "seconds": 2.3,
+        "seconds": 2.4,
         "ok": true,
         "version": "1.188.0"
       },
@@ -40,13 +40,13 @@
       },
       "bandit": {
         "findings": 1,
-        "seconds": 0.9,
+        "seconds": 0.7,
         "ok": true,
         "version": "1.9.4"
       },
       "agent-checks": {
         "findings": 14,
-        "seconds": 2.6,
+        "seconds": 3.1,
         "ok": true,
         "files": 23
       },
@@ -116,8 +116,8 @@
         {
           "value": "github.com",
           "file": "CHANGELOG.md",
-          "line": 198,
-          "count": 47,
+          "line": 200,
+          "count": 56,
           "doc": true,
           "test": false,
           "verified": false,
@@ -156,7 +156,7 @@
         {
           "value": "x.com",
           "file": "CHANGELOG.md",
-          "line": 198,
+          "line": 200,
           "count": 10,
           "doc": true,
           "test": false,
@@ -216,7 +216,7 @@
         {
           "value": "kearugalabs.com",
           "file": "README.md",
-          "line": 574,
+          "line": 577,
           "count": 2,
           "doc": true,
           "test": false,
@@ -276,7 +276,7 @@
         {
           "value": "clig.dev",
           "file": "docs/research.md",
-          "line": 518,
+          "line": 535,
           "count": 1,
           "doc": true,
           "test": false,
@@ -286,7 +286,7 @@
         {
           "value": "git.harivan.sh",
           "file": "docs/research.md",
-          "line": 335,
+          "line": 345,
           "count": 1,
           "doc": true,
           "test": false,
@@ -296,7 +296,7 @@
         {
           "value": "graphwiz.ai",
           "file": "docs/research.md",
-          "line": 254,
+          "line": 264,
           "count": 1,
           "doc": true,
           "test": false,
@@ -366,7 +366,7 @@
         {
           "value": "vercel.com",
           "file": "docs/research.md",
-          "line": 519,
+          "line": 536,
           "count": 1,
           "doc": true,
           "test": false,
@@ -379,7 +379,7 @@
         {
           "value": "exec(",
           "file": "tests/test_sparktuner.py",
-          "line": 2179,
+          "line": 2186,
           "count": 1,
           "doc": false,
           "test": true,
@@ -393,9 +393,9 @@
     "coverage": {
       "files_total": 23,
       "files_scanned": 12,
-      "bytes_total": 1788576,
-      "bytes_scanned": 268454,
-      "bytes_scanned_pct": 15.0,
+      "bytes_total": 1812422,
+      "bytes_scanned": 279858,
+      "bytes_scanned_pct": 15.4,
       "skipped": {
         "archive": 0,
         "binary": 0,
@@ -554,9 +554,9 @@
     "image_ref": "ghcr.io/javierbits/repobeagle:v1.205.0",
     "image_digest": "ghcr.io/javierbits/repobeagle@sha256:3c8d2d88be8508a71d4c941e9fcf4b911150b5bd13423e9f95b361ec6f0528f2",
     "toolchain_ref": "04f272460f6c36b5debb90ce8a03b927800a9bae",
-    "run_url": "https://github.com/0xWhiteMage/DGX-Spark-GB10-SystemOptimiser/actions/runs/49481183578",
+    "run_url": "https://github.com/0xWhiteMage/DGX-Spark-GB10-SystemOptimiser/actions/runs/49541305599",
     "scanned_repo": "0xWhiteMage/DGX-Spark-GB10-SystemOptimiser",
-    "scanned_sha": "be0a54b11e1cf24f704ab7e0428d0606c891d2e5"
+    "scanned_sha": "b1223c3338218b55de7a874650d4cd5857f2440c"
   },
   "privacy_summary": {
     "network": [
@@ -591,7 +591,7 @@
       "rule": "Coverage-low",
       "file": "(repo)",
       "line": 0,
-      "title": "Coverage-low: only 15.0% of source bytes were inspected",
+      "title": "Coverage-low: only 15.4% of source bytes were inspected",
       "snippet": "12/23 files",
       "meaning": "Large or unsupported files are skipped, so a GREEN verdict over them is not evidence of safety.",
       "evidence": "static",
@@ -616,7 +616,7 @@
       "severity": "info",
       "rule": "external-endpoint",
       "file": "tests/test_sparktuner.py",
-      "line": 2239,
+      "line": 2307,
       "title": "external-endpoint: kearugalabs.com",
       "snippet": "self.assertEqual(mod.COMPANY_URL, \"https://kearugalabs.com\")",
       "meaning": "Unknown third-party host kearugalabs.com: test fixture URL.",
@@ -628,7 +628,7 @@
       "severity": "info",
       "rule": "external-endpoint",
       "file": "tests/test_sparktuner.py",
-      "line": 2238,
+      "line": 2306,
       "title": "external-endpoint: x.com",
       "snippet": "self.assertEqual(mod.X_URL, \"https://x.com/0xWhiteMage\")",
       "meaning": "Network destination x.com (known platform/infrastructure).",
