@@ -156,6 +156,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - PCIe clock tuning accepts a broader 300–4000 MHz validation range and offers broader TUI presets, while GB10 keeps the 1800–3003 MHz bounds and 2200 MHz maintainer-directed default.
 
 - `oom` is no longer part of the implicit one-shot setup. It is a separate explicit decision because victim selection is inherently workload- and risk-specific.
+- OOM victim selection no longer defaults to llama.cpp/Ollama/vLLM process names; generic memory/GPU evidence is used unless the user explicitly supplies `--oom-prefer` policy.
 - earlyoom is no longer presented as the primary GB10/UMA defender. It is a conventional-memory backstop behind the GB10-aware watchdog.
 - SSH is deliberately not given strong negative OOM-score protection. SSH-launched inference processes can inherit that protection and hide the real memory consumer.
 - OOM service protection now focuses on NetworkManager, systemd-resolved, journald, logind, dbus, earlyoom, and watchdog guard configuration.
@@ -174,6 +175,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - Final review now shows exact tuned values and device/GPU selectors across the TUI, fallback wizard, and noninteractive confirmation.
 - Apply help no longer crashes when formatting the `%` power-limit default.
 - Power rollback now merges first-observed limits across separate per-GPU applications instead of forgetting later GPUs.
+- Benchmark evidence now drains noisy benchmark pipes without deadlock, preserves independent successful metrics across partial failures, shows absolute before/after values, survives first-use state-directory creation, and keeps apply evidence visible beside later standalone results.
+- AMD power/cap writes are read back so driver clamping or silent non-application is visible.
+- Headless recovery detection now requires boot-persistent SSH activation rather than merely a currently running but disabled service, and `protect` supports both `ssh.service` and `sshd.service` naming.
 - GPU rollback recognises systems where only the newer per-GPU clock map exists.
 
 - earlyoom package defaults can no longer run briefly with unmanaged settings: configuration and protection drop-ins are written before package installation.

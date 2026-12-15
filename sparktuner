@@ -171,7 +171,7 @@ def amd_integrated_hint(pci_id, vram_total_mib, gtt_total_mib, apu_sensor=False)
 
 def probe(cmd, timeout=20):
     try:
-        return subprocess.run(cmd, text=True, capture_output=True, timeout=timeout, check=False)
+        return subprocess.run(cmd, text=True, errors="replace", capture_output=True, timeout=timeout, check=False)
     except (OSError, subprocess.TimeoutExpired) as exc:
         return subprocess.CompletedProcess(cmd, 127, "", str(exc))
 
@@ -1642,7 +1642,7 @@ def ssh_probe_error_text(error, host):
 def ssh_probe_host(host, connect_timeout=4, password=None, strict_known=False, jump=None):
     cmd = ssh_command(host, SSH_PROBE_SCRIPT, connect_timeout, password=password, strict_known=strict_known, jump=jump)
     try:
-        result = subprocess.run(cmd, text=True, capture_output=True, timeout=connect_timeout + 12, check=False, **ssh_kwargs(password))
+        result = subprocess.run(cmd, text=True, errors="replace", capture_output=True, timeout=connect_timeout + 12, check=False, **ssh_kwargs(password))
     except (OSError, subprocess.TimeoutExpired) as exc:
         return {"host": host, "system": "", "linux": False, "detected": False, "gb10": False, "nvidia": False, "description": "", "sudo_nopasswd": False, "python": False, "error": str(exc)}
     if result.returncode:
@@ -3796,7 +3796,7 @@ def apply_amd_memory(dry_run, state, args):
         print("note: could not determine whether TTM is in initramfs; regenerating conservatively where supported")
         regenerate_initramfs_portable(state, AMD_TTM_CONF, dry_run)
     print(f"note: AMD TTM/GTT shared-memory ceiling set to about {gib:.2f} GiB ({pages} pages); reboot required")
-    print("note: benchmark model loading, llama-bench, memory pressure, and thermals before keeping this experimental setting")
+    print("note: benchmark your own model loading/inference workload, memory pressure, and thermals before keeping this experimental setting")
 
 
 def chrony_unit_name():
@@ -4438,15 +4438,15 @@ TERM_GRACE_SECONDS = env_float("SPARKTUNER_MEMGUARD_TERM_GRACE_S", 2.0, 0.2, 30.
 KILL_COOLDOWN_SECONDS = env_float("SPARKTUNER_MEMGUARD_KILL_COOLDOWN_S", 2.0, 0.2, 60.0)
 MIN_VICTIM_BYTES = env_int("SPARKTUNER_MEMGUARD_MIN_VICTIM_MIB", 512, 64, 8192) * 1024 * 1024
 RECLAIM_BYTES = env_int("SPARKTUNER_MEMGUARD_RECLAIM_GIB", 2, 1, 16) * 1024 * 1024 * 1024
-PREFER_TEXT = os.environ.get("SPARKTUNER_MEMGUARD_PREFER", "vllm|VLLM|llama-server|ollama")
+PREFER_TEXT = os.environ.get("SPARKTUNER_MEMGUARD_PREFER", "")
 PROTECT_TEXT = os.environ.get(
     "SPARKTUNER_MEMGUARD_PROTECT",
     "systemd|sshd|dockerd|containerd|dbus|NetworkManager|pipewire|wireplumber|Xorg|Xwayland|gnome-shell|dgxgb10-memory|java",
 )
 try:
-    PREFER = re.compile(PREFER_TEXT)
+    PREFER = re.compile(PREFER_TEXT) if PREFER_TEXT else None
 except re.error:
-    PREFER = re.compile("vllm|VLLM|llama-server|ollama")
+    PREFER = None
 try:
     PROTECT = re.compile(PROTECT_TEXT)
 except re.error:
@@ -4771,7 +4771,7 @@ def select_victim(gpu_processes, gpu_age):
             footprint = gpu_bytes + info["rss"] // 4
             if footprint < MIN_VICTIM_BYTES:
                 continue
-            score = footprint * 2 if PREFER.search(process_match_text(info)) else footprint
+            score = footprint * 2 if PREFER is not None and PREFER.search(process_match_text(info)) else footprint
             candidates.append((score, pid, gpu_bytes, info, "nvml"))
     if not candidates:
         for pid, vmsize, info in scan_nvidia_fallback():
@@ -4780,7 +4780,7 @@ def select_victim(gpu_processes, gpu_age):
             footprint = max(vmsize // 4, info["rss"])
             if footprint < MIN_VICTIM_BYTES:
                 continue
-            score = footprint * 2 if PREFER.search(process_match_text(info)) else footprint
+            score = footprint * 2 if PREFER is not None and PREFER.search(process_match_text(info)) else footprint
             candidates.append((score, pid, 0, info, "nvidia-fd/VmSize"))
     if not candidates:
         return None
@@ -5020,7 +5020,7 @@ def apply_memory(min_free_mb, watermark, dry_run, state, strict_validation=False
     apply_memory_watchdog(dry_run, state)
 
 
-DEFAULT_OOM_PREFER = "vllm|VLLM|llama-server|ollama"
+DEFAULT_OOM_PREFER = ""
 DEFAULT_OOM_AVOID = "systemd|sshd|dockerd|containerd|dbus|NetworkManager|pipewire|wireplumber"
 DEFAULT_GUARD_PROTECT = "systemd|sshd|dockerd|containerd|dbus|NetworkManager|pipewire|wireplumber|Xorg|Xwayland|gnome-shell|dgxgb10-memory"
 
@@ -5262,9 +5262,10 @@ def memory_watchdog_guard_dropin_text(args=None):
         systemd_environment_line("SPARKTUNER_MEMGUARD_KILL", "1"),
         systemd_environment_line("SPARKTUNER_MEMGUARD_SOFT_GIB", args.memguard_soft_gib),
         systemd_environment_line("SPARKTUNER_MEMGUARD_HARD_GIB", args.memguard_hard_gib),
-        systemd_environment_line("SPARKTUNER_MEMGUARD_PREFER", prefer),
         systemd_environment_line("SPARKTUNER_MEMGUARD_PROTECT", protect),
     ]
+    if prefer:
+        lines.insert(-1, systemd_environment_line("SPARKTUNER_MEMGUARD_PREFER", prefer))
     return "\n".join(lines) + "\n"
 
 
@@ -5306,7 +5307,7 @@ def apply_oom(dry_run, state, args=None, install_watchdog=True):
     article = "an" if role.startswith("experimental") else "a"
     print(f"note: earlyoom is only {article} {role} ({term} MiB TERM/{kill} MiB KILL); the GB10 memory watchdog provides UMA-aware pressure detection")
     if policy == "ram-only":
-        print("warning: RAM-only mode ignores free swap; prefer and avoid patterns are important")
+        print("warning: RAM-only mode ignores free swap; explicitly review any custom prefer/avoid victim-selection patterns")
     print("note: service memory protection takes effect when those services restart or at the next boot")
 
 
@@ -9580,7 +9581,8 @@ def print_apply_completion(targets, args, remote=False):
         if remote:
             rollback_command += " --host " + shlex.quote(args.host)
         print(f"To roll back reversible changes: `{rollback_command}`")
-    if getattr(args, "benchmark_report", None):
+    benchmark_evidence = getattr(args, "benchmark_report", None) or (remote and benchmark_requested(args))
+    if benchmark_evidence:
         if remote:
             print("Benchmark evidence was recorded on the target host; run `systemoptimiser doctor` there to compare the measured before/after values. Sequential results are noisy, so repeat important measurements before rollback decisions.")
         else:
@@ -9597,6 +9599,8 @@ def print_tui_completion_summary(targets, args):
             if boot_targets:
                 print("Reboot required for boot-affecting changes: " + ", ".join(boot_targets))
             print(rollback_review_text(targets, args))
+            if benchmark_requested(args):
+                print("Benchmark evidence was recorded on each target host; run `systemoptimiser doctor` there to compare the measured before/after values. Sequential results are noisy, so repeat important measurements before rollback decisions.")
         return
     print_apply_completion(targets, args, remote=bool(getattr(args, "host", None)))
 
@@ -10553,12 +10557,12 @@ def print_amd_ai_guidance():
             print("  perfopt: kernel is in the Linux 7.4+ range where AMD PerfOpt is expected to be enabled automatically for eligible iGPUs; verify distribution backports and boot messages")
         else:
             print("  perfopt: Linux 7.4 AMD PerfOpt measurements report up to roughly 18-23% AI/LLM improvement on affected iGPUs; prefer a supported kernel/backport rather than disabling the IOMMU")
-    print("  measurement: benchmark prompt processing and generation separately with llama-bench or the serving engine; record watts, clocks, temperature, VRAM/GTT use, and output stability")
+    print("  measurement: benchmark prompt processing and generation separately with your own inference workload; record watts, clocks, temperature, VRAM/GTT use, and output stability")
     print("  power cap: reproducible RX 7900 XTX measurements found about 2.2% less decode throughput for 9.9% less board power at 272 W versus the 303 W factory cap on one card/workload; treat this as a starting experiment, not a universal preset")
     print("  power cap behaviour: memory-bound decode may sit below the cap while prompt processing reaches it, so compare actual draw rather than assuming the cap is active")
     print("  amdpowercap: writes reversible runtime-only power1_cap values within driver/vBIOS limits and refuses to raise a card above its factory default; sweep one variable at a time")
     print("  amdmem: AMD RDNA3.5 documentation recommends a small firmware VRAM carve-out plus a larger shared TTM/GTT limit on unified-memory Ryzen APUs; the kernel default is about half of RAM and changes require reboot")
-    print("  amdmem risk: a larger shared-memory ceiling can expose large models but also increases memory-pressure risk; validate model loading, llama-bench, swap, and OS responsiveness before keeping it")
+    print("  amdmem risk: a larger shared-memory ceiling can expose large models but also increases memory-pressure risk; validate model loading, inference throughput, swap, and OS responsiveness before keeping it")
     print("  Ryzen AI Max/RDNA3.5 support is kernel-version dependent; verify AMD's support matrix before treating amdmem as validated on a new installation")
     print("  On Ryzen APUs, power1_cap can represent APU/SoC power rather than GPU-only power")
     if active_lactd_owner_warning():
@@ -10769,12 +10773,13 @@ def bench(args):
         print("note: running without sudo; results print here but are not saved for doctor")
     if getattr(args, "benchmark_command", None):
         print("benchmark: running the supplied inference command; use a trusted command and do not embed secrets; it may be visible in process lists while running")
+    started_utc = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
     measurement = execute_benchmark(args)
     print_benchmark_measurement("result", measurement)
     report = {
         "kind": "standalone",
         "report_id": f"{os.getpid()}-{time.time_ns()}",
-        "started_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        "started_utc": started_utc,
         "metrics": benchmark_metric_values(measurement),
         "telemetry": measurement.get("telemetry", {}),
         "errors": benchmark_errors(measurement),

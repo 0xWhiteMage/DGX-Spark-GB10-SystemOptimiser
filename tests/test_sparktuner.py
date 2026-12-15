@@ -64,6 +64,17 @@ class UtilityTests(unittest.TestCase):
         with self.assertRaises(SystemExit):
             mod.validate_tune_options(args)
 
+    def test_probe_replaces_invalid_command_output_instead_of_crashing(self):
+        calls = {}
+
+        def fake_run(*args, **kwargs):
+            calls.update(kwargs)
+            return subprocess.CompletedProcess(args[0], 0, "ok", "")
+
+        with mock.patch.object(mod.subprocess, "run", side_effect=fake_run):
+            self.assertEqual(mod.probe(["cmd"]).stdout, "ok")
+        self.assertEqual(calls.get("errors"), "replace")
+
     def test_benchmark_token_parser_variants(self):
         self.assertEqual(mod.parse_tokens_per_second("tokens_per_second=42.5"), 42.5)
         self.assertEqual(mod.parse_tokens_per_second('{"tokens_per_second": 43.5}'), 43.5)
@@ -325,6 +336,24 @@ class UtilityTests(unittest.TestCase):
             mod.print_benchmark_target_result({"target": "cpu", "after": {"memory_copy_mib_s": 120.0}})
         self.assertIn("after memory 120 MiB/s", output.getvalue())
         self.assertIn("no before/after delta", output.getvalue())
+
+    def test_bench_records_start_time_before_measurement(self):
+        saved = []
+        args = types.SimpleNamespace(benchmark_command=None, benchmark_runs=1, benchmark_timeout=10, benchmark_memory_mib=16)
+        measurement = {"ok": True, "memory_copy": {"ok": True}, "telemetry": {}}
+        calls = {"strftime": 0}
+
+        def timestamp(*args, **kwargs):
+            calls["strftime"] += 1
+            return "2026-01-02T03:04:05Z"
+
+        def execute(_args):
+            self.assertEqual(calls["strftime"], 1)
+            return measurement
+
+        with mock.patch.object(mod.os, "geteuid", return_value=0), mock.patch.object(mod.time, "strftime", side_effect=timestamp), mock.patch.object(mod, "execute_benchmark", side_effect=execute), mock.patch.object(mod, "save_benchmark_report", side_effect=lambda report: saved.append(report)), contextlib.redirect_stdout(io.StringIO()):
+            mod.bench(args)
+        self.assertEqual(saved[0]["started_utc"], "2026-01-02T03:04:05Z")
 
     def test_benchmark_report_round_trip(self):
         with tempfile.TemporaryDirectory() as temp:
@@ -724,8 +753,12 @@ class UtilityTests(unittest.TestCase):
             with mock.patch.object(fixture, "process_info", side_effect=info):
                 victim = fixture.select_victim({10: 20 * 1024**3, 11: 8 * 1024**3, 12: 4 * 1024**3}, 0.5)
             self.assertIsNotNone(victim)
-            self.assertEqual(victim[1], 12)
+            self.assertEqual(victim[1], 11)
             self.assertEqual(victim[4], "nvml")
+            fixture.PREFER = fixture.re.compile("vllm")
+            with mock.patch.object(fixture, "process_info", side_effect=info):
+                victim = fixture.select_victim({10: 20 * 1024**3, 11: 8 * 1024**3, 12: 4 * 1024**3}, 0.5)
+            self.assertEqual(victim[1], 12)
 
     def test_memory_watchdog_fallback_uses_nvidia_descriptors(self):
         script = mod.memory_watchdog_text()
@@ -783,7 +816,7 @@ class UtilityTests(unittest.TestCase):
         self.assertIn("SPARKTUNER_MEMGUARD_KILL=1", guard)
         self.assertIn("SPARKTUNER_MEMGUARD_SOFT_GIB=8", guard)
         self.assertIn("SPARKTUNER_MEMGUARD_HARD_GIB=3", guard)
-        self.assertIn("SPARKTUNER_MEMGUARD_PREFER=vllm|VLLM|llama-server|ollama", guard)
+        self.assertNotIn("SPARKTUNER_MEMGUARD_PREFER", guard)
         commands = [call.args[0] for call in run.call_args_list]
         self.assertIn(["systemctl", "restart", mod.MEMORY_WATCHDOG_UNIT.name], commands)
 
@@ -1925,6 +1958,20 @@ AC Power:
             mod.print_apply_completion(["driver", "storage"], args)
         self.assertIn("reboot for boot-affecting changes: driver", output.getvalue())
 
+    def test_remote_apply_completion_mentions_benchmark_evidence_without_local_report(self):
+        args = self.wizard_args(dry_run=False, host="user@example.test", benchmark=True)
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            mod.print_apply_completion(["storage"], args, remote=True)
+        self.assertIn("recorded on the target host", output.getvalue())
+
+    def test_cluster_completion_mentions_per_host_benchmark_evidence(self):
+        args = self.wizard_args(dry_run=False, cluster=True, benchmark=True)
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            mod.print_tui_completion_summary(["storage"], args)
+        self.assertIn("recorded on each target host", output.getvalue())
+
     def test_dashboard_update_warning_only_for_gb10_dashboard_disabling_plan(self):
         args = self.wizard_args()
         self.assertTrue(mod.dashboard_disabled_in_plan(["services"], args))
@@ -2736,7 +2783,7 @@ yes
         self.assertIn("# local note", text)
         self.assertIn("OTHER=1", text)
         self.assertIn('EARLYOOM_ARGS="-r 60 -M 3145728,1572864 -s 10,5', text)
-        self.assertIn("--prefer 'vllm|VLLM|llama-server|ollama'", text)
+        self.assertNotIn("--prefer", text)
         self.assertIn("--avoid 'systemd|sshd|dockerd|containerd|dbus|NetworkManager|pipewire|wireplumber'", text)
         self.assertNotIn('EARLYOOM_ARGS="old"', text)
 
@@ -4526,10 +4573,18 @@ yes
 
     def test_watchdog_victim_matching_uses_cmdline_for_python_launchers(self):
         namespace = {}
-        exec(mod.memory_watchdog_text(), namespace)  # nosec B102 - intentionally executes the generated watchdog for regression coverage  # noqa: S102
+        with mock.patch.dict(mod.os.environ, {"SPARKTUNER_MEMGUARD_PREFER": "vllm"}):
+            exec(mod.memory_watchdog_text(), namespace)  # nosec B102 - intentionally executes the generated watchdog for regression coverage  # noqa: S102
         info = {"pid": 1234, "comm": "python", "cmdline": "python -m vllm.entrypoints.openai.api_server", "rss": 2 * 1024**3, "vmsize": 4 * 1024**3, "oom_adj": 0}
         self.assertTrue(namespace["PREFER"].search(namespace["process_match_text"](info)))
 
+
+    def test_watchdog_default_has_no_harness_specific_prefer_regex(self):
+        namespace = {}
+        with mock.patch.dict(mod.os.environ, {}, clear=False):
+            mod.os.environ.pop("SPARKTUNER_MEMGUARD_PREFER", None)
+            exec(mod.memory_watchdog_text(), namespace)  # nosec B102 - intentionally executes the generated watchdog for regression coverage  # noqa: S102
+        self.assertIsNone(namespace["PREFER"])
 
     def test_watchdog_nvml_sampler_backs_off_after_driver_failures(self):
         script = mod.memory_watchdog_text()
