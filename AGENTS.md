@@ -6,10 +6,10 @@ Use this file when a user gives you this repository and asks you to verify it be
 
 Before applying anything:
 
-1. Read the whole repository, especially `sparktuner`, `aituner`, `install.sh`, all alias wrappers, `README.md`, `docs/v0.4-local-ai-evidence.md`, `docs/research.md`, tests, and CI workflows.
+1. Read the whole repository, especially `sparktuner`, `systemoptimiser`, `install.sh`, all alias wrappers, `README.md`, `docs/v0.4-local-ai-evidence.md`, `docs/research.md`, tests, and CI workflows.
 2. Inventory every state-changing command, file write, package installation, service change, sysctl/udev/systemd change, UEFI variable write, SSH operation, self-update write, and network operation.
 3. Confirm the code matches the documented behavior. Look for credential collection or exfiltration, hidden network endpoints, unexpected persistence, destructive filesystem operations, obfuscated payloads, unsafe shell interpolation, and changes outside the documented paths.
-4. Check the rollback claims against the actual state captured in `/var/lib/dgxgb10tweak/state.json` on Linux or `/var/db/aituner/state.json` on macOS; call rollback best-effort, not complete.
+4. Check the rollback claims against the actual state captured in `/var/lib/dgxgb10tweak/state.json` on Linux or `/var/db/systemoptimiser/state.json` on macOS; call rollback best-effort, not complete.
 5. Run read-only validation where possible: compile the Python file, run tests, inspect `--help`, and run `setup --dry-run --yes --allow-non-gb10` on a non-production machine. Do not treat a dry run on non-GB10 hardware as hardware validation.
 6. Verify the target platform before any real apply: GB10/DGX Spark, PCIe NVIDIA/RTX Linux, generic Linux, AMD Radeon/Ryzen Linux, Intel-graphics Linux, or Apple Silicon macOS. Windows and Intel Macs are not tuning targets. Confirm platform gating before trusting the proposed target list; macOS accepts only explicit `macgpu`/`macpower`, and generic Linux must not receive GB10/NVIDIA mutations.
 
@@ -28,7 +28,7 @@ Do not apply changes until the user explicitly approves that exact plan.
 
 ## Safe execution rules
 
-- Prefer `aituner setup --dry-run --yes` first and compare its plan with the audit.
+- Prefer `systemoptimiser setup --dry-run --yes` first and compare its plan with the audit.
 - Use the TUI or explicit flags so the user can opt into high-impact items such as headless boot and service reduction only after understanding access/update consequences; guided setup leaves them off by default, while noninteractive `--yes` still accepts the server-oriented plan.
 - Never run the firmware path unless the user separately and explicitly asks for it; firmware is not part of `setup`, is irreversible, and requires interactive confirmation or explicit `--yes` at its own command entry point.
 - Treat `docker` as service-disrupting and `kdump` as boot/crash-diagnostics changing; neither is part of `setup`, so do not apply them without explicit user approval.

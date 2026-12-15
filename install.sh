@@ -5,18 +5,18 @@ root="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
 system="$(uname -s 2>/dev/null || printf Linux)"
 if [ "$system" = Darwin ]; then
   bindir=/usr/local/bin
-  state_dir=/var/db/aituner
+  state_dir=/var/db/systemoptimiser
 else
   bindir=/usr/local/sbin
   state_dir=/var/lib/dgxgb10tweak
 fi
-target="$bindir/aituner"
+target="$bindir/systemoptimiser"
 if ! command -v python3 >/dev/null 2>&1; then
-  echo "error: python3 is required before installing aituner" >&2
+  echo "error: python3 is required before installing systemoptimiser" >&2
   exit 1
 fi
 if ! python3 -c 'import sys; raise SystemExit(sys.version_info < (3, 9))' 2>/dev/null; then
-  echo "error: Python 3.9 or newer is required before installing aituner" >&2
+  echo "error: Python 3.9 or newer is required before installing systemoptimiser" >&2
   exit 1
 fi
 if [ ! -d "$bindir" ]; then
@@ -55,14 +55,25 @@ finally:
     os.close(fd)
 FSYNC_DIR_EOF
 trap - EXIT HUP INT TERM
-for alias_name in sparktuner sparktweak dgxgb10tweak; do
+existing_project_alias() {
+  path="$1"
+  if [ -L "$path" ]; then
+    case "$(readlink "$path" 2>/dev/null || true)" in
+      systemoptimiser|sparktuner|aituner) return 0 ;;
+    esac
+    return 1
+  fi
+  [ -f "$path" ] && grep -q 'System Optimiser' "$path" 2>/dev/null
+}
+
+for alias_name in aituner sparktuner sparktweak dgxgb10tweak; do
   if alias_tmp="$(mktemp "$bindir/.sparktuner-alias.XXXXXX")"; then
     trap 'rm -f "$alias_tmp"' EXIT HUP INT TERM
     rm -f "$alias_tmp"
     alias_path="$bindir/$alias_name"
-    if ! ln -s aituner "$alias_tmp"; then
+    if ! ln -s systemoptimiser "$alias_tmp"; then
       echo "warning: could not install optional compatibility alias $alias_name" >&2
-    elif { [ -e "$alias_path" ] || [ -L "$alias_path" ]; } && ! { [ -L "$alias_path" ] && [ "$(readlink "$alias_path" 2>/dev/null || true)" = aituner ]; }; then
+    elif { [ -e "$alias_path" ] || [ -L "$alias_path" ]; } && ! existing_project_alias "$alias_path"; then
       rm -f "$alias_tmp"
       echo "warning: $alias_path already exists; optional compatibility alias not replaced" >&2
     elif ! mv -f "$alias_tmp" "$alias_path"; then
@@ -133,7 +144,7 @@ else
   echo "warning: clean git provenance was unavailable; future update checks may fall back to file comparison" >&2
 fi
 echo "installed Local AI System Optimiser as $target"
-echo "compatibility aliases: $bindir/sparktuner, $bindir/sparktweak, and $bindir/dgxgb10tweak"
-echo "first inspect: aituner doctor"
-echo "preview plan: aituner setup --dry-run --yes"
-echo "then apply interactively: sudo aituner setup"
+echo "compatibility aliases: $bindir/aituner, $bindir/sparktuner, $bindir/sparktweak, and $bindir/dgxgb10tweak"
+echo "first inspect: systemoptimiser doctor"
+echo "preview plan: systemoptimiser setup --dry-run --yes"
+echo "then apply interactively: sudo systemoptimiser setup"

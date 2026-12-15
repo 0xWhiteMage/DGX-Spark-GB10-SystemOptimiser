@@ -42,14 +42,19 @@ CONTACT_EMAIL = "mage@kearugalabs.com"
 REPO_SLUG = "0xWhiteMage/DGX-Spark-GB10-SystemOptimiser"
 REPO_URL = f"https://github.com/{REPO_SLUG}"
 RAW_URL = f"https://raw.githubusercontent.com/{REPO_SLUG}"
-STATE_DIR = Path("/var/db/aituner") if platform.system() == "Darwin" else Path("/var/lib/dgxgb10tweak")
+STATE_DIR = Path("/var/db/systemoptimiser") if platform.system() == "Darwin" else Path("/var/lib/dgxgb10tweak")
 STATE_PATH = STATE_DIR / "state.json"
 UPDATE_METADATA = STATE_DIR / "install.json"
 CHRONY_CONF = Path("/etc/chrony/chrony.conf")
 CHRONY_CONF_D = Path("/etc/chrony/conf.d")
 EARLYOOM_DEFAULT = Path("/etc/default/earlyoom")
 GPU_UNIT = Path("/etc/systemd/system/dgxgb10-gpu.service")
-GPU_POWER_UNIT = Path("/etc/systemd/system/aituner-gpu-power.service")
+GPU_POWER_UNIT = Path("/etc/systemd/system/systemoptimiser-gpu-power.service")
+MANAGED_BY_MARKERS = ("Managed by systemoptimiser", "Managed by sparktuner")
+
+
+def managed_by_optimiser(text):
+    return any(marker in str(text or "") for marker in MANAGED_BY_MARKERS)
 LEGACY_GPU_UNIT = Path("/etc/systemd/system/dgxgb10-gpu-clock-cap.service")
 CPU_HELPER = Path("/usr/local/libexec/dgxgb10-cpu-cap")
 CPU_UNIT = Path("/etc/systemd/system/dgxgb10-cpu.service")
@@ -316,7 +321,7 @@ def require_root(dry_run):
 
 
 def github_request(url, timeout=2):
-    request = urllib.request.Request(url, headers={"Accept": "application/vnd.github+json", "User-Agent": f"aituner/{VERSION}"})
+    request = urllib.request.Request(url, headers={"Accept": "application/vnd.github+json", "User-Agent": f"systemoptimiser/{VERSION}"})
     with urllib.request.urlopen(request, timeout=timeout) as response:
         payload = response.read(2_000_001)
     if len(payload) > 2_000_000:
@@ -440,6 +445,7 @@ def should_check_updates(args):
         and not getattr(args, "yes", False)
         and not getattr(args, "no_update_check", False)
         and not getattr(args, "remote_payload", False)
+        and os.environ.get("SYSTEMOPTIMISER_NO_UPDATE_CHECK") != "1"
         and os.environ.get("SPARKTUNER_NO_UPDATE_CHECK") != "1"
     )
 
@@ -465,7 +471,7 @@ def write_update_metadata(revision):
 def validated_update_payload(revision):
     payload = fetch_remote_script(revision)
     if not payload.startswith(b"#!/usr/bin/env python3"):
-        raise RuntimeError("downloaded update did not look like sparktuner")
+        raise RuntimeError("downloaded update did not look like systemoptimiser")
     compile(payload, "sparktuner", "exec")
     return payload
 
@@ -1626,7 +1632,7 @@ SSH_PROBE_SCRIPT = (
 def ssh_probe_error_text(error, host):
     text = str(error or "ssh failed")
     if "host key verification failed" in text.lower():
-        return f"host key is not trusted for {host}; connect once with normal `ssh {host}`, verify the fingerprint, then rerun aituner"
+        return f"host key is not trusted for {host}; connect once with normal `ssh {host}`, verify the fingerprint, then rerun systemoptimiser"
     return text
 
 
@@ -1910,7 +1916,7 @@ def controller_script_payload():
             payload = sibling.read_bytes()
             first_line = payload.splitlines()[0] if payload.splitlines() else b""
     if b"python" not in first_line.lower():
-        raise RuntimeError("controller payload does not look like a Python sparktuner executable; refusing to copy it to a remote host")
+        raise RuntimeError("controller payload does not look like a Python systemoptimiser executable; refusing to copy it to a remote host")
     try:
         compile(payload, str(path), "exec")
     except SyntaxError as exc:
@@ -1923,15 +1929,15 @@ def copy_remote_script(host, password=None, strict_known=False, jump=None):
     try:
         result = subprocess.run(ssh_command(host, remote_copy, password=password, strict_known=strict_known, jump=jump), input=payload, capture_output=True, timeout=45, check=False, **ssh_kwargs(password))
     except (OSError, subprocess.TimeoutExpired) as exc:
-        raise RuntimeError(f"could not copy sparktuner to {host}: {exc}") from exc
+        raise RuntimeError(f"could not copy systemoptimiser to {host}: {exc}") from exc
     stdout = result.stdout.decode(errors="ignore")
     marker = next((line for line in stdout.splitlines() if line.startswith("__SPARKTUNER_TMP__")), "")
     if result.returncode or not marker:
         error = result.stderr.decode(errors="ignore").strip()
-        raise RuntimeError(f"could not copy sparktuner to {host}: {error or 'unexpected ssh response'}")
+        raise RuntimeError(f"could not copy systemoptimiser to {host}: {error or 'unexpected ssh response'}")
     remote_path = marker.removeprefix("__SPARKTUNER_TMP__")
     if not re.fullmatch(r"/[^\s]+", remote_path):
-        raise RuntimeError(f"could not copy sparktuner to {host}: remote temporary path had an unexpected shape")
+        raise RuntimeError(f"could not copy systemoptimiser to {host}: remote temporary path had an unexpected shape")
     return remote_path
 
 
@@ -2486,9 +2492,9 @@ def rollback_completed_cluster_peers(completed, targets, args, infos):
         except (KeyboardInterrupt, RuntimeError, OSError, subprocess.CalledProcessError, SystemExit) as rollback_error:
             print(f"warning: rollback of completed cluster peer {completed_host} is incomplete: {exception_text(rollback_error)}", file=sys.stderr)
             if completed_host == "local":
-                print(f"warning: manual recovery command: sudo aituner reset {' '.join(targets)}", file=sys.stderr)
+                print(f"warning: manual recovery command: sudo systemoptimiser reset {' '.join(targets)}", file=sys.stderr)
             else:
-                print(f"warning: manual recovery command: aituner reset {' '.join(targets)} --host {completed_host}", file=sys.stderr)
+                print(f"warning: manual recovery command: systemoptimiser reset {' '.join(targets)} --host {completed_host}", file=sys.stderr)
 
 
 def perform_cluster_apply(targets, args, line_callback=None):
@@ -2550,7 +2556,7 @@ def perform_cluster_apply(targets, args, line_callback=None):
         args.host = None
         clear_remote_passwords(args, preserve_sudo=True)
     print("\nCluster sync complete for: " + ", ".join(completed))
-    print("Run `aituner cluster` to inspect the topology again, or verify each peer with `aituner status --host <peer>`.")
+    print("Run `systemoptimiser cluster` to inspect the topology again, or verify each peer with `systemoptimiser status --host <peer>`.")
 
 
 def cluster(args):
@@ -2560,14 +2566,14 @@ def cluster(args):
     print("\ntrusted SSH peers:")
     if not infos:
         print("  none discovered")
-        print("  add peers to SSH config/known_hosts with key-based access, then rerun `aituner cluster`")
+        print("  add peers to SSH config/known_hosts with key-based access, then rerun `systemoptimiser cluster`")
     else:
         for info in infos:
             print(f"  {info['host']}: {info.get('description') or 'unknown'}")
-    print("\nTo sync an explicit plan without installing sparktuner on peers:")
-    print("  aituner apply cpu gpu memory storage --cluster --yes")
-    print("  sudo aituner apply cpu gpu memory storage --include-local --hosts 192.168.100.11,192.168.100.12 --yes")
-    print("  aituner apply cpu gpu memory storage --hosts spark2,spark3 --ssh-via user@relay-spark --yes")
+    print("\nTo sync an explicit plan without installing systemoptimiser on peers:")
+    print("  systemoptimiser apply cpu gpu memory storage --cluster --yes")
+    print("  sudo systemoptimiser apply cpu gpu memory storage --include-local --hosts 192.168.100.11,192.168.100.12 --yes")
+    print("  systemoptimiser apply cpu gpu memory storage --hosts spark2,spark3 --ssh-via user@relay-spark --yes")
     print("Use --dry-run first. Every host is probed before any mutation; peers are then processed one at a time and the first failure stops the sync.")
 
 def parse_cpu_value(value, force=False):
@@ -3645,7 +3651,7 @@ def conflicting_ttm_pages_limit_configs(directories=None):
 
 def amd_ttm_conf_text(pages):
     return (
-        "# Managed by sparktuner. Remove with: aituner undo amdmem\n"
+        "# Managed by systemoptimiser. Remove with: systemoptimiser undo amdmem\n"
         f"options ttm pages_limit={pages}\n"
     )
 
@@ -3672,7 +3678,7 @@ def apply_amd_memory(dry_run, state, args):
     gib, pages = parse_amd_memory_limit(getattr(args, "amd_memory_limit", "65%"), meminfo_value("MemTotal") // 1024, page_size)
     if not dry_run and AMD_TTM_CONF.exists():
         existing = require_text_capture(capture_file_original(AMD_TTM_CONF)[0], AMD_TTM_CONF) or ""
-        if existing.strip() and "Managed by sparktuner" not in existing:
+        if existing.strip() and not managed_by_optimiser(existing):
             raise SystemExit(f"error: {AMD_TTM_CONF} already exists and is not managed by this utility; refusing to overwrite user TTM configuration")
     if rows and not any(row.get("integrated_hint") for row in rows):
         print("warning: no integrated/unified-memory AMD GPU was positively identified; TTM/GTT tuning is mainly useful on Ryzen APU unified-memory systems")
@@ -5127,7 +5133,7 @@ def oom_protection_dropin_text(unit):
         "earlyoom.service": "16M",
     }.get(unit, "64M")
     return (
-        "# Managed by sparktuner. Remove with: aituner undo oom\n"
+        "# Managed by systemoptimiser. Remove with: systemoptimiser undo oom\n"
         "[Service]\n"
         "OOMScoreAdjust=-1000\n"
         f"MemoryMin={memory_min}\n"
@@ -5146,7 +5152,7 @@ def memory_watchdog_guard_dropin_text(args=None):
     _policy, _term, _kill, prefer, avoid = validate_oom_options(args)
     protect = DEFAULT_GUARD_PROTECT if avoid == DEFAULT_OOM_AVOID else f"({DEFAULT_GUARD_PROTECT})|({avoid})" if avoid else DEFAULT_GUARD_PROTECT
     lines = [
-        "# Managed by sparktuner. Remove with: aituner undo oom",
+        "# Managed by systemoptimiser. Remove with: systemoptimiser undo oom",
         "[Service]",
         systemd_environment_line("SPARKTUNER_MEMGUARD_KILL", "1"),
         systemd_environment_line("SPARKTUNER_MEMGUARD_SOFT_GIB", args.memguard_soft_gib),
@@ -5266,7 +5272,7 @@ def apply_storage(kb, device, dry_run, state, strict=False):
         sysfs.write_text(str(kb))
     print(f"+ set {sysfs} to {kb} KiB")
     content = (
-        "# Managed by sparktuner. Remove with: aituner undo storage\n"
+        "# Managed by systemoptimiser. Remove with: systemoptimiser undo storage\n"
         f'ACTION=="add|change", SUBSYSTEM=="block", KERNEL=="{name}", ATTR{{queue/read_ahead_kb}}="{kb}"\n'
     )
     remember_file_original(state, READAHEAD_RULE)
@@ -5427,12 +5433,12 @@ def apply_headless(dry_run, state, force=False, strict_validation=False):
         remember(state, "default_target", current)
     run_change(["systemctl", "set-default", "multi-user.target"], dry_run)
     print("note: this takes effect at the next boot; desktop packages remain installed")
-    print("note: recovery without reinstalling: use SSH or Ctrl+Alt+F2, run `sudo aituner reset headless`, then reboot or run `sudo systemctl isolate graphical.target`")
+    print("note: recovery without reinstalling: use SSH or Ctrl+Alt+F2, run `sudo systemoptimiser reset headless`, then reboot or run `sudo systemctl isolate graphical.target`")
 
 
 def protect_service_content(memory_min="256M"):
     return (
-        "# Managed by sparktuner. Remove with: aituner undo protect\n"
+        "# Managed by systemoptimiser. Remove with: systemoptimiser undo protect\n"
         "[Service]\n"
         f"MemoryMin={memory_min}\n"
         "CPUWeight=1000\n"
@@ -5442,7 +5448,7 @@ def protect_service_content(memory_min="256M"):
 
 def protect_user_slice_content():
     return (
-        "# Managed by sparktuner. Remove with: aituner undo protect\n"
+        "# Managed by systemoptimiser. Remove with: systemoptimiser undo protect\n"
         "[Slice]\n"
         "MemoryLow=1G\n"
     )
@@ -5470,7 +5476,7 @@ def apply_protect(dry_run, state):
 
 def coherent_conf_content():
     return (
-        "# Managed by sparktuner. Remove with: aituner undo driver\n"
+        "# Managed by systemoptimiser. Remove with: systemoptimiser undo driver\n"
         "options nvidia NVreg_CoherentGPUMemoryMode=numa\n"
     )
 
@@ -5508,7 +5514,7 @@ def thp_conf_content(mode="never"):
     enabled = parse_thp_mode(mode)
     defrag = thp_defrag_for_mode(enabled)
     return (
-        "# Managed by sparktuner. Remove with: aituner undo thp\n"
+        "# Managed by systemoptimiser. Remove with: systemoptimiser undo thp\n"
         "# Experimental: THP behaviour is workload-dependent; benchmark before keeping it.\n"
         f"w /sys/kernel/mm/transparent_hugepage/enabled - - - - {enabled}\n"
         f"w /sys/kernel/mm/transparent_hugepage/defrag - - - - {defrag}\n"
@@ -5611,7 +5617,7 @@ def apply_cppc(dry_run, state):
         raise RuntimeError("update-initramfs was not found; cannot persist a cppc module option")
     remember_file_original(state, CPPC_CONF)
     content = (
-        "# Managed by sparktuner. Remove with: aituner undo cppc\n"
+        "# Managed by systemoptimiser. Remove with: systemoptimiser undo cppc\n"
         "options cppc_cpufreq auto_sel_mode=1\n"
     )
     write_change(CPPC_CONF, content, dry_run)
@@ -5633,7 +5639,7 @@ def selected_services(mode, keep_dashboard):
 
 def firmware_refresh_dropin_content(refresh_time):
     return (
-        "# Managed by sparktuner. Remove with: aituner undo services\n"
+        "# Managed by systemoptimiser. Remove with: systemoptimiser undo services\n"
         "[Timer]\n"
         "OnCalendar=\n"
         f"OnCalendar=*-*-* {refresh_time}:00\n"
@@ -5659,7 +5665,7 @@ def apply_firmware_refresh(refresh_time, dry_run, state):
         schedule_changed = True
     elif FWUPD_REFRESH_DROPIN.exists():
         existing = require_text_capture(original_dropin, FWUPD_REFRESH_DROPIN) or ""
-        if "Managed by sparktuner" not in existing and not dry_run:
+        if not managed_by_optimiser(existing) and not dry_run:
             raise SystemExit(f"error: {FWUPD_REFRESH_DROPIN} is not managed by this utility; refusing to remove a custom fwupd schedule")
         remove_path(FWUPD_REFRESH_DROPIN, dry_run)
         schedule_changed = True
@@ -5864,7 +5870,7 @@ def wifi_interfaces():
 
 
 def wifi_powersave_text():
-    return "# Managed by sparktuner. Remove with: aituner undo wifi\n[connection]\nwifi.powersave = 2\n"
+    return "# Managed by systemoptimiser. Remove with: systemoptimiser undo wifi\n[connection]\nwifi.powersave = 2\n"
 
 
 def reapply_wifi_interfaces(dry_run):
@@ -6012,7 +6018,7 @@ def dashboard_disabled_in_plan(targets, args):
 DASHBOARD_UPDATE_WARNING = "DGX Dashboard update checks will be disabled; firmware metadata refresh stays enabled and updates become manual"
 BOOT_RECOVERY_TARGETS = {"display", "headless", "driver", "cppc", "amdmem", "kdump"}
 BOOT_RECOVERY_WARNING = "Boot-affecting selections need reboot and rollback also needs reboot; keep local-console or SSH recovery access before applying"
-CLUSTER_PAYLOAD_WARNING = "Every remote host receives a temporary aituner copy over SSH; it is removed after use, while selected system changes remain persistent as listed"
+CLUSTER_PAYLOAD_WARNING = "Every remote host receives a temporary systemoptimiser copy over SSH; it is removed after use, while selected system changes remain persistent as listed"
 HOST_KEY_WARNING = "SSH uses strict existing host-key trust; connect once with normal ssh and verify the fingerprint before using a new manual/relay target"
 
 
@@ -6046,7 +6052,7 @@ def rollback_review_text(targets, args):
     reversible = [target for target in targets if target != "firmware"]
     if not reversible:
         return "Rollback: firmware updates are permanent and are not covered by reset"
-    command = "sudo aituner reset " + " ".join(reversible)
+    command = "sudo systemoptimiser reset " + " ".join(reversible)
     if cluster_batch_requested(args) or getattr(args, "host", None):
         return "Rollback: use reset locally or per host with --host; rollback restores first-recorded settings and is best-effort, not a full machine snapshot"
     return f"Rollback: `{command}`; rollback restores first-recorded settings and is best-effort, not a full machine snapshot"
@@ -6064,7 +6070,7 @@ def review_messages(targets, args, cluster_mode=False):
     remote = cluster_mode or cluster_batch_requested(args) or getattr(args, "host", None)
     if args.dry_run:
         if remote:
-            note("Dry run only: no system changes will be written; read-only probes and a temporary aituner copy still run on remote hosts")
+            note("Dry run only: no system changes will be written; read-only probes and a temporary systemoptimiser copy still run on remote hosts")
         else:
             note("Dry run only: no system changes will be written")
     if getattr(args, "include_local", False) and not args.dry_run and hasattr(os, "geteuid") and os.geteuid() != 0:
@@ -7428,7 +7434,7 @@ def tui_update_gate(stdscr, args, attrs):
         stdscr.timeout(-1)
         stdscr.getch()
         return None
-    draw_update_screen(stdscr, attrs, art_colors, frame, "Update installed", ("restart aituner to use the new build",), "press any key to close", spinning=False)
+    draw_update_screen(stdscr, attrs, art_colors, frame, "Update installed", ("restart systemoptimiser to use the new build",), "press any key to close", spinning=False)
     stdscr.timeout(-1)
     stdscr.getch()
     return "updated"
@@ -7454,7 +7460,7 @@ def plain_update_gate(args):
     except Exception as exc:  # noqa: BLE001 - best-effort user-facing update
         print(f"update failed: {exc}; continuing with the installed version")
         return None
-    print("update installed; restart aituner to use the new build")
+    print("update installed; restart systemoptimiser to use the new build")
     return "updated"
 
 
@@ -7533,7 +7539,7 @@ TARGET_EFFECT_TAGS = {
     "protect": "persists systemd resource-weight drop-ins",
     "driver": "persists /etc/modprobe.d config + initramfs; reboot to apply/undo",
     "cppc": "persists /etc/modprobe.d config + initramfs; reboot to apply/undo",
-    "power": "applies now + persists /etc/systemd/system/aituner-gpu-power.service at boot",
+    "power": "applies now + persists /etc/systemd/system/systemoptimiser-gpu-power.service at boot",
     "thp": "applies now + persists /etc/tmpfiles.d/sparktuner-thp.conf at boot",
     "oom": "persists /etc/default/earlyoom + memory watchdog/drop-in policy",
     "macgpu": "runtime only; resets at reboot",
@@ -8440,7 +8446,7 @@ def tui_setup(args):
         raise SystemExit("aborted")
     applied = result["applied"]
     if not applied["success"]:
-        raise SystemExit("apply failed: " + applied["error"] + "; if rollback was incomplete, run `sudo aituner reset --interrupted-rollback` after checking the machine")
+        raise SystemExit("apply failed: " + applied["error"] + "; if rollback was incomplete, run `sudo systemoptimiser reset --interrupted-rollback` after checking the machine")
     return result["targets"], True
 
 def record_applied_target(state, target):
@@ -8515,7 +8521,7 @@ def validate_experiment_values(targets, args):
             raise SystemExit("error: TTM is present in initramfs but no supported initramfs regeneration tool was found")
         if (not args.dry_run or getattr(args, "strict_validation", False)) and AMD_TTM_CONF.exists():
             existing = require_text_capture(capture_file_original(AMD_TTM_CONF)[0], AMD_TTM_CONF) or ""
-            if existing.strip() and "Managed by sparktuner" not in existing:
+            if existing.strip() and not managed_by_optimiser(existing):
                 raise SystemExit(f"error: {AMD_TTM_CONF} already exists and is not managed by this utility; refusing to overwrite user TTM configuration")
     if "driver" in targets:
         mode = getattr(args, "coherent_mode", None)
@@ -8600,7 +8606,7 @@ def _apply_targets_unlocked(targets, args):
     if not args.dry_run:
         existing_active = state.get("active_apply") or {}
         if existing_active.get("targets"):
-            raise SystemExit("error: an interrupted apply journal already exists; run `sudo aituner reset --interrupted-rollback` to inspect/rollback before applying again")
+            raise SystemExit("error: an interrupted apply journal already exists; run `sudo systemoptimiser reset --interrupted-rollback` to inspect/rollback before applying again")
         state["active_apply"] = {"targets": journal, "preexisting_applied": list(state.get("applied_targets", []))}
         save_state(state)
         args.apply_started = True
@@ -8728,7 +8734,7 @@ def rollback_failed_apply(args, original_error):
         undo(rollback_args)
     except (KeyboardInterrupt, RuntimeError, OSError, subprocess.CalledProcessError, SystemExit) as rollback_error:
         print(f"automatic rollback incomplete: {exception_text(rollback_error)}", file=sys.stderr)
-        print("run `sudo aituner reset --interrupted-rollback` after checking the machine state", file=sys.stderr)
+        print("run `sudo systemoptimiser reset --interrupted-rollback` after checking the machine state", file=sys.stderr)
     else:
         print("automatic rollback finished", file=sys.stderr)
 
@@ -8766,11 +8772,11 @@ def print_apply_completion(targets, args, remote=False):
     if args.dry_run:
         print("\nDry run complete; no system changes were written.")
         return
-    status_command = "aituner status --host " + shlex.quote(args.host) if remote else "aituner status"
+    status_command = "systemoptimiser status --host " + shlex.quote(args.host) if remote else "systemoptimiser status"
     print(f"\nDone. Run `{status_command}` to verify{reboot_note}.")
     reversible = [target for target in targets if target != "firmware"]
     if reversible:
-        rollback_command = "sudo aituner reset " + " ".join(reversible)
+        rollback_command = "sudo systemoptimiser reset " + " ".join(reversible)
         if remote:
             rollback_command += " --host " + shlex.quote(args.host)
         print(f"To roll back reversible changes: `{rollback_command}`")
@@ -10162,7 +10168,7 @@ def _undo_unlocked(args):
         return
     require_root(args.dry_run)
     state = load_state()
-    print("note: rollback restores the earliest recorded pre-aituner values, not intermediate states")
+    print("note: rollback restores the earliest recorded pre-systemoptimiser values, not intermediate states")
     originals = state.get("originals", {})
     active_apply = {}
     if getattr(args, "interrupted_rollback", False):
@@ -10707,7 +10713,7 @@ def wait_for_interrupted_worker(worker):
             worker.join(timeout=1)
     except KeyboardInterrupt:
         print("interrupted again; automatic rollback skipped to avoid concurrent changes", file=sys.stderr)
-        print("after the current step exits, run `sudo aituner reset` if you want to roll back", file=sys.stderr)
+        print("after the current step exits, run `sudo systemoptimiser reset` if you want to roll back", file=sys.stderr)
         return False
     return True
 
@@ -10721,7 +10727,7 @@ def rollback_interrupted_apply(args):
             active = load_state().get("active_apply", {}).get("targets", [])
         except RuntimeError as exc:
             print(f"rollback state could not be read: {exception_text(exc)}", file=sys.stderr)
-            print("move or repair the corrupt state file, then run `sudo aituner reset --interrupted-rollback`", file=sys.stderr)
+            print("move or repair the corrupt state file, then run `sudo systemoptimiser reset --interrupted-rollback`", file=sys.stderr)
             return "failed"
         if not active:
             return "none"
@@ -10737,7 +10743,7 @@ def rollback_interrupted_apply(args):
             undo(rollback_args)
     except (KeyboardInterrupt, RuntimeError, OSError, subprocess.CalledProcessError, SystemExit) as exc:
         print(f"rollback incomplete: {exception_text(exc)}", file=sys.stderr)
-        print("run `sudo aituner reset --interrupted-rollback` after checking the machine state", file=sys.stderr)
+        print("run `sudo systemoptimiser reset --interrupted-rollback` after checking the machine state", file=sys.stderr)
         return "failed"
     print("rollback finished; exiting cleanly", file=sys.stderr)
     return "done"
@@ -10807,7 +10813,7 @@ def add_tune_options(parser):
 
 
 def build_parser():
-    parser = argparse.ArgumentParser(description=f"{BRAND_NAME} {BRAND_BYLINE}: tune supported NVIDIA, AMD Radeon/Ryzen, Linux, and Apple Silicon local-AI systems with one simple command.", epilog="Safest first: aituner doctor; preview: aituner setup --dry-run --yes; apply interactively: sudo aituner setup")
+    parser = argparse.ArgumentParser(description=f"{BRAND_NAME} {BRAND_BYLINE}: tune supported NVIDIA, AMD Radeon/Ryzen, Linux, and Apple Silicon local-AI systems with one simple command.", epilog="Safest first: systemoptimiser doctor; preview: systemoptimiser setup --dry-run --yes; apply interactively: sudo systemoptimiser setup")
     parser.add_argument("--version", action="version", version=VERSION)
     sub = parser.add_subparsers(dest="command", required=True)
 

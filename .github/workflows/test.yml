@@ -24,6 +24,7 @@ jobs:
       - run: sh -n install.sh
       - run: python3 -m unittest discover -s tests -v
       - run: ./sparktuner --help >/dev/null
+      - run: ./systemoptimiser --help >/dev/null
       - run: ./aituner --help >/dev/null
       - run: ./sparktweak --help >/dev/null
       - run: ./dgxgb10tweak --help >/dev/null
@@ -33,5 +34,5 @@ jobs:
         run: |
           if ./sparktuner apply cppc --dry-run --yes --allow-non-gb10 >/dev/null 2>&1; then echo 'cppc unexpectedly allowed' >&2; exit 1; fi
           if ./sparktuner apply persistence --dry-run --yes --allow-non-gb10 >/dev/null 2>&1; then echo 'persistence unexpectedly allowed' >&2; exit 1; fi
-          if ./aituner apply power --power-limit 280 --dry-run --yes --allow-non-gb10 >/dev/null 2>&1; then echo 'power unexpectedly allowed' >&2; exit 1; fi
+          if ./systemoptimiser apply power --power-limit 280 --dry-run --yes --allow-non-gb10 >/dev/null 2>&1; then echo 'power unexpectedly allowed' >&2; exit 1; fi
           if ./sparktuner firmware --dry-run --allow-non-gb10 >/dev/null 2>&1; then echo 'firmware unexpectedly allowed' >&2; exit 1; fi

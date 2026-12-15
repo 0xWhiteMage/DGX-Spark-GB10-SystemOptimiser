@@ -73,7 +73,7 @@ Evidence, measurements, exclusions, and source links live in [docs/research.md](
 
 | Area | What changes in v0.4 | Why it helps |
 | --- | --- | --- |
-| 🧭 Generic local-AI positioning | The project becomes **Local AI System Optimiser**, with `aituner` as the primary installed command and `sparktuner` retained as a compatibility alias. | The utility is no longer conceptually limited to DGX Spark while remaining backwards-compatible for existing users. |
+| 🧭 Generic local-AI positioning | The project becomes **Local AI System Optimiser**, with `systemoptimiser` as the primary installed command and `aituner`/`sparktuner` retained as compatibility aliases. | The utility is no longer conceptually limited to DGX Spark while remaining backwards-compatible for existing users. |
 | 🔍 NVIDIA hardware inventory | `status`, `doctor`, and preflight report GPU name, RTX/GB10 family, compute capability, driver/CUDA capability, VRAM use, power constraints, clocks, memory clocks/temperature, kernel PCI Resizable BAR state, driver/kernel-module consistency, and PCIe generation/width where exposed. | Recommendations are based on the installed GPU instead of a one-size-fits-all preset. |
 | 🎮 RTX 20/30/40/50 awareness | Turing, Ampere, Ada, and consumer Blackwell receive datatype-capability guidance: FP16/INT8 on Turing, BF16 plus runtime-dependent W8A8 INT8 prefill paths on Ampere, FP8 software dependencies on Ada/Blackwell, and R570+/CUDA 12.8 Blackwell baselines and CUDA 12.9+ caveats for FP8 block scaling. | Users see which AI runtime paths are plausible without the tool pretending model-format choice is a system tweak. |
 | ⚡ PCIe power experiments | New explicit `power` target validates user-selected watts or percentage against each GPU's reported VBIOS power range and refuses cards that do not report that range, applies per-GPU limits, persists them through systemd using stable GPU UUID/PCI selectors where available, and restores first-observed limits on rollback. | Performance-per-watt, thermal, acoustic, and sustained-throughput experiments become reversible without hard-coding a universal wattage. |
@@ -118,13 +118,13 @@ Apple examples:
 
 ```bash
 # Inspect first; nothing is written.
-sudo aituner apply macgpu macpower --dry-run --yes
+sudo systemoptimiser apply macgpu macpower --dry-run --yes
 
 # Explicitly test the experimental settings. They remain separate from stable setup.
-sudo aituner apply macgpu macpower --yes
+sudo systemoptimiser apply macgpu macpower --yes
 
 # Restore the first-recorded wired-limit and charger power mode.
-sudo aituner reset macgpu macpower --yes
+sudo systemoptimiser reset macgpu macpower --yes
 ```
 
 `macgpu` accepts MiB, a percentage such as `--mac-gpu-limit 80%`, or `default`. It must leave at least 2 GiB for macOS/applications, warns below 4 GiB, and now also warns below the independent-guidance 8–16 GiB headroom band. `doctor` explains that it is a capacity unlock rather than a speed tweak and reports Low Power Mode plus active swap use. It resets at reboot. `macpower` changes only the charger power mode (`automatic`, `low`, or `high`); battery policy is unchanged, and unsupported Macs are refused when the power mode cannot be read.
@@ -133,12 +133,12 @@ AMD/Linux examples:
 
 ```bash
 # Read distribution, power-profile, Omarchy, ROCm, and AMD GPU/memory state.
-aituner doctor
+systemoptimiser doctor
 
 # Test the measured Strix Point-style fabric-clock workaround on an affected AMD system.
-sudo aituner apply amdpower --amd-power high --dry-run --yes
-sudo aituner apply amdpower --amd-power high --yes
-sudo aituner reset amdpower --yes
+sudo systemoptimiser apply amdpower --amd-power high --dry-run --yes
+sudo systemoptimiser apply amdpower --amd-power high --yes
+sudo systemoptimiser reset amdpower --yes
 ```
 
 `amdpower` writes only the AMD sysfs performance level, records the original value, supports the same `--amd-device card0,card1` selection as `amdpowercap`, and normally resets at reboot. It can substantially increase power, heat, fan noise, and battery drain; benchmark tokens/sec, temperature, power, and memory-bandwidth behaviour before keeping it.
@@ -147,14 +147,14 @@ Broader AMD RDNA/RDNA3.5 experiments are explicit and reversible:
 
 ```bash
 # Inspect the power cap first; percentages are of the factory default cap.
-sudo aituner apply amdpowercap --amd-power-cap 90% --dry-run --yes
-sudo aituner apply amdpowercap --amd-power-cap 272 --yes
-sudo aituner reset amdpowercap --yes
+sudo systemoptimiser apply amdpowercap --amd-power-cap 90% --dry-run --yes
+sudo systemoptimiser apply amdpowercap --amd-power-cap 272 --yes
+sudo systemoptimiser reset amdpowercap --yes
 
 # On unified-memory Ryzen/RDNA3.5 systems, inspect the boot-time TTM/GTT plan.
-sudo aituner apply amdmem --amd-memory-limit 65% --dry-run --yes
-sudo aituner apply amdmem --amd-memory-limit 96 --yes
-sudo aituner reset amdmem --yes
+sudo systemoptimiser apply amdmem --amd-memory-limit 65% --dry-run --yes
+sudo systemoptimiser apply amdmem --amd-memory-limit 96 --yes
+sudo systemoptimiser reset amdmem --yes
 ```
 
 `amdpowercap` writes `power1_cap` within the driver/vBIOS-reported range, refuses cards that do not expose the factory-default and current cap needed for safety/rollback, refuses to raise a card above its factory default, accepts watts, percent, `minimum`, or `default`, and can target cards with `--amd-device card0,card1`. `minimum` means the positive driver-reported `power1_cap_min`, never a guessed hard-coded wattage. It is immediate and normally resets at reboot. The 90% starting point is only an experiment: one RX 7900 XTX measurement log found about 2.2% less decode throughput for 9.9% less board power at 272 W versus 303 W, but another card, cooler, model, engine, or prompt/decode mix can behave differently.
@@ -164,9 +164,9 @@ sudo aituner reset amdmem --yes
 On non-Omarchy Linux with power-profiles-daemon, `linuxpower` is an explicit experiment:
 
 ```bash
-sudo aituner apply linuxpower --linux-power performance --dry-run --yes
-sudo aituner apply linuxpower --linux-power performance --yes
-sudo aituner reset linuxpower --yes
+sudo systemoptimiser apply linuxpower --linux-power performance --dry-run --yes
+sudo systemoptimiser apply linuxpower --linux-power performance --yes
+sudo systemoptimiser reset linuxpower --yes
 ```
 
 It changes the current daemon profile and records the original profile for rollback, but the desktop/OS may later retake power policy. It is refused when an active TuneD, auto-cpufreq, or TLP service already owns power policy. On Omarchy it is deliberately refused; use `omarchy powerprofiles set ac performance` so Omarchy remembers the per-source choice correctly.
@@ -184,24 +184,24 @@ git clone --branch v0.4 https://github.com/0xWhiteMage/DGX-Spark-GB10-SystemOpti
 cd DGX-Spark-GB10-SystemOptimiser
 
 # 1. Inspect the exact plan first. Nothing is written.
-./aituner setup --dry-run --yes
+./systemoptimiser setup --dry-run --yes
 
 # 2. Install and open the guided optimiser.
 sudo ./install.sh
-sudo aituner setup
-# Bare `sudo aituner` opens the same guided setup.
+sudo systemoptimiser setup
+# Bare `sudo systemoptimiser` opens the same guided setup.
 ```
 
 Prefer automation? The recommended plan is server-oriented: it may enable headless boot, reduce desktop/background services, and disable the DGX Dashboard update path on GB10 unless you opt out. Read the dry-run output first, especially on a workstation.
 
 ```bash
-sudo aituner setup --yes                              # accept recommendations after reviewing them
-sudo aituner setup --yes --skip headless,services     # customise noninteractively
+sudo systemoptimiser setup --yes                              # accept recommendations after reviewing them
+sudo systemoptimiser setup --yes --skip headless,services     # customise noninteractively
 ```
 
-`aituner` is the primary installed command. `sparktuner`, `sparktweak`, and `dgxgb10tweak` remain compatibility aliases.
+`systemoptimiser` is the primary installed command. `aituner`, `sparktuner`, `sparktweak`, and `dgxgb10tweak` remain compatibility aliases.
 
-Stable interactive builds open with a brief branded update check against the GitHub `main` commit. If the installed build differs, they ask before downloading the exact approved commit, syntax-checking it, and installing it transactionally. Update payloads are not cryptographically signed yet because no maintainer release-signing key exists; use a manual verified checkout if you require that stronger supply-chain guarantee. Development builds such as `0.4-dev` skip that check because they intentionally differ from stable `main`. Noninteractive `--yes` and dry runs skip it; use `--no-update-check` or `SPARKTUNER_NO_UPDATE_CHECK=1` to opt out.
+Stable interactive builds open with a brief branded update check against the GitHub `main` commit. If the installed build differs, they ask before downloading the exact approved commit, syntax-checking it, and installing it transactionally. Update payloads are not cryptographically signed yet because no maintainer release-signing key exists; use a manual verified checkout if you require that stronger supply-chain guarantee. Development builds such as `0.4-dev` skip that check because they intentionally differ from stable `main`. Noninteractive `--yes` and dry runs skip it; use `--no-update-check` or `SYSTEMOPTIMISER_NO_UPDATE_CHECK=1` to opt out; legacy `SPARKTUNER_NO_UPDATE_CHECK=1` is also honoured.
 
 <a id="safety-first"></a>
 
@@ -218,7 +218,7 @@ This utility is designed to tune, not damage. The guardrails are:
 | ✅ Access-loss choices explicit | Guided setup leaves `headless` and service reduction off until you enable them; `headless` refuses machines without detected SSH recovery unless `--force` is explicit. |
 | ✅ Firmware separated | Firmware is never part of `setup`; it requires a deliberate irreversible command plus confirmation or `--yes`. |
 | ✅ Boot persistence disclosed | Final review names the persistent systemd/UEFI/sysctl/modprobe path or runtime-only behaviour and warns which targets need reboot to apply or undo. |
-| ✅ Rollback state | First-observed values and managed configuration snapshots are stored owner-only in `/var/lib/dgxgb10tweak/state.json` on Linux or `/var/db/aituner/state.json` on macOS so rollback can restore them. |
+| ✅ Rollback state | First-observed values and managed configuration snapshots are stored owner-only in `/var/lib/dgxgb10tweak/state.json` on Linux or `/var/db/systemoptimiser/state.json` on macOS so rollback can restore them. |
 | ✅ Interrupt rollback | Ctrl+C during apply attempts to undo the interrupted invocation before exiting; failed cluster applies roll back completed peers best-effort and print manual recovery commands for incomplete hosts. |
 | ✅ Uncapped/restorable presets | CPU and GPU can be returned to an uncapped state; per-GPU power and clock originals are recorded before experiments. |
 | ✅ EFI care | Display-request immutable flags are restored after writing. |
@@ -259,25 +259,25 @@ Trusted SSH peer discovery runs in the background, so the menu opens immediately
 Run as your normal user for remote control so OpenSSH uses your keys/agent, not root's:
 
 ```bash
-aituner setup --host user@dgx-spark
-aituner status --host user@dgx-spark
+systemoptimiser setup --host user@dgx-spark
+systemoptimiser status --host user@dgx-spark
 
 # Bare IP: checks port 22, then uses --ssh-user or your current username.
-aituner setup --host 192.168.1.20 --ssh-user nvidia
+systemoptimiser setup --host 192.168.1.20 --ssh-user nvidia
 
 # Optional password auth; the password is prompted hidden, never a CLI argument.
-aituner setup --host 192.168.1.20 --ssh-user nvidia --ssh-password
+systemoptimiser setup --host 192.168.1.20 --ssh-user nvidia --ssh-password
 ```
 
-Password mode requires `sshpass` on the controller only (`sudo apt install sshpass` on Ubuntu). The password is not written to disk, shell history, logs, or the remote copy. Blank password uses keys/agent. Bare-IP detection honours explicit `[host]:port` targets and SSH-config custom ports, warns when SSH is not reachable, and otherwise uses the standard port 22. All aituner SSH paths use strict host-key checking: for a new target, first run normal `ssh user@host`, verify its fingerprint, and then rerun aituner.
+Password mode requires `sshpass` on the controller only (`sudo apt install sshpass` on Ubuntu). The password is not written to disk, shell history, logs, or the remote copy. Blank password uses keys/agent. Bare-IP detection honours explicit `[host]:port` targets and SSH-config custom ports, warns when SSH is not reachable, and otherwise uses the standard port 22. All systemoptimiser SSH paths use strict host-key checking: for a new target, first run normal `ssh user@host`, verify its fingerprint, and then rerun systemoptimiser.
 
 Remote targets may be supported GB10 or PCIe NVIDIA/RTX Linux machines, generic Linux machines for compatible generic targets, or Apple Silicon Macs for explicit `macgpu`/`macpower`. The remote probe detects the platform and capabilities before mutation; the copied payload then applies the same hardware gating as a local run. Automatic SSH discovery includes only positively identified local-AI platforms (GB10/NVIDIA, Apple Silicon, AMD GPU, or Intel xe power-capability hosts) and never plain unknown/generic Linux machines; typed `--hosts` entries can additionally be generic Linux machines for compatible generic targets.
 
-Remote mode copies `aituner` to a temporary file, runs the selected command there with `sudo`, then deletes the copy. In the TUI it uses non-interactive sudo for key auth, or the entered SSH password as the sudo password. If those differ, press `p` in the TUI or pass `--sudo-password` to enter a separate remote sudo password; otherwise run a normal non-TUI apply so sudo can prompt.
+Remote mode copies `systemoptimiser` to a temporary file, runs the selected command there with `sudo`, then deletes the copy. In the TUI it uses non-interactive sudo for key auth, or the entered SSH password as the sudo password. If those differ, press `p` in the TUI or pass `--sudo-password` to enter a separate remote sudo password; otherwise run a normal non-TUI apply so sudo can prompt.
 
 ### Cross-Spark detection and sync
 
-`aituner cluster` inspects the local ConnectX fabric heuristically (standalone/unlinked, likely direct/switchless, likely switched, or unknown) and lists trusted GB10 peers already present in SSH config/known_hosts. It does not scan arbitrary networks and uses strict existing host-key trust during discovery. Manual and relay targets also use strict existing host-key trust. For a new machine, connect once with normal `ssh user@host`, verify the fingerprint, then rerun aituner.
+`systemoptimiser cluster` inspects the local ConnectX fabric heuristically (standalone/unlinked, likely direct/switchless, likely switched, or unknown) and lists trusted GB10 peers already present in SSH config/known_hosts. It does not scan arbitrary networks and uses strict existing host-key trust during discovery. Manual and relay targets also use strict existing host-key trust. For a new machine, connect once with normal `ssh user@host`, verify the fingerprint, then rerun systemoptimiser.
 
 The low-friction path is the TUI: press `c` to use discovered trusted peers, or press `i` and enter a comma-separated list such as `spark2,spark3,user@192.168.100.12`. Bare IPs use `--ssh-user` or your current username. On a GB10 controller, TUI cluster mode includes that machine as the first target so one reviewed selection is applied everywhere in one shot. Every host is probed and green-lit before any mutation.
 
@@ -285,15 +285,15 @@ The equivalent CLI forms are:
 
 ```bash
 # Discovered trusted peers only; run as the user who owns the SSH keys/agent.
-aituner apply cpu gpu memory storage --cluster --dry-run --yes
-aituner apply cpu gpu memory storage --cluster --yes
+systemoptimiser apply cpu gpu memory storage --cluster --dry-run --yes
+systemoptimiser apply cpu gpu memory storage --cluster --yes
 
 # Explicit hosts; the local machine first, then both peers.
 # This needs root for the local apply while preserving the user's SSH key/agent trust.
-sudo -E aituner apply cpu gpu memory storage --include-local --hosts spark2,spark3 --yes
+sudo -E systemoptimiser apply cpu gpu memory storage --include-local --hosts spark2,spark3 --yes
 
 # Bare IPs use --ssh-user or the current username.
-aituner apply cpu gpu memory storage --hosts 192.168.100.11,192.168.100.12 --ssh-user nvidia --yes
+systemoptimiser apply cpu gpu memory storage --hosts 192.168.100.11,192.168.100.12 --ssh-user nvidia --yes
 ```
 
 Hosts are processed one at a time. The first failure stops the sync and previously completed hosts are rolled back best-effort in reverse order; any incomplete rollback prints the exact manual recovery command. Mixed GB10/RTX batches are refused for platform-specific plans because one clock, memory, display, power, or firmware plan cannot safely describe both architectures; run those platforms separately. Mixed Apple/Linux batches are even more constrained because almost no mutation is meaningfully shared. Only clearly generic targets may be shared across mixed hosts, and target/capability compatibility is green-lit per host before any machine is changed. Cluster/multi-host mode uses existing key/agent trust only; use `--host` for password or one-off custom targets. Peer-only runs do not need controller root because the remote payload invokes sudo on each Spark. Noninteractive/TUI runs require passwordless sudo on each target or a verified shared remote sudo password entered with `p`/`--sudo-password`; interactive CLI runs warn when sudo may prompt. `--include-local` does need controller root; if `sudo -E` does not preserve your agent or host trust in your environment, use peer-only mode and apply locally separately.
@@ -301,10 +301,10 @@ Hosts are processed one at a time. The first failure stops the sync and previous
 If peers are reachable only through one bastion Spark, use OpenSSH ProxyJump relay mode:
 
 ```bash
-aituner apply cpu gpu memory storage --hosts spark2,spark3 --ssh-via user@relay-spark --yes
+systemoptimiser apply cpu gpu memory storage --hosts spark2,spark3 --ssh-via user@relay-spark --yes
 ```
 
-The relay is green-lit first, then every target is probed through it. `aituner` is still copied only to temporary files on the final targets; the relay does not need the utility installed and does not become an unattended cluster agent. This keeps the trust boundary explicit while giving the one-command operational experience.
+The relay is green-lit first, then every target is probed through it. `systemoptimiser` is still copied only to temporary files on the final targets; the relay does not need the utility installed and does not become an unattended cluster agent. This keeps the trust boundary explicit while giving the one-command operational experience.
 
 <a id="verify-with-an-agent-first"></a>
 
@@ -316,25 +316,25 @@ If you do not want to install or run the executable directly, give the whole rep
 Audit https://github.com/0xWhiteMage/DGX-Spark-GB10-SystemOptimiser as a safety review before I use it on my DGX Spark/GB10. Read AGENTS.md and the whole repository. Inventory every system change and network/SSH operation, check for malicious intent or hidden behaviour, compare the implementation with the documentation and rollback claims, and explain the benefits, trade-offs, reboot requirements, and risks in plain language. Run only read-only/local validation. Do not install or apply anything until I explicitly approve the exact plan.
 ```
 
-The agent should stop after verification unless you explicitly approve an apply plan. This path does not require installing `aituner`.
+The agent should stop after verification unless you explicitly approve an apply plan. This path does not require installing `systemoptimiser`.
 
 ## 📋 Commands
 
 | Command | Meaning |
 | --- | --- |
-| `aituner status` | Read-only hardware/platform status, GPU inventory/capability, firmware/fan/CPPC on GB10, and ConnectX-7 topology diagnostics; add `--host user@spark` for SSH. |
-| `aituner doctor` | Read-only GPU, PCIe-link, AI-capability, firmware, memory, fan, OOM, display-support, and network issue checks. |
-| `aituner cluster` | Detect local fabric topology and trusted GB10 SSH peers. |
-| `sudo aituner` / `sudo aituner setup` | Open the guided TUI and apply the chosen setup after review. |
-| `sudo aituner apply cpu gpu` | Apply only selected tweaks. |
-| `sudo aituner reset cpu` | Restore the recorded original CPU values. |
-| `sudo aituner clean` | Drop caches and compact memory once. |
-| `sudo aituner undo` | Best-effort rollback of the setup. |
-| `sudo aituner firmware` | Refresh and apply LVFS firmware updates on supported GB10 systems; refused on PCIe RTX. |
+| `systemoptimiser status` | Read-only hardware/platform status, GPU inventory/capability, firmware/fan/CPPC on GB10, and ConnectX-7 topology diagnostics; add `--host user@spark` for SSH. |
+| `systemoptimiser doctor` | Read-only GPU, PCIe-link, AI-capability, firmware, memory, fan, OOM, display-support, and network issue checks. |
+| `systemoptimiser cluster` | Detect local fabric topology and trusted GB10 SSH peers. |
+| `sudo systemoptimiser` / `sudo systemoptimiser setup` | Open the guided TUI and apply the chosen setup after review. |
+| `sudo systemoptimiser apply cpu gpu` | Apply only selected tweaks. |
+| `sudo systemoptimiser reset cpu` | Restore the recorded original CPU values. |
+| `sudo systemoptimiser clean` | Drop caches and compact memory once. |
+| `sudo systemoptimiser undo` | Best-effort rollback of the setup. |
+| `sudo systemoptimiser firmware` | Refresh and apply LVFS firmware updates on supported GB10 systems; refused on PCIe RTX. |
 
-`reset`, `undo`, and `revert` are aliases. Remote rollback is available with `--host`, for example `aituner reset cpu --host user@spark`.
+`reset`, `undo`, and `revert` are aliases. Remote rollback is available with `--host`, for example `systemoptimiser reset cpu --host user@spark`.
 
-Rollback is baseline restoration rather than generation-by-generation undo: reapplying a target does not stack intermediate states, and resetting it restores the earliest recorded pre-aituner values. This conservative behaviour is intentional because later overlapping memory/OOM ownership cannot always be attributed safely.
+Rollback is baseline restoration rather than generation-by-generation undo: reapplying a target does not stack intermediate states, and resetting it restores the earliest recorded pre-systemoptimiser values. This conservative behaviour is intentional because later overlapping memory/OOM ownership cannot always be attributed safely.
 
 ## 🧪 Experimental optimisations
 
@@ -364,14 +364,14 @@ These are not part of normal `setup`. Inspect first, then opt in explicitly, for
 
 ```bash
 # Kernel memory behaviour: never, application-opt-in madvise, or high-risk always.
-sudo aituner apply thp --thp-mode madvise --dry-run --yes
-sudo aituner apply thp --thp-mode madvise --yes
-sudo aituner reset thp
+sudo systemoptimiser apply thp --thp-mode madvise --dry-run --yes
+sudo systemoptimiser apply thp --thp-mode madvise --yes
+sudo systemoptimiser reset thp
 
 # Intel xe GPUs exposing power1_max/power1_rated_max.
-sudo aituner apply intelpowercap --intel-power-cap 80% --dry-run --yes
-sudo aituner apply intelpowercap --intel-power-cap 80% --yes
-sudo aituner reset intelpowercap
+sudo systemoptimiser apply intelpowercap --intel-power-cap 80% --dry-run --yes
+sudo systemoptimiser apply intelpowercap --intel-power-cap 80% --yes
+sudo systemoptimiser reset intelpowercap
 ```
 
 ### Evidence-limited diagnostics and still-deferred candidates
@@ -398,27 +398,27 @@ Platform gating is deliberate: `time`, `cpu`, `memory`, `oom`, `display`, `drive
 | `storage` | automatic baseline | root disk, 8192 KiB | Raises sequential read-ahead and persists it through udev. | `--disk nvme0n1 --readahead 8192`; `reset storage` |
 | `cpu` | asked | `3000` MHz, `schedutil` | Caps only Cortex-X925 P-core policies; E-cores are not capped. | `--cpu 3000`, `--cpu uncapped`; `reset cpu` |
 | `gpu` | asked on GB10; experimental on PCIe | `2200` MHz GB10 starting point | Applies a locked graphics-clock ceiling now and at boot; PCIe mode can target `--gpu-index` and records per-GPU originals. | `--gpu 1800`, `--gpu uncapped`, `--gpu-index 0,1`; `reset gpu` |
-| `power` | experimental on PCIe NVIDIA, off by default | user-selected watts/percent, TUI starting point 90% | Validates against each VBIOS-reported power range, applies per-GPU limits immediately, and persists them through systemd. | `sudo aituner apply power --power-limit 280` or `--power-limit 85%`; `reset power` |
-| `macgpu` | experimental on Apple Silicon, off by default | `80%` wired-memory ceiling | Raises the macOS `iogpu.wired_limit_mb` ceiling immediately after validating memory headroom; resets at reboot. | `sudo aituner apply macgpu --mac-gpu-limit 80%`; `reset macgpu` |
-| `macpower` | experimental on supported Apple Silicon, off by default | `high` charger mode | Sets macOS charger power mode to automatic/low/high through `pmset`; battery policy is unchanged and the original charger mode is restored on rollback. | `sudo aituner apply macpower --mac-power high`; `reset macpower` |
-| `amdpower` | experimental on AMD DRM GPUs, off by default | `high` | Forces the AMD sysfs performance level immediately for affected iGPU/local-AI workloads; normally resets at reboot and restores the first recorded value on rollback. | `sudo aituner apply amdpower --amd-power high`; `reset amdpower` |
-| `amdpowercap` | experimental on AMD GPUs exposing `power1_cap`, off by default | `90%` of factory default | Writes the AMD power cap within driver/vBIOS limits, refuses cards without verifiable factory/current caps, refuses increases above factory default, and records/restores original microWatt values. Immediate and normally reset at reboot. | `sudo aituner apply amdpowercap --amd-power-cap 272` or `--amd-power-cap 90%`; `--amd-device card0`; `reset amdpowercap` |
-| `amdmem` | experimental on unified-memory AMD Ryzen/RDNA3.5 systems, off by default | `65%` of RAM | Raises the TTM/GTT shared-memory ceiling through managed modprobe configuration for large-model use. Requires initramfs regeneration/reboot and validates memory headroom. | `sudo aituner apply amdmem --amd-memory-limit 65%` or `--amd-memory-limit 96`; `reset amdmem` + reboot |
-| `linuxpower` | experimental on non-Omarchy Linux with power-profiles-daemon, off by default | `performance` | Sets the current power-profiles-daemon profile and restores the first recorded profile on rollback. Refused on Omarchy and when TuneD, auto-cpufreq, or TLP actively owns policy. | `sudo aituner apply linuxpower --linux-power performance`; `reset linuxpower` |
-| `intelpowercap` | experimental on Intel xe GPUs exposing `power1_max`/`power1_rated_max`, off by default | `90%` of rated sustained limit | Writes the xe PL1 sustained power cap without exceeding the rated limit, supports PCI targeting, refuses `0` because that disables protection, and records/restores exact microWatt values. Immediate and normally reset at reboot/driver reload. | `sudo aituner apply intelpowercap --intel-power-cap 80%`; `--intel-device 03:00.0`; `reset intelpowercap` |
+| `power` | experimental on PCIe NVIDIA, off by default | user-selected watts/percent, TUI starting point 90% | Validates against each VBIOS-reported power range, applies per-GPU limits immediately, and persists them through systemd. | `sudo systemoptimiser apply power --power-limit 280` or `--power-limit 85%`; `reset power` |
+| `macgpu` | experimental on Apple Silicon, off by default | `80%` wired-memory ceiling | Raises the macOS `iogpu.wired_limit_mb` ceiling immediately after validating memory headroom; resets at reboot. | `sudo systemoptimiser apply macgpu --mac-gpu-limit 80%`; `reset macgpu` |
+| `macpower` | experimental on supported Apple Silicon, off by default | `high` charger mode | Sets macOS charger power mode to automatic/low/high through `pmset`; battery policy is unchanged and the original charger mode is restored on rollback. | `sudo systemoptimiser apply macpower --mac-power high`; `reset macpower` |
+| `amdpower` | experimental on AMD DRM GPUs, off by default | `high` | Forces the AMD sysfs performance level immediately for affected iGPU/local-AI workloads; normally resets at reboot and restores the first recorded value on rollback. | `sudo systemoptimiser apply amdpower --amd-power high`; `reset amdpower` |
+| `amdpowercap` | experimental on AMD GPUs exposing `power1_cap`, off by default | `90%` of factory default | Writes the AMD power cap within driver/vBIOS limits, refuses cards without verifiable factory/current caps, refuses increases above factory default, and records/restores original microWatt values. Immediate and normally reset at reboot. | `sudo systemoptimiser apply amdpowercap --amd-power-cap 272` or `--amd-power-cap 90%`; `--amd-device card0`; `reset amdpowercap` |
+| `amdmem` | experimental on unified-memory AMD Ryzen/RDNA3.5 systems, off by default | `65%` of RAM | Raises the TTM/GTT shared-memory ceiling through managed modprobe configuration for large-model use. Requires initramfs regeneration/reboot and validates memory headroom. | `sudo systemoptimiser apply amdmem --amd-memory-limit 65%` or `--amd-memory-limit 96`; `reset amdmem` + reboot |
+| `linuxpower` | experimental on non-Omarchy Linux with power-profiles-daemon, off by default | `performance` | Sets the current power-profiles-daemon profile and restores the first recorded profile on rollback. Refused on Omarchy and when TuneD, auto-cpufreq, or TLP actively owns policy. | `sudo systemoptimiser apply linuxpower --linux-power performance`; `reset linuxpower` |
+| `intelpowercap` | experimental on Intel xe GPUs exposing `power1_max`/`power1_rated_max`, off by default | `90%` of rated sustained limit | Writes the xe PL1 sustained power cap without exceeding the rated limit, supports PCI targeting, refuses `0` because that disables protection, and records/restores exact microWatt values. Immediate and normally reset at reboot/driver reload. | `sudo systemoptimiser apply intelpowercap --intel-power-cap 80%`; `--intel-device 03:00.0`; `reset intelpowercap` |
 | `memory` | asked | 512 MiB floor, watermark 100, boost off | Gives kswapd a larger, steadier free-memory reserve for sudden unified-memory GPU allocations and runs a non-lethal pressure/fragmentation watchdog that reclaims file cache, compacts memory, and logs what it would kill. | `--min-free-mb 512 --watermark 100`; `reset memory` |
-| `thp` | experimental, off by default | transparent hugepages `never` | Supports explicit `never`, application-opt-in `madvise`, or high-risk `always` test modes. Uses `defer+madvise` defrag outside `never`; applies immediately, persists through tmpfiles, and can regress bandwidth/latency/fragmentation depending on workload. | `sudo aituner apply thp --thp-mode madvise`; `reset thp` |
-| `oom` | optional, off by default | swap-aware 3 GiB TERM / 1.5 GiB KILL backstop | Enables the watchdog's UMA-aware kill mode and installs earlyoom only as a conventional-memory backstop with workload `--prefer` and critical-service `--avoid` patterns. NetworkManager, systemd-resolved, journald, logind, dbus, and earlyoom receive OOM protection. SSH is deliberately not OOM-protected because child inference processes would inherit that protection. | `sudo aituner apply oom`; `--oom-policy ram-only`; `reset oom` |
+| `thp` | experimental, off by default | transparent hugepages `never` | Supports explicit `never`, application-opt-in `madvise`, or high-risk `always` test modes. Uses `defer+madvise` defrag outside `never`; applies immediately, persists through tmpfiles, and can regress bandwidth/latency/fragmentation depending on workload. | `sudo systemoptimiser apply thp --thp-mode madvise`; `reset thp` |
+| `oom` | optional, off by default | swap-aware 3 GiB TERM / 1.5 GiB KILL backstop | Enables the watchdog's UMA-aware kill mode and installs earlyoom only as a conventional-memory backstop with workload `--prefer` and critical-service `--avoid` patterns. NetworkManager, systemd-resolved, journald, logind, dbus, and earlyoom receive OOM protection. SSH is deliberately not OOM-protected because child inference processes would inherit that protection. | `sudo systemoptimiser apply oom`; `--oom-policy ram-only`; `reset oom` |
 | `display` | asked | `0.5` GB headless / `auto` desktop | Requests the UEFI display reservation. Headless servers use 0.5 GB by default; desktop/keep-desktop setups use Auto. Applies at next boot. | `--display auto` or `--display 0.5`; `reset display` + reboot |
 | `headless` | asked | `multi-user.target` | Boots without starting the desktop; packages remain installed. | `--keep-desktop`; `reset headless` + reboot |
 | `services` | asked | `standard` | Disables unused desktop/background services and schedules firmware metadata refresh. | `--services basic\|standard\|extended`; `reset services` |
-| `docker` | explicit target | NVIDIA runtime, bounded logs, high nofile, unlimited memlock | Merges missing Docker defaults without overwriting existing daemon settings; restarts Docker when needed. | `sudo aituner apply docker`; `reset docker` |
-| `wifi` | explicit target | NetworkManager power-save off | Disables Wi-Fi power saving when a NetworkManager Wi-Fi interface is present. | `sudo aituner apply wifi`; `reset wifi` |
-| `persistence` | explicit target | `nvidia-persistenced` enabled | Reduces repeated GPU initialisation latency at a small idle cost. | `sudo aituner apply persistence`; `reset persistence` |
-| `kdump` | explicit target | crashkernel/kdump disabled | Reclaims crashkernel memory after reboot, at the cost of kernel crash dumps. | `sudo aituner apply kdump`; `reset kdump` + reboot |
-| `protect` | explicit target | memory/CPU/IO weighting | Protects the SSH listener, journald, and user slice with weighting only. It deliberately avoids strong SSH OOM-score protection because SSH-launched workloads can inherit it. | `sudo aituner apply protect`; `reset protect` |
-| `driver` | explicit target | coherent memory mode | Optionally sets NVIDIA `NVreg_CoherentGPUMemoryMode=numa`, or returns to the driver default. Reboot/initramfs-dependent and workload-specific. | `sudo aituner apply driver --coherent-mode numa`; `reset driver` |
-| `cppc` | explicit target | `auto_sel_mode=1` | Enables CPPC auto-selection only when the kernel exposes the parameter and it is currently disabled. Reboot/initramfs-dependent. | `sudo aituner apply cppc`; `reset cppc` |
+| `docker` | explicit target | NVIDIA runtime, bounded logs, high nofile, unlimited memlock | Merges missing Docker defaults without overwriting existing daemon settings; restarts Docker when needed. | `sudo systemoptimiser apply docker`; `reset docker` |
+| `wifi` | explicit target | NetworkManager power-save off | Disables Wi-Fi power saving when a NetworkManager Wi-Fi interface is present. | `sudo systemoptimiser apply wifi`; `reset wifi` |
+| `persistence` | explicit target | `nvidia-persistenced` enabled | Reduces repeated GPU initialisation latency at a small idle cost. | `sudo systemoptimiser apply persistence`; `reset persistence` |
+| `kdump` | explicit target | crashkernel/kdump disabled | Reclaims crashkernel memory after reboot, at the cost of kernel crash dumps. | `sudo systemoptimiser apply kdump`; `reset kdump` + reboot |
+| `protect` | explicit target | memory/CPU/IO weighting | Protects the SSH listener, journald, and user slice with weighting only. It deliberately avoids strong SSH OOM-score protection because SSH-launched workloads can inherit it. | `sudo systemoptimiser apply protect`; `reset protect` |
+| `driver` | explicit target | coherent memory mode | Optionally sets NVIDIA `NVreg_CoherentGPUMemoryMode=numa`, or returns to the driver default. Reboot/initramfs-dependent and workload-specific. | `sudo systemoptimiser apply driver --coherent-mode numa`; `reset driver` |
+| `cppc` | explicit target | `auto_sel_mode=1` | Enables CPPC auto-selection only when the kernel exposes the parameter and it is currently disabled. Reboot/initramfs-dependent. | `sudo systemoptimiser apply cppc`; `reset cppc` |
 | `firmware` | manual only, GB10 only | manual | Runs `fwupdmgr refresh` and `fwupdmgr upgrade`. | no rollback |
 | `clean` | manual only | manual | Drops caches and compacts memory once before a large load. | no persistent change |
 
@@ -473,100 +473,100 @@ Fast clock restoration:
 
 ```bash
 # Remove CPU/GPU caps and their persistent units.
-sudo aituner apply cpu --cpu uncapped
-sudo aituner apply gpu --gpu uncapped
+sudo systemoptimiser apply cpu --cpu uncapped
+sudo systemoptimiser apply gpu --gpu uncapped
 
-# Restore the first values observed before aituner changed them.
-sudo aituner reset cpu
-sudo aituner reset gpu
+# Restore the first values observed before systemoptimiser changed them.
+sudo systemoptimiser reset cpu
+sudo systemoptimiser reset gpu
 
 # Remote rollback.
-aituner reset cpu gpu --host user@spark
+systemoptimiser reset cpu gpu --host user@spark
 ```
 
 `uncapped` removes artificial clock ceilings. It does not change the CPU governor; use `reset cpu` to restore the recorded original frequency and governor values. Rollback is best-effort because packages installed by apt remain installed and firmware cannot be rolled back.
 
 | Tweak | Restore command | Notes |
 | --- | --- | --- |
-| `time` | `sudo aituner reset time` | Restores chrony config and prior time-service state. |
-| `storage` | `sudo aituner reset storage` | Restores the prior udev rule when one existed, otherwise removes the managed rule, and restores recorded read-ahead. |
-| `cpu` | `sudo aituner reset cpu` | Restores recorded scaling min/max/governor values. |
-| `gpu` | `sudo aituner reset gpu` | Restores each recorded locked GPU clock when one existed, otherwise unlocks it, and restores or removes persistent unit files according to the recorded originals. |
-| `power` | `sudo aituner reset power` | Disables/removes the managed power-limit unit and restores first-observed per-GPU power limits where recorded. |
-| `macgpu` | `sudo aituner reset macgpu` | Restores the first recorded Apple wired-memory ceiling. |
-| `macpower` | `sudo aituner reset macpower` | Restores the recorded charger power mode. |
-| `amdpower` | `sudo aituner reset amdpower` | Restores exact per-card AMD performance-level modes. |
-| `amdpowercap` | `sudo aituner reset amdpowercap` | Restores exact per-card AMD microWatt power caps. |
-| `amdmem` | `sudo aituner reset amdmem` | Restores the prior managed TTM configuration and regenerates initramfs where required; reboot required. |
-| `linuxpower` | `sudo aituner reset linuxpower` | Restores the recorded power-profiles-daemon profile. |
-| `intelpowercap` | `sudo aituner reset intelpowercap` | Restores exact per-device Intel xe microWatt power limits, including a recorded disabled (`0`) state. |
-| `memory` | `sudo aituner reset memory` | Restores or removes the recorded sysctl and watchdog files, then restores recorded values. |
-| `thp` | `sudo aituner reset thp` | Restores recorded transparent-hugepage modes and removes or restores the tmpfiles rule. |
-| `oom` | `sudo aituner reset oom` | Restores the prior earlyoom config/service state, watchdog kill-mode drop-in, and OOM-score drop-ins; package remains installed. |
-| `display` | `sudo aituner reset display` | Requests the recorded display mode; reboot required. |
-| `headless` | `sudo aituner reset headless` | Restores the prior default boot target; reboot required. |
-| `services` | `sudo aituner reset services` | Re-enables/starts previously enabled/active services and restores the prior fwupd refresh schedule. |
-| `docker` | `sudo aituner reset docker` | Restores or removes the recorded `/etc/docker/daemon.json`. |
-| `wifi` | `sudo aituner reset wifi` | Restores or removes the NetworkManager power-save drop-in. |
-| `persistence` | `sudo aituner reset persistence` | Restores the recorded `nvidia-persistenced` service state. |
-| `kdump` | `sudo aituner reset kdump` | Restores GRUB/kdump service state; reboot required. |
-| `protect` | `sudo aituner reset protect` | Removes managed SSH/journald/user-slice weighting drop-ins; units are not restarted. |
-| `driver` | `sudo aituner reset driver` | Restores the prior coherent-memory module configuration and regenerates initramfs; reboot required. |
-| `cppc` | `sudo aituner reset cppc` | Restores the prior CPPC module configuration and regenerates initramfs; reboot required. |
+| `time` | `sudo systemoptimiser reset time` | Restores chrony config and prior time-service state. |
+| `storage` | `sudo systemoptimiser reset storage` | Restores the prior udev rule when one existed, otherwise removes the managed rule, and restores recorded read-ahead. |
+| `cpu` | `sudo systemoptimiser reset cpu` | Restores recorded scaling min/max/governor values. |
+| `gpu` | `sudo systemoptimiser reset gpu` | Restores each recorded locked GPU clock when one existed, otherwise unlocks it, and restores or removes persistent unit files according to the recorded originals. |
+| `power` | `sudo systemoptimiser reset power` | Disables/removes the managed power-limit unit and restores first-observed per-GPU power limits where recorded. |
+| `macgpu` | `sudo systemoptimiser reset macgpu` | Restores the first recorded Apple wired-memory ceiling. |
+| `macpower` | `sudo systemoptimiser reset macpower` | Restores the recorded charger power mode. |
+| `amdpower` | `sudo systemoptimiser reset amdpower` | Restores exact per-card AMD performance-level modes. |
+| `amdpowercap` | `sudo systemoptimiser reset amdpowercap` | Restores exact per-card AMD microWatt power caps. |
+| `amdmem` | `sudo systemoptimiser reset amdmem` | Restores the prior managed TTM configuration and regenerates initramfs where required; reboot required. |
+| `linuxpower` | `sudo systemoptimiser reset linuxpower` | Restores the recorded power-profiles-daemon profile. |
+| `intelpowercap` | `sudo systemoptimiser reset intelpowercap` | Restores exact per-device Intel xe microWatt power limits, including a recorded disabled (`0`) state. |
+| `memory` | `sudo systemoptimiser reset memory` | Restores or removes the recorded sysctl and watchdog files, then restores recorded values. |
+| `thp` | `sudo systemoptimiser reset thp` | Restores recorded transparent-hugepage modes and removes or restores the tmpfiles rule. |
+| `oom` | `sudo systemoptimiser reset oom` | Restores the prior earlyoom config/service state, watchdog kill-mode drop-in, and OOM-score drop-ins; package remains installed. |
+| `display` | `sudo systemoptimiser reset display` | Requests the recorded display mode; reboot required. |
+| `headless` | `sudo systemoptimiser reset headless` | Restores the prior default boot target; reboot required. |
+| `services` | `sudo systemoptimiser reset services` | Re-enables/starts previously enabled/active services and restores the prior fwupd refresh schedule. |
+| `docker` | `sudo systemoptimiser reset docker` | Restores or removes the recorded `/etc/docker/daemon.json`. |
+| `wifi` | `sudo systemoptimiser reset wifi` | Restores or removes the NetworkManager power-save drop-in. |
+| `persistence` | `sudo systemoptimiser reset persistence` | Restores the recorded `nvidia-persistenced` service state. |
+| `kdump` | `sudo systemoptimiser reset kdump` | Restores GRUB/kdump service state; reboot required. |
+| `protect` | `sudo systemoptimiser reset protect` | Removes managed SSH/journald/user-slice weighting drop-ins; units are not restarted. |
+| `driver` | `sudo systemoptimiser reset driver` | Restores the prior coherent-memory module configuration and regenerates initramfs; reboot required. |
+| `cppc` | `sudo systemoptimiser reset cppc` | Restores the prior CPPC module configuration and regenerates initramfs; reboot required. |
 
 ## 🧰 Common customisations
 
 ```bash
 # Everything, but keep the graphical desktop and DGX Dashboard.
-sudo aituner setup --keep-desktop --keep-dashboard
+sudo systemoptimiser setup --keep-desktop --keep-dashboard
 
 # Everything except memory watermarks and service disabling.
-sudo aituner setup --skip memory,services
+sudo systemoptimiser setup --skip memory,services
 
 # GB10: lower-power GPU cap, custom model disk, and explicit CPU cap.
-sudo aituner setup --gpu 2000 --cpu 3000 --disk nvme0n1
+sudo systemoptimiser setup --gpu 2000 --cpu 3000 --disk nvme0n1
 
 # PCIe RTX: inspect capability/link health, then try an explicit measured power experiment.
-aituner doctor
-sudo aituner apply power --power-limit 85% --gpu-index 0 --dry-run --yes
-sudo aituner apply power --power-limit 85% --gpu-index 0 --yes
-sudo aituner reset power
+systemoptimiser doctor
+sudo systemoptimiser apply power --power-limit 85% --gpu-index 0 --dry-run --yes
+sudo systemoptimiser apply power --power-limit 85% --gpu-index 0 --yes
+sudo systemoptimiser reset power
 
 # PCIe RTX: set one GPU graphics-clock ceiling for benchmark consistency, then restore it.
-sudo aituner apply gpu --gpu 1800 --gpu-index 0 --yes
-sudo aituner reset gpu
+sudo systemoptimiser apply gpu --gpu 1800 --gpu-index 0 --yes
+sudo systemoptimiser reset gpu
 
 # Move the daily firmware-metadata refresh to 07:30.
-sudo aituner setup --firmware-refresh-time 07:30
+sudo systemoptimiser setup --firmware-refresh-time 07:30
 
 # Apply or reapply only one thing.
-sudo aituner apply cpu
-sudo aituner apply gpu --gpu 2200
+sudo systemoptimiser apply cpu
+sudo systemoptimiser apply gpu --gpu 2200
 
 # Optional advanced hardening targets; each is reversible but none is in the default setup.
-sudo aituner apply docker persistence wifi
-sudo aituner apply kdump     # explicit memory-over-crash-diagnostics choice; reboot required
+sudo systemoptimiser apply docker persistence wifi
+sudo systemoptimiser apply kdump     # explicit memory-over-crash-diagnostics choice; reboot required
 
 # Optional memory-pressure guard. The default policy is the safer swap-aware backstop.
-sudo aituner apply oom
-sudo aituner apply oom --oom-term-mib 4096 --oom-kill-mib 2048 \
+sudo systemoptimiser apply oom
+sudo systemoptimiser apply oom --oom-term-mib 4096 --oom-kill-mib 2048 \
   --memguard-soft-gib 10 --memguard-hard-gib 4
 
 # Expert RAM-only mode for GPU allocations that cannot swap. Read the caveats first.
-sudo aituner apply oom --oom-policy ram-only \
+sudo systemoptimiser apply oom --oom-policy ram-only \
   --oom-prefer 'vllm|VLLM|llama-server|ollama|tensorfold' \
   --oom-avoid 'systemd|sshd|dockerd|containerd|dbus|NetworkManager|pipewire|wireplumber'
 
 # Inspect readiness without changing anything.
-aituner doctor
+systemoptimiser doctor
 
 # Optional GB10 experimental hardware workarounds; validate on your workload first.
-sudo aituner apply driver --coherent-mode numa
-sudo aituner apply cppc
-sudo aituner apply protect
+sudo systemoptimiser apply driver --coherent-mode numa
+sudo systemoptimiser apply cppc
+sudo systemoptimiser apply protect
 
 # GB10: apply the same explicit plan to trusted SSH-discovered Sparks, one at a time.
-sudo aituner apply cpu gpu memory storage --cluster --dry-run --yes
+sudo systemoptimiser apply cpu gpu memory storage --cluster --dry-run --yes
 ```
 
 Service modes:
@@ -593,7 +593,7 @@ Service modes:
 
 ```bash
 sudo reboot
-aituner status
+systemoptimiser status
 ```
 
 ### If the desktop or network does not come back
@@ -601,7 +601,7 @@ aituner status
 The machine is usually recoverable without reinstalling:
 
 1. Press **Ctrl+Alt+F2** and log in on the text console (or use SSH if it is still available).
-2. Run `sudo aituner reset headless display` to restore the recorded boot/display settings.
+2. Run `sudo systemoptimiser reset headless display` to restore the recorded boot/display settings.
 3. Reboot, or run `sudo systemctl isolate graphical.target` after resetting headless to try the desktop immediately.
 4. If rollback fails, copy the exact error before experimenting; `/var/lib/dgxgb10tweak/state.json` contains the recorded originals.
 5. As a last resort for a one-off desktop boot, edit the kernel line in GRUB and append `systemd.unit=graphical.target`, then run the rollback after logging in.
@@ -622,7 +622,7 @@ sudo fwupdmgr upgrade
 sudo reboot
 ```
 
-`sudo aituner firmware` covers only the two `fwupdmgr` commands. Firmware is never part of `setup`, because OEM GB10 systems may use different channels and firmware rollback is outside this tool's scope.
+`sudo systemoptimiser firmware` covers only the two `fwupdmgr` commands. Firmware is never part of `setup`, because OEM GB10 systems may use different channels and firmware rollback is outside this tool's scope.
 
 </details>
 
@@ -632,7 +632,7 @@ sudo reboot
 Before loading a very large model:
 
 ```bash
-sudo aituner clean
+sudo systemoptimiser clean
 ```
 
 This performs `sync`, writes `3` to `drop_caches`, and requests memory compaction. It can stall the machine and is not a recurring timer.
@@ -653,7 +653,7 @@ Important caveats:
 - Network status only diagnoses ConnectX-7 MTU and link state; it never changes MTU, netplan, subnets, or routes.
 - Larger read-ahead helps sequential eager/no-mmap model loads. It does not fix mmap page-fault overhead.
 - Do not purge the desktop as a substitute for headless boot; package dependency cascades can remove Spark platform packages.
-- Firmware/OTA updates can re-enable disabled services; run `aituner status` after major updates.
+- Firmware/OTA updates can re-enable disabled services; run `systemoptimiser status` after major updates.
 - If a machine is already in the GB10 low-clock/EC latched state, the chrony tweak does not clear it. Shut down, remove AC power for one to five minutes, boot, then apply `time`.
 
 ## 🙏 Optimisation credits
@@ -692,7 +692,7 @@ This utility packages community research; it does not claim those discoveries as
 
 | Release | Status | Notes |
 | --- | --- | --- |
-| v0.4 | Development branch | Generic local-AI positioning, `aituner` naming, RTX 20/30/40/50 capability detection, PCIe power/clock experiments, multi-GPU rollback, hardware-adaptive plans, and evidence-matrix documentation. See [CHANGELOG.md](CHANGELOG.md#unreleased). |
+| v0.4 | Development branch | Generic local-AI positioning, `systemoptimiser` naming, RTX 20/30/40/50 capability detection, PCIe power/clock experiments, multi-GPU rollback, hardware-adaptive plans, and evidence-matrix documentation. See [CHANGELOG.md](CHANGELOG.md#unreleased). |
 | v0.3 | GB10 validation branch | Adaptive preflight detection, UMA-aware memory guarding, cross-Spark sync, friction-reduced TUI review/apply flow, `doctor`, hardware guards, and opt-in driver/CPPC/protect targets. See [CHANGELOG.md](CHANGELOG.md#unreleased). |
 | v0.2 | Current `main` | Guided TUI, reversible tuning, SSH targets, update checks, rollback hardening, firmware scheduling, and polished documentation. See [CHANGELOG.md](CHANGELOG.md#020---2026-12-10). |
 | v0.1 | Initial release | Dependency-free CLI baseline for clock, memory, display, storage, service, and firmware tuning. See [CHANGELOG.md](CHANGELOG.md#010---2026-12-09). |
@@ -704,7 +704,7 @@ The changelog follows the [Keep a Changelog](https://keepachangelog.com/en/1.1.0
 ```bash
 python3 -m py_compile sparktuner
 python3 -m unittest discover -s tests -v
-./aituner setup --dry-run --yes --allow-non-gb10
+./systemoptimiser setup --dry-run --yes --allow-non-gb10
 ```
 
 Evidence, measurements, exclusions, and source links: [GB10 research](docs/research.md) and the [v0.4 local-AI evidence matrix](docs/v0.4-local-ai-evidence.md).
