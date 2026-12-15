@@ -722,6 +722,13 @@ class UtilityTests(unittest.TestCase):
         self.assertIn("auto_sel_mode=1", write.call_args.args[1])
         self.assertIn(["update-initramfs", "-u"], [call.args[0] for call in run.call_args_list])
 
+    def test_cppc_runtime_enabled_is_made_persistent(self):
+        state = {}
+        with mock.patch.object(mod, "cppc_mode", return_value="Y"), mock.patch.object(mod, "module_builtin_in_kernel", return_value=False), mock.patch.object(mod.shutil, "which", return_value="/usr/sbin/update-initramfs"), mock.patch.object(mod, "conflicting_module_option_configs", return_value=[]), mock.patch.object(mod, "write_change") as write, mock.patch.object(mod, "run_change"):
+            mod.apply_cppc(True, state)
+        write.assert_called_once()
+        self.assertIn("auto_sel_mode=1", write.call_args.args[1])
+
     def test_headless_refuses_unmanaged_fan_control_without_force(self):
         with mock.patch.object(mod, "fan_control_state", return_value=(True, ["fan.service"], False)), self.assertRaises(SystemExit):
             mod.apply_headless(False, {}, force=False)
@@ -2232,6 +2239,67 @@ class UtilityTests(unittest.TestCase):
                 mod.restore_managed_files(files, False)
             self.assertEqual(calls, [first, second])
             self.assertEqual(second.read_text(), "two")
+
+    def test_cppc_feedback_parse_and_frequency_math(self):
+        first = mod.cppc_feedback_parse("ref:100 del:40")
+        second = mod.cppc_feedback_parse("ref:200 del:100")
+        self.assertIsNotNone(first)
+        perf = mod.cppc_delivered_perf(first, second, 1000)
+        self.assertEqual(perf, 600)
+        self.assertEqual(mod.cppc_perf_to_mhz(perf, 2000, 3000), 900)
+
+    def test_cppc_feedback_sample_reads_kernel_counter_format(self):
+        with tempfile.TemporaryDirectory() as temp:
+            base = Path(temp) / "cpu5" / "acpi_cppc"
+            base.mkdir(parents=True)
+            counters = base / "feedback_ctrs"
+            counters.write_text("ref:100 del:40\n")
+            (base / "reference_perf").write_text("1000\n")
+            (base / "nominal_perf").write_text("2000\n")
+            (base / "nominal_freq").write_text("3000\n")
+            def advance(_seconds):
+                counters.write_text("ref:200 del:100\n")
+            with mock.patch.object(mod.time, "sleep", side_effect=advance):
+                sample = mod.cppc_feedback_sample(cpu=5, interval=0.1, cpu_root=Path(temp))
+        self.assertEqual(sample["cpu"], "cpu5")
+        self.assertEqual(sample["mhz"], 900)
+
+    def test_nvidia_driver_mismatch_and_kernel_issue_counts(self):
+        self.assertIn("differs", mod.nvidia_driver_version_mismatch("580.178.04", "580.170.00"))
+        self.assertIsNone(mod.nvidia_driver_version_mismatch("580.178.04", "580.178.04"))
+        counts = mod.nvidia_kernel_issue_counts("NVRM: Xid (PCI:0000:00:00): 13\nGPU has fallen off the bus\nGSP RPC timeout error\nordinary line\n")
+        self.assertEqual(counts, {"xid": 1, "fallen_off_bus": 1, "gsp": 1})
+
+    def test_conflicting_module_option_detection_and_driver_refusal(self):
+        with tempfile.TemporaryDirectory() as temp:
+            directory = Path(temp)
+            conflict = directory / "user.conf"
+            conflict.write_text("options nvidia NVreg_CoherentGPUMemoryMode=off\n")
+            managed = directory / "managed.conf"
+            managed.write_text("options nvidia NVreg_CoherentGPUMemoryMode=numa\n")
+            found = mod.conflicting_module_option_configs("nvidia", "NVreg_CoherentGPUMemoryMode", managed, [directory])
+            self.assertEqual(found, [conflict])
+            with mock.patch.object(mod, "conflicting_module_option_configs", return_value=[conflict]), mock.patch.object(mod.shutil, "which", return_value="/usr/sbin/update-initramfs"), self.assertRaisesRegex(SystemExit, "refusing to guess"):
+                mod.apply_driver("numa", False, {})
+
+    def test_dmem_and_infiniband_status_parsers(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp) / "cgroup"
+            root.mkdir()
+            (root / "cgroup.controllers").write_text("cpuset cpu memory dmem\n")
+            (root / "dmem.capacity").write_text("nvidia/sysmem 12884901888\n")
+            status = mod.dmem_status(root)
+            self.assertTrue(status["controller"])
+            self.assertEqual(len(status["capacity"]), 1)
+            self.assertIn("1 device-memory", mod.dmem_status_text(status))
+
+            ib = Path(temp) / "ib" / "mlx5_0" / "ports" / "1"
+            ib.mkdir(parents=True)
+            (ib / "mtu").write_text("4096 (4K)\n")
+            rows = mod.infiniband_mtu_rows(Path(temp) / "ib")
+            self.assertEqual(rows[0]["mtu"], 4096)
+            self.assertIn("roce 4096", mod.infiniband_mtu_text(rows))
+
 
     def test_branding_links_are_present(self):
         self.assertEqual(mod.BRAND_NAME, "DGX Spark / GB10 System Optimiser")

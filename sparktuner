@@ -3239,6 +3239,48 @@ def apply_thp(dry_run, state):
     print("note: experimental THP never mode is applied immediately and persisted for future boots; benchmark AI workloads before keeping it (the strongest memory-reclaim evidence is specific to 64 KiB kernels)")
 
 
+def module_builtin_in_kernel(name):
+    if not Path(f"/sys/module/{name}").exists():
+        return False
+    try:
+        modules = Path("/proc/modules").read_text(errors="ignore").splitlines()
+    except OSError:
+        return True
+    return not any(line.split(None, 1)[0] == name for line in modules if line.strip())
+
+
+def conflicting_module_option_configs(module, parameter, managed_path, directories=None):
+    conflicts = []
+    pattern = re.compile(
+        r"(?m)^[ \t]*options[ \t]+" + re.escape(module) + r"[ \t]+[^\n#]*\b" + re.escape(parameter) + r"[ \t]*="
+    )
+    paths = []
+    for directory in directories or (Path("/run/modprobe.d"), Path("/etc/modprobe.d"), Path("/usr/lib/modprobe.d"), Path("/lib/modprobe.d")):
+        try:
+            paths.extend(Path(directory).glob("*.conf"))
+        except OSError:
+            continue
+    managed = Path(managed_path)
+    for path in sorted(set(paths)):
+        if path == managed:
+            continue
+        try:
+            text = path.read_text(errors="ignore")
+        except OSError:
+            continue
+        if pattern.search(text):
+            conflicts.append(path)
+    return conflicts
+
+
+def module_option_conflict_message(module, parameter, conflicts):
+    return (
+        f"another modprobe configuration already sets {module} {parameter}: "
+        + ", ".join(str(path) for path in conflicts)
+        + "; refusing to guess module-option precedence"
+    )
+
+
 def apply_driver(mode, dry_run, state):
     if mode not in {"numa", "driver"}:
         raise SystemExit("error: apply driver requires --coherent-mode numa or driver")
@@ -3248,6 +3290,12 @@ def apply_driver(mode, dry_run, state):
             return
         if not shutil.which("update-initramfs") and not dry_run:
             raise RuntimeError("update-initramfs was not found; cannot restore the driver default")
+        conflicts = conflicting_module_option_configs("nvidia", "NVreg_CoherentGPUMemoryMode", COHERENT_CONF)
+        if conflicts:
+            message = module_option_conflict_message("nvidia", "NVreg_CoherentGPUMemoryMode", conflicts)
+            if not dry_run:
+                raise SystemExit("error: " + message)
+            print("warning: " + message)
         remember_file_original(state, COHERENT_CONF)
         remove_path(COHERENT_CONF, dry_run)
         regenerate_initramfs(state, COHERENT_CONF, dry_run)
@@ -3256,6 +3304,12 @@ def apply_driver(mode, dry_run, state):
         return
     if not shutil.which("update-initramfs") and not dry_run:
         raise RuntimeError("update-initramfs was not found; cannot persist a driver module option")
+    conflicts = conflicting_module_option_configs("nvidia", "NVreg_CoherentGPUMemoryMode", COHERENT_CONF)
+    if conflicts:
+        message = module_option_conflict_message("nvidia", "NVreg_CoherentGPUMemoryMode", conflicts)
+        if not dry_run:
+            raise SystemExit("error: " + message)
+        print("warning: " + message)
     remember_file_original(state, COHERENT_CONF)
     write_change(COHERENT_CONF, coherent_conf_content(), dry_run)
     regenerate_initramfs(state, COHERENT_CONF, dry_run)
@@ -3265,17 +3319,23 @@ def apply_driver(mode, dry_run, state):
 
 def apply_cppc(dry_run, state):
     mode = cppc_mode()
-    if mode in {"Y", "1"}:
-        print("cppc auto_sel_mode is already enabled; no change")
-        return
+    runtime_enabled = mode in {"Y", "1"}
     if mode is None:
         print("skip cppc: this kernel does not expose auto_sel_mode; update to DGX OS 7.6 or newer")
         return
-    if mode not in {"N", "0"}:
+    if mode not in {"N", "0", "Y", "1"}:
         print(f"skip cppc: unexpected auto_sel_mode value {mode!r}")
         return
+    if module_builtin_in_kernel("cppc_cpufreq") and not dry_run:
+        raise SystemExit("error: cppc_cpufreq is built into this kernel; modprobe.d options cannot apply to built-in modules")
     if not shutil.which("update-initramfs") and not dry_run:
         raise RuntimeError("update-initramfs was not found; cannot persist a cppc module option")
+    conflicts = conflicting_module_option_configs("cppc_cpufreq", "auto_sel_mode", CPPC_CONF)
+    if conflicts:
+        message = module_option_conflict_message("cppc_cpufreq", "auto_sel_mode", conflicts)
+        if not dry_run:
+            raise SystemExit("error: " + message)
+        print("warning: " + message)
     remember_file_original(state, CPPC_CONF)
     content = (
         "# Managed by sparktuner. Remove with: sparktuner undo cppc\n"
@@ -3283,7 +3343,10 @@ def apply_cppc(dry_run, state):
     )
     write_change(CPPC_CONF, content, dry_run)
     regenerate_initramfs(state, CPPC_CONF, dry_run)
-    print("note: cppc auto_sel_mode=1 will apply after reboot")
+    if runtime_enabled:
+        print("note: cppc auto_sel_mode was already enabled at runtime and is now persistent")
+    else:
+        print("note: cppc auto_sel_mode=1 will apply after reboot")
 
 
 def selected_services(mode, keep_dashboard):
@@ -5982,6 +6045,207 @@ def cppc_mode():
         return None
 
 
+def sysfs_text(path):
+    try:
+        return Path(path).read_text(errors="ignore").strip()
+    except OSError:
+        return ""
+
+
+def cppc_feedback_parse(text):
+    match = re.search(r"ref:(\d+)\s+del:(\d+)", str(text or ""))
+    if not match:
+        return None
+    return {"ref": int(match.group(1)), "del": int(match.group(2))}
+
+
+def cppc_delivered_perf(first, second, reference_perf):
+    ref_delta = second.get("ref", 0) - first.get("ref", 0)
+    del_delta = second.get("del", 0) - first.get("del", 0)
+    if ref_delta <= 0 or del_delta < 0 or reference_perf <= 0:
+        return None
+    return reference_perf * del_delta / ref_delta
+
+
+def cppc_perf_to_mhz(delivered_perf, nominal_perf, nominal_freq):
+    if delivered_perf is None or not nominal_perf or not nominal_freq:
+        return None
+    return delivered_perf * nominal_freq / nominal_perf
+
+
+def cpu_numbered_path_key(path):
+    match = re.search(r"cpu(\d+)", path.parent.parent.name)
+    return int(match.group(1)) if match else 0
+
+
+def cppc_feedback_sample(cpu=5, interval=0.2, cpu_root=Path("/sys/devices/system/cpu")):
+    base = Path(cpu_root) / f"cpu{cpu}" / "acpi_cppc"
+    if not (base / "feedback_ctrs").exists():
+        candidates = sorted(
+            Path(cpu_root).glob("cpu[0-9]*/acpi_cppc/feedback_ctrs"),
+            key=cpu_numbered_path_key,
+        )
+        if not candidates:
+            return None
+        base = candidates[0].parent
+    try:
+        first_text = (base / "feedback_ctrs").read_text().strip()
+        if interval:
+            time.sleep(interval)
+        second_text = (base / "feedback_ctrs").read_text().strip()
+    except OSError:
+        return None
+    first = cppc_feedback_parse(first_text)
+    second = cppc_feedback_parse(second_text)
+    if not first or not second:
+        return None
+    values = {}
+    for key in ("reference_perf", "nominal_perf", "nominal_freq"):
+        try:
+            values[key] = int((base / key).read_text().strip())
+        except (OSError, ValueError):
+            values[key] = 0
+    perf = cppc_delivered_perf(first, second, values.get("reference_perf") or 0)
+    mhz = cppc_perf_to_mhz(perf, values.get("nominal_perf"), values.get("nominal_freq"))
+    return {"cpu": base.parent.name, "delivered_perf": perf, "mhz": mhz, "interval": interval}
+
+
+def nvidia_kernel_module_version():
+    text = sysfs_text(Path("/sys/module/nvidia/version"))
+    if text:
+        return text.split()[0]
+    try:
+        proc_text = Path("/proc/driver/nvidia/version").read_text(errors="ignore")
+    except OSError:
+        return None
+    match = re.search(r"NVRM version:.*?\s([0-9]+(?:\.[0-9]+)+)", proc_text)
+    return match.group(1) if match else None
+
+
+def nvidia_driver_version_mismatch(userspace_version, kernel_version):
+    if userspace_version and kernel_version and str(userspace_version) != str(kernel_version):
+        return f"NVIDIA kernel module version {kernel_version} differs from nvidia-smi userspace driver version {userspace_version}; repair or reboot the driver stack before tuning around instability"
+    return None
+
+
+def nvidia_kernel_issue_counts(text):
+    counts = {"xid": 0, "fallen_off_bus": 0, "gsp": 0}
+    for line in str(text or "").splitlines():
+        lower = line.lower()
+        if "nvrm: xid" in lower:
+            counts["xid"] += 1
+        if "fallen off the bus" in lower:
+            counts["fallen_off_bus"] += 1
+        if "gsp" in lower and any(word in lower for word in ("error", "fail", "fault", "halt", "timeout")):
+            counts["gsp"] += 1
+    return counts
+
+
+def nvidia_kernel_issues():
+    journalctl = shutil.which("journalctl")
+    if not journalctl:
+        return {}
+    result = probe([journalctl, "-k", "--since", "7 days ago", "-n", "5000", "--no-pager", "-o", "cat"], timeout=8)
+    if getattr(result, "returncode", 0) or not result.stdout:
+        return {}
+    return {key: value for key, value in nvidia_kernel_issue_counts(result.stdout).items() if value}
+
+
+def kernel_cmdline_text(path=Path("/proc/cmdline")):
+    try:
+        return Path(path).read_text(errors="ignore").strip()
+    except OSError:
+        return ""
+
+
+def system_page_size():
+    try:
+        return os.sysconf("SC_PAGESIZE")
+    except (AttributeError, OSError, ValueError):
+        return 0
+
+
+def dmem_status(root=Path("/sys/fs/cgroup")):
+    root = Path(root)
+    controllers = sysfs_text(root / "cgroup.controllers")
+    capacity_text = sysfs_text(root / "dmem.capacity")
+    capacity = [line for line in capacity_text.splitlines() if line.strip()]
+    return {
+        "controller": "dmem" in controllers.split() or (root / "dmem.capacity").exists(),
+        "capacity": capacity,
+    }
+
+
+def dmem_status_text(status):
+    if not status.get("controller"):
+        return "unavailable"
+    capacity = status.get("capacity") or []
+    if not capacity:
+        return "available; no device-memory regions registered"
+    return f"{len(capacity)} device-memory region(s) registered"
+
+
+def memory_policy_summary():
+    pieces = []
+    for key, label in (("swappiness", "swappiness"), ("page-cluster", "page_cluster")):
+        value = sysfs_text(Path("/proc/sys/vm") / key)
+        if value:
+            pieces.append(f"{label}={value}")
+    swap_total = meminfo_value("SwapTotal")
+    swap_free = meminfo_value("SwapFree")
+    if swap_total:
+        pieces.append(f"swap={swap_free // 1024}/{swap_total // 1024} MiB free")
+    zswap_enabled = sysfs_text(Path("/sys/module/zswap/parameters/enabled"))
+    if zswap_enabled:
+        zswap = "zswap=" + zswap_enabled
+        compressor = sysfs_text(Path("/sys/module/zswap/parameters/compressor"))
+        max_pool = sysfs_text(Path("/sys/module/zswap/parameters/max_pool_percent"))
+        if compressor:
+            zswap += f"/{compressor}"
+        if max_pool:
+            zswap += f" max_pool={max_pool}%"
+        pieces.append(zswap)
+    return "; ".join(pieces)
+
+
+def coredump_summary():
+    pattern = sysfs_text(Path("/proc/sys/kernel/core_pattern")) or "unknown"
+    helper = shutil.which("systemd-coredump") or Path("/usr/lib/systemd/systemd-coredump").exists()
+    return f"core_pattern={pattern}; systemd-coredump={'present' if helper else 'absent'}"
+
+
+def infiniband_mtu_rows(root=Path("/sys/class/infiniband")):
+    rows = []
+    root = Path(root)
+    try:
+        devices = sorted((path for path in root.iterdir() if path.is_dir()), key=lambda path: path.name)
+    except OSError:
+        return rows
+    for device in devices:
+        try:
+            ports = sorted((device / "ports").iterdir(), key=lambda path: int(path.name) if path.name.isdigit() else 0)
+        except OSError:
+            continue
+        netdevs = []
+        try:
+            netdevs = sorted(path.name for path in (device / "device" / "net").iterdir())
+        except OSError:
+            pass
+        for port in ports:
+            text = sysfs_text(port / "mtu")
+            match = re.search(r"(\d+)", text)
+            if match:
+                rows.append({"device": device.name, "port": port.name, "mtu": int(match.group(1)), "netdevs": netdevs})
+    return rows
+
+
+def infiniband_mtu_text(rows):
+    return ", ".join(
+        f"{row['device']}/{row['port']}=roce {row['mtu']}" + ("/" + ",".join(row["netdevs"]) if row.get("netdevs") else "")
+        for row in rows
+    )
+
+
 def coherent_mode():
     try:
         text = Path("/proc/driver/nvidia/params").read_text()
@@ -6248,8 +6512,12 @@ def print_status():
     else:
         print("cpu: cpufreq not available")
     print("cppc: auto_sel_mode=" + (cppc_mode() or "unavailable"))
+    print("cgroup dmem: " + dmem_status_text(dmem_status()))
     for key in ("vm.min_free_kbytes", "vm.watermark_scale_factor", "vm.watermark_boost_factor"):
         print(f"{key}: {probe(['sysctl', '-n', key]).stdout.strip() or 'unknown'}")
+    policy = memory_policy_summary()
+    if policy:
+        print("memory policy: " + policy)
     print("oom: earlyoom=" + (probe(["systemctl", "is-active", "earlyoom"]).stdout.strip() or "unknown") + "; args=" + running_earlyoom_args())
     print("memory watchdog: " + (probe(["systemctl", "is-active", MEMORY_WATCHDOG_UNIT.name]).stdout.strip() or "unknown") + f"; mode={memory_watchdog_mode_text()}")
     print("systemd-oomd: " + (probe(["systemctl", "is-active", "systemd-oomd"]).stdout.strip() or "unknown"))
@@ -6309,6 +6577,9 @@ def print_status():
     network_rows = mlx5_network_rows()
     if network_rows:
         print("network: " + ", ".join(f"{name}=mtu {mtu}/{state}" for name, mtu, state in network_rows))
+        rdma_rows = infiniband_mtu_rows()
+        if rdma_rows:
+            print("rdma: " + infiniband_mtu_text(rdma_rows))
         wrong_mtu = [name for name, mtu, _state in network_rows if mtu != "9000"]
         if wrong_mtu:
             print("network note: cluster fabrics normally use MTU 9000 on ConnectX-7 interfaces; mismatched MTU can severely reduce NCCL throughput")
@@ -6374,6 +6645,14 @@ def doctor(args):
                     )
             except (ValueError, IndexError):
                 pass
+    userspace_driver = nvidia_driver_version()
+    mismatch = nvidia_driver_version_mismatch(userspace_driver, nvidia_kernel_module_version())
+    if mismatch:
+        findings.append(mismatch)
+    kernel_issues = nvidia_kernel_issues()
+    if kernel_issues:
+        detail = ", ".join(f"{key}={value}" for key, value in sorted(kernel_issues.items()))
+        findings.append("recent NVIDIA kernel-log instability indicators in the last 7 days: " + detail + "; capture the full journal before changing tuning or hardware settings")
     mode = cppc_mode()
     if mode in {"N", "0"}:
         findings.append("cppc auto_sel_mode is disabled; P-core clocks may sit at their floor on affected DGX OS 7.5 kernels.")
@@ -6402,6 +6681,25 @@ def doctor(args):
     else:
         print("  no obvious issues detected")
     print("  network topology heuristic: " + network_topology_text(topology))
+    rdma_rows = infiniband_mtu_rows()
+    if rdma_rows:
+        print("  rdma mtu: " + infiniband_mtu_text(rdma_rows))
+        low_rdma = [row for row in rdma_rows if row.get("mtu", 0) < 4096]
+        if low_rdma:
+            print("  note: community ConnectX-7 guidance expects consistent high RoCE/Ethernet MTU; low RoCE MTU can sharply reduce multi-node throughput. Verify peer/switch MTU before changing it.")
+    feedback = cppc_feedback_sample(interval=0.1)
+    if feedback and feedback.get("mhz") is not None:
+        print(f"  cppc feedback: {feedback['cpu']} delivered about {feedback['mhz']:.0f} MHz over {feedback['interval']:.1f}s (idle/unloaded sample, not a benchmark)")
+    dmem = dmem_status()
+    print("  cgroup dmem: " + dmem_status_text(dmem))
+    if dmem.get("controller") and not dmem.get("capacity"):
+        print("  note: no dmem regions are registered by the current NVIDIA driver, so ordinary cgroup/Docker memory limits may not contain CUDA allocations on this kernel/driver stack")
+    print("  forensics: " + coredump_summary())
+    cmdline = kernel_cmdline_text()
+    if "7.0.0-1019" in platform.release() and rdma_rows and "kho=off" not in cmdline.split():
+        print("  note: a reproducible multi-node RDMA guide reports `kho=off` as required on kernel 7.0.0-1019 under memory pressure; validate before changing boot parameters because later kernel/driver evidence differs")
+    if system_page_size() == 65536:
+        print("  note: 64 KiB page kernels can expose different file-backed mmap/CUDA behaviour; validate exact model-load behaviour before adopting a custom kernel")
     basalt_paths = basalt_qwen_recipe_paths()
     if basalt_paths:
         print("  note: " + basalt_prefill_p2_advice(basalt_paths))

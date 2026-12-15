@@ -76,7 +76,7 @@ Evidence, measurements, exclusions, and source links live in [docs/research.md](
 | 🧠 Unified-memory protection | A non-lethal pressure/fragmentation watchdog is the default memory guard; `oom` becomes explicit opt-in and can enable guarded victim selection with NVML attribution. | Large-model memory pressure is handled more carefully than by a RAM-only earlyoom rule. |
 | 🧯 earlyoom rebalanced | earlyoom is a configurable conventional-memory backstop, with swap-aware 3 GiB TERM / 1.5 GiB KILL defaults and preservation of safe user configuration. | Existing administrator customisations are respected without restoring the unsafe fixed v0.2 policy. |
 | 🔍 Preflight detection | Every apply reports OS/kernel/DGX/driver/firmware capability, ConnectX topology, display EFI support, fan state, and CPPC capability before mutation. | The optimiser adapts to the machine instead of assuming every GB10 system is identical. |
-| 🩺 `doctor` | New read-only health diagnostics cover GPU throttle symptoms, firmware/fans, memory pressure, OOM conflicts, display support, network fabric warnings, and detected Basalt/Qwen4 experimental-prefill guidance. | One command explains common Spark problems before users tune or reboot. |
+| 🩺 `doctor` | New read-only health diagnostics cover GPU throttle symptoms, firmware/fans, memory pressure, OOM conflicts, display support, network fabric warnings, NVIDIA kernel/userspace driver mismatches, recent Xid/fallen-off-bus/GSP log evidence, CPPC delivered-frequency samples, cgroup `dmem` containment visibility, core-dump readiness, and detected Basalt/Qwen4 experimental-prefill guidance. | One command explains common Spark problems before users tune or reboot. |
 | 🌐 One-shot multi-Spark apply | `sparktuner cluster` detects trusted GB10 SSH peers; `apply --cluster` or `--hosts` green-lights every target first, then applies the same reviewed plan without installing the utility permanently on peers. | Multi-Spark users can reproduce a setup in one shot while keeping trust and failure handling explicit. |
 | 🧰 Optional hardware workarounds | New explicit `protect`, `driver --coherent-mode`, and `cppc` targets are available outside the default setup. | Advanced users can evaluate firmware/driver-specific fixes without making them universal defaults. |
 | 🛡️ Hardware guards | Display memory writes are skipped when firmware lacks the EFI variables; headless mode warns/refuses unmanaged fan-control states; competing tuners are surfaced. | Risky optimisations fail closed or make the trade-off visible. |
@@ -254,8 +254,8 @@ The agent should stop after verification unless you explicitly approve an apply 
 
 | Command | Meaning |
 | --- | --- |
-| `sparktuner status` | Read-only status report, including firmware/fan/CPPC and ConnectX-7 topology diagnostics; add `--host user@spark` for SSH. |
-| `sparktuner doctor` | Read-only GPU, firmware, memory, fan, OOM, display-support, network, and detected Basalt/Qwen4 guidance checks. |
+| `sparktuner status` | Read-only status report, including firmware/fan/CPPC, cgroup device-memory, memory-policy, ConnectX-7 Ethernet, and RoCE MTU diagnostics; add `--host user@spark` for SSH. |
+| `sparktuner doctor` | Read-only GPU, firmware, memory, fan, OOM, display-support, network/RDMA, NVIDIA driver-log, CPPC-frequency, cgroup device-memory, core-dump readiness, and detected Basalt/Qwen4 guidance checks. |
 | `sparktuner cluster` | Detect local fabric topology and trusted GB10 SSH peers. |
 | `sudo sparktuner` / `sudo sparktuner setup` | Open the guided TUI and apply the chosen setup after review. |
 | `sudo sparktuner apply cpu gpu` | Apply only selected tweaks. |
@@ -291,7 +291,7 @@ sudo sparktuner reset thp
 
 Evidence anchors: [Linux THP documentation](https://www.kernel.org/doc/html/latest/admin-guide/mm/transhuge.html), [NVIDIA Grace performance tuning guide](https://docs.nvidia.com/dccpu/grace-perf-tuning-guide/os-settings.html), and a [measured DGX Spark 64 KiB kernel/THP write-up](https://www.junczys.net/blog/recovering-4-1-gib-dgx-spark/). The 64 KiB kernel itself is deliberately not installed by `thp`.
 
-Higher-risk research leads are still **not automated**: alternative 64 KiB kernels, patched `nvidia-uvm` memory savers, display-carveout reclaim, automatic fan control, CPU isolation/IRQ affinity, and zswap redesigns. They carry boot, firmware, conflicting-evidence, or workload-specific risks that are not appropriate for a one-click experimental toggle yet.
+Higher-risk research leads are still **not automated**: alternative 64 KiB kernels, patched `nvidia-uvm` memory savers, display-carveout reclaim, automatic fan control, CPU isolation/IRQ affinity, zswap/page-cluster/swap resizing, cgroup memory-reclaim policy beyond the watchdog, network sysctls/BBR, `kho` boot changes, hardware watchdog policy, and core-dump service changes. They carry boot, firmware, privacy, conflicting-evidence, or workload-specific risks that are not appropriate for a one-click experimental toggle yet.
 
 <a id="tuning-reference"></a>
 
@@ -314,8 +314,8 @@ Higher-risk research leads are still **not automated**: alternative 64 KiB kerne
 | `persistence` | explicit target | `nvidia-persistenced` enabled | Reduces repeated GPU initialisation latency at a small idle cost. | `sudo sparktuner apply persistence`; `reset persistence` |
 | `kdump` | explicit target | crashkernel/kdump disabled | Reclaims crashkernel memory after reboot, at the cost of kernel crash dumps. | `sudo sparktuner apply kdump`; `reset kdump` + reboot |
 | `protect` | explicit target | memory/CPU/IO weighting | Protects the SSH listener, journald, and user slice with weighting only. It deliberately avoids strong SSH OOM-score protection because SSH-launched workloads can inherit it. | `sudo sparktuner apply protect`; `reset protect` |
-| `driver` | explicit target | coherent memory mode | Optionally sets NVIDIA `NVreg_CoherentGPUMemoryMode=numa`, or returns to the driver default. Reboot/initramfs-dependent and workload-specific. | `sudo sparktuner apply driver --coherent-mode numa`; `reset driver` |
-| `cppc` | explicit target | `auto_sel_mode=1` | Enables CPPC auto-selection only when the kernel exposes the parameter and it is currently disabled. Reboot/initramfs-dependent. | `sudo sparktuner apply cppc`; `reset cppc` |
+| `driver` | explicit target | coherent memory mode | Optionally sets NVIDIA `NVreg_CoherentGPUMemoryMode=numa`, or returns to the driver default. Conflicting user modprobe configuration is refused rather than guessed. Reboot/initramfs-dependent and workload-specific. | `sudo sparktuner apply driver --coherent-mode numa`; `reset driver` |
+| `cppc` | explicit target | `auto_sel_mode=1` | Enables or persists CPPC auto-selection when the kernel exposes the module parameter. Built-in kernels and conflicting user modprobe configuration are refused rather than guessed. Reboot/initramfs-dependent. | `sudo sparktuner apply cppc`; `reset cppc` |
 | `firmware` | manual only | manual | Runs `fwupdmgr refresh` and `fwupdmgr upgrade`. | no rollback |
 | `clean` | manual only | manual | Drops caches and compacts memory once before a large load. | no persistent change |
 
@@ -502,7 +502,7 @@ Important caveats:
 - The watchdog compacts only when order-10 free blocks are scarce, more than 12 GiB is conservatively available, and at least five minutes have passed since the previous compaction. Compaction can still briefly stall the machine. earlyoom remains useful only as a backstop: its kernel `oom_score` victim selection can still be wrong for NVIDIA UMA allocations, especially in expert RAM-only mode.
 - Docker hardening can restart Docker and interrupt running containers. Existing `/etc/docker/daemon.json` values win over the packaged defaults.
 - `kdump` trades kernel crash diagnostics for memory headroom. It is explicit-only and never part of `setup`.
-- Network status only diagnoses ConnectX-7 MTU and link state; it never changes MTU, netplan, subnets, or routes.
+- Network status diagnoses ConnectX-7 Ethernet MTU/link state and exposed RoCE MTU; it never changes MTU, netplan, subnets, routes, or kernel boot parameters. Community multi-node evidence around `kho=off`, kernel 7.0.0-1019, and later kernel/driver combinations is conflicting, so `doctor` surfaces the caveat only as validation guidance.
 - Larger read-ahead helps sequential eager/no-mmap model loads. It does not fix mmap page-fault overhead.
 - Do not purge the desktop as a substitute for headless boot; package dependency cascades can remove Spark platform packages.
 - Firmware/OTA updates can re-enable disabled services; run `sparktuner status` after major updates.
@@ -528,6 +528,9 @@ This utility packages community research; it does not claim those discoveries as
 | Wi-Fi power-save disable and NVIDIA persistence mode | eous | [dgx-spark-tune](https://github.com/eous/dgx-spark-tune) |
 | kdump/crashkernel memory reclaim option | Marcin Junczys-Dowmunt | [Recovering 4.1 GiB of RAM on NVIDIA DGX Spark](https://www.junczys.net/blog/recovering-4-1-gib-dgx-spark/) |
 | ConnectX-7 network diagnostics | sparkrun · kernelsparks · Kdurazzo | [sparkrun networking guide](https://sparkrun.dev/getting-started/networking/) · [cluster ports, cables, and topologies](https://kernelsparks.com/posts/dgx-spark-cluster-ports-cables-topologies/) · [dual-Spark cluster guide](https://github.com/Kdurazzo/dual-dgx-spark-config-guide) |
+| Unified-memory cgroup/device-memory evidence and forensic diagnostics | lcasarin-maker/blackbox · ktaolab/gpu-oom-guard · Alan Turing Institute preflight | [blackbox](https://github.com/lcasarin-maker/blackbox) · [gpu-oom-guard](https://github.com/ktaolab/gpu-oom-guard) · [preflight](https://github.com/alan-turing-institute/preflight) |
+| ConnectX/RoCE MTU, `kho`, and 64 KiB-kernel caveats | Christopher Owen · kindlingai | [dgx-spark-networking](https://github.com/christopherowen/dgx-spark-networking) · [kindling-spark-os](https://github.com/kindlingai/kindling-spark-os) |
+| Swap/zswap/page-cluster/memory-reclaim research lead | Chiron Courseworks | [DGX-Spark-Swap-Tuning](https://github.com/Chiron-Courseworks/DGX-Spark-Swap-Tuning) |
 | Display memory reservation | NVIDIA documentation · al-engr production operators | [DGX Spark UEFI settings](https://docs.nvidia.com/dgx/dgx-spark/uefi-settings.html) · [DGX Spark — How We Run Them](https://al-engr.com/dgx-spark-how-we-run-them.html) |
 | NVMe read-ahead 8192 | sumitg, NVIDIA forum | [Slow mmap/model-loading thread, post 11](https://forums.developer.nvidia.com/t/very-slow-mmap-on-dgx-spark-that-affects-model-loading-questions-to-nvidia/349886/11) |
 | Headless boot and idle-service reduction | jetspark · Techno Tim ([@TechnoTimLive](https://x.com/TechnoTimLive)) · Sggin1 | [Let's optimize DGX Spark](https://forums.developer.nvidia.com/t/lets-optimize-dgx-spark/387929) · [Ubuntu Server on DGX Spark](https://technotim.com/posts/ubuntu-gb10/) · [Memory creep on DGX Spark](https://forums.developer.nvidia.com/t/memory-creep-on-dgx-spark-where-your-128-gb-actually-goes-and-how-to-stop-it/364886) |
