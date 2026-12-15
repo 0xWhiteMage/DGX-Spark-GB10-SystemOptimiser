@@ -6,7 +6,7 @@
     "critical": 0,
     "high": 0,
     "medium": 0,
-    "low": 9,
+    "low": 10,
     "info": 4
   },
   "meta": {
@@ -17,18 +17,18 @@
     "mode": "docker (--network none, read-only)",
     "profile": "balanced",
     "files": 20,
-    "seconds": 11.2,
-    "scanned_at": "2026-12-15T17:08:12Z",
+    "seconds": 9.7,
+    "scanned_at": "2026-12-15T18:43:35Z",
     "tools": {
       "gitleaks": {
         "findings": 0,
-        "seconds": 1.0,
+        "seconds": 0.5,
         "ok": true,
         "version": "8.30.1"
       },
       "semgrep": {
         "findings": 0,
-        "seconds": 2.7,
+        "seconds": 2.1,
         "ok": true,
         "version": "1.188.0"
       },
@@ -39,14 +39,14 @@
         "version": "3.2.0"
       },
       "bandit": {
-        "findings": 6,
-        "seconds": 1.5,
+        "findings": 7,
+        "seconds": 1.0,
         "ok": true,
         "version": "1.9.4"
       },
       "agent-checks": {
         "findings": 15,
-        "seconds": 5.7,
+        "seconds": 3.8,
         "ok": true,
         "files": 20
       },
@@ -106,7 +106,7 @@
         "critical": 0,
         "high": 0,
         "medium": 0,
-        "low": 9,
+        "low": 10,
         "info": 4
       }
     },
@@ -316,7 +316,7 @@
         {
           "value": "example.invalid",
           "file": "tests/test_sparktuner.py",
-          "line": 4352,
+          "line": 4513,
           "count": 2,
           "doc": false,
           "test": true,
@@ -730,8 +730,8 @@
         {
           "value": "exec(",
           "file": "tests/test_sparktuner.py",
-          "line": 4286,
-          "count": 1,
+          "line": 4436,
+          "count": 2,
           "doc": false,
           "test": true,
           "verified": false,
@@ -740,7 +740,7 @@
         {
           "value": "subprocess.run",
           "file": "tests/test_sparktuner.py",
-          "line": 4653,
+          "line": 4851,
           "count": 1,
           "doc": false,
           "test": true,
@@ -754,9 +754,9 @@
     "coverage": {
       "files_total": 20,
       "files_scanned": 11,
-      "bytes_total": 1508016,
-      "bytes_scanned": 588189,
-      "bytes_scanned_pct": 39.0,
+      "bytes_total": 1528217,
+      "bytes_scanned": 600482,
+      "bytes_scanned_pct": 39.3,
       "skipped": {
         "archive": 0,
         "binary": 0,
@@ -788,7 +788,7 @@
     },
     "evidence": {
       "counts": {
-        "static": 13,
+        "static": 14,
         "manifest": 0,
         "dependency": 0,
         "api": 0,
@@ -919,9 +919,9 @@
     "image_ref": "ghcr.io/javierbits/repobeagle:v1.205.0",
     "image_digest": "ghcr.io/javierbits/repobeagle@sha256:3c8d2d88be8508a71d4c941e9fcf4b911150b5bd13423e9f95b361ec6f0528f2",
     "toolchain_ref": "04f272460f6c36b5debb90ce8a03b927800a9bae",
-    "run_url": "https://github.com/0xWhiteMage/DGX-Spark-GB10-SystemOptimiser/actions/runs/49598284194",
+    "run_url": "https://github.com/0xWhiteMage/DGX-Spark-GB10-SystemOptimiser/actions/runs/49618267231",
     "scanned_repo": "0xWhiteMage/DGX-Spark-GB10-SystemOptimiser",
-    "scanned_sha": "52977fb8d18b67627f43b2ef4aeaa1a9c852af70"
+    "scanned_sha": "1b2afa9bf880eb5815cab087d3ea7b6b2f04d654"
   },
   "privacy_summary": {
     "pii": [
@@ -946,9 +946,9 @@
       "severity": "low",
       "rule": "Bandit B404",
       "file": "tests/test_sparktuner.py",
-      "line": 8,
+      "line": 9,
       "title": "Bandit B404: blacklist",
-      "snippet": "7 import struct 8 import subprocess 9 import sys",
+      "snippet": "8 import struct 9 import subprocess 10 import sys",
       "meaning": "Consider possible security implications associated with the subprocess module.",
       "evidence": "static",
       "remediation": "read the bandit rule documentation for the flagged call and fix the call site",
@@ -959,9 +959,9 @@
       "severity": "low",
       "rule": "Bandit B105",
       "file": "tests/test_sparktuner.py",
-      "line": 3249,
+      "line": 3347,
       "title": "Bandit B105: hardcoded_password_string",
-      "snippet": "3248 args = self.wizard_args() 3249 args.ssh_password_text = \"samepassword\" 3250 args.ssh_password_auth = True",
+      "snippet": "3346 args = self.wizard_args() 3347 args.ssh_password_text = \"samepassword\" 3348 args.ssh_password_auth = True",
       "meaning": "Possible hardcoded password: 'samepassword'",
       "evidence": "static",
       "remediation": "read the bandit rule documentation for the flagged call and fix the call site",
@@ -972,9 +972,9 @@
       "severity": "low",
       "rule": "Bandit B105",
       "file": "tests/test_sparktuner.py",
-      "line": 3252,
+      "line": 3350,
       "title": "Bandit B105: hardcoded_password_string",
-      "snippet": "3251 self.assertEqual(mod.sudo_password_value(args), \"samepassword\") 3252 args.sudo_password_text = \"different\" 3253 self.assertEqual(mod.sudo_password_value(ar",
+      "snippet": "3349 self.assertEqual(mod.sudo_password_value(args), \"samepassword\") 3350 args.sudo_password_text = \"different\" 3351 self.assertEqual(mod.sudo_password_value(ar",
       "meaning": "Possible hardcoded password: 'different'",
       "evidence": "static",
       "remediation": "read the bandit rule documentation for the flagged call and fix the call site",
@@ -985,9 +985,22 @@
       "severity": "low",
       "rule": "Bandit B105",
       "file": "tests/test_sparktuner.py",
-      "line": 4435,
+      "line": 3355,
       "title": "Bandit B105: hardcoded_password_string",
-      "snippet": "4434 args = self.wizard_args(host=\"user@spark\", dry_run=False) 4435 args.sudo_password_text = \"bad-test-only\" 4436 info = {\"error\": \"\", \"linux\": True, \"apple_si",
+      "snippet": "3354 args = self.wizard_args() 3355 args.ssh_password_text = \"samepassword\" 3356 args.ssh_password_auth = True",
+      "meaning": "Possible hardcoded password: 'samepassword'",
+      "evidence": "static",
+      "remediation": "read the bandit rule documentation for the flagged call and fix the call site",
+      "owner": "unowned"
+    },
+    {
+      "tool": "bandit",
+      "severity": "low",
+      "rule": "Bandit B105",
+      "file": "tests/test_sparktuner.py",
+      "line": 4633,
+      "title": "Bandit B105: hardcoded_password_string",
+      "snippet": "4632 args = self.wizard_args(host=\"user@spark\", dry_run=False) 4633 args.sudo_password_text = \"bad-test-only\" 4634 info = {\"error\": \"\", \"linux\": True, \"apple_si",
       "meaning": "Possible hardcoded password: 'bad-test-only'",
       "evidence": "static",
       "remediation": "read the bandit rule documentation for the flagged call and fix the call site",
@@ -998,9 +1011,9 @@
       "severity": "low",
       "rule": "Bandit B607",
       "file": "tests/test_sparktuner.py",
-      "line": 4653,
+      "line": 4851,
       "title": "Bandit B607: start_process_with_partial_path",
-      "snippet": "4652 inner = shlex.split(mod.SSH_PROBE_SCRIPT)[2] 4653 result = subprocess.run([\"sh\", \"-n\"], input=inner, text=True, capture_output=True, check=False) 4654 self",
+      "snippet": "4850 inner = shlex.split(mod.SSH_PROBE_SCRIPT)[2] 4851 result = subprocess.run([\"sh\", \"-n\"], input=inner, text=True, capture_output=True, check=False) 4852 self",
       "meaning": "Starting a process with a partial executable path",
       "evidence": "static",
       "remediation": "read the bandit rule documentation for the flagged call and fix the call site",
@@ -1011,9 +1024,9 @@
       "severity": "low",
       "rule": "Bandit B603",
       "file": "tests/test_sparktuner.py",
-      "line": 4653,
+      "line": 4851,
       "title": "Bandit B603: subprocess_without_shell_equals_true",
-      "snippet": "4652 inner = shlex.split(mod.SSH_PROBE_SCRIPT)[2] 4653 result = subprocess.run([\"sh\", \"-n\"], input=inner, text=True, capture_output=True, check=False) 4654 self",
+      "snippet": "4850 inner = shlex.split(mod.SSH_PROBE_SCRIPT)[2] 4851 result = subprocess.run([\"sh\", \"-n\"], input=inner, text=True, capture_output=True, check=False) 4852 self",
       "meaning": "subprocess call - check for execution of untrusted input.",
       "evidence": "static",
       "remediation": "read the bandit rule documentation for the flagged call and fix the call site",
@@ -1024,7 +1037,7 @@
       "severity": "low",
       "rule": "pii-log",
       "file": "sparktuner",
-      "line": 10463,
+      "line": 10611,
       "title": "pii-log: log line with PII",
       "snippet": "print(\" platform: mobile/workstation cards may reject `nvidia-smi -pl` depending on driver/VBIOS/platform design; use the vendor platform profile instead of for",
       "meaning": "A log/print statement names personal data: it can end up in log files, log shippers and crash reports.",
@@ -1037,7 +1050,7 @@
       "severity": "low",
       "rule": "pii-log",
       "file": "sparktuner",
-      "line": 10314,
+      "line": 10462,
       "title": "pii-log: logged object likely containing PII",
       "snippet": "print(\" ACPI platform profile: \" + snapshot[\"platform_profile\"])",
       "meaning": "The logged argument name suggests personal data (user/account/profile/\u2026); verify the destination and retention.",
@@ -1051,7 +1064,7 @@
       "rule": "Coverage-low",
       "file": "(repo)",
       "line": 0,
-      "title": "Coverage-low: only 39.0% of source bytes were inspected",
+      "title": "Coverage-low: only 39.3% of source bytes were inspected",
       "snippet": "11/20 files",
       "meaning": "Large or unsupported files are skipped, so a GREEN verdict over them is not evidence of safety.",
       "evidence": "static",
@@ -1076,7 +1089,7 @@
       "severity": "info",
       "rule": "external-endpoint",
       "file": "tests/test_sparktuner.py",
-      "line": 4457,
+      "line": 4655,
       "title": "external-endpoint: kearugalabs.com",
       "snippet": "self.assertEqual(mod.COMPANY_URL, \"https://kearugalabs.com\")",
       "meaning": "Unknown third-party host kearugalabs.com: test fixture URL.",
@@ -1088,7 +1101,7 @@
       "severity": "info",
       "rule": "external-endpoint",
       "file": "tests/test_sparktuner.py",
-      "line": 4456,
+      "line": 4654,
       "title": "external-endpoint: x.com",
       "snippet": "self.assertEqual(mod.X_URL, \"https://x.com/0xWhiteMage\")",
       "meaning": "Network destination x.com (known platform/infrastructure).",
@@ -1297,7 +1310,7 @@
       }
     }
   ],
-  "raw_findings_count": 22,
+  "raw_findings_count": 23,
   "notes": [
     "guarddog: no python/npm package manifest at repo root (skipped)",
     "suppressed 9 finding(s) via .repobeagleignore: data-retention, gha-write-permissions, pii-email, referrer-policy, upload-limit",
