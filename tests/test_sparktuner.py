@@ -101,6 +101,14 @@ class UtilityTests(unittest.TestCase):
         self.assertEqual(mod.parse_cpu_value(" uncapped "), "uncapped")
         self.assertEqual(mod.parse_gpu_value("uncapped "), "uncapped")
 
+    def test_display_request_verifies_efi_readback(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "NvidiaDispFrmReq-test"
+            def bad_write(path, payload, dry_run):
+                path.write_bytes(b"wrong")
+            with mock.patch.object(mod, "DISPLAY_REQUEST", path), mock.patch.object(mod, "display_request_immutable", return_value=False), mock.patch.object(mod, "write_bytes_change", side_effect=bad_write), self.assertRaisesRegex(RuntimeError, "readback did not match"):
+                mod.write_display_request(b"\x07\x00\x00\x00\x01", False)
+
     def test_display_gb_suffix_is_normalised_before_validation(self):
         args = mod.build_parser().parse_args(["setup", "--display", "0.5GB"])
         mod.validate_tune_options(args)
@@ -209,6 +217,16 @@ class UtilityTests(unittest.TestCase):
             return completed, [{}], 1.0, []
         def fake_shell(command, timeout, cancel=None):
             return subprocess.CompletedProcess([], 0, "tokens_per_second=42\n", "17\n")
+        with mock.patch.object(mod, "run_monitored", side_effect=fake_monitor), mock.patch.object(mod, "run_benchmark_shell", side_effect=fake_shell):
+            row = mod.run_inference_once("benchmark", 30)
+        self.assertEqual(row["tokens_per_second"], 42.0)
+
+    def test_inference_explicit_stderr_result_wins_over_stdout_numeric_noise(self):
+        def fake_monitor(operation):
+            completed = operation()
+            return completed, [{}], 1.0, []
+        def fake_shell(command, timeout, cancel=None):
+            return subprocess.CompletedProcess([], 0, "17\n", "tokens_per_second=42\n")
         with mock.patch.object(mod, "run_monitored", side_effect=fake_monitor), mock.patch.object(mod, "run_benchmark_shell", side_effect=fake_shell):
             row = mod.run_inference_once("benchmark", 30)
         self.assertEqual(row["tokens_per_second"], 42.0)
@@ -589,13 +607,14 @@ class UtilityTests(unittest.TestCase):
         self.assertIn(["systemctl", "disable", "--now", "normal.service"], commands)
         self.assertNotIn(["systemctl", "disable", "--now", "static.service"], commands)
 
-    def test_apply_services_stops_masked_units_without_disable(self):
-        state = {}
-        with mock.patch.object(mod, "unit_exists", side_effect=[True, False]), mock.patch.object(mod, "selected_services", return_value=["masked.service"]), mock.patch.object(mod, "unit_state", return_value={"enabled": "masked", "active": "inactive"}), mock.patch.object(mod, "run_change") as run:
-            mod.apply_services("standard", False, "vendor", True, state)
-        commands = [call.args[0] for call in run.call_args_list]
-        self.assertIn(["systemctl", "stop", "masked.service"], commands)
-        self.assertNotIn(["systemctl", "disable", "--now", "masked.service"], commands)
+    def test_apply_services_stops_non_disableable_units_without_disable(self):
+        for enabled in ("masked", "masked-runtime", "linked", "linked-runtime", "alias"):
+            state = {}
+            with self.subTest(enabled=enabled), mock.patch.object(mod, "unit_exists", side_effect=[True, False]), mock.patch.object(mod, "selected_services", return_value=["special.service"]), mock.patch.object(mod, "unit_state", return_value={"enabled": enabled, "active": "inactive"}), mock.patch.object(mod, "run_change") as run:
+                mod.apply_services("standard", False, "vendor", True, state)
+            commands = [call.args[0] for call in run.call_args_list]
+            self.assertIn(["systemctl", "stop", "special.service"], commands)
+            self.assertNotIn(["systemctl", "disable", "--now", "special.service"], commands)
 
     def test_apply_services_writes_custom_fwupd_schedule(self):
         state = {}
@@ -658,6 +677,14 @@ class UtilityTests(unittest.TestCase):
         text = mod.cpu_helper_text()
         self.assertIn('/sys/devices/system/cpu/cpufreq', text)
         self.assertIn('"$hwmax" -gt 3000000', text)
+
+    def test_display_value_accepts_spaced_gb_suffix(self):
+        self.assertEqual(mod.display_value("0.5 GB"), "0.5")
+        self.assertEqual(mod.display_value(" 2gb "), "2")
+
+    def test_empty_gpu_index_list_has_a_specific_error(self):
+        with self.assertRaisesRegex(SystemExit, "at least one GPU index"):
+            mod.parse_gpu_indices(",,,", [{"index": 0}])
 
     def test_memory_sysctl_values(self):
         text = mod.memory_sysctl_text(512, 100)
@@ -789,6 +816,7 @@ class UtilityTests(unittest.TestCase):
         self.assertIn("SPARKTUNER_MEMGUARD_KILL", script)
         self.assertIn("memory.reclaim", script)
         self.assertIn("nvmlDeviceGetComputeRunningProcesses_v3", script)
+        self.assertIn("entry_count.value > size and size < 8192", script)
         self.assertIn("psi_percentages", script)
         self.assertIn("mlockall", script)
         unit = mod.memory_watchdog_unit_text()
@@ -1260,6 +1288,22 @@ class UtilityTests(unittest.TestCase):
         self.assertEqual(row["power_max_path"], hwmon / "power1_max")
         self.assertIn("PCIe 16.0 GT/s PCIe x16/max 16.0 GT/s PCIe x16", mod.intel_inventory_line(row))
         self.assertIn("resize-capable", row["rebar"])
+
+    def test_intel_gpu_inventory_selects_powercap_hwmon_not_first_hwmon(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            device = root / "0000:03:00.0"
+            plain = device / "hwmon" / "hwmon0"
+            power = device / "hwmon" / "hwmon1"
+            power.mkdir(parents=True)
+            plain.mkdir(parents=True)
+            (device / "vendor").write_text("0x8086\n")
+            (device / "class").write_text("0x030000\n")
+            (power / "power1_max").write_text("190000000\n")
+            (power / "power1_rated_max").write_text("225000000\n")
+            rows = mod.intel_gpu_inventory(pci_root=root)
+        self.assertEqual(rows[0]["power_max_path"], power / "power1_max")
+        self.assertEqual(rows[0]["power_max_micro"], 190000000)
 
     def test_nvidia_resizable_bar_states_parse_optional_query(self):
         result = subprocess.CompletedProcess(["nvidia-smi"], 0, "0, Enabled\n1, Disabled\n", "")
@@ -2709,7 +2753,8 @@ yes
             state = {"originals": {mod.file_original_key(unit): None, "gpu_power_limits": {"0": 350.0}}, "applied_targets": ["power"]}
             args = types.SimpleNamespace(host=None, dry_run=False, targets=["power"], interrupted_rollback=False)
             commands = []
-            with mock.patch.object(mod, "GPU_POWER_UNIT", unit), mock.patch.object(mod.shutil, "which", return_value="/usr/bin/nvidia-smi"), mock.patch.object(mod, "run_change", side_effect=lambda cmd, dry, **kwargs: commands.append(cmd)), mock.patch.object(mod, "require_root"), mock.patch.object(mod, "load_state", return_value=state), mock.patch.object(mod, "save_state"), contextlib.redirect_stdout(io.StringIO()):
+            inventory = [{"index": 0, "uuid": "", "pci_bus_id": "", "power_limit": 350.0}]
+            with mock.patch.object(mod, "GPU_POWER_UNIT", unit), mock.patch.object(mod.shutil, "which", return_value="/usr/bin/nvidia-smi"), mock.patch.object(mod, "nvidia_gpu_inventory", return_value=inventory), mock.patch.object(mod, "run_change", side_effect=lambda cmd, dry, **kwargs: commands.append(cmd)), mock.patch.object(mod, "require_root"), mock.patch.object(mod, "load_state", return_value=state), mock.patch.object(mod, "save_state"), contextlib.redirect_stdout(io.StringIO()):
                 mod._undo_unlocked(args)
             self.assertFalse(unit.exists())
             self.assertIn(["/usr/bin/nvidia-smi", "-i", "0", "-pl", "350"], commands)
@@ -3099,6 +3144,14 @@ yes
     def test_apply_protect_supports_sshd_service_unit_names(self):
         state = {"originals": {}}
         with mock.patch.object(mod, "unit_exists", side_effect=lambda unit: unit in {"sshd.service", "systemd-journald.service"}), mock.patch.object(mod, "unit_state", return_value={"active": "active"}), mock.patch.object(mod, "write_change") as write, mock.patch.object(mod, "run_change"):
+            mod.apply_protect(True, state)
+        self.assertIn(mod.PROTECT_SSHD_DROPIN, [call.args[0] for call in write.call_args_list])
+        self.assertNotIn(mod.PROTECT_SSH_DROPIN, [call.args[0] for call in write.call_args_list])
+
+    def test_apply_protect_prefers_active_sshd_over_inactive_alias(self):
+        state = {"originals": {}}
+        states = {"ssh.service": {"active": "inactive", "enabled": "static"}, "sshd.service": {"active": "active", "enabled": "enabled"}}
+        with mock.patch.object(mod, "unit_exists", side_effect=lambda unit: unit in {"ssh.service", "sshd.service", "systemd-journald.service"}), mock.patch.object(mod, "unit_state", side_effect=lambda unit: states.get(unit, {})), mock.patch.object(mod, "write_change") as write, mock.patch.object(mod, "run_change"):
             mod.apply_protect(True, state)
         self.assertIn(mod.PROTECT_SSHD_DROPIN, [call.args[0] for call in write.call_args_list])
         self.assertNotIn(mod.PROTECT_SSH_DROPIN, [call.args[0] for call in write.call_args_list])
@@ -3779,6 +3832,7 @@ yes
             mod.remote_apply("user@spark", ["cpu", "gpu"], args, line_callback=lambda line: None)
         self.assertEqual(stream.call_count, 1)
         self.assertIn("apply cpu gpu", stream.call_args.args[1])
+        self.assertEqual(stream.call_args.kwargs.get("timeout"), 900)
 
     def test_remote_apply_cancellation_stops_before_next_target(self):
         args = self.wizard_args(host="user@spark", dry_run=False)
@@ -3974,7 +4028,9 @@ yes
         with tempfile.TemporaryDirectory() as tmp:
             request = Path(tmp) / "request"
             request.write_bytes(b"old")
-            with mock.patch.object(mod, "DISPLAY_REQUEST", request), mock.patch.object(mod, "display_request_immutable", return_value=True), mock.patch.object(mod, "run_change", side_effect=record), mock.patch.object(mod, "write_bytes_change"):
+            def write_payload(_path, payload, _dry_run):
+                request.write_bytes(payload)
+            with mock.patch.object(mod, "DISPLAY_REQUEST", request), mock.patch.object(mod, "display_request_immutable", return_value=True), mock.patch.object(mod, "run_change", side_effect=record), mock.patch.object(mod, "write_bytes_change", side_effect=write_payload):
                 mod.write_display_request(b"payload", False)
         self.assertEqual(calls[0][:2], ["chattr", "-i"])
         self.assertEqual(calls[-1][:2], ["chattr", "+i"])
@@ -4369,7 +4425,7 @@ yes
             self.assertTrue(chown.called)
             self.assertTrue(any(call.args[0] == path and call.args[1] == 0o4755 for call in chmod.call_args_list))
 
-    def test_write_captured_content_restores_xattrs_before_final_owner_mode(self):
+    def test_write_captured_content_restores_xattrs_after_final_owner_mode(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "managed"
             path.write_text("new")
@@ -4383,8 +4439,9 @@ yes
             xattrs = {"user.test": "eWVz"}
             with mock.patch.object(mod.os, "setxattr", record("setxattr")), mock.patch.object(mod.os, "listxattr", record("listxattr")), mock.patch.object(mod.os, "chown", record("chown")), mock.patch.object(mod.os, "chmod", record("chmod")):
                 mod.write_captured_content(path, "old", False, {"mode": 0o4755, "uid": 0, "gid": 0, "xattrs": xattrs})
-            self.assertLess(order.index("setxattr"), order.index("chown"))
-            self.assertLess(order.index("chown"), len(order) - 1 - order[::-1].index("chmod"))
+            chmod_index = len(order) - 1 - order[::-1].index("chmod")
+            self.assertLess(order.index("chown"), chmod_index)
+            self.assertLess(chmod_index, order.index("setxattr"))
 
     def test_file_snapshot_restores_binary_mode_owner_and_xattr(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -4776,6 +4833,46 @@ yes
         commands = [call.args[0] for call in run.call_args_list]
         self.assertNotIn(["systemctl", "restart", "chrony"], commands)
 
+    def test_ssh_recovery_rejects_static_service_without_boot_enabled_socket(self):
+        states = {"ssh.service": {"enabled": "static", "active": "active"}}
+        with mock.patch.object(mod, "unit_exists", side_effect=lambda unit: unit in states), mock.patch.object(mod, "unit_state", side_effect=lambda unit: states.get(unit, {})):
+            self.assertFalse(mod.ssh_recovery_available())
+
+    def test_ssh_recovery_accepts_static_socket_activation(self):
+        states = {"ssh.socket": {"enabled": "static", "active": "active"}}
+        with mock.patch.object(mod, "unit_exists", side_effect=lambda unit: unit in states), mock.patch.object(mod, "unit_state", side_effect=lambda unit: states.get(unit, {})):
+            self.assertTrue(mod.ssh_recovery_available())
+
+    def test_replacing_benchmark_report_moves_it_newest_before_pruning(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "benchmark.json"
+            mod.save_benchmark_report({"report_id": "active", "kind": "apply"}, path)
+            for index in range(10):
+                mod.save_benchmark_report({"report_id": f"other-{index}", "kind": "bench"}, path)
+            mod.save_benchmark_report({"report_id": "active", "kind": "apply", "targets": []}, path, replace=True)
+            ids = [report.get("report_id") for report in mod.load_benchmark_reports(path)]
+        self.assertIn("active", ids)
+        self.assertEqual(ids[-1], "active")
+
+    def test_apply_time_does_not_record_newly_installed_chrony_as_original(self):
+        state = {"originals": {}}
+        existing = set()
+        def fake_unit_exists(unit):
+            return unit in existing
+        def fake_install(packages, dry_run):
+            existing.add("chrony.service")
+        with tempfile.TemporaryDirectory() as directory:
+            conf = Path(directory) / "chrony.conf"
+            conf.write_text("rtcsync\n")
+            confd = Path(directory) / "conf.d"
+            confd.mkdir()
+            real_exists = type(Path()).exists
+            with mock.patch.object(mod.shutil, "which", return_value=None), mock.patch.object(type(Path()), "exists", autospec=True) as path_exists:
+                path_exists.side_effect = lambda path: real_exists(path) if str(path) != "/usr/sbin/chronyd" else False
+                with mock.patch.object(mod, "apt_install", side_effect=fake_install), mock.patch.object(mod, "CHRONY_CONF", conf), mock.patch.object(mod, "CHRONY_CONF_D", confd), mock.patch.object(mod, "unit_exists", side_effect=fake_unit_exists), mock.patch.object(mod, "unit_state", return_value={"enabled": "enabled", "active": "active"}), mock.patch.object(mod, "run_change"):
+                    mod.apply_time(False, state)
+        self.assertNotIn("service.chrony.service", state["originals"])
+
     def test_undo_time_disables_chrony_when_apply_installed_it(self):
         originals = {"chrony_conf": "rtcsync\n"}
         args = types.SimpleNamespace(targets=["time"], host=None, dry_run=True)
@@ -4845,6 +4942,19 @@ yes
         self.assertNotIn('EARLYOOM_ARGS="old"', text)
         self.assertEqual(text.count("EARLYOOM_ARGS="), 1)
 
+    def test_cpu_undo_verifies_cpufreq_restoration(self):
+        source = Path("sparktuner").read_text()
+        self.assertIn("kernel reported {actual!r} after restoring {value!r}", source)
+
+    def test_gpu_undo_verifies_clock_and_power_restoration(self):
+        source = Path("sparktuner").read_text()
+        self.assertIn("driver reported locked clock {actual} MHz after restoring {expected} MHz", source)
+        self.assertIn("after restoring {fmt_watts(float(watts))} W", source)
+
+    def test_memory_undo_verifies_sysctl_restoration(self):
+        source = Path("sparktuner").read_text()
+        self.assertIn("kernel reported {current!r} after restoring {desired}", source)
+
     def test_cpu_uncapped_verifies_runtime_frequency_restoration(self):
         source = Path("sparktuner").read_text()
         self.assertIn("kernel reported {actual!r} after restoring", source)
@@ -4865,14 +4975,20 @@ yes
         with mock.patch.object(mod, "require_root"), mock.patch.object(mod, "load_state", return_value=state), mock.patch.object(mod, "save_state"), mock.patch.object(mod, "run_change"), mock.patch.object(mod, "restore_file_original", return_value=False), contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()), self.assertRaisesRegex(RuntimeError, "CPU undo incomplete"):
             mod._undo_unlocked(args)
 
-    def test_undo_cpu_restores_max_before_min(self):
+    def test_undo_cpu_dry_run_shows_safe_cpufreq_restore_order(self):
         originals = {"cpu_policies": {"policy0": {"scaling_min": 3500000, "scaling_max": 3900000, "governor": "schedutil"}}}
         args = types.SimpleNamespace(targets=["cpu"], host=None, dry_run=True)
         output = io.StringIO()
         with mock.patch.object(mod, "load_state", return_value={"originals": originals}), contextlib.redirect_stdout(output):
             mod.undo(args)
         text = output.getvalue()
-        self.assertLess(text.index("scaling_max_freq"), text.index("scaling_min_freq"))
+        self.assertLess(text.index("scaling_min_freq"), text.index("scaling_max_freq"))
+
+    def test_cpufreq_restore_order_expands_or_shrinks_frequency_envelope_safely(self):
+        row = {"scaling_min": 3500000, "scaling_max": 3900000}
+        self.assertEqual(mod.cpufreq_restore_order(row, 400000, 3000000), ["scaling_max", "scaling_min", "governor"])
+        row = {"scaling_min": 400000, "scaling_max": 3000000}
+        self.assertEqual(mod.cpufreq_restore_order(row, 3500000, 3900000), ["scaling_min", "scaling_max", "governor"])
 
 
 
@@ -5435,6 +5551,11 @@ class PlatformCorrectnessRegressionTests(unittest.TestCase):
     def test_gpu_power_unit_entries_parse_indexed_and_all_gpu_commands(self):
         text = "ExecStart=/usr/bin/nvidia-smi -pl 350.5\nExecStart=/usr/bin/nvidia-smi -i 1 -pl 250\n"
         self.assertEqual(mod.gpu_power_unit_entries(text), {None: 350.5, "1": 250.0})
+
+    def test_gpu_power_unit_round_trips_all_gpu_shell_command(self):
+        unit = mod.gpu_power_unit_text([(None, 275.0)])
+        self.assertNotIn("-i None", unit)
+        self.assertEqual(mod.gpu_power_unit_entries(unit), {None: 275.0})
 
     def test_gpu_clock_unit_description_includes_distinct_values_once(self):
         unit = mod.gpu_clock_unit_text([(0, 2200), (1, 1800), (2, 2200)])

@@ -199,7 +199,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - The watchdog no longer broadly protects `java` processes by default, which could have hidden runaway inference services from victim selection; spaced `EARLYOOM_ARGS` assignments are also replaced correctly.
 - NVIDIA power/clock writes, CPU frequency restoration, memory sysctls, THP writes, and rollback paths now verify kernel/driver readback; incomplete THP sysfs controls and built-in NVIDIA kernel drivers are rejected instead of producing partial or ineffective experiments.
 - Remote SSH interruption, exceptions, nonzero exits, and timeouts now trigger interrupted-target rollback more consistently; non-streaming remote operations are time-bounded, same-machine/duplicate boot-ID targets are refused, and remote undo no longer takes an irrelevant controller-side lock.
-- Managed-file rollback restores extended attributes before final owner/mode restoration, reapplies permission bits after ownership changes, and refuses files whose xattrs cannot be listed rather than silently losing metadata.
+- Managed-file rollback restores extended attributes after final owner/mode restoration so ownership and permission changes cannot strip ACLs or file capabilities, reapplies permission bits after ownership changes, and refuses files whose xattrs cannot be listed rather than silently losing metadata.
 - The memory watchdog service refuses user-controlled Python interpreters, benchmark shells start in the invoking user's home where possible, the memory-copy benchmark preflights memory headroom, and token parsing prefers explicit token-rate evidence over trailing numeric noise.
 - CLI/service input handling normalises `--display` GB suffixes and whitespace around uncapped CPU/GPU values, and service reduction validates custom fwupd schedule ownership before stopping services.
 - Watchdog compaction startup behaviour, repeat-apply state handling, remote option forwarding, interrupted-apply journaling, managed-file restoration, and target-boundary Ctrl+C handling were hardened across the v0.3 audit.
@@ -207,6 +207,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - Self-update installation validates downloaded payloads, handles checkout/update failure modes more safely, and records install metadata.
 - EFI immutable flags, GRUB crashkernel stripping, firmware-refresh schedules, service restoration, clock rollback, and managed-file rollback fidelity were corrected through focused audit fixes.
 - RepoBeagle test-path findings were resolved; the scanner workflow is pinned to v1.205.0.
+- Rollback now verifies restored memory sysctls, cpufreq values, NVIDIA locked clocks, and NVIDIA power limits instead of trusting writes that the kernel or driver may reject.
+- EFI display-request writes are read back, Intel xe inventory prefers power-cap hwmon devices, watchdog Python interpreters must not be group/other-writable, wildcard NVIDIA power units no longer emit invalid `-i None` commands, and NVML process enumeration cannot grow unbounded.
+- CPU rollback orders cpufreq minimum/maximum restoration dynamically around the current kernel envelope, SSH boot-recovery detection treats static services conservatively, protection targets the active SSH daemon, chrony rollback no longer mistakes a newly installed package for a pre-existing service, and streaming remote apply is time-bounded.
+- Benchmark inference parsing prefers explicit cross-stream token-rate evidence, replacement reports stay newest for retention pruning, empty `--gpu-index` input has a specific error, and spaced `--display 0.5 GB` input is accepted.
 
 ### Security
 

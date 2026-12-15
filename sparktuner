@@ -744,26 +744,28 @@ def write_captured_content(path, content, dry_run, meta=None):
             write_change(path, content, dry_run, mode=mode)
     if dry_run or not meta:
         return
-    wanted_xattrs = meta.get("xattrs", {})
-    if not isinstance(wanted_xattrs, dict):
-        print(f"warning: recorded xattr metadata for {path} is invalid; leaving extended attributes unchanged", file=sys.stderr)
-        wanted_xattrs = None
-    for name, encoded in (wanted_xattrs or {}).items():
+    def restore_xattrs_after_owner_and_mode():
+        wanted_xattrs = meta.get("xattrs", {})
+        if not isinstance(wanted_xattrs, dict):
+            print(f"warning: recorded xattr metadata for {path} is invalid; leaving extended attributes unchanged", file=sys.stderr)
+            return
+        for name, encoded in wanted_xattrs.items():
+            try:
+                if not isinstance(name, str) or not isinstance(encoded, str):
+                    raise TypeError("invalid recorded xattr entry")
+                os.setxattr(path, name, base64.b64decode(encoded, validate=True), follow_symlinks=False)
+            except (AttributeError, PermissionError, OSError, ValueError, TypeError) as exc:
+                print(f"warning: could not restore xattr {name} on {path}: {exc}", file=sys.stderr)
         try:
-            if not isinstance(name, str) or not isinstance(encoded, str):
-                raise TypeError("invalid recorded xattr entry")
-            os.setxattr(path, name, base64.b64decode(encoded, validate=True), follow_symlinks=False)
-        except (AttributeError, PermissionError, OSError, ValueError, TypeError) as exc:
-            print(f"warning: could not restore xattr {name} on {path}: {exc}", file=sys.stderr)
-    try:
-        for name in os.listxattr(path, follow_symlinks=False) if wanted_xattrs is not None else []:
-            if name not in wanted_xattrs:
-                try:
-                    os.removexattr(path, name, follow_symlinks=False)
-                except OSError as exc:
-                    print(f"warning: could not remove extra xattr {name} on {path}: {exc}", file=sys.stderr)
-    except (AttributeError, PermissionError, OSError):
-        pass
+            for name in os.listxattr(path, follow_symlinks=False):
+                if name not in wanted_xattrs:
+                    try:
+                        os.removexattr(path, name, follow_symlinks=False)
+                    except OSError as exc:
+                        print(f"warning: could not remove extra xattr {name} on {path}: {exc}", file=sys.stderr)
+        except (AttributeError, PermissionError, OSError):
+            pass
+
     uid = meta.get("uid", -1)
     gid = meta.get("gid", -1)
     if not isinstance(uid, int) or isinstance(uid, bool) or not isinstance(gid, int) or isinstance(gid, bool):
@@ -778,6 +780,7 @@ def write_captured_content(path, content, dry_run, meta=None):
                     print(f"warning: could not restore permission bits after owner/group restoration for {path}: {exc}", file=sys.stderr)
         except (AttributeError, PermissionError, OSError) as exc:
             print(f"warning: could not restore owner/group for {path}: {exc}", file=sys.stderr)
+    restore_xattrs_after_owner_and_mode()
 
 
 def restore_file_original(originals, path, dry_run):
@@ -2077,7 +2080,7 @@ def remote_argv(remote_path, targets, args, streaming=False, sudo_password=False
     return argv
 
 
-def stream_ssh_lines(host, remote_command, password, line_callback, input_text=None, strict_known=False, jump=None, cancel=None):
+def stream_ssh_lines(host, remote_command, password, line_callback, input_text=None, strict_known=False, jump=None, cancel=None, timeout=None):
     command = ssh_command(host, remote_command, tty=False, password=password, strict_known=strict_known, jump=jump)
     kwargs = ssh_kwargs(password)
     process = subprocess.Popen(
@@ -2138,11 +2141,15 @@ def stream_ssh_lines(host, remote_command, password, line_callback, input_text=N
                 pass
         reader_thread.join(timeout=1)
 
+    deadline = time.monotonic() + timeout if timeout else None
     try:
         while True:
             if cancel is not None and cancel.is_set():
                 stop_process()
                 raise KeyboardInterrupt
+            if deadline is not None and time.monotonic() >= deadline:
+                stop_process()
+                raise RuntimeError(f"remote apply timed out after {timeout}s")
             try:
                 line = lines.get(timeout=0.2)
             except queue.Empty:
@@ -2238,7 +2245,7 @@ def remote_apply(host, targets, args, line_callback=None, strict_known=None):
                     if index == 0:
                         line_callback(f"+ ssh {host}: apply {', '.join(targets)} one target at a time")
                     input_text = sudo_secret + "\n" if sudo_password else None
-                    returncode = stream_ssh_lines(host, remote_command, password, line_callback, input_text, strict_known=strict_known, jump=jump, cancel=cancel)
+                    returncode = stream_ssh_lines(host, remote_command, password, line_callback, input_text, strict_known=strict_known, jump=jump, cancel=cancel, timeout=remote_apply_timeout(target_group, args))
                 else:
                     tty = not sudo_password and not args.dry_run and sys.stdin.isatty()
                     if index == 0:
@@ -3242,9 +3249,13 @@ def intel_gpu_inventory(pci_root=Path("/sys/bus/pci/devices")):
         except OSError:
             pass
         hwmon = None
+        fallback_hwmon = None
         for candidate in sorted((device / "hwmon").glob("hwmon*")):
-            hwmon = candidate
-            break
+            fallback_hwmon = fallback_hwmon or candidate
+            if (candidate / "power1_max").exists() or (candidate / "power1_rated_max").exists():
+                hwmon = candidate
+                break
+        hwmon = hwmon or fallback_hwmon
         rows.append(
             {
                 "pci": device.name,
@@ -3917,6 +3928,8 @@ def chrony_unit_name():
 
 
 def apply_time(dry_run, state):
+    preexisting_chrony = {name for name in ("chrony.service", "chronyd.service") if unit_exists(name)}
+    preexisting_chrony_state = {name: unit_state(name) for name in preexisting_chrony}
     if not (shutil.which("chronyd") or shutil.which("chronyc") or Path("/usr/sbin/chronyd").exists()):
         apt_install(["chrony"], dry_run)
     chrony_unit = chrony_unit_name()
@@ -3943,8 +3956,8 @@ def apply_time(dry_run, state):
         remember(state, "chrony_conf_d_files", snippet_names)
     if unit_exists("systemd-timesyncd.service"):
         remember(state, "service.systemd-timesyncd.service", unit_state("systemd-timesyncd.service"))
-    if unit_exists(chrony_unit):
-        remember(state, f"service.{chrony_unit}", unit_state(chrony_unit))
+    if unit_exists(chrony_unit) and chrony_unit in preexisting_chrony:
+        remember(state, f"service.{chrony_unit}", preexisting_chrony_state[chrony_unit])
     if unit_exists("systemd-timesyncd.service"):
         result = run_change(["systemctl", "disable", "--now", "systemd-timesyncd.service"], dry_run, check=False)
         if isinstance(result, subprocess.CompletedProcess) and result.returncode:
@@ -4216,8 +4229,10 @@ def parse_gpu_indices(value, rows):
     except ValueError:
         raise SystemExit("error: --gpu-index must be a comma-separated list of GPU indices") from None
     unknown = [index for index in selected if index not in available]
-    if not selected or unknown:
-        raise SystemExit("error: unknown --gpu-index value(s): " + ", ".join(map(str, unknown or selected)))
+    if not selected:
+        raise SystemExit("error: --gpu-index must contain at least one GPU index")
+    if unknown:
+        raise SystemExit("error: unknown --gpu-index value(s): " + ", ".join(map(str, unknown)))
     return list(dict.fromkeys(selected))
 
 
@@ -4294,14 +4309,20 @@ def gpu_power_unit_entries(text):
             for selector, watts in indexed:
                 entries[selector] = float(watts)
             continue
-        match = re.fullmatch(r"ExecStart=\S+ -pl ([0-9]+(?:\.[0-9]+)?)", stripped)
-        if match:
-            entries[None] = float(match.group(1))
+        wildcard = re.findall(r"(?:^|\s)-pl\s+([0-9]+(?:\.[0-9]+)?)", stripped)
+        if wildcard:
+            entries[None] = float(wildcard[0])
     return entries
 
 
 def gpu_power_unit_text(entries, smi_path="/usr/bin/nvidia-smi"):
-    commands = [shlex.join([smi_path, "-i", str(index), "-pl", fmt_watts(watts)]) for index, watts in entries]
+    commands = []
+    for index, watts in entries:
+        argv = [smi_path]
+        if index is not None:
+            argv.extend(["-i", str(index)])
+        argv.extend(["-pl", fmt_watts(watts)])
+        commands.append(shlex.join(argv))
     return f"""[Unit]
 Description=Local AI GPU power limit
 After=nvidia-persistenced.service
@@ -4791,7 +4812,7 @@ def query_nvml_processes():
                 entries = array_type()
                 entry_count = ctypes.c_uint(size)
                 rc = query(handle, ctypes.byref(entry_count), entries)
-                if rc == 7 and entry_count.value > size:
+                if rc == 7 and entry_count.value > size and size < 8192:
                     size = min(entry_count.value, 8192)
                     continue
                 if rc != 0:
@@ -5107,7 +5128,8 @@ def root_owned_python3():
         seen.add(candidate)
         try:
             path = Path(candidate)
-            if path.is_file() and os.access(path, os.X_OK) and path.stat().st_uid == 0:
+            stat_result = path.stat()
+            if path.is_file() and os.access(path, os.X_OK) and stat_result.st_uid == 0 and not stat_result.st_mode & 0o022:
                 return candidate
         except OSError:
             continue
@@ -5591,7 +5613,7 @@ DISPLAY_NAMES = {0: "Auto", 1: "0.5 GB", 2: "1 GB", 3: "2 GB", 5: "4 GB"}
 
 
 def display_value(value):
-    return str(value).strip().lower().removesuffix("gb")
+    return str(value).strip().lower().removesuffix("gb").strip()
 
 
 def display_status():
@@ -5630,7 +5652,11 @@ def write_display_request(payload, dry_run):
     try:
         try:
             write_bytes_change(DISPLAY_REQUEST, payload, dry_run)
-        except OSError as exc:
+            if not dry_run:
+                actual = DISPLAY_REQUEST.read_bytes()
+                if actual != payload:
+                    raise RuntimeError(f"EFI display request readback did not match the requested payload (got {actual.hex() or 'empty'})")
+        except (OSError, RuntimeError) as exc:
             write_error = exc
     finally:
         if dry_run or unlock:
@@ -5760,12 +5786,13 @@ def protect_user_slice_content():
 
 
 def apply_protect(dry_run, state):
-    ssh_units = [(unit, path) for unit, path in (("ssh.service", PROTECT_SSH_DROPIN), ("sshd.service", PROTECT_SSHD_DROPIN)) if unit_exists(unit)]
+    ssh_units = [(unit, path, unit_state(unit)) for unit, path in (("ssh.service", PROTECT_SSH_DROPIN), ("sshd.service", PROTECT_SSHD_DROPIN)) if unit_exists(unit)]
     if ssh_units:
-        unit, path = ssh_units[0]
+        ssh_units.sort(key=lambda row: (row[2].get("active") != "active", row[2].get("enabled") not in {"enabled", "indirect", "static"}))
+        unit, path, ssh_state = ssh_units[0]
         remember_file_original(state, path)
         write_change(path, protect_service_content("128M"), dry_run)
-        if unit_state(unit).get("active") != "active":
+        if ssh_state.get("active") != "active":
             print(f"note: {unit} is not active; if an SSH socket is enabled, new sessions may still be socket-activated")
     else:
         print("skip SSH service protection: neither ssh.service nor sshd.service is installed")
@@ -6020,7 +6047,7 @@ def apply_services(mode, keep_dashboard, refresh_time, dry_run, state):
             continue
         prior = unit_state(unit)
         remember(state, f"service.{unit}", prior)
-        if prior.get("enabled") in {"static", "indirect", "generated", "transient", "masked"}:
+        if prior.get("enabled") in {"static", "indirect", "generated", "transient", "alias", "linked", "linked-runtime", "masked", "masked-runtime"}:
             result = run_change(["systemctl", "stop", unit], dry_run, check=False)
         else:
             result = run_change(["systemctl", "disable", "--now", unit], dry_run, check=False)
@@ -6374,7 +6401,7 @@ def ssh_recovery_available():
     for unit in ("ssh.service", "sshd.service"):
         if unit_exists(unit):
             state = unit_state(unit)
-            if state.get("enabled") in {"enabled", "static", "indirect"}:
+            if state.get("enabled") in {"enabled", "indirect"}:
                 return True
     for unit in ("ssh.socket", "sshd.socket"):
         if unit_exists(unit) and unit_state(unit).get("enabled") in {"enabled", "static", "indirect"}:
@@ -6398,7 +6425,7 @@ TOKEN_RATE_NUMBER_RE = re.compile(r"([0-9]+(?:\.[0-9]+)?)\s*(?:tokens?/s|tok/s|t
 BENCHMARK_DELAYED_TARGETS = {"time", "display", "headless", "driver", "cppc", "amdmem", "kdump", "protect", "firmware"}
 
 
-def parse_tokens_per_second(text):
+def parse_explicit_tokens_per_second(text):
     lines = [line.strip() for line in str(text or "").splitlines() if line.strip()]
     for line in reversed(lines):
         if line.startswith("{"):
@@ -6415,6 +6442,14 @@ def parse_tokens_per_second(text):
             match = pattern.search(line)
             if match:
                 return float(match.group(1))
+    return None
+
+
+def parse_tokens_per_second(text):
+    explicit = parse_explicit_tokens_per_second(text)
+    if explicit is not None:
+        return explicit
+    lines = [line.strip() for line in str(text or "").splitlines() if line.strip()]
     for line in reversed(lines):
         if re.fullmatch(r"[0-9]+(?:\.[0-9]+)?", line):
             return float(line)
@@ -6761,7 +6796,9 @@ def run_inference_once(command, timeout, cancel=None):
         completed, samples, elapsed, sampler_errors = run_monitored(lambda: run_benchmark_shell(command, timeout, cancel=cancel))
     except (OSError, RuntimeError) as exc:
         return {"ok": False, "error": str(exc)}
-    tokens = parse_tokens_per_second(completed.stdout or "")
+    tokens = parse_explicit_tokens_per_second((completed.stdout or "") + "\n" + (completed.stderr or ""))
+    if tokens is None:
+        tokens = parse_tokens_per_second(completed.stdout or "")
     if tokens is None:
         tokens = parse_tokens_per_second(completed.stderr or "")
     row = {
@@ -7019,7 +7056,8 @@ def save_benchmark_report(report, path=None, replace=False):
             if replace and report_id:
                 for index in range(len(reports) - 1, -1, -1):
                     if reports[index].get("report_id") == report_id:
-                        reports[index] = report
+                        reports.pop(index)
+                        reports.append(report)
                         replaced = True
                         break
             if not replaced:
@@ -11230,6 +11268,13 @@ def remove_path(path, dry_run):
             pass
 
 
+def cpufreq_restore_order(row, current_min=None, current_max=None):
+    target_min = numeric_field(row.get("scaling_min")) if isinstance(row, dict) else None
+    order = ["scaling_max", "scaling_min"] if target_min is not None and current_max is not None and target_min > current_max else ["scaling_min", "scaling_max"]
+    order.append("governor")
+    return order
+
+
 def restore_service(unit, prior, dry_run):
     failures = []
     if not prior:
@@ -11483,9 +11528,19 @@ def _undo_unlocked(args):
                         cpu_failures.append(f"{name}: invalid recorded cpufreq policy")
                         continue
                     policy = Path("/sys/devices/system/cpu/cpufreq") / str(name)
-                    for field, filename in (("scaling_max", "scaling_max_freq"), ("scaling_min", "scaling_min_freq"), ("governor", "scaling_governor")):
+                    try:
+                        current_min = int((policy / "scaling_min_freq").read_text().strip())
+                    except (OSError, ValueError):
+                        current_min = None
+                    try:
+                        current_max = int((policy / "scaling_max_freq").read_text().strip())
+                    except (OSError, ValueError):
+                        current_max = None
+                    filenames = {"scaling_min": "scaling_min_freq", "scaling_max": "scaling_max_freq", "governor": "scaling_governor"}
+                    for field in cpufreq_restore_order(row, current_min, current_max):
                         if field not in row:
                             continue
+                        filename = filenames[field]
                         value = row[field]
                         valid = re.fullmatch(r"[a-z]+", str(value)) if field == "governor" else numeric_field(value) is not None and float(value) >= 0
                         if not valid:
@@ -11499,6 +11554,12 @@ def _undo_unlocked(args):
                                 continue
                             try:
                                 path.write_text(str(value))
+                                try:
+                                    actual = path.read_text().strip()
+                                except OSError:
+                                    actual = None
+                                if actual != str(value):
+                                    cpu_failures.append(f"{path}: kernel reported {actual!r} after restoring {value!r}")
                             except OSError as exc:
                                 cpu_failures.append(f"{path}: {exc}")
                                 print(f"warning: could not restore {path}: {exc}", file=sys.stderr)
@@ -11539,6 +11600,24 @@ def _undo_unlocked(args):
                             command.append("-rgc")
                         if smi or args.dry_run:
                             run_change(command, args.dry_run)
+                    if not args.dry_run and smi:
+                        try:
+                            verified_clocks = gpu_locked_clocks(smi)
+                        except RuntimeError as exc:
+                            verified_clocks = {}
+                            clock_failures.append(f"could not verify restored GPU clocks: {exc}")
+                        numeric_clock_aliases = {}
+                        for row in nvidia_gpu_inventory(smi):
+                            persistent = nvidia_persistent_selector(row)
+                            if persistent in verified_clocks:
+                                numeric_clock_aliases[str(row["index"])] = verified_clocks[persistent]
+                        for index, clock in clock_map.items():
+                            if not valid_nvidia_selector(index) or numeric_field(clock) is None or float(clock) < 0:
+                                continue
+                            actual = verified_clocks.get(str(index), numeric_clock_aliases.get(str(index)))
+                            expected = int(float(clock))
+                            if actual is not None and int(float(actual)) != expected:
+                                clock_failures.append(f"GPU {index}: driver reported locked clock {actual} MHz after restoring {expected} MHz")
                 elif smi or args.dry_run:
                     legacy_clock = originals.get("gpu_locked_clock")
                     legacy_value = numeric_field(legacy_clock)
@@ -11584,6 +11663,21 @@ def _undo_unlocked(args):
                         continue
                     if smi or args.dry_run:
                         run_change([smi or "/usr/bin/nvidia-smi", "-i", str(index), "-pl", fmt_watts(float(watts))], args.dry_run)
+                if not args.dry_run and smi and power_originals:
+                    rows = nvidia_gpu_inventory(smi)
+                    power_rows = {}
+                    for row in rows:
+                        power_rows[str(row["index"])] = row
+                        power_rows[nvidia_persistent_selector(row)] = row
+                    for index, watts in power_originals.items():
+                        if watts is None or not valid_nvidia_selector(index) or numeric_field(watts) is None or float(watts) <= 0:
+                            continue
+                        row = power_rows.get(str(index))
+                        actual = row.get("power_limit") if row else None
+                        if actual is None:
+                            power_failures.append(f"GPU {index}: could not verify restored power limit")
+                        elif abs(float(actual) - float(watts)) > 0.05:
+                            power_failures.append(f"GPU {index}: driver reported {fmt_watts(float(actual))} W after restoring {fmt_watts(float(watts))} W")
                 if power_failures:
                     raise RuntimeError("GPU power undo incomplete: " + "; ".join(power_failures))
             elif target == "macgpu":
@@ -11744,7 +11838,13 @@ def _undo_unlocked(args):
                     if key not in {"vm.min_free_kbytes", "vm.watermark_scale_factor", "vm.watermark_boost_factor"} or numeric_field(value) is None or float(value) < 0:
                         memory_failures.append(f"{key}: invalid recorded sysctl value")
                         continue
-                    run_change(["sysctl", "-w", f"{key}={int(float(value))}"], args.dry_run)
+                    desired = str(int(float(value)))
+                    run_change(["sysctl", "-w", f"{key}={desired}"], args.dry_run)
+                    if not args.dry_run:
+                        current_result = probe(["sysctl", "-n", key])
+                        current = current_result.stdout.strip()
+                        if current_result.returncode or current != desired:
+                            memory_failures.append(f"{key}: kernel reported {current!r} after restoring {desired}")
                 if memory_failures:
                     raise RuntimeError("memory undo incomplete: " + "; ".join(memory_failures))
                 run_change(["systemctl", "daemon-reload"], args.dry_run, check=False)
