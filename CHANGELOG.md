@@ -211,6 +211,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - EFI display-request writes are read back, Intel xe inventory prefers power-cap hwmon devices, watchdog Python interpreters must not be group/other-writable, wildcard NVIDIA power units no longer emit invalid `-i None` commands, and NVML process enumeration cannot grow unbounded.
 - CPU rollback orders cpufreq minimum/maximum restoration dynamically around the current kernel envelope, SSH boot-recovery detection treats static services conservatively, protection targets the active SSH daemon, chrony rollback no longer mistakes a newly installed package for a pre-existing service, and streaming remote apply is time-bounded.
 - Benchmark inference parsing prefers explicit cross-stream token-rate evidence, replacement reports stay newest for retention pruning, empty `--gpu-index` input has a specific error, and spaced `--display 0.5 GB` input is accepted.
+- Active memory-watchdog daemons are restarted after watchdog code/unit updates, unsupported `memory.reclaim` swappiness syntax falls back to plain reclaim, remote sudo-password undo streaming is time-bounded, and remote commands use the same PATH policy verified by SSH probes.
+- Existing earlyoom `EARLYOOM_ARGS` are now interpreted as systemd EnvironmentFile data rather than shell text: regex quotes no longer become part of the pattern, regex backslashes survive systemd's two parsing layers, and quoted multi-word legacy input is rejected conservatively instead of being misparsed.
+- Command timeout/cancellation now remains bounded and correctly classified even when a process group refuses to exit after SIGKILL, and service rollback treats `activating`/`deactivating` units according to their intended final state.
+- Benchmark inference output treats stdout as the authoritative result stream ahead of stderr progress noise, accepts bounded `tokens/sec` spelling without matching lookalike suffixes, and interrupted apply evidence is annotated with interruption time/error instead of looking merely unfinished.
+- Input validation now rejects empty scripted mode/cap values and duplicate NVIDIA/AMD selectors, accepts whitespace before percent signs, matches Intel PCI domains with omitted leading zeroes, and skips missing GRUB configuration cleanly during portable kdump dry runs.
 
 ### Security
 

@@ -216,7 +216,10 @@ def run_change(cmd, dry_run=False, check=True, passthrough=False, timeout=120, e
                 process.wait(timeout=2)
             except subprocess.TimeoutExpired:
                 kill_process_group()
-                process.wait(timeout=2)
+                try:
+                    process.wait(timeout=2)
+                except subprocess.TimeoutExpired:
+                    pass
 
         deadline = time.monotonic() + timeout
         cancel = ACTIVE_CANCEL_EVENT
@@ -227,7 +230,10 @@ def run_change(cmd, dry_run=False, check=True, passthrough=False, timeout=120, e
                     raise KeyboardInterrupt
                 if time.monotonic() >= deadline:
                     kill_process_group()
-                    process.wait(timeout=2)
+                    try:
+                        process.wait(timeout=2)
+                    except subprocess.TimeoutExpired:
+                        pass
                     raise RuntimeError(f"command timed out after {timeout}s: {q(cmd)}")
                 time.sleep(0.05)
         except BaseException:
@@ -2010,6 +2016,11 @@ def copy_remote_script(host, password=None, strict_known=False, jump=None):
     return remote_path
 
 
+def remote_shell_command(argv):
+    path_prefix = "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:$PATH; export PATH; "
+    return path_prefix + " ".join(shlex.quote(str(part)) for part in argv)
+
+
 def remote_argv(remote_path, targets, args, streaming=False, sudo_password=False):
     validate_oom_options(args)
     argv = ["python3", remote_path, "apply", *targets, "--yes", "--remote-payload"]
@@ -2179,7 +2190,7 @@ def validate_remote_plan(host, remote_path, targets, args, password, strict_know
     validation_args.dry_run = True
     validation_args.strict_validation = True
     validation_argv = remote_argv(remote_path, targets, validation_args)
-    validation_command = " ".join(shlex.quote(str(part)) for part in validation_argv)
+    validation_command = remote_shell_command(validation_argv)
     validation = subprocess.run(
         ssh_command(host, validation_command, password=password, strict_known=strict_known, jump=jump),
         capture_output=True,
@@ -2239,7 +2250,7 @@ def remote_apply(host, targets, args, line_callback=None, strict_known=None):
                 raise KeyboardInterrupt
             target_label = ",".join(target_group)
             argv = remote_argv(remote_path, target_group, args, streaming=streaming, sudo_password=sudo_password)
-            remote_command = " ".join(shlex.quote(str(part)) for part in argv)
+            remote_command = remote_shell_command(argv)
             try:
                 if streaming:
                     if index == 0:
@@ -2302,10 +2313,10 @@ def remote_undo(host, targets, args, interrupted=False, strict_known=None):
         sudo_secret = sudo_password_value(args)
         sudo_password = bool(sudo_secret) and not args.dry_run and not remote_probe_is_root(getattr(args, "remote_probe_info", {}))
         argv = remote_undo_argv(remote_path, targets, args, interrupted=interrupted, sudo_password=sudo_password)
-        remote_command = " ".join(shlex.quote(str(part)) for part in argv)
+        remote_command = remote_shell_command(argv)
         print(f"+ ssh {host} {remote_command}", flush=True)
         if sudo_password:
-            returncode = stream_ssh_lines(host, remote_command, password, lambda line: print(line, flush=True), sudo_secret + "\n", strict_known=strict_known, jump=jump)
+            returncode = stream_ssh_lines(host, remote_command, password, lambda line: print(line, flush=True), sudo_secret + "\n", strict_known=strict_known, jump=jump, timeout=1800)
         else:
             tty = not args.dry_run and sys.stdin.isatty()
             result = subprocess.run(ssh_command(host, remote_command, tty=tty, password=password, strict_known=strict_known, jump=jump), check=False, timeout=1800, **ssh_kwargs(password))
@@ -2318,7 +2329,7 @@ def remote_undo(host, targets, args, interrupted=False, strict_known=None):
 def remote_status(host, password=None, jump=None):
     remote_path = copy_remote_script(host, password, jump=jump)
     try:
-        result = subprocess.run(ssh_command(host, "python3 " + shlex.quote(remote_path) + " status", password=password, jump=jump), check=False, timeout=90, **ssh_kwargs(password))
+        result = subprocess.run(ssh_command(host, remote_shell_command(["python3", remote_path, "status"]), password=password, jump=jump), check=False, timeout=90, **ssh_kwargs(password))
         if result.returncode:
             raise RuntimeError(f"remote status failed on {host} ({result.returncode})")
     finally:
@@ -2483,69 +2494,62 @@ def cluster_greenlight(infos, args, require_sudo_nopasswd=False, targets=None):
     for info in infos:
         host = info["host"]
         source = info.get("source", "manual")
+        blocking = []
         if info.get("error"):
-            failures.append(f"{host}: SSH failed: {info['error']}")
-            print(f"  ✗ {host} ({source}): SSH failed: {info['error']}")
+            blocking.append(f"SSH failed: {info['error']}")
         elif host != "local" and remote_probe_is_local_machine(info):
-            failures.append(f"{host}: target is this machine; use local apply instead of SSH")
-            print(f"  ✗ {host} ({source}): target is this machine; use local apply instead of SSH")
+            blocking.append("target is this machine; use local apply instead of SSH")
         elif not info.get("linux") and not info.get("apple_silicon"):
-            failures.append(f"{host}: not a supported Linux/macOS system")
-            print(f"  ✗ {host} ({source}): not a supported Linux/macOS system")
+            blocking.append("not a supported Linux/macOS system")
         elif not info.get("detected") and not getattr(args, "allow_non_gb10", False) and (not info.get("linux") or incompatible_targets_for_kind(targets or [], "linux-generic")):
-            failures.append(f"{host}: supported local-AI hardware not detected")
-            print(f"  ✗ {host} ({source}): supported local-AI hardware not detected")
-        elif incompatible_targets_for_kind(targets or [], ssh_info_kind(info)):
-            incompatible = ", ".join(incompatible_targets_for_kind(targets or [], ssh_info_kind(info)))
-            failures.append(f"{host}: incompatible targets for {ssh_info_kind(info)}: {incompatible}")
-            print(f"  ✗ {host} ({source}): incompatible targets for {ssh_info_kind(info)}: {incompatible}")
-        elif "power" in (targets or []) and ssh_info_kind(info) == "nvidia-pcie" and not info.get("nv_powercap", False):
-            failures.append(f"{host}: NVIDIA power-limit constraints not detected")
-            print(f"  ✗ {host} ({source}): NVIDIA power-limit constraints not detected")
-        elif "gpu" in (targets or []) and ssh_info_kind(info) == "nvidia-pcie" and not info.get("nv_clock", False):
-            failures.append(f"{host}: NVIDIA clock-limit reporting not detected")
-            print(f"  ✗ {host} ({source}): NVIDIA clock-limit reporting not detected")
-        elif "amdpower" in (targets or []) and not info.get("amd_power"):
-            failures.append(f"{host}: AMD GPU power interface not detected")
-            print(f"  ✗ {host} ({source}): AMD GPU power interface not detected")
-        elif "amdpower" in (targets or []) and not info.get("amd_integrated"):
-            failures.append(f"{host}: AMD integrated-memory topology not detected for the Strix Point-specific power experiment")
-            print(f"  ✗ {host} ({source}): AMD integrated-memory topology not detected for the Strix Point-specific power experiment")
-        elif "amdpowercap" in (targets or []) and not info.get("amd_powercap"):
-            failures.append(f"{host}: AMD power1_cap interface not detected")
-            print(f"  ✗ {host} ({source}): AMD power1_cap interface not detected")
-        elif "amdmem" in (targets or []) and not info.get("amd_gpu"):
-            failures.append(f"{host}: AMD GPU not detected")
-            print(f"  ✗ {host} ({source}): AMD GPU not detected")
-        elif "amdmem" in (targets or []) and not info.get("amd_ttm"):
-            failures.append(f"{host}: TTM pages_limit interface not detected")
-            print(f"  ✗ {host} ({source}): TTM pages_limit interface not detected")
-        elif "amdmem" in (targets or []) and not info.get("amd_integrated"):
-            failures.append(f"{host}: AMD unified-memory iGPU topology not detected")
-            print(f"  ✗ {host} ({source}): AMD unified-memory iGPU topology not detected")
-        elif "linuxpower" in (targets or []) and info.get("omarchy"):
-            failures.append(f"{host}: Omarchy owns power profiles; use native omarchy powerprofiles")
-            print(f"  ✗ {host} ({source}): Omarchy owns power profiles; use native omarchy powerprofiles")
-        elif "linuxpower" in (targets or []) and info.get("power_policy_conflicts"):
+            blocking.append("supported local-AI hardware not detected")
+        if blocking:
+            for reason in blocking:
+                failures.append(f"{host}: {reason}")
+                print(f"  ✗ {host} ({source}): {reason}")
+            continue
+        reasons = []
+        incompatible = incompatible_targets_for_kind(targets or [], ssh_info_kind(info))
+        if incompatible:
+            incompatible_text = ", ".join(incompatible)
+            reasons.append(f"incompatible targets for {ssh_info_kind(info)}: {incompatible_text}")
+        if "power" in (targets or []) and ssh_info_kind(info) == "nvidia-pcie" and not info.get("nv_powercap", False):
+            reasons.append("NVIDIA power-limit constraints not detected")
+        if "gpu" in (targets or []) and ssh_info_kind(info) == "nvidia-pcie" and not info.get("nv_clock", False):
+            reasons.append("NVIDIA clock-limit reporting not detected")
+        if "amdpower" in (targets or []) and not info.get("amd_power"):
+            reasons.append("AMD GPU power interface not detected")
+        if "amdpower" in (targets or []) and not info.get("amd_integrated"):
+            reasons.append("AMD integrated-memory topology not detected for the Strix Point-specific power experiment")
+        if "amdpowercap" in (targets or []) and not info.get("amd_powercap"):
+            reasons.append("AMD power1_cap interface not detected")
+        if "amdmem" in (targets or []) and not info.get("amd_gpu"):
+            reasons.append("AMD GPU not detected")
+        if "amdmem" in (targets or []) and not info.get("amd_ttm"):
+            reasons.append("TTM pages_limit interface not detected")
+        if "amdmem" in (targets or []) and not info.get("amd_integrated"):
+            reasons.append("AMD unified-memory iGPU topology not detected")
+        if "linuxpower" in (targets or []) and info.get("omarchy"):
+            reasons.append("Omarchy owns power profiles; use native omarchy powerprofiles")
+        if "linuxpower" in (targets or []) and info.get("power_policy_conflicts"):
             conflict_text = ", ".join(info.get("power_policy_conflicts", []))
-            failures.append(f"{host}: active power policy service(s) own tuning: {conflict_text}")
-            print(f"  ✗ {host} ({source}): active power policy service(s) own tuning: {conflict_text}")
-        elif "linuxpower" in (targets or []) and not info.get("powerprofiles"):
-            failures.append(f"{host}: power-profiles-daemon interface not detected")
-            print(f"  ✗ {host} ({source}): power-profiles-daemon interface not detected")
-        elif "intelpowercap" in (targets or []) and not info.get("intel_powercap"):
-            failures.append(f"{host}: Intel xe power1_max/power1_rated_max interface not detected")
-            print(f"  ✗ {host} ({source}): Intel xe power1_max/power1_rated_max interface not detected")
-        elif "macgpu" in (targets or []) and not info.get("mac_wired"):
-            failures.append(f"{host}: macOS GPU wired-memory sysctl not detected")
-            print(f"  ✗ {host} ({source}): macOS GPU wired-memory sysctl not detected")
-        elif "macpower" in (targets or []) and not info.get("mac_pmset"):
-            failures.append(f"{host}: macOS pmset not detected")
-            print(f"  ✗ {host} ({source}): macOS pmset not detected")
-        elif not info.get("python", False):
-            failures.append(f"{host}: python3 unavailable")
-            print(f"  ✗ {host} ({source}): python3 unavailable")
-        elif not args.dry_run and not remote_probe_is_root(info) and not info.get("sudo_nopasswd", False) and (require_sudo_nopasswd or sudo_secret):
+            reasons.append(f"active power policy service(s) own tuning: {conflict_text}")
+        if "linuxpower" in (targets or []) and not info.get("powerprofiles"):
+            reasons.append("power-profiles-daemon interface not detected")
+        if "intelpowercap" in (targets or []) and not info.get("intel_powercap"):
+            reasons.append("Intel xe power1_max/power1_rated_max interface not detected")
+        if "macgpu" in (targets or []) and not info.get("mac_wired"):
+            reasons.append("macOS GPU wired-memory sysctl not detected")
+        if "macpower" in (targets or []) and not info.get("mac_pmset"):
+            reasons.append("macOS pmset not detected")
+        if not info.get("python", False):
+            reasons.append("python3 unavailable")
+        if reasons:
+            for reason in reasons:
+                failures.append(f"{host}: {reason}")
+                print(f"  ✗ {host} ({source}): {reason}")
+            continue
+        if not args.dry_run and not remote_probe_is_root(info) and not info.get("sudo_nopasswd", False) and (require_sudo_nopasswd or sudo_secret):
             if sudo_secret:
                 jump = effective_ssh_jump(args, host)
                 sudo_verified[host] = ssh_probe_sudo_with_password(host, sudo_secret, strict_known=info.get("source") == "discovered", jump=jump)
@@ -2897,12 +2901,12 @@ def mac_total_memory_mb():
 
 
 def parse_mac_gpu_limit(value, total_mb):
-    text = str(value or "80%").strip().lower()
+    text = str("80%" if value is None else value).strip().lower()
     if text in {"default", "automatic", "0"}:
         return 0
     if text.endswith("%"):
         try:
-            percent = float(text[:-1])
+            percent = float(text[:-1].strip())
         except ValueError:
             raise SystemExit("error: --mac-gpu-limit must be MiB, a percentage such as 80%, or default") from None
         if not math.isfinite(percent) or not (50 <= percent <= 95):
@@ -3015,7 +3019,7 @@ def mac_charger_power_mode():
 
 def parse_mac_power(value):
     modes = {"automatic": 0, "auto": 0, "low": 1, "high": 2}
-    text = str(value or "high").strip().lower()
+    text = str("high" if value is None else value).strip().lower()
     if text not in modes:
         raise SystemExit("error: --mac-power must be automatic, low, or high")
     return modes[text]
@@ -3376,7 +3380,7 @@ def total_memory_kib():
 
 
 def parse_linux_power(value):
-    text = str(value or "performance").strip().lower()
+    text = str("performance" if value is None else value).strip().lower()
     if text not in {"performance", "balanced", "power-saver"}:
         raise SystemExit("error: --linux-power must be performance, balanced, or power-saver")
     return text
@@ -3423,19 +3427,21 @@ def apply_linux_power(dry_run, state, args):
 
 
 def parse_amd_power(value):
-    text = str(value or "high").strip().lower()
+    text = str("high" if value is None else value).strip().lower()
     if text not in {"auto", "low", "high"}:
         raise SystemExit("error: --amd-power must be auto, low, or high")
     return text
 
 
 def parse_amd_device_selector(selector="all"):
-    text = str(selector or "all").strip().lower()
+    text = str("all" if selector is None else selector).strip().lower()
     if text in {"all", "*"}:
         return None
     wanted = [part.strip() for part in text.split(",") if part.strip()]
     if not wanted or any(not re.fullmatch(r"card[0-9]+", name) for name in wanted):
         raise SystemExit("error: --amd-device must be all or a comma-separated list such as card0,card1")
+    if len(wanted) != len(set(wanted)):
+        raise SystemExit("error: --amd-device must not contain duplicate GPU names")
     return wanted
 
 
@@ -3512,14 +3518,14 @@ def amd_power_cap_rows(rows):
 
 
 def parse_amd_power_cap_value(value):
-    text = str(value or "90%").strip().lower()
+    text = str("90%" if value is None else value).strip().lower()
     if text == "default":
         return text, None, None
     if text in {"minimum", "min", "floor"}:
         return text, None, "minimum"
     if text.endswith("%"):
         try:
-            percent = float(text[:-1])
+            percent = float(text[:-1].strip())
         except ValueError:
             raise SystemExit("error: --amd-power-cap must be default, minimum, watts such as 272, or a percent such as 90%") from None
         if not math.isfinite(percent) or not 50 <= percent <= 100:
@@ -3637,7 +3643,10 @@ def select_intel_rows(rows, selector="all"):
     missing = []
     for name in names:
         normalized = normalized_pci_bus_id(name)
-        matches = [row for row in rows if str(row.get("pci", "")).lower() == normalized or str(row.get("pci", "")).lower().endswith(name)]
+        if name.count(":") == 2:
+            matches = [row for row in rows if str(row.get("pci", "")).lower() == normalized]
+        else:
+            matches = [row for row in rows if str(row.get("pci", "")).lower().endswith(name)]
         if len(matches) == 1:
             selected.append(matches[0])
         elif len(matches) > 1:
@@ -3650,12 +3659,12 @@ def select_intel_rows(rows, selector="all"):
 
 
 def parse_intel_power_cap_value(value):
-    text = str(value or "90%").strip().lower()
+    text = str("90%" if value is None else value).strip().lower()
     if text == "default":
         return text, None, None
     if text.endswith("%"):
         try:
-            percent = float(text[:-1])
+            percent = float(text[:-1].strip())
         except ValueError:
             raise SystemExit("error: --intel-power-cap must be default, watts such as 150, or a percent such as 90%") from None
         if not math.isfinite(percent) or not 50 <= percent <= 100:
@@ -3787,11 +3796,11 @@ def regenerate_initramfs_portable(state, path, dry_run, require=False):
 
 
 def parse_amd_memory_limit(value, total_mb, page_size=4096):
-    text = str(value or "65%").strip().lower()
+    text = str("65%" if value is None else value).strip().lower()
     total_gib = total_mb / 1024 if total_mb else 0
     if text.endswith("%"):
         try:
-            percent = float(text[:-1])
+            percent = float(text[:-1].strip())
         except ValueError:
             raise SystemExit("error: --amd-memory-limit must be a percent such as 65% or a GiB value such as 96") from None
         if not math.isfinite(percent) or not 50 <= percent <= 90:
@@ -4231,16 +4240,18 @@ def parse_gpu_indices(value, rows):
     unknown = [index for index in selected if index not in available]
     if not selected:
         raise SystemExit("error: --gpu-index must contain at least one GPU index")
+    if len(selected) != len(set(selected)):
+        raise SystemExit("error: --gpu-index must not contain duplicate GPU indices")
     if unknown:
         raise SystemExit("error: unknown --gpu-index value(s): " + ", ".join(map(str, unknown)))
-    return list(dict.fromkeys(selected))
+    return selected
 
 
 def parse_power_limit(value):
     text = str(value or "").strip().lower()
     if text.endswith("%"):
         try:
-            percent = float(text[:-1])
+            percent = float(text[:-1].strip())
         except ValueError:
             raise SystemExit("error: --power-limit must be watts or a percentage such as 85%") from None
         if not math.isfinite(percent) or not (1 <= percent <= 200):
@@ -4860,8 +4871,12 @@ class Reclaimer:
                 if exc.errno == 11:
                     pass
                 elif exc.errno == 22:
-                    self.disabled = True
-                    log("kernel rejected swappiness=0 reclaim; cache reclaim disabled")
+                    try:
+                        ROOT_RECLAIM.write_text(str(amount))
+                        log(f"requested {amount // (1024 * 1024)} MiB file-cache reclaim without swappiness=0")
+                    except OSError:
+                        self.disabled = True
+                        log("kernel rejected memory.reclaim; cache reclaim disabled")
                 else:
                     now = time.monotonic()
                     if now - self.last_error_log >= 60:
@@ -5163,14 +5178,19 @@ WantedBy=multi-user.target
 
 
 def apply_memory_watchdog(dry_run, state):
-    if unit_exists(MEMORY_WATCHDOG_UNIT.name):
+    existed = unit_exists(MEMORY_WATCHDOG_UNIT.name)
+    was_active = existed and unit_state(MEMORY_WATCHDOG_UNIT.name).get("active") == "active"
+    if existed:
         remember(state, f"service.{MEMORY_WATCHDOG_UNIT.name}", unit_state(MEMORY_WATCHDOG_UNIT.name))
     remember_file_original(state, MEMORY_WATCHDOG)
     remember_file_original(state, MEMORY_WATCHDOG_UNIT)
     write_change(MEMORY_WATCHDOG, memory_watchdog_text(), dry_run, mode=0o755)
     write_change(MEMORY_WATCHDOG_UNIT, memory_watchdog_unit_text(), dry_run)
     run_change(["systemctl", "daemon-reload"], dry_run)
-    run_change(["systemctl", "enable", "--now", MEMORY_WATCHDOG_UNIT.name], dry_run)
+    if was_active:
+        run_change(["systemctl", "restart", MEMORY_WATCHDOG_UNIT.name], dry_run)
+    else:
+        run_change(["systemctl", "enable", "--now", MEMORY_WATCHDOG_UNIT.name], dry_run)
     print("note: the watchdog reclaims file cache, compacts fragmented memory, and logs pressure decisions in dry-run mode unless the oom target enables guarding")
 
 
@@ -5314,10 +5334,16 @@ def earlyoom_existing_tokens(original):
     value = matches[-1].strip()
     if len(value) >= 2 and value[0] == value[-1] and value[0] in {"'", '"'}:
         value = value[1:-1]
-    try:
-        tokens = shlex.split(value)
-    except ValueError as exc:
-        raise SystemExit(f"error: existing earlyoom EARLYOOM_ARGS is unparseable; fix or remove it manually before applying oom: {exc}") from exc
+    for quote in ("'", '"'):
+        if any(any(char.isspace() for char in part) for part in value.split(quote)[1::2]):
+            raise SystemExit("error: existing earlyoom arguments contain unsafe shell expansion or quoting")
+    tokens = []
+    for token in value.split():
+        # systemd unescapes once for EnvironmentFile and again while expanding $EARLYOOM_ARGS.
+        token = token.replace("'", "").replace('"', "")
+        for _ in range(2):
+            token = token.replace("\\\\", "\\")
+        tokens.append(token)
     unsafe = [token for token in tokens if not earlyoom_token_is_safe(token)]
     if unsafe:
         raise SystemExit("error: existing earlyoom arguments contain unsafe shell expansion or quoting: " + ", ".join(unsafe))
@@ -5405,7 +5431,8 @@ def earlyoom_arg_parts(args=None, original=""):
 
 
 def earlyoom_args(args=None, original=""):
-    return " ".join(shlex.quote(part) for part in earlyoom_arg_parts(args, original))
+    # EnvironmentFile values are not shell-expanded; quoting would become part of earlyoom's regex.
+    return " ".join(earlyoom_arg_parts(args, original))
 
 def format_mib(value):
     gib = value / 1024
@@ -5421,7 +5448,7 @@ def oom_summary(args=None):
 
 def earlyoom_config_text(original, args=None):
     arguments = earlyoom_args(args, original)
-    escaped_arguments = arguments.replace("\\", "\\\\")
+    escaped_arguments = arguments.replace("\\", "\\\\\\\\")
     line = f'EARLYOOM_ARGS="{escaped_arguments}"'
     policy, term, kill, _prefer, _avoid = validate_oom_options(args or types.SimpleNamespace())
     swap = "ignore swap" if policy == "ram-only" else "require low swap too"
@@ -5834,7 +5861,7 @@ def thp_mode_from_sysfs(text):
 
 
 def parse_thp_mode(value):
-    text = str(value or "never").strip().lower()
+    text = str("never" if value is None else value).strip().lower()
     if text not in {"never", "madvise", "always"}:
         raise SystemExit("error: --thp-mode must be never, madvise, or always")
     return text
@@ -6295,7 +6322,7 @@ def apply_kdump(dry_run, state):
     except OSError:
         pass
     for path in dict.fromkeys(grub_paths):
-        if not path.exists() and not dry_run:
+        if not path.exists():
             continue
         original = require_text_capture(remember_file_original(state, path), path)
         updated, changed = strip_crashkernel_from_grub(original)
@@ -6419,9 +6446,9 @@ def services_affected_text(args):
     return ", ".join(groups)
 
 
-TOKEN_RATE_LABEL_RE = re.compile(r"(?:tokens?[_ -]*(?:per[_ -]*second|/s)|tok/s)\s*[:=]?\s*([0-9]+(?:\.[0-9]+)?)", re.IGNORECASE)
+TOKEN_RATE_LABEL_RE = re.compile(r"(?:tokens?[_ -]*(?:per[_ -]*sec(?:ond)?|/s(?:ec)?)|tok/s(?:ec)?)(?!\w)\s*[:=]?\s*([0-9]+(?:\.[0-9]+)?)", re.IGNORECASE)
 TOKEN_RATE_JSON_RE = re.compile(r'"(?:tokens_per_second|tokens_per_sec|decode_tokens_per_second|tps)"\s*:\s*([0-9]+(?:\.[0-9]+)?)', re.IGNORECASE)
-TOKEN_RATE_NUMBER_RE = re.compile(r"([0-9]+(?:\.[0-9]+)?)\s*(?:tokens?/s|tok/s|tokens?\s+per\s+second)", re.IGNORECASE)
+TOKEN_RATE_NUMBER_RE = re.compile(r"([0-9]+(?:\.[0-9]+)?)\s*(?:tokens?/s(?:ec)?|tok/s(?:ec)?|tokens?\s+per\s+sec(?:ond)?)(?!\w)", re.IGNORECASE)
 BENCHMARK_DELAYED_TARGETS = {"time", "display", "headless", "driver", "cppc", "amdmem", "kdump", "protect", "firmware"}
 
 
@@ -6796,7 +6823,10 @@ def run_inference_once(command, timeout, cancel=None):
         completed, samples, elapsed, sampler_errors = run_monitored(lambda: run_benchmark_shell(command, timeout, cancel=cancel))
     except (OSError, RuntimeError) as exc:
         return {"ok": False, "error": str(exc)}
-    tokens = parse_explicit_tokens_per_second((completed.stdout or "") + "\n" + (completed.stderr or ""))
+    # stdout is the conventional result stream; stderr often carries progress/log token rates.
+    tokens = parse_explicit_tokens_per_second(completed.stdout or "")
+    if tokens is None:
+        tokens = parse_explicit_tokens_per_second(completed.stderr or "")
     if tokens is None:
         tokens = parse_tokens_per_second(completed.stdout or "")
     if tokens is None:
@@ -9849,6 +9879,11 @@ def exception_text(exc):
 def rollback_failed_apply(args, original_error):
     if getattr(args, "dry_run", False) or not getattr(args, "apply_started", False):
         return
+    report = getattr(args, "benchmark_report", None)
+    if isinstance(report, dict) and "finished_utc" not in report and "interrupted_utc" not in report:
+        report["interrupted_utc"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+        report["interrupted_error"] = exception_text(original_error)
+        save_benchmark_report(report, replace=True)
     try:
         active = load_state().get("active_apply", {}).get("targets", [])
     except RuntimeError as state_error:
@@ -11297,9 +11332,9 @@ def restore_service(unit, prior, dry_run):
     elif enabled == "masked":
         checked(["systemctl", "mask", unit])
     active = prior.get("active")
-    if active == "active" and enabled != "masked":
+    if active in {"active", "activating"} and enabled != "masked":
         checked(["systemctl", "start", unit])
-    elif active in {"inactive", "failed"}:
+    elif active in {"inactive", "failed", "deactivating"}:
         checked(["systemctl", "stop", unit])
     return failures
 

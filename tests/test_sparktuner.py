@@ -678,6 +678,118 @@ class UtilityTests(unittest.TestCase):
         self.assertIn('/sys/devices/system/cpu/cpufreq', text)
         self.assertIn('"$hwmax" -gt 3000000', text)
 
+    def test_duplicate_amd_device_selector_is_rejected(self):
+        with self.assertRaisesRegex(SystemExit, "duplicate"):
+            mod.parse_amd_device_selector("card0,card0")
+
+    def test_restore_service_restarts_previously_activating_unit(self):
+        commands = []
+        with mock.patch.object(mod, "unit_exists", return_value=True), mock.patch.object(mod, "run_change", side_effect=lambda cmd, dry, **kwargs: commands.append(cmd) or subprocess.CompletedProcess(cmd, 0, "", "")):
+            failures = mod.restore_service("example.service", {"enabled": "disabled", "active": "activating"}, False)
+        self.assertEqual(failures, [])
+        self.assertIn(["systemctl", "start", "example.service"], commands)
+
+    def test_intel_selector_normalises_leading_zeroes_in_pci_domain(self):
+        rows = [{"pci": "0000:03:00.0"}]
+        self.assertEqual(mod.select_intel_rows(rows, "000:03:00.0"), rows)
+        with self.assertRaisesRegex(SystemExit, "unknown Intel"):
+            mod.select_intel_rows(rows, "0001:03:00.0")
+
+    def test_remote_commands_use_probe_consistent_path(self):
+        command = mod.remote_shell_command(["python3", "/remote/payload", "apply"])
+        self.assertTrue(command.startswith("PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:$PATH; export PATH; "))
+        self.assertIn("python3 /remote/payload apply", command)
+
+    def test_run_change_cancellation_survives_unkillable_process_group(self):
+        class StuckProcess:
+            pid = 12345
+            returncode = None
+
+            def poll(self):
+                return None
+
+            def wait(self, timeout=None):
+                raise subprocess.TimeoutExpired(["sleep"], timeout)
+
+            def terminate(self):
+                pass
+
+            def kill(self):
+                pass
+
+        cancel = threading.Event()
+        cancel.set()
+        with mock.patch.object(mod.subprocess, "Popen", return_value=StuckProcess()), mock.patch.object(mod.os, "killpg"), mock.patch.object(mod, "ACTIVE_CANCEL_EVENT", cancel), contextlib.redirect_stdout(io.StringIO()), self.assertRaises(KeyboardInterrupt):
+            mod.run_change(["sleep", "999"])
+
+    def test_run_change_timeout_reports_timeout_when_group_refuses_to_exit(self):
+        class StuckProcess:
+            pid = 12345
+            returncode = None
+
+            def poll(self):
+                return None
+
+            def wait(self, timeout=None):
+                raise subprocess.TimeoutExpired(["sleep"], timeout)
+
+            def terminate(self):
+                pass
+
+            def kill(self):
+                pass
+
+        with mock.patch.object(mod.subprocess, "Popen", return_value=StuckProcess()), mock.patch.object(mod.os, "killpg"), contextlib.redirect_stdout(io.StringIO()), self.assertRaisesRegex(RuntimeError, "command timed out"):
+            mod.run_change(["sleep", "999"], timeout=0)
+
+    def test_inference_stdout_result_wins_over_stderr_progress_rate(self):
+        completed = subprocess.CompletedProcess(["sh"], 0, "tokens_per_second=20.5\n", "progress tokens_per_second=99\n")
+        with mock.patch.object(mod, "run_benchmark_shell", return_value=completed), mock.patch.object(mod, "run_monitored", side_effect=lambda operation: (operation(), [], 1.0, [])):
+            row = mod.run_inference_once("printf x", 10)
+        self.assertEqual(row["tokens_per_second"], 20.5)
+
+    def test_token_rate_parser_accepts_tokens_per_sec_abbreviation(self):
+        self.assertEqual(mod.parse_explicit_tokens_per_second("decode: 42.5 tokens/sec"), 42.5)
+        self.assertEqual(mod.parse_explicit_tokens_per_second("tokens_per_sec=17.25"), 17.25)
+        self.assertIsNone(mod.parse_explicit_tokens_per_second("decode: 42.5 tokens/secrets"))
+
+    def test_empty_explicit_numeric_or_mode_options_are_rejected(self):
+        checks = [
+            lambda: mod.parse_mac_gpu_limit("", 65536),
+            lambda: mod.parse_mac_power(""),
+            lambda: mod.parse_linux_power(""),
+            lambda: mod.parse_amd_power(""),
+            lambda: mod.parse_amd_device_selector(""),
+            lambda: mod.parse_amd_power_cap_value(""),
+            lambda: mod.parse_intel_power_cap_value(""),
+            lambda: mod.parse_amd_memory_limit("", 65536),
+            lambda: mod.parse_thp_mode(""),
+        ]
+        for check in checks:
+            with self.subTest(check=check), self.assertRaises(SystemExit):
+                check()
+
+    def test_duplicate_gpu_indices_are_rejected(self):
+        with self.assertRaisesRegex(SystemExit, "duplicate"):
+            mod.parse_gpu_indices("0,0", [{"index": 0}])
+
+    def test_interrupted_apply_annotates_benchmark_report(self):
+        report = {"kind": "apply", "report_id": "rid", "targets": []}
+        args = types.SimpleNamespace(dry_run=False, apply_started=True, benchmark_report=report)
+        saved = []
+        with mock.patch.object(mod, "load_state", return_value={"active_apply": {}}), mock.patch.object(mod, "save_benchmark_report", side_effect=lambda row, replace=False: saved.append((row, replace))):
+            mod.rollback_failed_apply(args, RuntimeError("boom"))
+        self.assertIn("interrupted_utc", report)
+        self.assertEqual(report["interrupted_error"], "boom")
+        self.assertEqual(saved, [(report, True)])
+
+    def test_power_percent_inputs_accept_space_before_percent_sign(self):
+        self.assertEqual(mod.parse_power_limit("90 %"), ("percent", 90.0))
+        self.assertEqual(mod.parse_amd_power_cap_value("90 %")[1], 90.0)
+        self.assertEqual(mod.parse_intel_power_cap_value("90 %")[1], 90.0)
+        self.assertEqual(mod.parse_mac_gpu_limit("80 %", 65536), int(65536 * 0.8))
+        self.assertEqual(mod.parse_amd_memory_limit("65 %", 65536)[0], 65536 / 1024 * 0.65)
+
     def test_display_value_accepts_spaced_gb_suffix(self):
         self.assertEqual(mod.display_value("0.5 GB"), "0.5")
         self.assertEqual(mod.display_value(" 2gb "), "2")
@@ -861,6 +973,35 @@ class UtilityTests(unittest.TestCase):
                 fixture.main()
             self.assertEqual(compact.read_text(), "1")
 
+    def test_memory_watchdog_reclaim_falls_back_when_swappiness_is_unsupported(self):
+        with tempfile.TemporaryDirectory() as temp:
+            watchdog_file = Path(temp) / "watchdog_fixture"
+            watchdog_file.write_text(mod.memory_watchdog_text())
+            loader = importlib.machinery.SourceFileLoader("watchdog_reclaim_fixture", str(watchdog_file))
+            spec = importlib.util.spec_from_loader("watchdog_reclaim_fixture", loader)
+            fixture = importlib.util.module_from_spec(spec)
+            loader.exec_module(fixture)
+            writes = []
+
+            class ReclaimFile:
+                def exists(self):
+                    return True
+
+                def write_text(self, text):
+                    writes.append(text)
+                    if text.endswith("swappiness=0"):
+                        raise OSError(22, "invalid argument")
+                    raise KeyboardInterrupt
+
+            fixture.ROOT_RECLAIM = ReclaimFile()
+            reclaimer = fixture.Reclaimer()
+            reclaimer.start()
+            reclaimer.request(1024 * 1024)
+            with contextlib.redirect_stderr(io.StringIO()):
+                reclaimer.thread.join(2)
+            self.assertFalse(reclaimer.thread.is_alive())
+            self.assertEqual(writes, ["1048576 swappiness=0", "1048576"])
+
     def test_memory_watchdog_psi_percentage_and_victim_selection(self):
         script = mod.memory_watchdog_text()
         with tempfile.TemporaryDirectory() as temp:
@@ -965,6 +1106,19 @@ class UtilityTests(unittest.TestCase):
         with mock.patch.object(mod, "unit_exists", return_value=False), mock.patch.object(mod, "capture_file_original", return_value=(None, None)), mock.patch.object(mod, "write_change"), mock.patch.object(mod, "apt_install", side_effect=apt), mock.patch.object(mod, "run_change"), mock.patch.object(mod.shutil, "which", return_value="/usr/local/bin/earlyoom"), contextlib.redirect_stdout(io.StringIO()):
             mod.apply_oom(False, {})
         self.assertEqual(events, ["apt"])
+
+    def test_apply_memory_watchdog_restarts_existing_daemon_to_load_updated_code(self):
+        commands = []
+        with mock.patch.object(mod, "unit_exists", return_value=True), mock.patch.object(mod, "unit_state", return_value={"enabled": "enabled", "active": "active"}), mock.patch.object(mod, "remember_file_original"), mock.patch.object(mod, "write_change"), mock.patch.object(mod, "run_change", side_effect=lambda cmd, dry, **kwargs: commands.append(cmd)):
+            mod.apply_memory_watchdog(False, {})
+        self.assertIn(["systemctl", "restart", mod.MEMORY_WATCHDOG_UNIT.name], commands)
+        self.assertNotIn(["systemctl", "enable", "--now", mod.MEMORY_WATCHDOG_UNIT.name], commands)
+
+    def test_apply_memory_watchdog_enables_new_daemon(self):
+        commands = []
+        with mock.patch.object(mod, "unit_exists", return_value=False), mock.patch.object(mod, "remember_file_original"), mock.patch.object(mod, "write_change"), mock.patch.object(mod, "run_change", side_effect=lambda cmd, dry, **kwargs: commands.append(cmd)):
+            mod.apply_memory_watchdog(False, {})
+        self.assertIn(["systemctl", "enable", "--now", mod.MEMORY_WATCHDOG_UNIT.name], commands)
 
     def test_watchdog_fallback_protect_list_matches_managed_default(self):
         script = mod.memory_watchdog_text()
@@ -2615,6 +2769,17 @@ yes
         self.assertIn("amdpowercap", keys)
         self.assertIn("amdmem", keys)
 
+    def test_cluster_greenlight_reports_all_target_capability_failures(self):
+        base = {"host": "spark-a", "source": "manual", "linux": True, "detected": True, "nvidia": True, "gb10": False, "python": False, "sudo_nopasswd": True, "uid": 1000, "nv_powercap": False, "nv_clock": False, "description": "RTX"}
+        args = types.SimpleNamespace(dry_run=True, allow_non_gb10=False)
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output), self.assertRaisesRegex(SystemExit, "cluster preflight failed"):
+            mod.cluster_greenlight([base], args, require_sudo_nopasswd=True, targets=["power", "gpu"])
+        text = output.getvalue()
+        self.assertIn("NVIDIA power-limit constraints not detected", text)
+        self.assertIn("NVIDIA clock-limit reporting not detected", text)
+        self.assertIn("python3 unavailable", text)
+
     def test_cluster_greenlight_checks_nvidia_mutation_capabilities(self):
         base = {"host": "rtx", "linux": True, "detected": True, "nvidia": True, "python": True, "sudo_nopasswd": True, "description": "RTX Linux", "source": "manual"}
         args = types.SimpleNamespace(dry_run=False, allow_non_gb10=True, ssh_via=None, hosts="rtx")
@@ -2970,6 +3135,12 @@ yes
         with mock.patch.object(mod, "fan_control_state", return_value=(True, {"fan.service": {"active": "inactive"}}, False)), self.assertRaisesRegex(SystemExit, "fan daemon"):
             mod.headless_fan_check(True, False, strict_validation=True)
 
+    def test_apply_kdump_dry_run_skips_missing_grub_configuration(self):
+        with tempfile.TemporaryDirectory() as temp:
+            missing = Path(temp) / "missing-grub"
+            with mock.patch.object(mod, "GRUB_MAIN", missing), mock.patch.object(mod, "unit_exists", return_value=False), mock.patch.object(mod, "require_text_capture", side_effect=AssertionError("missing GRUB file was read")):
+                self.assertFalse(mod.apply_kdump(True, {}))
+
     def test_apply_kdump_reports_no_change_when_service_already_disabled(self):
         state = {}
         with mock.patch.object(mod, "unit_exists", return_value=True), mock.patch.object(mod, "unit_state", return_value={"enabled": "disabled", "active": "inactive"}), mock.patch.object(mod, "remember_file_original", return_value=""), mock.patch.object(mod, "run_change") as run:
@@ -3074,7 +3245,7 @@ yes
         self.assertIn("OTHER=1", text)
         self.assertIn('EARLYOOM_ARGS="-r 60 -M 3145728,1572864 -s 10,5', text)
         self.assertNotIn("--prefer", text)
-        self.assertIn("--avoid 'systemd|sshd|dockerd|containerd|dbus|NetworkManager|pipewire|wireplumber'", text)
+        self.assertIn("--avoid systemd|sshd|dockerd|containerd|dbus|NetworkManager|pipewire|wireplumber", text)
         self.assertNotIn('EARLYOOM_ARGS="old"', text)
 
     def test_earlyoom_config_is_idempotent(self):
@@ -3100,8 +3271,8 @@ yes
         self.assertIn("-r 30", text)
         self.assertIn("--sort-by-rss", text)
         self.assertIn(" -g ", " " + text + " ")
-        self.assertIn("--prefer 'my-vllm$'", text)
-        self.assertIn("--avoid 'critical$'", text)
+        self.assertIn("--prefer my-vllm$", text)
+        self.assertIn("--avoid critical$", text)
         self.assertIn("-M 3145728,1572864", text)
         self.assertIn("-s 10,5", text)
         self.assertNotIn("-m 5,3", text)
@@ -3113,6 +3284,19 @@ yes
         self.assertIn("--avoid explicit-critical", text)
         self.assertNotIn("old-worker", text)
         self.assertNotIn("old-critical", text)
+
+    def test_earlyoom_config_round_trips_regex_backslashes_through_systemd_escaping(self):
+        args = self.wizard_args(oom_prefer=r"worker\.service$", oom_prefer_explicit=True)
+        text = mod.earlyoom_config_text("", args)
+        line = next(line for line in text.splitlines() if line.startswith("EARLYOOM_ARGS="))
+        self.assertIn(r"worker\\\\.service$", line)
+        self.assertIn(r"worker\.service$", mod.earlyoom_existing_tokens(text))
+        self.assertEqual(mod.earlyoom_config_text(text, args), text)
+
+    def test_earlyoom_config_does_not_shell_quote_environmentfile_regexes(self):
+        text = mod.earlyoom_config_text('EARLYOOM_ARGS="--prefer \'my-vllm$\'"\n')
+        self.assertIn("--prefer my-vllm$", text)
+        self.assertNotIn("--prefer 'my-vllm$'", text)
 
     def test_earlyoom_unsafe_existing_config_is_user_owned_error(self):
         with self.assertRaises(SystemExit):
@@ -3734,6 +3918,10 @@ yes
         self.assertEqual(argv[0], "python3")
         self.assertNotIn("sudo", argv)
 
+    def test_sudo_password_remote_undo_stream_is_time_bounded(self):
+        source = Path("sparktuner").read_text()
+        self.assertIn('sudo_secret + "\\n", strict_known=strict_known, jump=jump, timeout=1800', source)
+
     def test_streaming_remote_argv_uses_noninteractive_or_stdin_sudo(self):
         args = self.wizard_args(host="user@dgx", dry_run=False)
         argv = mod.remote_argv(REMOTE_TEST_PATH, ["cpu"], args, streaming=True)
@@ -3949,6 +4137,7 @@ yes
         self.assertIn("BatchMode=no", command)
         self.assertNotIn(TEST_ONLY_CREDENTIAL, command)
         self.assertEqual(mod.ssh_kwargs(TEST_ONLY_CREDENTIAL)["env"]["SSHPASS"], TEST_ONLY_CREDENTIAL)
+        self.assertEqual(mod.ssh_kwargs(None), {})
 
     def test_password_ssh_forces_password_methods(self):
         options = mod.ssh_options(password_auth=True)
@@ -5686,8 +5875,8 @@ class PlatformCorrectnessRegressionTests(unittest.TestCase):
     def test_earlyoom_environment_file_escapes_regex_backslashes_for_systemd(self):
         args = types.SimpleNamespace(oom_policy="backstop", oom_term_mib=None, oom_kill_mib=None, oom_prefer=r"\bfoo", oom_avoid=None, oom_prefer_explicit=True, oom_avoid_explicit=False, oom_kill_group=False, memguard_soft_gib=8, memguard_hard_gib=3, oom_regex_flags_captured=False)
         text = mod.earlyoom_config_text("", args)
-        self.assertIn("'\\\\bfoo'", text)
-        self.assertNotIn("'\\bfoo'", text.replace("'\\\\bfoo'", ""))
+        self.assertIn("\\" * 4 + "bfoo", text)
+        self.assertNotIn("'", text)
 
     def test_posix_oom_regex_accepts_glibc_word_boundary_but_rejects_backreference(self):
         self.assertEqual(mod.validate_oom_regex(r"\bfoo", "--oom-prefer"), r"\bfoo")

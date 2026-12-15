@@ -351,6 +351,7 @@ For real tokens/s, supply your own inference benchmark command. The optimiser de
 
 ```text
 tokens_per_second=42.5
+42.5 tokens/sec
 {"tokens_per_second": 42.5}
 42.5
 ```
