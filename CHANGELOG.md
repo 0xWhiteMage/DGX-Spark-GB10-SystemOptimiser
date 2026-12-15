@@ -2,11 +2,11 @@
 
 All notable changes to DGX Spark / GB10 System Optimiser are documented here.
 
-The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and published releases intend to follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html). `v0.3` is the current release-candidate label. Dates use UTC.
+The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and published releases intend to follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html). `v0.3.0` is the current stable GB10 release. Dates use UTC.
 
-## [0.3] - Unreleased
+## [0.3.0] - 2026-12-15
 
-> **Status:** release candidate on the `v0.3` integration branch; builds report `v0.3`. It is not merged into `main` unless the maintainer explicitly promotes it. The short-lived v0.3.0–v0.3.3 public pre-release tags/releases were deleted on 2026-12-14 and are retained below only as historical implementation notes, not as supported releases. Physical GB10 and multi-Spark validation remains limited as documented in the detailed v0.3.0 notes below.
+> **Status:** merged stable v0.3 release on `main`; builds report `v0.3`. The short-lived v0.3.0–v0.3.3 public pre-release tags/releases were deleted on 2026-12-14 and are retained below only as historical implementation notes, not as supported releases. Physical GB10 and multi-Spark validation remains limited as documented in the detailed pre-merge implementation notes below.
 
 ### Added
 
@@ -32,9 +32,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - RepoBeagle v1.205.0 scan hygiene is green for the current source tree.
 - Dashboard dependency and boolean-row outcomes are explicit rather than ambiguous.
 
-## [0.3.3] - 2026-12-14
+## [0.3.3-preview] - 2026-12-14
 
-> **Status:** deleted v0.3.3 preview tag; historical notes only. It was never merged into `main`. Physical GB10 and multi-Spark validation remains limited as documented for v0.3.0 below.
+> **Status:** deleted v0.3.3 preview tag; historical notes only. It was never merged into `main`. Physical GB10 and multi-Spark validation remains limited as documented in the pre-merge implementation notes below.
 
 ### Changed
 
@@ -50,9 +50,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - Boolean rows now show their outcome (`Graphical`/`Multi-user`, `Keep`/`Disable`) and the Dashboard row explains its Idle Services dependency.
 - The compact apply layout gives enough width for the dry-run completion line and more command context.
 
-## [0.3.2] - 2026-12-14
+## [0.3.2-preview] - 2026-12-14
 
-> **Status:** deleted v0.3.2 preview tag; historical notes only. It was never merged into `main`. Physical GB10 and multi-Spark validation remains limited as documented for v0.3.0 below.
+> **Status:** deleted v0.3.2 preview tag; historical notes only. It was never merged into `main`. Physical GB10 and multi-Spark validation remains limited as documented in the pre-merge implementation notes below.
 
 ### Added
 
@@ -67,9 +67,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 - The preview tags were later deleted because they were created before the v0.3 milestone was merged; they must not be treated as supported releases.
 
-## [0.3.1] - 2026-12-14
+## [0.3.1-preview] - 2026-12-14
 
-> **Status:** deleted v0.3.1 preview tag; historical notes only. It was never merged into `main`. Physical GB10 and multi-Spark validation remains limited as documented for v0.3.0 below.
+> **Status:** deleted v0.3.1 preview tag; historical notes only. It was never merged into `main`. Physical GB10 and multi-Spark validation remains limited as documented in the pre-merge implementation notes below.
 
 ### Fixed
 
@@ -81,9 +81,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - `sparktuner` runtime behaviour is unchanged from v0.3.0 apart from the reported version; v0.3.1 was a scan/test-hygiene and release-evidence patch preview.
 - The preview tags were later deleted because they were created before the v0.3 milestone was merged; they must not be treated as supported releases.
 
-## [0.3.0] - 2026-12-14
+## [0.3.0-preview] - 2026-12-14
 
-> **Status:** deleted v0.3.0 preview tag; historical notes only. It was never merged into `main`. Physical GB10 and multi-Spark validation remains limited; see the hardware-validation status below.
+> **Status:** deleted v0.3.0 preview tag; historical notes only. It was never merged into `main`. Physical GB10 and multi-Spark validation remains limited; see the hardware-validation status in these notes.
 
 ### Added
 

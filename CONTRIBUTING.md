@@ -3,10 +3,11 @@
 ## Current milestone flow
 
 - `main` is the published stable line.
-- `v0.3` is the integration branch for the current v0.3 release candidate.
-- Focused changes should be developed on short-lived branches and opened as pull requests into `v0.3`.
+- `main` contains the reviewed v0.3.0 GB10 release.
+- `v0.4` is the integration branch for the next generic cross-hardware/local-AI milestone.
+- Focused changes should be developed on short-lived branches and opened as pull requests into the appropriate integration branch.
 - Split broad work by semantic layer: interface copy/layout, behaviour/safety, documentation/media, then release hygiene. Do not mix unrelated fixes merely because they touch the same file.
-- Do not push release tags or version bumps for every unmerged iteration. While the milestone is open, release-candidate builds report `v0.3` and changes accumulate in the consolidated v0.3 changelog section.
+- Do not push release tags or version bumps for every unmerged iteration. Changes should accumulate in the appropriate milestone changelog section before release.
 
 ## Evidence gate
 
@@ -29,4 +30,4 @@ For guided-interface changes, also capture or inspect the real terminal flow at 
 
 ## Releases
 
-A v0.3 release is created only after the integration branch is reviewed, validated, merged into `main`, and approved by the maintainer. The release should use one annotated `v0.3.0` tag from the merged commit, release notes, checksums, and verified assets. The deleted v0.3.0–v0.3.3 pre-releases were preview/scan artifacts, not an ongoing patch series; do not recreate them before the merged release.
+A release is created only after the integration branch is reviewed, validated, merged into `main`, and approved by the maintainer. The v0.3 release uses one annotated `v0.3.0` tag from the final reviewed `main` commit, release notes, checksums, and verified assets. The deleted pre-merge v0.3.x pre-releases were preview/scan artifacts, not an ongoing patch series; do not recreate those tag names as a patch series.

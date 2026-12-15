@@ -69,7 +69,7 @@ Evidence, measurements, exclusions, and source links live in [docs/research.md](
 
 ## 🆕 What is new in v0.3
 
-> **Status:** v0.3 is the release candidate on the `v0.3` integration branch, and release-candidate builds report `v0.3`. `main` remains v0.2 until the v0.3 release PR is approved; no v0.3.x patch tags are cut while the milestone is unmerged. Physical GB10 and multi-Spark validation is still limited; the consolidated notes and hardware-validation status are in [CHANGELOG.md](CHANGELOG.md#03---unreleased).
+> **Status:** v0.3.0 is merged into `main` as the current stable release. Physical GB10 and multi-Spark validation is still limited; the consolidated notes and hardware-validation status are in [CHANGELOG.md](CHANGELOG.md#030---2026-12-15).
 
 | Area | What changes in v0.3 | Why it helps |
 | --- | --- | --- |
@@ -546,12 +546,12 @@ This utility packages community research; it does not claim those discoveries as
 
 | Release | Status | Notes |
 | --- | --- | --- |
-| v0.3 | Release candidate | Consolidates the v0.3 milestone: adaptive preflight detection, UMA-aware memory guarding, cross-Spark sync, exact review/apply flow, machine-safety hardening, `doctor`, hardware guards, opt-in driver/CPPC/protect targets, polished guided interface, and explicit recommended-value markers. See [CHANGELOG.md](CHANGELOG.md#03---unreleased). |
-| v0.3.0–v0.3.3 | Deleted preview artifacts | Short-lived public pre-release/scan artifacts deleted on 2026-12-14 after maintainer review. They are consolidated into the v0.3 release candidate and must not be used or recreated as a patch series. |
-| v0.2 | Current `main` | Guided TUI, reversible tuning, SSH targets, update checks, rollback hardening, firmware scheduling, and polished documentation. See [CHANGELOG.md](CHANGELOG.md#020---2026-12-10). |
+| v0.3.0 | Current stable release | Consolidates the v0.3 milestone: adaptive preflight detection, UMA-aware memory guarding, cross-Spark sync, exact review/apply flow, machine-safety hardening, `doctor`, hardware guards, opt-in driver/CPPC/protect targets, polished guided interface, and explicit recommended-value markers. See [CHANGELOG.md](CHANGELOG.md#030---2026-12-15). |
+| Deleted pre-merge v0.3.x tags | Preview artifacts only | Short-lived public pre-release/scan artifacts using the names v0.3.0–v0.3.3 were deleted on 2026-12-14 after maintainer review. They are consolidated into the merged v0.3.0 release and must not be used or recreated as a patch series. |
+| v0.2 | Previous stable line | Guided TUI, reversible tuning, SSH targets, update checks, rollback hardening, firmware scheduling, and polished documentation. See [CHANGELOG.md](CHANGELOG.md#020---2026-12-10). |
 | v0.1 | Initial release | Dependency-free CLI baseline for clock, memory, display, storage, service, and firmware tuning. See [CHANGELOG.md](CHANGELOG.md#010---2026-12-09). |
 
-The changelog follows the [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) structure. v0.3 remains a branch-based release candidate so users can inspect and pin exact revisions without noise from unmerged patch tags; promotion to `main` and a single annotated `v0.3.0` release tag remain separate maintainer decisions after physical GB10 and multi-Spark validation.
+The changelog follows the [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) structure. The single annotated `v0.3.0` release tag is created from the reviewed merge on `main`; the deleted pre-merge v0.3.x previews were scan artifacts rather than a patch series.
 
 ## 🧪 Development
 
@@ -565,11 +565,11 @@ Evidence, measurements, exclusions, and source links: [docs/research.md](docs/re
 
 ### Branch, PR, and release hygiene
 
-- `main` is the published stable line; `v0.3` is the integration branch for the current v0.3 release candidate.
-- Each focused change should land through its own reviewable PR into `v0.3`; large cross-cutting work should be split by semantic layer rather than pushed directly.
-- Release-candidate builds report `v0.3`; no v0.3.x patch release tags are cut while the milestone is unmerged.
-- When the milestone is accepted, open one release PR from `v0.3` into `main`, merge only after validation and review, then create the single annotated `v0.3.0` release tag and assets from the merged commit.
-- The deleted v0.3.0–v0.3.3 public pre-releases were preview/scan artifacts, not an ongoing patch series; do not recreate them before the merged release.
+- `main` is the published stable line and now contains the reviewed v0.3.0 GB10 release.
+- `v0.4` is the integration branch for the next generic cross-hardware/local-AI milestone.
+- Each focused change should land through its own reviewable PR into the appropriate integration branch; large cross-cutting work should be split by semantic layer rather than pushed directly.
+- The merged v0.3 release uses one annotated `v0.3.0` tag and release assets from the final reviewed `main` commit.
+- The deleted pre-merge v0.3.x public pre-releases were preview/scan artifacts, not an ongoing patch series; do not recreate those tag names as a patch series.
 
 ---
 

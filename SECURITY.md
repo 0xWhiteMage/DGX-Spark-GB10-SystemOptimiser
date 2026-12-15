@@ -6,9 +6,9 @@ Security fixes are applied to the current release branch and `main` when applica
 
 | Version | Supported |
 | --- | --- |
-| v0.3 release-candidate branch (`v0.3` builds) | Yes |
-| v0.3.0–v0.3.3 deleted preview tags | No; deleted and superseded by the consolidated v0.3 release candidate |
-| `main` / v0.2 line | Yes, until superseded |
+| v0.3.0 on `main` | Yes |
+| Deleted pre-merge v0.3.x preview tags | No; deleted and superseded by the merged v0.3.0 release |
+| v0.2 line | No; superseded by v0.3.0 |
 | Older development branches | No |
 
 ## Reporting a vulnerability
