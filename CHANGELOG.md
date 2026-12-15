@@ -6,13 +6,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
-> **Status:** development branch. v0.4 contains the generic local-AI/RTX generalisation on top of the v0.3 GB10 validation work; neither is yet promoted to `main` or tagged as a stable release.
+> **Status:** development branch. v0.4 contains the generic local-AI/RTX generalisation on top of the released v0.3 GB10 work; it is not yet promoted to `main` or tagged as a stable release.
 
 ### Added
 
 #### v0.4 local-AI generalisation
 
-- **Local AI System Optimiser positioning** with `aituner` as the primary installed command; `sparktuner`, `sparktweak`, and `dgxgb10tweak` remain compatibility aliases.
+- **Local AI System Optimiser positioning** with `systemoptimiser` as the primary installed command; `aituner`, `sparktuner`, `sparktweak`, and `dgxgb10tweak` remain compatibility aliases.
 - **NVIDIA GPU inventory and capability classification** for GB10 and PCIe NVIDIA systems:
   - GPU name, RTX 20/30/40/50 or GB10 family, compute capability, driver version, CUDA driver API, VRAM use, power constraints, maximum clocks, optional memory clocks/temperature, Resizable BAR state, and PCIe current/maximum generation/width where exposed by the driver;
   - robust fallback query sets for older `nvidia-smi` implementations;
@@ -58,7 +58,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   - first-use documentation now follows the inspect → dry-run → interactive-apply sequence, uses the v0.4 branch explicitly, and includes a desktop/headless recovery card.
 - **Apple Silicon macOS support**:
   - ARM64 macOS platform detection through local hardware inventory and remote SSH probing;
-  - macOS-aware install/state paths (`/usr/local/bin` and `/var/db/aituner` on macOS);
+  - macOS-aware install/state paths (`/usr/local/bin` and `/var/db/systemoptimiser` on macOS);
   - read-only unified-memory, wired-limit, charger-power, Low Power Mode, and swap-pressure status/doctor/preflight reporting;
   - explicit experimental `macgpu` applying `iogpu.wired_limit_mb` immediately with headroom validation, first-value rollback, and no persistence hack because macOS resets it at reboot;
   - explicit experimental `macpower` applying charger-only `pmset -c powermode` with battery policy unchanged and first-value rollback;
@@ -82,8 +82,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   - OS, kernel, DGX release where present, NVIDIA driver, and firmware versions where exposed through fwupd;
   - passive ConnectX-7 fabric classification as `standalone-or-unlinked`, `switchless-likely`, `switchless-possible`, `switched-likely`, `unknown`, or `no-connectx`;
   - display EFI-variable capability, fan-controller/daemon state, and CPPC `auto_sel_mode` capability.
-- **`aituner doctor`**: read-only diagnostics for GPU throttle symptoms, the USB-PD low-clock latch pattern, firmware/fan state, CPPC state, conservative memory headroom, competing OOM daemons, display support, and direct-fabric MTU warnings.
-- **`aituner cluster`**: local fabric topology summary plus discovery of trusted GB10 peers already present in SSH config/known_hosts.
+- **`systemoptimiser doctor`**: read-only diagnostics for GPU throttle symptoms, the USB-PD low-clock latch pattern, firmware/fan state, CPPC state, conservative memory headroom, competing OOM daemons, display support, and direct-fabric MTU warnings.
+- **`systemoptimiser cluster`**: local fabric topology summary plus discovery of trusted GB10 peers already present in SSH config/known_hosts.
 - **One-shot multi-Spark apply** through `apply --cluster` or `--hosts`:
   - applies the same explicit target plan to discovered trusted peers and/or comma-separated manual hosts one at a time;
   - can include the local Spark first through `--include-local`; the TUI does this automatically on a GB10 controller;
@@ -101,7 +101,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   - final review repeats the exact experimental targets before mutation.
 - **Experimental `thp` target**: transparent-hugepage `never` mode remains the conservative default, while explicit `madvise` and high-risk `always` modes can now be tested through `--thp-mode`; the implementation uses `defer+madvise` defrag outside `never`, applies immediately, persists through tmpfiles, restores exact original enabled/defrag modes, and warns that evidence is workload-dependent.
 - **Friction-reduced guided setup UX**:
-  - bare `aituner` opens the same guided setup as `aituner setup`;
+  - bare `systemoptimiser` opens the same guided setup as `systemoptimiser setup`;
   - trusted SSH peer discovery runs in the background instead of blocking menu startup;
   - invalid/empty target and discovery states produce visible notices;
   - Enter opens a final review of exact target(s), tuned values, device selectors, selected steps, and safety warnings instead of applying immediately;

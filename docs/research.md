@@ -181,7 +181,7 @@ The `gb10-hardening` project uses this conservative estimate:
 TrueAvailable = MemAvailable - KReclaimable + SReclaimable
 ```
 
-The utility displays that estimate in `sparktuner status`. It is a heuristic, not a kernel ABI or NVIDIA-supported memory measurement.
+The utility displays that estimate in `systemoptimiser status`. It is a heuristic, not a kernel ABI or NVIDIA-supported memory measurement.
 
 ### Memory watermarks
 
@@ -210,7 +210,7 @@ uses upstream earlyoom's two-stage syntax: SIGTERM at 5% available memory, SIGKI
 The utility now separates two roles:
 
 1. **Memory watchdog:** installed by `memory`, non-lethal by default. It watches `MemAvailable`, `MemFree`, the conservative GB10 estimate, PSI memory pressure, allocation rate, swap-drain rate, and order-10 fragmentation. Under pressure it first uses root cgroup `memory.reclaim` with `swappiness=0` to evict file cache without swapping, compacts only when fragmentation gates are safe, and logs the victim it would select.
-2. **Optional guarded OOM target:** `sparktuner apply oom` enables watchdog kill mode and installs earlyoom as a secondary conventional-memory backstop. The default backstop is swap-aware and uses absolute thresholds (3 GiB TERM / 1.5 GiB KILL) rather than fixed percentages. Expert `--oom-policy ram-only` restores the swap-ignoring trigger shape, but remains explicitly experimental.
+2. **Optional guarded OOM target:** `systemoptimiser apply oom` enables watchdog kill mode and installs earlyoom as a secondary conventional-memory backstop. The default backstop is swap-aware and uses absolute thresholds (3 GiB TERM / 1.5 GiB KILL) rather than fixed percentages. Expert `--oom-policy ram-only` restores the swap-ignoring trigger shape, but remains explicitly experimental.
 
 earlyoom is configured with workload `--prefer` and critical-service `--avoid` regexes. Those patterns matter, but they are not a complete fix on Ubuntu 24.04: earlyoom 1.7 lacks upstream's newer `--ignore` and cannot understand NVIDIA UMA ownership. The utility therefore treats earlyoom as a fallback for ordinary processes, not the primary UMA guard. `--oom-prefer`, `--oom-avoid`, `--oom-term-mib`, `--oom-kill-mib`, optional `--oom-kill-group`, and the watchdog `--memguard-soft-gib`/`--memguard-hard-gib` floors are exposed because workload names, headroom, and blast radius are machine-specific.
 
@@ -269,7 +269,7 @@ Three experimental hardware workarounds are explicit targets, not part of the de
 
 The display target refuses to write EFI variables when neither NvidiaDispFrm request nor status variables are exposed. The headless target warns or refuses when a loaded fan-control module has no active fan daemon, because headless boot must not create an unmanaged thermal path.
 
-`sparktuner cluster` implements the cross-Spark idea conservatively: it detects trusted GB10 SSH peers from SSH config/known_hosts, requires existing key/agent trust, never accepts new host keys during discovery, and applies only an explicit target plan sequentially through temporary remote payloads. `--hosts` adds explicit comma-separated targets, `--include-local` can make the controller Spark the first target, and `--ssh-via` uses standard OpenSSH ProxyJump when peers are reachable only through one bastion Spark. Every target is probed and green-lit before any mutation, including passwordless sudo when the selected UI/noninteractive path cannot answer sudo prompts. It is not a cluster orchestrator, does not scan arbitrary networks, does not install the utility permanently on peers or the relay, and stops after the first host failure.
+`systemoptimiser cluster` implements the cross-Spark idea conservatively: it detects trusted GB10 SSH peers from SSH config/known_hosts, requires existing key/agent trust, never accepts new host keys during discovery, and applies only an explicit target plan sequentially through temporary remote payloads. `--hosts` adds explicit comma-separated targets, `--include-local` can make the controller Spark the first target, and `--ssh-via` uses standard OpenSSH ProxyJump when peers are reachable only through one bastion Spark. Every target is probed and green-lit before any mutation, including passwordless sudo when the selected UI/noninteractive path cannot answer sudo prompts. It is not a cluster orchestrator, does not scan arbitrary networks, does not install the utility permanently on peers or the relay, and stops after the first host failure.
 
 ## 5. Display Reserved Memory Auto mode
 
@@ -356,7 +356,7 @@ DGX Dashboard is a separate interactive/TUI choice because NVIDIA explicitly rec
 
 Other services mentioned in community debloat lists—packagekit, telemetry, udisks2, PipeWire, multipathd, and rsyslog—are intentionally not in any built-in mode. Some are D-Bus activated, some have update, boot/storage, logging, or support implications, PipeWire is per-user, and masking units is more intrusive than disabling them. Advanced users can make that decision explicitly after checking their own use of printing, local discovery, crash reporting, audio, removable media, multipath storage, firmware metadata, and system logs.
 
-Firmware and OTA updates may re-enable services. Re-run `sparktuner status` or the desired `apply` command after major updates.
+Firmware and OTA updates may re-enable services. Re-run `systemoptimiser status` or the desired `apply` command after major updates.
 
 Sources:
 
@@ -367,7 +367,7 @@ Sources:
 
 ## 8. Optional runtime hardening and network diagnostics
 
-These targets are deliberately outside `setup` and the low-impact baseline. They are applied only when named explicitly, for example `sudo sparktuner apply docker persistence wifi`.
+These targets are deliberately outside `setup` and the low-impact baseline. They are applied only when named explicitly, for example `sudo systemoptimiser apply docker persistence wifi`.
 
 ### Docker runtime hardening
 
@@ -403,7 +403,7 @@ Cluster measurements show generic TCP/BBR tuning is not the primary GB10 network
 
 Changing MTU, netplan, routes, or rail subnets automatically can lock out SSH users and break clusters in topology-specific ways. The utility therefore implements read-only diagnostics in `status`/`doctor`: it lists mlx5 interfaces with MTU and operational state, warns when MTU differs from 9000, and notes when only one mlx5 interface is visible. It intentionally performs no network mutation.
 
-`sparktuner` also classifies passive evidence as `standalone-or-unlinked`, `switchless-likely`, `switchless-possible`, `switched-likely`, or `unknown`. The heuristic uses link state, neighbour count, and point-to-point-sized subnets; it is deliberately conservative because a quiet switch can look like a direct cable. The result is surfaced in preflight and diagnostics, but it does not automatically rewrite MTU, routes, or netplan.
+`systemoptimiser` also classifies passive evidence as `standalone-or-unlinked`, `switchless-likely`, `switchless-possible`, `switched-likely`, or `unknown`. The heuristic uses link state, neighbour count, and point-to-point-sized subnets; it is deliberately conservative because a quiet switch can look like a direct cable. The result is surfaced in preflight and diagnostics, but it does not automatically rewrite MTU, routes, or netplan.
 
 Sources:
 
@@ -444,7 +444,7 @@ As of the release notes checked during this research, NVIDIA listed these curren
 
 Those versions apply to DGX Spark Founders Edition; NVIDIA explicitly warns that partner GB10 systems may not receive updates at the same time. Do not assume an ASUS, Dell, Lenovo, or other GB10 machine uses the same cadence or payload.
 
-The utility keeps fwupd installed and exposes `fwupdmgr refresh` and `fwupdmgr upgrade` through `sudo sparktuner firmware`. It does not include firmware in `all`, because "apply every tuning" should not silently perform a firmware update.
+The utility keeps fwupd installed and exposes `fwupdmgr refresh` and `fwupdmgr upgrade` through `sudo systemoptimiser firmware`. It does not include firmware in `all`, because "apply every tuning" should not silently perform a firmware update.
 
 Sources:
 
@@ -497,7 +497,7 @@ The interface follows these practical rules from established CLI guidance:
 - Never require prompting: `--yes`, `--skip`, `--keep-desktop`, `--keep-dashboard`, and the tuning value flags provide a complete noninteractive path.
 - Detect interactivity: the TUI is used only when stdin/stdout are terminals; small terminals fall back to plain yes/no prompts; non-TTY use fails safely unless `--yes` is supplied. Application progress stays inside the TUI with indeterminate braille spinners, semantic step states, current cluster-host context, and bounded live output rather than dropping the user into raw command output.
 - Make the irreversible point explicit: Enter opens a review of exact target hosts, selected steps, and principal warnings before mutation. During apply, the footer explains that Ctrl+C stops after the current step and invokes rollback handling.
-- Avoid startup friction: trusted SSH peer discovery runs in the background, target-entry mistakes produce visible notices rather than silent failure, `?` opens key help, and bare `sparktuner` opens the same guided setup as `sparktuner setup`.
+- Avoid startup friction: trusted SSH peer discovery runs in the background, target-entry mistakes produce visible notices rather than silent failure, `?` opens key help, and bare `systemoptimiser` opens the same guided setup as `systemoptimiser setup`.
 - Plain output remains useful: colour is optional and honours `NO_COLOR`; the underlying commands are simple, stable verbs (`setup`, `apply`, `status`, `undo`, `clean`, `firmware`).
 
 Sources:
@@ -513,7 +513,7 @@ Sources:
 After applying the selected setup on a real GB10 machine:
 
 ```bash
-sparktuner status
+systemoptimiser status
 chronyc tracking
 nvidia-smi
 systemctl status dgxgb10-gpu.service --no-pager

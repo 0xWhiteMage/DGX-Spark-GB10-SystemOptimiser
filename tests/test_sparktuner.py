@@ -73,7 +73,7 @@ class UtilityTests(unittest.TestCase):
         content = mod.firmware_refresh_dropin_content("06:30")
         self.assertIn("OnCalendar=\nOnCalendar=*-*-* 06:30:00", content)
         self.assertIn("RandomizedDelaySec=0", content)
-        self.assertIn("Managed by sparktuner", content)
+        self.assertIn("Managed by systemoptimiser", content)
 
     def test_apply_services_keeps_fwupd_timer_enabled(self):
         state = {}
@@ -516,7 +516,7 @@ class UtilityTests(unittest.TestCase):
 
     def test_apply_help_formats_percent_default(self):
         output = io.StringIO()
-        with mock.patch.object(sys, "argv", ["aituner", "apply", "--help"]), contextlib.redirect_stdout(output), self.assertRaises(SystemExit) as raised:
+        with mock.patch.object(sys, "argv", ["systemoptimiser", "apply", "--help"]), contextlib.redirect_stdout(output), self.assertRaises(SystemExit) as raised:
             mod.parse_cli_args()
         self.assertEqual(raised.exception.code, 0)
         self.assertIn("--power-limit", output.getvalue())
@@ -1368,7 +1368,7 @@ AC Power:
                 stack.enter_context(contextlib.redirect_stdout(io.StringIO()))
                 mod.apply_amd_memory(False, state, args)
             self.assertEqual(writes[0][0], conf)
-            self.assertIn("Managed by sparktuner", writes[0][1])
+            self.assertIn("Managed by systemoptimiser", writes[0][1])
             self.assertIn("options ttm pages_limit=", writes[0][1])
 
             conf.write_text("options ttm pages_limit=1\n")
@@ -1377,6 +1377,11 @@ AC Power:
                     stack.enter_context(patch)
                 with self.assertRaisesRegex(SystemExit, "not managed"):
                     mod.apply_amd_memory(False, {"originals": {}}, args)
+
+    def test_managed_marker_accepts_legacy_sparktuner(self):
+        self.assertTrue(mod.managed_by_optimiser("# Managed by sparktuner\n"))
+        self.assertTrue(mod.managed_by_optimiser("# Managed by systemoptimiser\n"))
+        self.assertFalse(mod.managed_by_optimiser("# user-owned\n"))
 
     def test_amd_memory_regenerates_initramfs_only_when_ttm_is_present(self):
         row = dict(self.amd_cap_row(), integrated_hint=True)
@@ -3611,7 +3616,7 @@ yes
 
     def test_check_update_compares_metadata_revision(self):
         with tempfile.TemporaryDirectory() as tmp:
-            path = Path(tmp) / "aituner"
+            path = Path(tmp) / "systemoptimiser"
             path.write_bytes(b"trusted-local")
             local = {"source": "installed", "revision": "a" * 40, "path": path, "root": Path(tmp), "branch": None, "dirty": False}
             with mock.patch.object(mod, "local_source_info", return_value=local), mock.patch.object(mod, "remote_main_revision", return_value="b" * 40), mock.patch.object(mod, "compare_with_main", return_value="behind"), mock.patch.object(mod, "fetch_remote_script", return_value=b"trusted-local"):
@@ -3621,7 +3626,7 @@ yes
 
     def test_check_update_refuses_modified_installed_build(self):
         with tempfile.TemporaryDirectory() as tmp:
-            path = Path(tmp) / "aituner"
+            path = Path(tmp) / "systemoptimiser"
             path.write_bytes(b"locally-modified")
             local = {"source": "installed", "revision": "a" * 40, "path": path, "root": Path(tmp), "branch": None, "dirty": False}
             with mock.patch.object(mod, "local_source_info", return_value=local), mock.patch.object(mod, "remote_main_revision", return_value="b" * 40), mock.patch.object(mod, "compare_with_main", return_value="behind"), mock.patch.object(mod, "fetch_remote_script", return_value=b"trusted-local"):
@@ -3686,6 +3691,11 @@ yes
             self.assertTrue(mod.should_check_updates(args))
             args.no_update_check = True
             self.assertFalse(mod.should_check_updates(args))
+            args.no_update_check = False
+            with mock.patch.dict(mod.os.environ, {"SYSTEMOPTIMISER_NO_UPDATE_CHECK": "1"}):
+                self.assertFalse(mod.should_check_updates(args))
+            with mock.patch.dict(mod.os.environ, {"SPARKTUNER_NO_UPDATE_CHECK": "1"}):
+                self.assertFalse(mod.should_check_updates(args))
 
     def test_perform_update_installs_validated_script_and_metadata(self):
         revision = "c" * 40
