@@ -28,6 +28,38 @@ TEST_ONLY_CREDENTIAL = "test-only-credential"
 
 
 class UtilityTests(unittest.TestCase):
+    def run_installer_fixture(self, existing_target=None):
+        directory = tempfile.TemporaryDirectory()
+        root = Path(directory.name)
+        for name in ("install.sh", "sparktuner"):
+            (root / name).write_text((MODULE_PATH.parent / name).read_text())
+        bindir = root / "bin"
+        state_dir = root / "state"
+        bindir.mkdir()
+        script = (root / "install.sh").read_text()
+        script = script.replace("bindir=/usr/local/sbin", f"bindir={bindir}")
+        script = script.replace("state_dir=/var/lib/dgxgb10tweak", f"state_dir={state_dir}")
+        (root / "install.sh").write_text(script)
+        if existing_target is not None:
+            (bindir / "systemoptimiser").write_text(existing_target)
+        result = subprocess.run(["sh", str(root / "install.sh")], text=True, capture_output=True, check=False, timeout=20)
+        return directory, bindir, result
+
+    def test_installer_refuses_to_overwrite_unrelated_primary_executable(self):
+        directory, bindir, result = self.run_installer_fixture("unrelated user executable\n")
+        self.addCleanup(directory.cleanup)
+        self.assertNotEqual(result.returncode, 0, result.stderr)
+        self.assertEqual((bindir / "systemoptimiser").read_text(), "unrelated user executable\n")
+        self.assertIn("refusing to overwrite", result.stderr)
+
+    def test_installer_installs_primary_command_and_project_aliases(self):
+        directory, bindir, result = self.run_installer_fixture("# System Optimiser\n")
+        self.addCleanup(directory.cleanup)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual((bindir / "systemoptimiser").read_bytes(), (MODULE_PATH.parent / "sparktuner").read_bytes())
+        for alias in ("aituner", "sparktuner", "sparktweak", "dgxgb10tweak"):
+            self.assertEqual(os.readlink(bindir / alias), "systemoptimiser")
+
     def test_bare_invocation_defaults_to_interactive_setup(self):
         self.assertEqual(mod.parse_cli_args([]).command, "setup")
 
@@ -143,6 +175,21 @@ class UtilityTests(unittest.TestCase):
         self.assertTrue(result["ok"])
         self.assertGreater(result["copy_mib_s"], 0)
         self.assertEqual(result["passes"], 1)
+
+    def test_inference_stdout_result_wins_over_stderr_noise(self):
+        def fake_monitor(operation):
+            completed = operation()
+            return completed, [{}], 1.0, []
+        def fake_shell(command, timeout, cancel=None):
+            return subprocess.CompletedProcess([], 0, "tokens_per_second=42\n", "17\n")
+        with mock.patch.object(mod, "run_monitored", side_effect=fake_monitor), mock.patch.object(mod, "run_benchmark_shell", side_effect=fake_shell):
+            row = mod.run_inference_once("benchmark", 30)
+        self.assertEqual(row["tokens_per_second"], 42.0)
+
+    def test_benchmark_telemetry_preserves_zero_available_memory(self):
+        with mock.patch.object(mod.platform, "system", return_value="Linux"), mock.patch.object(mod, "meminfo_value", return_value=0), mock.patch.object(mod, "hottest_thermal_c", return_value=None), mock.patch.object(mod, "fan_rpms", return_value=[]), mock.patch.object(mod, "nvidia_load_metrics", return_value={}), mock.patch.object(mod, "amd_load_metrics", return_value={}):
+            snapshot = mod.benchmark_telemetry_snapshot()
+        self.assertEqual(snapshot["memory_available_mb"], 0)
 
     def test_builtin_benchmark_survives_telemetry_failure(self):
         with mock.patch.object(mod, "benchmark_telemetry_snapshot", side_effect=RuntimeError("telemetry broke")):
@@ -856,6 +903,11 @@ class UtilityTests(unittest.TestCase):
             mod.apply_oom(False, {})
         self.assertEqual(events, ["apt"])
 
+    def test_watchdog_fallback_protect_list_matches_managed_default(self):
+        script = mod.memory_watchdog_text()
+        self.assertIn(mod.DEFAULT_GUARD_PROTECT, script)
+        self.assertNotIn("dgxgb10-memory|java", script)
+
     def test_apply_oom_enables_memory_guard_kill_mode(self):
         state = {}
         args = self.wizard_args()
@@ -1394,6 +1446,24 @@ class UtilityTests(unittest.TestCase):
         with mock.patch.object(mod.shutil, "which", return_value=None), mock.patch.object(mod, "run_change"), mock.patch.object(mod, "require_root"), mock.patch.object(mod, "load_state", return_value=state), mock.patch.object(mod, "save_state"), contextlib.redirect_stdout(io.StringIO()), self.assertRaisesRegex(RuntimeError, "undo incomplete"):
             mod._undo_unlocked(args)
 
+    def test_gpu_undo_invalid_recorded_clock_is_reported_incomplete(self):
+        state = {"originals": {"gpu_locked_clocks": {"0": "bad"}}, "applied_targets": ["gpu"]}
+        args = types.SimpleNamespace(host=None, dry_run=False, targets=["gpu"], interrupted_rollback=False)
+        with mock.patch.object(mod.shutil, "which", return_value="/usr/bin/nvidia-smi"), mock.patch.object(mod, "run_change"), mock.patch.object(mod, "require_root"), mock.patch.object(mod, "load_state", return_value=state), mock.patch.object(mod, "save_state"), contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()), self.assertRaisesRegex(RuntimeError, "GPU clock undo incomplete"):
+            mod._undo_unlocked(args)
+
+    def test_gpu_undo_invalid_clock_map_is_reported(self):
+        state = {"originals": {"gpu_locked_clocks": "bad"}, "applied_targets": ["gpu"]}
+        args = types.SimpleNamespace(host=None, dry_run=False, targets=["gpu"], interrupted_rollback=False)
+        with mock.patch.object(mod.shutil, "which", return_value="/usr/bin/nvidia-smi"), mock.patch.object(mod, "run_change"), mock.patch.object(mod, "require_root"), mock.patch.object(mod, "load_state", return_value=state), mock.patch.object(mod, "save_state"), contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()), self.assertRaisesRegex(RuntimeError, "invalid recorded GPU clock rollback map"):
+            mod._undo_unlocked(args)
+
+    def test_gpu_undo_without_queryable_clocks_still_requires_smi_for_runtime_reset(self):
+        state = {"originals": {"gpu_locked_clocks": {}, "gpu_locked_clock_indices": [1]}, "applied_targets": ["gpu"]}
+        args = types.SimpleNamespace(host=None, dry_run=False, targets=["gpu"], interrupted_rollback=False)
+        with mock.patch.object(mod.shutil, "which", return_value=None), mock.patch.object(mod, "run_change"), mock.patch.object(mod, "require_root"), mock.patch.object(mod, "load_state", return_value=state), mock.patch.object(mod, "save_state"), contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()), self.assertRaisesRegex(RuntimeError, "undo incomplete"):
+            mod._undo_unlocked(args)
+
     def test_gpu_undo_unqueryable_clocks_reset_only_selected_indices(self):
         with tempfile.TemporaryDirectory() as directory:
             unit = Path(directory) / "gpu.service"
@@ -1550,7 +1620,7 @@ AC Power:
 
         state = {"originals": {"amd_power_levels": paths}, "applied_targets": ["amdpower"]}
         args = types.SimpleNamespace(host=None, dry_run=False, targets=["amdpower"], interrupted_rollback=False)
-        with mock.patch.object(mod, "require_root"), mock.patch.object(mod, "load_state", return_value=state), mock.patch.object(mod, "save_state"), mock.patch.object(mod.Path, "write_text", autospec=True, return_value=5) as write_text, contextlib.redirect_stdout(io.StringIO()):
+        with mock.patch.object(mod, "require_root"), mock.patch.object(mod, "load_state", return_value=state), mock.patch.object(mod, "save_state"), mock.patch.object(mod, "sysfs_text", return_value="auto"), mock.patch.object(mod.Path, "write_text", autospec=True, return_value=5) as write_text, contextlib.redirect_stdout(io.StringIO()):
             mod._undo_unlocked(args)
         call = write_text.call_args
         self.assertEqual(str(call.args[0]), "/sys/class/drm/card0/device/power_dpm_force_performance_level")
@@ -1560,7 +1630,7 @@ AC Power:
         paths = {"/sys/class/drm/card0/device/power_dpm_force_performance_level": "manual"}
         state = {"originals": {"amd_power_levels": paths}, "applied_targets": ["amdpower"]}
         args = types.SimpleNamespace(host=None, dry_run=False, targets=["amdpower"], interrupted_rollback=False)
-        with mock.patch.object(mod, "require_root"), mock.patch.object(mod, "load_state", return_value=state), mock.patch.object(mod, "save_state"), mock.patch.object(mod.Path, "write_text", autospec=True, return_value=7) as write_text, contextlib.redirect_stdout(io.StringIO()):
+        with mock.patch.object(mod, "require_root"), mock.patch.object(mod, "load_state", return_value=state), mock.patch.object(mod, "save_state"), mock.patch.object(mod, "sysfs_text", return_value="manual"), mock.patch.object(mod.Path, "write_text", autospec=True, return_value=7) as write_text, contextlib.redirect_stdout(io.StringIO()):
             mod._undo_unlocked(args)
         self.assertEqual(write_text.call_args.args[1], "manual\n")
 
@@ -1624,7 +1694,7 @@ AC Power:
         path = Path("/sys/bus/pci/devices/0000:03:00.0/hwmon/hwmon0/power1_max")
         state = {"originals": {"intel_power_caps": {str(path): 190000000}}, "applied_targets": ["intelpowercap"]}
         args = types.SimpleNamespace(host=None, dry_run=False, targets=["intelpowercap"], interrupted_rollback=False)
-        with mock.patch.object(mod, "require_root"), mock.patch.object(mod, "load_state", return_value=state), mock.patch.object(mod, "save_state"), mock.patch.object(mod.Path, "write_text", autospec=True, return_value=9) as write_text, contextlib.redirect_stdout(io.StringIO()):
+        with mock.patch.object(mod, "require_root"), mock.patch.object(mod, "load_state", return_value=state), mock.patch.object(mod, "save_state"), mock.patch.object(mod, "sysfs_int", return_value=190000000), mock.patch.object(mod.Path, "write_text", autospec=True, return_value=9) as write_text, contextlib.redirect_stdout(io.StringIO()):
             mod._undo_unlocked(args)
         self.assertEqual(write_text.call_args.args[1], "190000000\n")
 
@@ -1760,11 +1830,48 @@ AC Power:
 
         state = {"originals": {"amd_power_caps": {cap_path: 303000000}}, "applied_targets": ["amdpowercap"]}
         args = types.SimpleNamespace(host=None, dry_run=False, targets=["amdpowercap"], interrupted_rollback=False)
-        with mock.patch.object(mod, "require_root"), mock.patch.object(mod, "load_state", return_value=state), mock.patch.object(mod, "save_state"), mock.patch.object(mod.Path, "write_text", autospec=True, return_value=9) as write_text, contextlib.redirect_stdout(io.StringIO()):
+        with mock.patch.object(mod, "require_root"), mock.patch.object(mod, "load_state", return_value=state), mock.patch.object(mod, "save_state"), mock.patch.object(mod, "sysfs_int", return_value=303000000), mock.patch.object(mod.Path, "write_text", autospec=True, return_value=9) as write_text, contextlib.redirect_stdout(io.StringIO()):
             mod._undo_unlocked(args)
         call = write_text.call_args
         self.assertEqual(str(call.args[0]), cap_path)
         self.assertEqual(call.args[1], "303000000\n")
+
+    def test_power_undo_readback_mismatch_propagates(self):
+        cases = [
+            (
+                "amdpower",
+                {"amd_power_levels": {"/sys/class/drm/card0/device/power_dpm_force_performance_level": "auto"}},
+                "sysfs_text",
+                "high",
+            ),
+            (
+                "amdpowercap",
+                {"amd_power_caps": {"/sys/class/drm/card0/device/hwmon/hwmon0/power1_cap": 303000000}},
+                "sysfs_int",
+                250000000,
+            ),
+            (
+                "intelpowercap",
+                {"intel_power_caps": {"/sys/bus/pci/devices/0000:03:00.0/hwmon/hwmon0/power1_max": 190000000}},
+                "sysfs_int",
+                180000000,
+            ),
+        ]
+        for target, originals, helper, actual in cases:
+            with self.subTest(target=target):
+                state = {"originals": originals, "applied_targets": [target]}
+                args = types.SimpleNamespace(host=None, dry_run=False, targets=[target], interrupted_rollback=False)
+                patches = [
+                    mock.patch.object(mod, "require_root"),
+                    mock.patch.object(mod, "load_state", return_value=state),
+                    mock.patch.object(mod, "save_state"),
+                    mock.patch.object(mod, helper, return_value=actual),
+                    mock.patch.object(mod.Path, "write_text", autospec=True, return_value=9),
+                ]
+                with contextlib.ExitStack() as stack, contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()), self.assertRaisesRegex(RuntimeError, "undo incomplete"):
+                    for patcher in patches:
+                        stack.enter_context(patcher)
+                    mod._undo_unlocked(args)
 
     def test_amd_power_cap_apply_warns_when_driver_clamps_written_value(self):
         row = self.amd_cap_row()
@@ -2880,6 +2987,12 @@ yes
         self.assertEqual(twice, once)
         self.assertEqual(twice.count("# Managed by systemoptimiser"), 1)
 
+    def test_earlyoom_config_removes_spaced_existing_assignment(self):
+        text = mod.earlyoom_config_text("EARLYOOM_ARGS = '-r 30'\n")
+        self.assertEqual(text.count("EARLYOOM_ARGS"), 1)
+        self.assertEqual(sum(1 for line in text.splitlines() if line.startswith("EARLYOOM_ARGS=")), 1)
+        self.assertIn('"-r 30', text)
+
     def test_earlyoom_config_removes_legacy_managed_comments(self):
         text = mod.earlyoom_config_text("# Managed by dgxgb10tweak: old\nEARLYOOM_ARGS=\"-r 30\"\n")
         self.assertNotIn("Managed by dgxgb10tweak", text)
@@ -3521,6 +3634,14 @@ yes
         self.assertEqual(argv[:6], ["sudo", "-S", "-p", "", "python3", REMOTE_TEST_PATH])
 
 
+    def test_failed_apply_warns_when_rollback_state_is_unreadable(self):
+        args = types.SimpleNamespace(dry_run=False, apply_started=True)
+        stderr = io.StringIO()
+        with mock.patch.object(mod, "load_state", side_effect=RuntimeError("state corrupt")), contextlib.redirect_stderr(stderr):
+            mod.rollback_failed_apply(args, RuntimeError("write failed"))
+        self.assertIn("could not inspect the rollback state", stderr.getvalue())
+        self.assertIn("changes may remain applied", stderr.getvalue())
+
     def test_remote_apply_does_not_pipe_sudo_password_to_root_target(self):
         args = self.wizard_args(host="root@spark", dry_run=False)
         args.sudo_password_text = TEST_ONLY_CREDENTIAL
@@ -3534,6 +3655,27 @@ yes
             mod.remote_apply("root@spark", ["cpu"], args, line_callback=lambda line: None)
         self.assertNotIn("sudo -S", seen["command"])
         self.assertIsNone(seen["input_text"])
+
+    def test_remote_undo_does_not_pipe_sudo_password_to_root_target(self):
+        args = self.wizard_args(host="root@spark", dry_run=False)
+        args.sudo_password_text = TEST_ONLY_CREDENTIAL
+        args.remote_probe_info = {"uid": 0}
+        seen = {}
+        def stream(host, command, password, callback, input_text=None, **kwargs):
+            seen["input_text"] = input_text
+            return 0
+        result = types.SimpleNamespace(returncode=0)
+        with mock.patch.object(mod, "copy_remote_script", return_value=str(REMOTE_TEST_INSTALL_PATH)), mock.patch.object(mod, "stream_ssh_lines", side_effect=stream), mock.patch.object(mod.subprocess, "run", return_value=result), mock.patch.object(mod, "cleanup_remote_script"):
+            mod.remote_undo("root@spark", ["cpu"], args)
+        self.assertNotIn("input_text", seen)
+
+    def test_remote_nonzero_apply_attempts_interrupted_rollback_before_completed_targets(self):
+        args = self.wizard_args(host="user@spark", dry_run=False)
+        returns = iter([0, 1])
+        with mock.patch.object(mod, "copy_remote_script", return_value=str(REMOTE_TEST_INSTALL_PATH)), mock.patch.object(mod, "validate_remote_plan"), mock.patch.object(mod, "stream_ssh_lines", side_effect=lambda *args_, **kwargs: next(returns)), mock.patch.object(mod, "remote_undo") as undo, mock.patch.object(mod, "cleanup_remote_script"), self.assertRaisesRegex(RuntimeError, "remote apply failed"):
+            mod.remote_apply("user@spark", ["cpu", "gpu"], args, line_callback=lambda line: None)
+        self.assertEqual(undo.call_args_list[0], mock.call("user@spark", [], args, interrupted=True, strict_known=False))
+        self.assertEqual(undo.call_args_list[1], mock.call("user@spark", ["cpu"], args, strict_known=False))
 
     def test_remote_apply_uses_explicit_sudo_password_without_ssh_password(self):
         args = self.wizard_args(host="user@spark", dry_run=False)
@@ -3557,7 +3699,8 @@ yes
         with mock.patch.object(mod, "copy_remote_script", return_value=str(REMOTE_TEST_INSTALL_PATH)), mock.patch.object(mod, "validate_remote_plan"), mock.patch.object(mod, "stream_ssh_lines", side_effect=lambda *args_, **kwargs: next(returns)) as stream, mock.patch.object(mod, "remote_undo") as undo, mock.patch.object(mod, "cleanup_remote_script"), self.assertRaisesRegex(RuntimeError, "memory"):
             mod.remote_apply("user@spark", ["cpu", "gpu", "memory"], args, line_callback=lambda line: None)
         self.assertEqual(stream.call_count, 3)
-        undo.assert_called_once_with("user@spark", ["cpu", "gpu"], args, strict_known=False)
+        self.assertEqual(undo.call_args_list[0], mock.call("user@spark", [], args, interrupted=True, strict_known=False))
+        self.assertEqual(undo.call_args_list[1], mock.call("user@spark", ["cpu", "gpu"], args, strict_known=False))
 
 
     def test_remote_ssh_drop_rolls_back_interrupted_and_completed_targets(self):
@@ -3904,6 +4047,21 @@ yes
             mod.ensure_sudo_password(args, shared=True)
         self.assertEqual(args.sudo_password_text, "secret")
         self.assertIn("every cluster host", prompt.call_args.args[0])
+
+    def test_tui_display_spec_refreshes_after_headless_changes_default(self):
+        args = self.wizard_args(display="0.5", display_explicit=False, display_touched=False)
+        specs = mod.tui_choice_specs(args, set())
+        args.display = "auto"
+        mod.refresh_display_spec(specs, args)
+        display = next(spec for spec in specs if spec["key"] == "display")
+        self.assertEqual(display["value"], "auto")
+
+    def test_cli_manual_hosts_do_not_add_discovered_cluster_peers(self):
+        args = types.SimpleNamespace(cluster=True, cluster_hosts=None, hosts="spark-a", ssh_user=None)
+        with mock.patch.object(mod, "discover_ssh_target_details", return_value=[{"host": "spark-b"}]) as discover:
+            entries = mod.cluster_candidates(args)
+        self.assertEqual([entry["host"] for entry in entries], ["spark-a"])
+        discover.assert_not_called()
 
     def test_tui_reviewed_cluster_hosts_are_frozen_for_apply(self):
         args = types.SimpleNamespace(cluster=True, cluster_hosts=["spark-a", "spark-b"], hosts=None, ssh_user=None)
@@ -4526,6 +4684,22 @@ yes
         text = mod.earlyoom_config_text('  EARLYOOM_ARGS="old"\nFOO=1\n')
         self.assertNotIn('EARLYOOM_ARGS="old"', text)
         self.assertEqual(text.count("EARLYOOM_ARGS="), 1)
+
+    def test_cpu_uncapped_refuses_to_remove_persistent_cap_without_runtime_access(self):
+        with mock.patch.object(mod, "cpufreq_snapshot", return_value={}), self.assertRaisesRegex(RuntimeError, "without restoring runtime"):
+            mod.apply_cpu_uncapped(False, {})
+
+    def test_storage_undo_reports_missing_queue_knob_as_incomplete(self):
+        state = {"originals": {"readahead_kb.definitelymissing0": 128}, "applied_targets": ["storage"]}
+        args = types.SimpleNamespace(host=None, dry_run=False, targets=["storage"], interrupted_rollback=False)
+        with mock.patch.object(mod, "require_root"), mock.patch.object(mod, "load_state", return_value=state), mock.patch.object(mod, "save_state"), mock.patch.object(mod, "run_change"), mock.patch.object(mod, "restore_file_original", return_value=False), contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()), self.assertRaisesRegex(RuntimeError, "storage undo incomplete"):
+            mod._undo_unlocked(args)
+
+    def test_cpu_undo_reports_missing_cpufreq_knob_as_incomplete(self):
+        state = {"originals": {"cpu_policies": {"policy99": {"scaling_max": 3900000}}}, "applied_targets": ["cpu"]}
+        args = types.SimpleNamespace(host=None, dry_run=False, targets=["cpu"], interrupted_rollback=False)
+        with mock.patch.object(mod, "require_root"), mock.patch.object(mod, "load_state", return_value=state), mock.patch.object(mod, "save_state"), mock.patch.object(mod, "run_change"), mock.patch.object(mod, "restore_file_original", return_value=False), contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()), self.assertRaisesRegex(RuntimeError, "CPU undo incomplete"):
+            mod._undo_unlocked(args)
 
     def test_undo_cpu_restores_max_before_min(self):
         originals = {"cpu_policies": {"policy0": {"scaling_min": 3500000, "scaling_max": 3900000, "governor": "schedutil"}}}

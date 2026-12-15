@@ -26,6 +26,17 @@ if [ ! -w "$bindir" ]; then
   echo "error: $bindir is not writable; rerun the installer with sudo" >&2
   exit 1
 fi
+existing_project_alias() {
+  path="$1"
+  if [ -L "$path" ]; then
+    case "$(readlink "$path" 2>/dev/null || true)" in
+      systemoptimiser|sparktuner|aituner|*/systemoptimiser|*/sparktuner|*/aituner) return 0 ;;
+    esac
+    return 1
+  fi
+  [ -f "$path" ] && grep -q 'System Optimiser' "$path" 2>/dev/null
+}
+
 python3 - "$root/sparktuner" <<'COMPILE_EOF'
 import pathlib
 import sys
@@ -43,6 +54,10 @@ import sys
 with open(sys.argv[1], "rb") as handle:
     os.fsync(handle.fileno())
 FSYNC_EOF
+if { [ -e "$target" ] || [ -L "$target" ]; } && ! existing_project_alias "$target"; then
+  echo "error: $target already exists and does not look like this project; refusing to overwrite an unrelated executable" >&2
+  exit 1
+fi
 mv -f "$temporary" "$target"
 python3 - "$bindir" <<'FSYNC_DIR_EOF'
 import os
@@ -55,23 +70,13 @@ finally:
     os.close(fd)
 FSYNC_DIR_EOF
 trap - EXIT HUP INT TERM
-existing_project_alias() {
-  path="$1"
-  if [ -L "$path" ]; then
-    case "$(readlink "$path" 2>/dev/null || true)" in
-      systemoptimiser|sparktuner|aituner) return 0 ;;
-    esac
-    return 1
-  fi
-  [ -f "$path" ] && grep -q 'System Optimiser' "$path" 2>/dev/null
-}
-
 for alias_name in aituner sparktuner sparktweak dgxgb10tweak; do
   if alias_tmp="$(mktemp "$bindir/.sparktuner-alias.XXXXXX")"; then
     trap 'rm -f "$alias_tmp"' EXIT HUP INT TERM
     rm -f "$alias_tmp"
     alias_path="$bindir/$alias_name"
     if ! ln -s systemoptimiser "$alias_tmp"; then
+      rm -f "$alias_tmp"
       echo "warning: could not install optional compatibility alias $alias_name" >&2
     elif { [ -e "$alias_path" ] || [ -L "$alias_path" ]; } && ! existing_project_alias "$alias_path"; then
       rm -f "$alias_tmp"

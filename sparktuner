@@ -2180,8 +2180,9 @@ def remote_apply(host, targets, args, line_callback=None, strict_known=None):
                 result = subprocess.run(ssh_command(host, remote_command, tty=tty, password=password, strict_known=strict_known, jump=jump), input=input_data, check=False, **ssh_kwargs(password))
                 returncode = result.returncode
             if returncode:
-                if returncode == 255 and not args.dry_run:
-                    print(f"warning: SSH to {host} failed during {target_label}; attempting interrupted remote rollback", file=sys.stderr, flush=True)
+                if not args.dry_run:
+                    detail = "SSH to the host dropped" if returncode == 255 else "the remote apply exited before confirming clean completion"
+                    print(f"warning: {detail} during {target_label}; attempting interrupted remote rollback", file=sys.stderr, flush=True)
                     try:
                         remote_undo(host, [], args, interrupted=True, strict_known=strict_known)
                     except (KeyboardInterrupt, RuntimeError, OSError, subprocess.CalledProcessError, SystemExit) as recovery_error:
@@ -2226,7 +2227,7 @@ def remote_undo(host, targets, args, interrupted=False, strict_known=None):
     remote_path = copy_remote_script(host, password, strict_known=strict_known, jump=jump)
     try:
         sudo_secret = sudo_password_value(args)
-        sudo_password = bool(sudo_secret) and not args.dry_run
+        sudo_password = bool(sudo_secret) and not args.dry_run and not remote_probe_is_root(getattr(args, "remote_probe_info", {}))
         argv = remote_undo_argv(remote_path, targets, args, interrupted=interrupted, sudo_password=sudo_password)
         remote_command = " ".join(shlex.quote(str(part)) for part in argv)
         print(f"+ ssh {host} {remote_command}", flush=True)
@@ -2317,9 +2318,10 @@ def validate_cluster_request(args):
 
 def cluster_candidates(args):
     entries = []
-    for host in manual_cluster_hosts(args):
+    manual_hosts = manual_cluster_hosts(args)
+    for host in manual_hosts:
         entries.append({"host": host, "source": "manual", "strict_known": False})
-    if getattr(args, "cluster", False) and not getattr(args, "cluster_hosts", None):
+    if getattr(args, "cluster", False) and not manual_hosts:
         for info in discover_ssh_target_details():
             entries.append({"host": info["host"], "source": "discovered", "strict_known": True, "description": info.get("description")})
     unique = []
@@ -4364,6 +4366,8 @@ def apply_cpu_uncapped(dry_run, state):
     snapshot = cpufreq_snapshot()
     if snapshot:
         remember(state, "cpu_policies", snapshot)
+    elif not dry_run:
+        raise RuntimeError("no cpufreq policies were found; refusing to remove the persistent CPU cap without restoring runtime limits")
     print("+ remove CPU P-core cap; restore hardware maximum")
     if unit_exists(CPU_UNIT.name):
         remember(state, f"service.{CPU_UNIT.name}", unit_state(CPU_UNIT.name))
@@ -4378,7 +4382,10 @@ def apply_cpu_uncapped(dry_run, state):
             continue
         path = Path("/sys/devices/system/cpu/cpufreq") / name / "scaling_max_freq"
         print(f"+ restore {path} to {row['hardware_max']}")
-        if not dry_run and path.exists():
+        if not dry_run:
+            if not path.exists():
+                failures.append(f"{path}: cpufreq policy disappeared")
+                continue
             try:
                 path.write_text(str(row["hardware_max"]))
             except OSError as exc:
@@ -4480,7 +4487,7 @@ RECLAIM_BYTES = env_int("SPARKTUNER_MEMGUARD_RECLAIM_GIB", 2, 1, 16) * 1024 * 10
 PREFER_TEXT = os.environ.get("SPARKTUNER_MEMGUARD_PREFER", "")
 PROTECT_TEXT = os.environ.get(
     "SPARKTUNER_MEMGUARD_PROTECT",
-    "systemd|sshd|dockerd|containerd|dbus|NetworkManager|pipewire|wireplumber|Xorg|Xwayland|gnome-shell|dgxgb10-memory|java",
+    "systemd|sshd|dockerd|containerd|dbus|NetworkManager|pipewire|wireplumber|Xorg|Xwayland|gnome-shell|dgxgb10-memory",
 )
 try:
     PREFER = re.compile(PREFER_TEXT) if PREFER_TEXT else None
@@ -5259,7 +5266,7 @@ def earlyoom_config_text(original, args=None):
     managed_comment = f"# Managed by systemoptimiser: {policy}; SIGTERM at {term} MiB, SIGKILL at {kill} MiB; {swap}."
     lines = [
         ln for ln in original.splitlines()
-        if not re.match(r"^\s*EARLYOOM_ARGS=", ln) and not ln.strip().startswith(("# Managed by systemoptimiser:", "# Managed by sparktuner:", "# Managed by dgxgb10tweak:"))
+        if not re.match(r"^\s*EARLYOOM_ARGS\s*=", ln) and not ln.strip().startswith(("# Managed by systemoptimiser:", "# Managed by sparktuner:", "# Managed by dgxgb10tweak:"))
     ]
     while lines and not lines[-1].strip():
         lines.pop()
@@ -6418,8 +6425,8 @@ def amd_load_metrics():
 def benchmark_telemetry_snapshot():
     snapshot = {}
     if platform.system() == "Linux":
-        available = meminfo_value("MemAvailable")
-        if available:
+        available = meminfo_value("MemAvailable", None)
+        if available is not None:
             snapshot["memory_available_mb"] = available // 1024
         thermal = hottest_thermal_c()
         if thermal is not None:
@@ -6574,8 +6581,9 @@ def run_inference_once(command, timeout, cancel=None):
         completed, samples, elapsed, sampler_errors = run_monitored(lambda: run_benchmark_shell(command, timeout, cancel=cancel))
     except (OSError, RuntimeError) as exc:
         return {"ok": False, "error": str(exc)}
-    combined = (completed.stdout or "") + "\n" + (completed.stderr or "")
-    tokens = parse_tokens_per_second(combined)
+    tokens = parse_tokens_per_second(completed.stdout or "")
+    if tokens is None:
+        tokens = parse_tokens_per_second(completed.stderr or "")
     row = {
         "returncode": completed.returncode,
         "seconds": elapsed,
@@ -8315,6 +8323,20 @@ def tui_cluster_hosts(args, ssh_targets):
     return hosts
 
 
+def refresh_display_spec(specs, args):
+    fresh = next((spec for spec in choice_specs(args) if spec["key"] == "display"), None)
+    if fresh is None:
+        return
+    for spec in specs:
+        if spec.get("key") == "display":
+            enabled = spec.get("enabled")
+            disabled = spec.get("disabled")
+            spec.update(fresh)
+            spec["enabled"] = enabled
+            spec["disabled"] = disabled
+            return
+
+
 def targets_from_tui_enabled(args, enabled):
     skipped = set(split_names(args.skip))
     chosen = ((baseline_choice_keys(args) | {key for key, value in enabled.items() if value and key not in {"dashboard", "experimental"}}) - skipped)
@@ -8865,6 +8887,7 @@ def tui_loop(stdscr, args, specs, ssh_targets, scan_status=None):
                         args.display = "0.5"
                     elif not enabled[current] and display_value(args.display) == "0.5":
                         args.display = "auto"
+                    refresh_display_spec(specs, args)
         elif key in (ord("t"), ord("T")):
             if len(target_options) > 1:
                 target_index = (target_index + 1) % len(target_options)
@@ -9607,8 +9630,10 @@ def rollback_failed_apply(args, original_error):
         return
     try:
         active = load_state().get("active_apply", {}).get("targets", [])
-    except RuntimeError:
-        active = []
+    except RuntimeError as state_error:
+        print(f"warning: automatic rollback could not inspect the rollback state: {exception_text(state_error)}", file=sys.stderr)
+        print("warning: system changes may remain applied; preserve the state file and inspect the machine manually", file=sys.stderr)
+        return
     if not active:
         return
     print(f"\napply failed: {exception_text(original_error)}", file=sys.stderr)
@@ -9764,14 +9789,14 @@ def rtc_status():
         return None, "unknown"
 
 
-def meminfo_value(name):
+def meminfo_value(name, default=0):
     try:
         for line in Path("/proc/meminfo").read_text().splitlines():
             if line.startswith(name + ":"):
                 return int(line.split()[1])
     except (OSError, ValueError, IndexError):
         pass
-    return 0
+    return default
 
 
 def mlx5_network_rows(root=Path("/sys/class/net")):
@@ -11285,7 +11310,10 @@ def _undo_unlocked(args):
                             continue
                         path = policy / filename
                         print(f"+ restore {path} to {value}")
-                        if not args.dry_run and path.exists():
+                        if not args.dry_run:
+                            if not path.exists():
+                                cpu_failures.append(f"{path}: cpufreq policy or knob disappeared")
+                                continue
                             try:
                                 path.write_text(str(value))
                             except OSError as exc:
@@ -11309,13 +11337,16 @@ def _undo_unlocked(args):
                     else:
                         run_change(["systemctl", "disable", "--now", unit.name], args.dry_run, check=False)
                 smi = shutil.which("nvidia-smi")
-                if (originals.get("gpu_locked_clock") is not None or originals.get("gpu_locked_clocks")) and not smi and not args.dry_run:
+                if gpu_recorded and not smi and not args.dry_run:
                     raise RuntimeError("nvidia-smi is unavailable; persistent clock rollback completed but current runtime clocks could not be restored")
                 clock_map = originals.get("gpu_locked_clocks", {})
+                clock_failures = []
+                if clock_map and not isinstance(clock_map, dict):
+                    raise RuntimeError("invalid recorded GPU clock rollback map")
                 if isinstance(clock_map, dict) and clock_map:
                     for index, clock in clock_map.items():
                         if not valid_nvidia_selector(index) or numeric_field(clock) is None or float(clock) < 0:
-                            print(f"warning: invalid recorded GPU clock for GPU {index}; leaving it unchanged", file=sys.stderr)
+                            clock_failures.append(f"GPU {index}: invalid recorded clock {clock!r}")
                             continue
                         command = [smi or "/usr/bin/nvidia-smi", "-i", str(index)]
                         clock_value = int(float(clock))
@@ -11343,6 +11374,8 @@ def _undo_unlocked(args):
                         else:
                             command.append("-rgc")
                         run_change(command, args.dry_run)
+                if clock_failures:
+                    raise RuntimeError("GPU clock undo incomplete: " + "; ".join(clock_failures))
             elif target == "power":
                 power_prior = originals.get(f"service.{GPU_POWER_UNIT.name}", {})
                 if not restore_file_original(originals, GPU_POWER_UNIT, args.dry_run):
@@ -11392,38 +11425,43 @@ def _undo_unlocked(args):
                 levels = originals.get("amd_power_levels", {})
                 if not isinstance(levels, dict):
                     raise RuntimeError("invalid recorded AMD GPU power levels")
-                failures = []
+                amd_power_failures = []
                 for name, mode in levels.items():
                     path = Path(str(name))
                     if not re.fullmatch(r"[a-z0-9_]+", str(mode or "")) or not re.fullmatch(r"/sys/class/drm/card\d+/device/power_dpm_force_performance_level", str(path)):
-                        failures.append(f"{path}: invalid recorded AMD power level")
+                        amd_power_failures.append(f"{path}: invalid recorded AMD power level")
                         continue
                     print(f"+ restore {path} to {mode}")
                     if not args.dry_run:
                         try:
                             path.write_text(mode + "\n")
+                            if sysfs_text(path) != mode:
+                                amd_power_failures.append(f"{path}: driver reported {sysfs_text(path)!r} after restoring {mode!r}")
                         except OSError as exc:
-                            failures.append(f"{path}: {exc}")
-                if failures:
-                    raise RuntimeError("AMD GPU power undo incomplete: " + "; ".join(failures))
+                            amd_power_failures.append(f"{path}: {exc}")
+                if amd_power_failures:
+                    raise RuntimeError("AMD GPU power undo incomplete: " + "; ".join(amd_power_failures))
             elif target == "amdpowercap":
                 caps = originals.get("amd_power_caps", {})
                 if not isinstance(caps, dict):
                     raise RuntimeError("invalid recorded AMD GPU power caps")
-                failures = []
+                amd_cap_failures = []
                 for name, micro in caps.items():
                     path = Path(str(name))
                     if not re.fullmatch(r"/sys/class/drm/card\d+/device/hwmon/hwmon\d+/power1_cap", str(path)) or not isinstance(micro, int) or isinstance(micro, bool) or micro <= 0:
-                        failures.append(f"{path}: invalid recorded power cap")
+                        amd_cap_failures.append(f"{path}: invalid recorded power cap")
                         continue
                     print(f"+ restore {path} to {micro} microW")
                     if not args.dry_run:
                         try:
                             path.write_text(str(micro) + "\n")
+                            actual = sysfs_int(path)
+                            if actual != micro:
+                                amd_cap_failures.append(f"{path}: driver reported {actual!r} microW after restoring {micro} microW")
                         except OSError as exc:
-                            failures.append(f"{path}: {exc}")
-                if failures:
-                    raise RuntimeError("AMD GPU power-cap undo incomplete: " + "; ".join(failures))
+                            amd_cap_failures.append(f"{path}: {exc}")
+                if amd_cap_failures:
+                    raise RuntimeError("AMD GPU power-cap undo incomplete: " + "; ".join(amd_cap_failures))
             elif target == "amdmem":
                 if not restore_file_original(originals, AMD_TTM_CONF, args.dry_run):
                     raise RuntimeError(f"no recorded amdmem apply for {AMD_TTM_CONF}; leaving current TTM configuration unchanged")
@@ -11437,20 +11475,23 @@ def _undo_unlocked(args):
                 caps = originals.get("intel_power_caps", {})
                 if not isinstance(caps, dict):
                     raise RuntimeError("invalid recorded Intel GPU power caps")
-                failures = []
+                intel_cap_failures = []
                 for name, micro in caps.items():
                     path = Path(str(name))
                     if not re.fullmatch(r"/sys/bus/pci/devices/[0-9a-f]{4}:[0-9a-f]{2}:[0-9a-f]{2}\.[0-7]/hwmon/hwmon\d+/power1_max", str(path)) or not isinstance(micro, int) or isinstance(micro, bool) or micro <= 0:
-                        failures.append(f"{path}: invalid recorded power cap")
+                        intel_cap_failures.append(f"{path}: invalid recorded power cap")
                         continue
                     print(f"+ restore {path} to {micro} microW")
                     if not args.dry_run:
                         try:
                             path.write_text(str(micro) + "\n")
+                            actual = sysfs_int(path)
+                            if actual != micro:
+                                intel_cap_failures.append(f"{path}: driver reported {actual!r} microW after restoring {micro} microW")
                         except OSError as exc:
-                            failures.append(f"{path}: {exc}")
-                if failures:
-                    raise RuntimeError("Intel GPU power-cap undo incomplete: " + "; ".join(failures))
+                            intel_cap_failures.append(f"{path}: {exc}")
+                if intel_cap_failures:
+                    raise RuntimeError("Intel GPU power-cap undo incomplete: " + "; ".join(intel_cap_failures))
             elif target == "linuxpower":
                 if "linux_power_profile" not in originals:
                     raise RuntimeError("no recorded Linux power profile; refusing to guess the rollback value")
@@ -11577,9 +11618,19 @@ def _undo_unlocked(args):
                             continue
                         path = Path(f"/sys/block/{name}/queue/read_ahead_kb")
                         print(f"+ restore {path} to {value}")
-                        if not args.dry_run and path.exists():
+                        if not args.dry_run:
+                            if not path.exists():
+                                storage_failures.append(f"{path}: block device or queue knob disappeared")
+                                continue
                             try:
-                                path.write_text(str(int(float(value))))
+                                expected = int(float(value))
+                                path.write_text(str(expected))
+                                try:
+                                    actual = int(path.read_text().strip())
+                                except (OSError, ValueError):
+                                    actual = None
+                                if actual != expected:
+                                    storage_failures.append(f"{path}: kernel reported {actual!r} KiB after restoring {expected} KiB")
                             except OSError as exc:
                                 storage_failures.append(f"{path}: {exc}")
                                 print(f"warning: could not restore {path}: {exc}", file=sys.stderr)
