@@ -97,6 +97,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   - Persistent GPU unit migration now canonicalises numeric, PCI-bus, and UUID aliases for the same GPU, avoiding duplicate conflicting boot-time clock or power commands.
   - Persistent GPU unit generation now rejects existing `nvidia-smi` executable paths that are not root-owned and non-writable before embedding them in boot-time systemd commands.
   - CPU applies now refuse incomplete cpufreq policy captures because the generated helper could otherwise tune a policy whose original frequency or governor was never recorded.
+  - Built-in memory-copy benchmark throughput now uses the exact copied byte count instead of inflating results by the buffer size in MiB.
+  - Headless SSH recovery detection no longer treats a merely static SSH socket as persistent boot recovery.
 
 - **Adaptive preflight detection** before local and remote apply:
   - OS, kernel, DGX release where present, NVIDIA driver, and firmware versions where exposed through fwupd;

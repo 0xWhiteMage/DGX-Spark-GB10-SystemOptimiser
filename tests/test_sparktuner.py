@@ -301,6 +301,11 @@ class UtilityTests(unittest.TestCase):
             (device / "pp_dpm_sclk").write_text("0: 500Mhz\n1: 1200Mhz *\n")
             self.assertEqual(mod.amd_current_clock_mhz(device), 1200.0)
 
+    def test_memory_copy_benchmark_counts_bytes_not_outer_passes_per_chunk(self):
+        result = mod.memory_copy_benchmark(2, min_seconds=0, max_passes=1)
+        self.assertEqual(result["passes"], 1)
+        self.assertAlmostEqual(result["copy_mib_s"], 2 / result["seconds"], places=6)
+
     def test_memory_copy_benchmark_small_pass(self):
         result = mod.memory_copy_benchmark(1, min_seconds=0, max_passes=1)
         self.assertTrue(result["ok"])
@@ -6111,10 +6116,10 @@ yes
         with mock.patch.object(mod, "unit_exists", side_effect=lambda unit: unit in states), mock.patch.object(mod, "unit_state", side_effect=lambda unit: states.get(unit, {})):
             self.assertFalse(mod.ssh_recovery_available())
 
-    def test_ssh_recovery_accepts_static_socket_activation(self):
+    def test_ssh_recovery_rejects_static_socket_without_boot_enablement(self):
         states = {"ssh.socket": {"enabled": "static", "active": "active"}}
         with mock.patch.object(mod, "unit_exists", side_effect=lambda unit: unit in states), mock.patch.object(mod, "unit_state", side_effect=lambda unit: states.get(unit, {})):
-            self.assertTrue(mod.ssh_recovery_available())
+            self.assertFalse(mod.ssh_recovery_available())
 
     def test_replacing_benchmark_report_moves_it_newest_before_pruning(self):
         with tempfile.TemporaryDirectory() as directory:

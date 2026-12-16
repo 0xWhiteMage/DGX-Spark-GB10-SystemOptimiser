@@ -7511,7 +7511,7 @@ def ssh_recovery_available():
             if state.get("enabled") in {"enabled", "indirect"}:
                 return True
     for unit in ("ssh.socket", "sshd.socket"):
-        if unit_exists(unit) and unit_state(unit).get("enabled") in {"enabled", "static", "indirect"}:
+        if unit_exists(unit) and unit_state(unit).get("enabled") in {"enabled", "indirect"}:
             return True
     return False
 
@@ -7869,6 +7869,7 @@ def memory_copy_benchmark(size_mib=64, min_seconds=0.5, max_passes=10000, cancel
         destination[offset] = 1
     started = time.perf_counter()
     passes = 0
+    copied = 0
     while passes < max_passes:
         if cancel is not None and cancel.is_set():
             raise KeyboardInterrupt
@@ -7876,13 +7877,13 @@ def memory_copy_benchmark(size_mib=64, min_seconds=0.5, max_passes=10000, cancel
         for offset in range(0, size, chunk_size):
             end = min(offset + chunk_size, size)
             destination[offset:end] = source[offset:end]
+            copied += end - offset
             if cancel is not None and cancel.is_set():
                 raise KeyboardInterrupt
         passes += 1
         if time.perf_counter() - started >= min_seconds:
             break
     elapsed = max(time.perf_counter() - started, 0.000001)
-    copied = size * passes
     if keepalive is not None:
         keepalive.extend((source, destination))
     return {"ok": True, "copy_mib_s": copied / elapsed / (1024 * 1024), "seconds": elapsed, "passes": passes, "size_mib": int(size_mib)}
