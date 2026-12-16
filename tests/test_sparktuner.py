@@ -128,6 +128,25 @@ class UtilityTests(unittest.TestCase):
         self.assertFalse((state_dir / "install.json").exists())
         self.assertIn("clean git provenance was unavailable", result.stderr)
 
+    def test_installer_inspect_mode_does_not_create_state_directory_without_provenance(self):
+        if not mod.shutil.which("git"):
+            self.skipTest("git unavailable")
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        root = Path(directory.name)
+        subprocess.run(["git", "init"], cwd=root, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True)
+        for name in ("install.sh", "sparktuner"):
+            (root / name).write_text((MODULE_PATH.parent / name).read_text())
+        bindir = root / "bin"
+        state_dir = root / "state"
+        bindir.mkdir()
+        script = (root / "install.sh").read_text().replace("bindir=/usr/local/sbin", f"bindir={bindir}").replace("state_dir=/var/lib/dgxgb10tweak", f"state_dir={state_dir}")
+        (root / "install.sh").write_text(script)
+        result = subprocess.run(["sh", str(root / "install.sh")], text=True, capture_output=True, check=False, timeout=20)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("clean git provenance was unavailable", result.stderr)
+        self.assertFalse(state_dir.exists())
+
     def test_release_documentation_treats_v03_as_current_stable_main(self):
         readme = (MODULE_PATH.parent / "README.md").read_text()
         changelog = (MODULE_PATH.parent / "CHANGELOG.md").read_text()
@@ -5907,6 +5926,9 @@ yes
                 self.assertEqual(mod.perform_update(result), "checkout")
             self.assertEqual(run.call_args.kwargs["env"]["GIT_TERMINAL_PROMPT"], "0")
             self.assertEqual(run.call_args.kwargs["env"]["GIT_CONFIG_GLOBAL"], os.devnull)
+            merge_command = next(call.args[0] for call in run.call_args_list if "merge" in call.args[0])
+            self.assertEqual(merge_command[-1], revision)
+            self.assertNotIn("FETCH_HEAD", merge_command)
 
 
     def test_checkout_update_rollback_only_runs_on_clean_checkout(self):
@@ -7903,6 +7925,14 @@ class PlatformCorrectnessRegressionTests(unittest.TestCase):
         self.assertNotIn("0", merged)
 
 
+    def test_persistent_gpu_entries_replace_bus_alias_when_uuid_is_primary_selector(self):
+        rows = [{"index": 0, "uuid": "GPU-12345678-1234-1234-1234-123456789abc", "pci_bus_id": "0000:01:00.0"}]
+        selector_by_index = {0: rows[0]["uuid"]}
+        existing = {"0000:01:00.0": 2200}
+        merged = mod.merge_persistent_gpu_entries(existing, selector_by_index, {rows[0]["uuid"]: 1800}, mod.nvidia_selector_aliases(rows))
+        self.assertEqual(merged, {rows[0]["uuid"]: 1800})
+
+
     def test_apply_time_stops_static_timesyncd_without_disabling_it(self):
         with tempfile.TemporaryDirectory() as directory:
             conf = Path(directory) / "chrony.conf"
@@ -7952,10 +7982,10 @@ class PlatformCorrectnessRegressionTests(unittest.TestCase):
         self.assertEqual(mod.disable_rtcsync_text(original), original)
 
 
-    def test_ssh_recovery_accepts_runtime_enabled_socket(self):
+    def test_ssh_recovery_rejects_runtime_only_enabled_socket(self):
         states = {"ssh.socket": {"enabled": "enabled-runtime", "active": "active"}}
         with mock.patch.object(mod.platform, "system", return_value="Linux"), mock.patch.object(mod, "unit_exists", side_effect=lambda unit: unit in states), mock.patch.object(mod, "unit_state", side_effect=lambda unit: states[unit]):
-            self.assertTrue(mod.ssh_recovery_available())
+            self.assertFalse(mod.ssh_recovery_available())
 
 
     def test_memory_copy_benchmark_honours_cancel_during_initialisation(self):

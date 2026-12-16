@@ -16,7 +16,7 @@ if [ "$system" = Darwin ] || [ "$bindir" != /usr/local/sbin ]; then
 fi
 target="$bindir/systemoptimiser"
 prepare_state_dir() {
-  python3 - "$1" <<'STATE_DIR_EOF'
+  python3 - "$1" ${2:+"$2"} <<'STATE_DIR_EOF'
 import os
 import stat
 import sys

@@ -539,7 +539,7 @@ def perform_update(result):
             fetch = subprocess.run(git_repo_command(local["root"], "fetch", "--no-tags", f"{REPO_URL}.git", "main"), text=True, capture_output=True, timeout=30, check=False, env=official_git_network_env())
             if fetch.returncode:
                 raise RuntimeError(fetch.stderr.strip() or "git fetch from the official repository failed")
-            merge = subprocess.run(git_repo_command(local["root"], "merge", "--ff-only", "FETCH_HEAD"), text=True, capture_output=True, timeout=30, check=False, env=official_git_network_env())
+            merge = subprocess.run(git_repo_command(local["root"], "merge", "--ff-only", revision), text=True, capture_output=True, timeout=30, check=False, env=official_git_network_env())
             if merge.returncode:
                 raise RuntimeError(merge.stderr.strip() or "git fast-forward to the approved main revision failed")
             merged = True
@@ -4667,7 +4667,7 @@ def apply_gpu(mhz, dry_run, state=None, gpu_index=None):
         legacy_text = ""
     existing_entries = gpu_clock_unit_entries(legacy_text)
     existing_entries.update(gpu_clock_unit_entries(existing_text))
-    persisted = merge_persistent_gpu_entries(existing_entries, selector_by_index, entries)
+    persisted = merge_persistent_gpu_entries(existing_entries, selector_by_index, entries, nvidia_selector_aliases(rows))
     unit_entries = sorted(persisted.items()) if persisted else [(None if index is None else str(index), mhz) for index in indices]
     desired_unit = gpu_clock_unit_text(unit_entries, smi or "/usr/bin/nvidia-smi")
     unit_changed = not managed_text_file_matches(GPU_UNIT, desired_unit)
@@ -4707,13 +4707,33 @@ def remember_original_mapping(state, key, values):
         save_state(state)
 
 
-def merge_persistent_gpu_entries(existing_entries, selector_by_index, new_entries):
+def nvidia_selector_aliases(rows):
+    aliases = {}
+    for row in rows:
+        persistent = nvidia_persistent_selector(row)
+        aliases[str(row["index"])] = persistent
+        uuid = str(row.get("uuid") or "").strip()
+        if NVIDIA_UUID_RE.fullmatch(uuid):
+            aliases[uuid] = persistent
+            aliases[uuid.lower()] = persistent
+            aliases[uuid.upper()] = persistent
+        bus = normalized_pci_bus_id(row.get("pci_bus_id"))
+        if bus:
+            aliases[bus] = persistent
+    return aliases
+
+
+def merge_persistent_gpu_entries(existing_entries, selector_by_index, new_entries, selector_aliases=None):
     entries = dict(existing_entries)
     legacy_selectors = {str(index): selector for index, selector in selector_by_index.items()}
+    if selector_aliases:
+        legacy_selectors.update(selector_aliases)
     canonical_entries = {}
     for selector, value in entries.items():
         if selector is not None:
-            selector = legacy_selectors.get(selector, selector)
+            bus = normalized_pci_bus_id(selector)
+            lookup = bus or selector
+            selector = legacy_selectors.get(lookup, lookup)
             bus = normalized_pci_bus_id(selector)
             if bus:
                 selector = bus
@@ -4896,7 +4916,7 @@ def apply_power(dry_run, state, args):
     except OSError:
         existing_text = ""
     existing_entries = gpu_power_unit_entries(existing_text)
-    persisted = merge_persistent_gpu_entries(existing_entries, selector_by_index, entries)
+    persisted = merge_persistent_gpu_entries(existing_entries, selector_by_index, entries, nvidia_selector_aliases(rows))
     unit_entries = sorted(persisted.items())
     desired_unit = gpu_power_unit_text(unit_entries, smi or "/usr/bin/nvidia-smi")
     unit_changed = not managed_text_file_matches(GPU_POWER_UNIT, desired_unit)
@@ -7484,10 +7504,10 @@ def ssh_recovery_available():
     for unit in ("ssh.service", "sshd.service"):
         if unit_exists(unit):
             state = unit_state(unit)
-            if state.get("enabled") in {"enabled", "enabled-runtime", "indirect"}:
+            if state.get("enabled") in {"enabled", "indirect"}:
                 return True
     for unit in ("ssh.socket", "sshd.socket"):
-        if unit_exists(unit) and unit_state(unit).get("enabled") in {"enabled", "enabled-runtime", "static", "indirect"}:
+        if unit_exists(unit) and unit_state(unit).get("enabled") in {"enabled", "static", "indirect"}:
             return True
     return False
 
