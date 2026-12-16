@@ -81,6 +81,28 @@ class UtilityTests(unittest.TestCase):
         for alias in ("aituner", "sparktuner", "sparktweak", "dgxgb10tweak"):
             self.assertEqual(os.readlink(bindir / alias), "systemoptimiser")
 
+    def test_installer_does_not_inherit_provenance_from_a_parent_git_checkout(self):
+        if not mod.shutil.which("git"):
+            self.skipTest("git unavailable")
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        outer = Path(directory.name)
+        subprocess.run(["git", "init"], cwd=outer, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True)
+        subprocess.run(["git", "-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "--allow-empty", "-m", "parent"], cwd=outer, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True)
+        root = outer / "package"
+        root.mkdir()
+        for name in ("install.sh", "sparktuner"):
+            (root / name).write_text((MODULE_PATH.parent / name).read_text())
+        bindir = root / "bin"
+        state_dir = root / "state"
+        bindir.mkdir()
+        script = (root / "install.sh").read_text().replace("bindir=/usr/local/sbin", f"bindir={bindir}").replace("state_dir=/var/lib/dgxgb10tweak", f"state_dir={state_dir}")
+        (root / "install.sh").write_text(script)
+        result = subprocess.run(["sh", str(root / "install.sh")], text=True, capture_output=True, check=False, timeout=20)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertFalse((state_dir / "install.json").exists())
+        self.assertIn("clean git provenance was unavailable", result.stderr)
+
     def test_bare_invocation_defaults_to_interactive_setup(self):
         self.assertEqual(mod.parse_cli_args([]).command, "setup")
 
@@ -1990,6 +2012,26 @@ class UtilityTests(unittest.TestCase):
             state_path = Path(directory) / "state.json"
             state_path.write_text(json.dumps(payload))
             with mock.patch.object(mod, "STATE_PATH", state_path), self.assertRaisesRegex(RuntimeError, "interrupted-apply journal"):
+                mod.load_state()
+
+    def test_load_state_rejects_malformed_interrupted_journal_metadata(self):
+        payloads = [
+            {"active_apply": {"targets": [], "files": {}, "originals": {}, "preexisting_applied": "cpu"}},
+            {"active_apply": {"targets": [], "files": {}, "originals": {"service.test.service": "bad"}}},
+        ]
+        with tempfile.TemporaryDirectory() as directory:
+            state_path = Path(directory) / "state.json"
+            for payload in payloads:
+                state_path.write_text(json.dumps(payload))
+                with mock.patch.object(mod, "STATE_PATH", state_path), self.assertRaisesRegex(RuntimeError, "interrupted-apply journal|service rollback metadata"):
+                    mod.load_state()
+
+    def test_load_state_rejects_malformed_service_rollback_metadata(self):
+        payload = {"originals": {"service.test.service": "bad"}}
+        with tempfile.TemporaryDirectory() as directory:
+            state_path = Path(directory) / "state.json"
+            state_path.write_text(json.dumps(payload))
+            with mock.patch.object(mod, "STATE_PATH", state_path), self.assertRaisesRegex(RuntimeError, "service rollback metadata"):
                 mod.load_state()
 
     def test_gpu_undo_reports_incomplete_runtime_rollback_when_smi_is_missing(self):
@@ -4717,6 +4759,13 @@ yes
         self.assertEqual(mod.split_ssh_target("user@[192.0.2.10]:2222"), ("user", "192.0.2.10"))
         self.assertEqual(mod.ssh_configured_port("user@[192.0.2.10]:2222"), 2222)
 
+    def test_bracketed_ssh_target_without_port_preserves_ssh_config_port(self):
+        command = mod.ssh_command("user@[192.0.2.10]", "uname -s")
+        self.assertNotIn("-p", command)
+        result = types.SimpleNamespace(returncode=0, stdout="port 2222\n", stderr="")
+        with mock.patch.object(mod.shutil, "which", return_value="/usr/bin/ssh"), mock.patch.object(mod, "probe", return_value=result):
+            self.assertEqual(mod.ssh_configured_port("user@[192.0.2.10]"), 2222)
+
     def test_bare_bracketed_ip_normalization_preserves_user_and_port(self):
         args = types.SimpleNamespace(host="192.0.2.10]:2222", ssh_user=None)
         with self.assertRaises(SystemExit):
@@ -6365,6 +6414,14 @@ yes
             rows = mod.intel_gpu_inventory(device.parent)
         self.assertEqual(rows[0]["driver"], "unbound/unknown")
 
+    def test_capture_file_original_rejects_hard_linked_file(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "managed.conf"
+            path.write_text("original")
+            os.link(path, Path(directory) / "linked.conf")
+            with self.assertRaisesRegex(RuntimeError, "hard-linked"):
+                mod.capture_file_original(path)
+
     def test_capture_file_original_rejects_non_regular_file(self):
         with tempfile.TemporaryDirectory() as tmp, self.assertRaisesRegex(RuntimeError, "not a regular file"):
             mod.capture_file_original(Path(tmp))
@@ -6550,7 +6607,7 @@ class PlatformCorrectnessRegressionTests(unittest.TestCase):
     def test_bracketed_ipv6_without_port_is_accepted(self):
         self.assertEqual(mod.bracketed_ssh_target_parts("user@[::1]"), ("user", "::1", 22))
         args = types.SimpleNamespace(ssh_user="ubuntu")
-        self.assertEqual(mod.normalize_cluster_host("[::1]", args), "ubuntu@[::1]:22")
+        self.assertEqual(mod.normalize_cluster_host("[::1]", args), "ubuntu@[::1]")
 
     def test_manual_cluster_hosts_reject_empty_and_unbracketed_port_shapes(self):
         args = types.SimpleNamespace(cluster_hosts=["user@"], hosts=None, ssh_user=None)
@@ -7024,6 +7081,31 @@ class PlatformCorrectnessRegressionTests(unittest.TestCase):
         self.assertIn(mod.adjtimex_status_offset(), {20, 40})
 
 
+    def test_terminate_process_group_does_not_signal_recycled_pid_after_child_exit(self):
+        process = mock.Mock()
+        process.poll.return_value = 0
+        process_group_alive_values = iter([True])
+        with mock.patch.object(mod.os, "killpg", side_effect=ProcessLookupError), mock.patch.object(mod, "process_group_alive", side_effect=lambda _process: next(process_group_alive_values, False)):
+            mod.terminate_process_group(process)
+        process.terminate.assert_not_called()
+        process.kill.assert_not_called()
+
+    def test_terminate_process_group_falls_back_to_direct_child_while_running(self):
+        process = mock.Mock()
+        process.poll.return_value = None
+        with mock.patch.object(mod.os, "killpg", side_effect=ProcessLookupError), mock.patch.object(mod, "process_group_alive", return_value=False):
+            mod.terminate_process_group(process)
+        process.terminate.assert_called_once()
+        process.kill.assert_not_called()
+
+    def test_run_ssh_isolated_keyboard_interrupt_kills_process_group(self):
+        process = mock.Mock()
+        process.communicate.side_effect = [KeyboardInterrupt, ("", "")]
+        with mock.patch.object(mod.subprocess, "Popen", return_value=process), mock.patch.object(mod, "terminate_process_group") as terminate, self.assertRaises(KeyboardInterrupt):
+            mod.run_ssh_isolated(["ssh", "host", "true"], timeout=2)
+        terminate.assert_called_once_with(process)
+        self.assertEqual(process.communicate.call_count, 2)
+
     def test_run_ssh_isolated_timeout_kills_process_group(self):
         marker = REMOTE_TEST_ROOT / f"group-test-{mod.time.time_ns()}"
         command = ["/bin/sh", "-c", f"sleep 30 & echo started; wait; touch {marker}"]
@@ -7194,6 +7276,16 @@ class PlatformCorrectnessRegressionTests(unittest.TestCase):
             mod.validate_experiment_values(["driver"], driver_args)
             mod.validate_experiment_values(["cppc"], cppc_args)
 
+
+    def test_amdmem_validation_uses_system_page_size(self):
+        args = types.SimpleNamespace(dry_run=False, strict_validation=False, amd_memory_limit="65%", force=False)
+        row = {"integrated_hint": True}
+        parse = mock.Mock(return_value=(42.5, 11141))
+        with mock.patch.object(mod.os, "sysconf", return_value=65536), mock.patch.object(mod, "parse_amd_memory_limit", parse), mock.patch.object(mod, "meminfo_value", return_value=65536 * 1024), mock.patch.object(mod, "amd_gpu_inventory", return_value=[row]), mock.patch.object(mod, "amd_rdna35_kernel_status", return_value=("supported", "test")), mock.patch.object(mod, "raise_for_amd_ttm_shared_topology"), mock.patch.object(mod, "AMD_TTM_PARAM_PATH") as param_path, mock.patch.object(mod, "ttm_builtin_in_kernel", return_value=False), mock.patch.object(mod, "conflicting_ttm_pages_limit_configs", return_value=[]), mock.patch.object(mod, "ttm_in_initramfs", return_value=False), mock.patch.object(mod, "initramfs_regen_command", return_value=None), mock.patch.object(mod, "managed_text_file_matches", return_value=True), mock.patch.object(mod, "AMD_TTM_CONF") as conf:
+            param_path.exists.return_value = True
+            conf.exists.return_value = False
+            mod.validate_experiment_values(["amdmem"], args)
+        self.assertEqual(parse.call_args.args[2], 65536)
 
     def test_amdmem_exact_persistent_config_does_not_require_initramfs_tool(self):
         args = types.SimpleNamespace(dry_run=False, strict_validation=False, amd_memory_limit="65%", force=False)

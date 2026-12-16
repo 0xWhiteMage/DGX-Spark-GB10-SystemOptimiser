@@ -575,13 +575,19 @@ def load_state():
     active_targets = active.get("targets", [])
     active_files = active.get("files", {})
     active_originals = active.get("originals", {})
+    preexisting_applied = active.get("preexisting_applied", [])
     if (
         not isinstance(active_targets, list)
         or not all(isinstance(target, str) for target in active_targets)
         or not isinstance(active_files, dict)
         or not isinstance(active_originals, dict)
+        or not isinstance(preexisting_applied, list)
+        or not all(isinstance(target, str) for target in preexisting_applied)
     ):
         raise RuntimeError(f"rollback state {STATE_PATH} has an invalid interrupted-apply journal; move it aside only after backing it up (moving it discards recorded rollback originals) or restore it before applying")
+    service_maps = [originals, active_originals]
+    if any(key.startswith("service.") and not isinstance(value, dict) for mapping in service_maps for key, value in mapping.items()):
+        raise RuntimeError(f"rollback state {STATE_PATH} has invalid service rollback metadata; move it aside only after backing it up (moving it discards recorded rollback originals) or restore it before applying")
     return state
 
 
@@ -650,6 +656,8 @@ def capture_file_original(path):
         stat_result = os.fstat(fd)
         if not stat.S_ISREG(stat_result.st_mode):
             raise RuntimeError(f"managed file {path} is not a regular file; rollback would be unsafe")
+        if stat_result.st_nlink > 1:
+            raise RuntimeError(f"managed file {path} is hard-linked; rollback cannot preserve the shared link identity")
         chunks = []
         while True:
             chunk = os.read(fd, 1024 * 1024)
@@ -1551,7 +1559,8 @@ def ssh_command(host, remote_command, connect_timeout=4, tty=False, password=Non
     if bracketed:
         user, hostname, port = bracketed
         endpoint = f"{user + '@' if user else ''}{hostname}"
-        cmd.extend(["-p", str(port)])
+        if bracketed_ssh_target_has_explicit_port(host):
+            cmd.extend(["-p", str(port)])
     cmd.extend(["--", endpoint, remote_command])
     return cmd
 
@@ -1577,6 +1586,11 @@ def bracketed_ssh_target_parts(target):
     return match.group(1), match.group(2), port
 
 
+def bracketed_ssh_target_has_explicit_port(target):
+    match = BRACKETED_SSH_TARGET_RE.fullmatch(target or "")
+    return bool(match and match.group(3) is not None)
+
+
 def split_ssh_target(target):
     bracketed = bracketed_ssh_target_parts(target)
     if bracketed:
@@ -1592,7 +1606,8 @@ def ssh_target_with_user(target, user):
     bracketed = bracketed_ssh_target_parts(target)
     if bracketed:
         _old_user, hostname, port = bracketed
-        return f"{user}@[{hostname}]:{port}"
+        port_text = f":{port}" if bracketed_ssh_target_has_explicit_port(target) else ""
+        return f"{user}@[{hostname}]{port_text}"
     _old_user, hostname = split_ssh_target(target)
     return f"{user}@{hostname}"
 
@@ -1607,7 +1622,7 @@ def literal_ip(hostname):
 
 def ssh_configured_port(hostname, password_auth=False):
     bracketed = bracketed_ssh_target_parts(hostname)
-    if bracketed:
+    if bracketed and bracketed_ssh_target_has_explicit_port(hostname):
         return bracketed[2]
     if shutil.which("ssh"):
         prefix = [] if password_auth else ssh_execution_prefix()
@@ -2291,10 +2306,13 @@ def terminate_process_group(process):
     try:
         os.killpg(process.pid, signal.SIGTERM)
     except (ProcessLookupError, PermissionError, OSError):
-        try:
-            process.terminate()
-        except ProcessLookupError:
-            pass
+        # Do not signal the raw PID after the direct child has exited: a
+        # recycled PID need not belong to the benchmark/SSH process group.
+        if process.poll() is None:
+            try:
+                process.terminate()
+            except ProcessLookupError:
+                pass
     try:
         process.wait(timeout=1)
     except subprocess.TimeoutExpired:
@@ -2304,10 +2322,11 @@ def terminate_process_group(process):
     try:
         os.killpg(process.pid, signal.SIGKILL)
     except (ProcessLookupError, PermissionError, OSError):
-        try:
-            process.kill()
-        except ProcessLookupError:
-            pass
+        if process.poll() is None:
+            try:
+                process.kill()
+            except ProcessLookupError:
+                pass
     try:
         process.wait(timeout=1)
     except subprocess.TimeoutExpired:
@@ -2328,7 +2347,7 @@ def run_ssh_isolated(command, input_data=None, timeout=None, **kwargs):
     process = subprocess.Popen(command, start_new_session=True, **popen_kwargs)
     try:
         stdout, stderr = process.communicate(input=input_data, timeout=timeout)
-    except subprocess.TimeoutExpired:
+    except BaseException:
         terminate_process_group(process)
         try:
             process.communicate(timeout=1)
@@ -4072,6 +4091,14 @@ def regenerate_initramfs_portable(state, path, dry_run, require=False):
         raise
 
 
+def system_page_size():
+    try:
+        value = int(os.sysconf("SC_PAGE_SIZE"))
+    except (ValueError, OSError, AttributeError):
+        return 4096
+    return value if value > 0 else 4096
+
+
 def parse_amd_memory_limit(value, total_mb, page_size=4096):
     text = str("65%" if value is None else value).strip().lower()
     total_gib = total_mb / 1024 if total_mb else 0
@@ -4178,11 +4205,7 @@ def apply_amd_memory(dry_run, state, args):
     conflicts = conflicting_ttm_pages_limit_configs()
     if conflicts and not dry_run:
         raise SystemExit("error: conflicting TTM pages_limit configuration exists in " + ", ".join(str(path) for path in conflicts) + "; remove or reconcile it before applying amdmem")
-    page_size = 4096
-    try:
-        page_size = int(os.sysconf("SC_PAGE_SIZE"))
-    except (ValueError, OSError, AttributeError):
-        pass
+    page_size = system_page_size()
     gib, pages = parse_amd_memory_limit(getattr(args, "amd_memory_limit", "65%"), meminfo_value("MemTotal") // 1024, page_size)
     if not dry_run and path_lexists(AMD_TTM_CONF):
         existing = require_text_capture(capture_file_original(AMD_TTM_CONF)[0], AMD_TTM_CONF) or ""
@@ -7078,7 +7101,7 @@ def apply_skips(targets, skips, keep_desktop=False):
 
 
 def experimental_target_names(targets, args=None):
-    names = {"thp", "oom", "driver", "cppc", "power", "macgpu", "macpower", "amdpower", "amdpowercap", "amdmem", "linuxpower", "intelpowercap"}
+    names = {"oom", *EXPERIMENTAL_TARGETS}
     if planned_hardware_kind(args) == "nvidia-pcie":
         names.add("gpu")
     return [target for target in targets if target in names]
@@ -10300,7 +10323,7 @@ def validate_experiment_values(targets, args):
             raise SystemExit("error: no verifiable AMD power1_cap sysfs interface was detected")
         amd_power_cap_plan(getattr(args, "amd_power_cap", "90%"), selected or [])
     if "amdmem" in targets:
-        _amd_gib, amd_pages = parse_amd_memory_limit(getattr(args, "amd_memory_limit", "65%"), meminfo_value("MemTotal") // 1024)
+        _amd_gib, amd_pages = parse_amd_memory_limit(getattr(args, "amd_memory_limit", "65%"), meminfo_value("MemTotal") // 1024, system_page_size())
         amd_rows = amd_gpu_inventory()
         if not amd_rows and (not args.dry_run or getattr(args, "strict_validation", False)):
             raise SystemExit("error: no AMD DRM GPU was detected")

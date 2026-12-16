@@ -146,16 +146,19 @@ finally:
     os.close(fd)
 FSYNC_USER_DIR_EOF
 fi
-if command -v git >/dev/null 2>&1; then
+if ! command -v git >/dev/null 2>&1; then
+  revision=""
+  branch=""
+  echo "warning: git is unavailable; update provenance metadata will not be recorded" >&2
+elif [ ! -d "$root/.git" ] && [ ! -f "$root/.git" ]; then
+  revision=""
+  branch=""
+else
   revision="$(git -c safe.directory="$root" -C "$root" rev-parse HEAD 2>/dev/null || true)"
   branch="$(git -c safe.directory="$root" -C "$root" branch --show-current 2>/dev/null || true)"
   if [ -n "$(git -c safe.directory="$root" -C "$root" status --porcelain 2>/dev/null || true)" ]; then
     revision=""
   fi
-else
-  revision=""
-  branch=""
-  echo "warning: git is unavailable; update provenance metadata will not be recorded" >&2
 fi
 case "$revision" in
   *[!0-9a-f]*|"") revision="" ;;
