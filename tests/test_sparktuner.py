@@ -8002,7 +8002,8 @@ class PlatformCorrectnessRegressionTests(unittest.TestCase):
         self.assertFalse(any(str(part).startswith("UserKnownHostsFile=") for part in argv))
 
     def test_password_ssh_does_not_drop_sudo_sshpass_environment(self):
-        with mock.patch.object(mod.os, "geteuid", return_value=0), mock.patch.dict(mod.os.environ, {"SUDO_USER": "ubuntu"}, clear=False), mock.patch.object(mod.shutil, "which", return_value="/usr/bin/sudo"):
+        user = mod.pwd.getpwuid(mod.os.getuid()).pw_name
+        with mock.patch.object(mod.os, "geteuid", return_value=0), mock.patch.dict(mod.os.environ, {"SUDO_USER": user}, clear=False), mock.patch.object(mod.shutil, "which", return_value="/usr/bin/sudo"):
             command = mod.ssh_command("example-host", "true", password="secret")
         self.assertEqual(command[:3], ["sshpass", "-e", "ssh"])
 
