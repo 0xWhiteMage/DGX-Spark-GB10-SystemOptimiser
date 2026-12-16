@@ -6201,8 +6201,10 @@ def root_block_device():
     source = probe(["findmnt", "-n", "-o", "SOURCE", "/"]).stdout.strip()
     if not source.startswith("/dev/"):
         return None
-    pkname = probe(["lsblk", "-no", "PKNAME", source]).stdout.strip().splitlines()
-    name = pkname[0].strip() if pkname and pkname[0].strip() else Path(source).name
+    pknames = list(dict.fromkeys(line.strip() for line in probe(["lsblk", "-no", "PKNAME", source]).stdout.splitlines() if line.strip()))
+    if len(pknames) > 1:
+        return None
+    name = pknames[0] if pknames else Path(source).name
     if Path(f"/sys/block/{name}").exists():
         return name if valid_block_name(name) else None
     while name and not Path(f"/sys/block/{name}").exists() and len(name) > 1:
@@ -6816,11 +6818,12 @@ def apply_services(mode, keep_dashboard, refresh_time, dry_run, state):
     return bool(changed or firmware_changed)
 
 
-def firmware_update(dry_run):
+def firmware_update(dry_run, assume_yes=False):
     if not shutil.which("fwupdmgr") and not dry_run:
         raise RuntimeError("fwupdmgr was not found")
     run_change(["fwupdmgr", "refresh"], dry_run, passthrough=True, timeout=600)
-    result = run_change(["fwupdmgr", "upgrade"], dry_run, check=False, passthrough=True, timeout=1800)
+    upgrade = ["fwupdmgr", "upgrade"] + (["-y"] if assume_yes else [])
+    result = run_change(upgrade, dry_run, check=False, passthrough=True, timeout=1800)
     if result.returncode:
         raise RuntimeError(f"fwupdmgr upgrade failed ({result.returncode}); see fwupdmgr output above")
     print("note: NVIDIA documents this path for DGX Spark Founders Edition; OEM GB10 systems may use maker-specific firmware channels")
@@ -7029,14 +7032,37 @@ def apply_persistence(dry_run, state):
     return True
 
 
+def shell_body_and_comment(line):
+    in_single = False
+    in_double = False
+    escaped = False
+    for index, char in enumerate(line):
+        if escaped:
+            escaped = False
+            continue
+        if char == "\\" and not in_single:
+            escaped = True
+            continue
+        if char == "'" and not in_double:
+            in_single = not in_single
+            continue
+        if char == '"' and not in_single:
+            in_double = not in_double
+            continue
+        if char == "#" and not in_single and not in_double and (index == 0 or line[index - 1].isspace() or line[index - 1] in ";|&()"):
+            return line[:index], line[index:]
+    return line, ""
+
+
 def strip_crashkernel_from_grub(text):
     lines = []
     changed = False
     for line in text.splitlines(keepends=True):
         if line.lstrip().startswith("GRUB_CMDLINE"):
-            updated = re.sub(r"(^|[\"'\s])crashkernel(?:=[^\s\"']*)?(?=$|[\"'\s])", r"\1", line)
-            changed = changed or updated != line
-            line = updated
+            body, comment = shell_body_and_comment(line)
+            updated = re.sub(r"(^|[\"'\s])crashkernel(?:=[^\s\"']*)?(?=$|[\"'\s])", r"\1", body)
+            changed = changed or updated != body
+            line = updated + comment
         lines.append(line)
     return "".join(lines), changed
 
@@ -10393,7 +10419,14 @@ def validate_experiment_values(targets, args):
             if missing:
                 raise SystemExit("error: AMD power-level control is missing for " + ",".join(sorted(missing)) + "; use --amd-device to select only controllable GPUs")
         amd_rows = amd_gpu_inventory()
-        if amd_rows and not any(row.get("integrated_hint") for row in amd_rows) and not getattr(args, "force", False) and (not args.dry_run or getattr(args, "strict_validation", False)):
+        selected_cards = set()
+        for name in selected:
+            match = re.search(r"/sys/class/drm/(card[0-9]+)/device/power_dpm_force_performance_level$", name)
+            if match:
+                selected_cards.add(match.group(1))
+        selected_rows = [row for row in amd_rows if row.get("card") in selected_cards] if selected_cards else amd_rows
+        positive_topology = bool(selected_rows) and all(row.get("integrated_hint") for row in selected_rows)
+        if not positive_topology and not getattr(args, "force", False) and (not args.dry_run or getattr(args, "strict_validation", False)):
             raise SystemExit("error: amdpower evidence is specific to integrated-memory Ryzen/Strix Point behaviour; discrete/unknown AMD topology requires --force and may only increase heat and power")
     if "amdpowercap" in targets:
         inventory = amd_gpu_inventory()
@@ -10625,7 +10658,7 @@ def _apply_targets_unlocked(targets, args):
                 elif target == "cppc":
                     result = apply_cppc(args.dry_run, state)
                 elif target == "firmware":
-                    result = firmware_update(args.dry_run)
+                    result = firmware_update(args.dry_run, assume_yes=getattr(args, "yes", False))
                 if result is False:
                     if journal and journal[-1] == target:
                         journal.pop()
@@ -10750,14 +10783,14 @@ def firmware_command(args):
     print("warning: firmware updates can require reboots, have OEM-specific recovery implications, and cannot be rolled back by this tool")
     print("planned firmware commands: fwupdmgr refresh; fwupdmgr upgrade")
     if args.dry_run:
-        firmware_update(True)
+        firmware_update(True, assume_yes=getattr(args, "yes", False))
         return
     if not getattr(args, "yes", False):
         if not sys.stdin.isatty():
             raise SystemExit("error: refusing firmware update without confirmation; rerun with --yes after reviewing the firmware risk")
         if not ask_yes_no("Run fwupdmgr refresh and upgrade now?", False):
             raise SystemExit("aborted")
-    firmware_update(False)
+    firmware_update(False, assume_yes=getattr(args, "yes", False))
 
 
 def print_apply_completion(targets, args, remote=False):

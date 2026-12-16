@@ -2003,6 +2003,16 @@ class UtilityTests(unittest.TestCase):
         with mock.patch.object(mod, "amd_power_states", return_value={"/sys/card0/power_dpm_force_performance_level": "auto"}), mock.patch.object(mod, "amd_gpu_inventory", return_value=[row]), self.assertRaisesRegex(SystemExit, "integrated-memory"):
             mod.validate_experiment_values(["amdpower"], args)
 
+    def test_amdpower_checks_selected_devices_not_unrelated_integrated_gpu(self):
+        args = types.SimpleNamespace(amd_power="high", amd_device="card1", dry_run=False, strict_validation=False, force=False)
+        states = {"/sys/class/drm/card1/device/power_dpm_force_performance_level": "auto"}
+        rows = [{"card": "card0", "integrated_hint": True}, {"card": "card1", "integrated_hint": False}]
+        with mock.patch.object(mod, "amd_power_states", return_value=states), mock.patch.object(mod, "amd_gpu_inventory", return_value=rows), self.assertRaisesRegex(SystemExit, "integrated-memory"):
+            mod.validate_experiment_values(["amdpower"], args)
+        args.force = True
+        with mock.patch.object(mod, "amd_power_states", return_value=states), mock.patch.object(mod, "amd_gpu_inventory", return_value=rows):
+            mod.validate_experiment_values(["amdpower"], args)
+
     def test_pcie_platform_plan_hides_gb10_only_stable_targets(self):
         args = self.wizard_args(remote_hardware_kind="nvidia-pcie")
         with mock.patch.object(mod, "hardware_kind", return_value="nvidia-pcie"):
@@ -3023,6 +3033,23 @@ AC Power:
         self.assertIn("persist across reboots", joined)
         self.assertIn("first-recorded settings", joined)
 
+    def test_firmware_yes_uses_fwupd_noninteractive_confirmation(self):
+        commands = []
+
+        def fake_run_change(command, *_args, **kwargs):
+            commands.append(command)
+            return subprocess.CompletedProcess(command, 0, "", "")
+
+        with mock.patch.object(mod.shutil, "which", return_value="/usr/bin/fwupdmgr"), mock.patch.object(mod, "run_change", side_effect=fake_run_change):
+            mod.firmware_update(False, assume_yes=True)
+        self.assertIn(["fwupdmgr", "upgrade", "-y"], commands)
+
+        commands.clear()
+        with mock.patch.object(mod.shutil, "which", return_value="/usr/bin/fwupdmgr"), mock.patch.object(mod, "run_change", side_effect=fake_run_change):
+            mod.firmware_update(False, assume_yes=False)
+        self.assertIn(["fwupdmgr", "upgrade"], commands)
+        self.assertNotIn(["fwupdmgr", "upgrade", "-y"], commands)
+
     def test_firmware_requires_interactive_confirmation_or_yes(self):
         args = types.SimpleNamespace(dry_run=False, yes=False, allow_non_gb10=True, remote_hardware_kind="gb10", host=None)
         with mock.patch.object(mod, "require_root"), mock.patch.object(mod, "check_platform"), mock.patch.object(mod, "validate_targets_for_platform"), mock.patch.object(mod, "firmware_update") as update, mock.patch.object(mod.sys.stdin, "isatty", return_value=False), contextlib.redirect_stdout(io.StringIO()), self.assertRaises(SystemExit):
@@ -3031,7 +3058,7 @@ AC Power:
         args.yes = True
         with mock.patch.object(mod, "require_root"), mock.patch.object(mod, "check_platform"), mock.patch.object(mod, "validate_targets_for_platform"), mock.patch.object(mod, "firmware_update") as update, contextlib.redirect_stdout(io.StringIO()):
             mod.firmware_command(args)
-        update.assert_called_once_with(False)
+        update.assert_called_once_with(False, assume_yes=True)
 
     def test_boot_recovery_warning_covers_reboot_affecting_targets_only(self):
         self.assertEqual(mod.selected_boot_recovery_targets(["storage", "display", "amdmem", "thp"]), ["display", "amdmem"])
@@ -5821,6 +5848,15 @@ yes
         with mock.patch.object(mod, "probe", side_effect=fake_probe):
             self.assertIsNone(mod.root_block_device())
 
+    def test_root_block_device_rejects_multiple_underlying_parents(self):
+        def fake_probe(cmd):
+            if cmd[:3] == ["findmnt", "-n", "-o"]:
+                return types.SimpleNamespace(stdout="/dev/mapper/vg-root\n")
+            return types.SimpleNamespace(stdout="nvme0n1\nnvme1n1\nnvme0n1\n")
+
+        with mock.patch.object(mod, "probe", side_effect=fake_probe):
+            self.assertIsNone(mod.root_block_device())
+
     def test_tui_adjust_custom_cpu_moves_from_nearest_preset(self):
         args = types.SimpleNamespace(cpu=2950)
         self.assertTrue(mod.adjust_setting(args, "cpu", -1))
@@ -7423,6 +7459,22 @@ class PlatformCorrectnessRegressionTests(unittest.TestCase):
             failures = mod.restore_service("example.service", {"enabled": "enabled-runtime", "active": "inactive"}, False)
         self.assertEqual(failures, [])
         self.assertEqual(commands, [["systemctl", "disable", "example.service"], ["systemctl", "enable", "--runtime", "example.service"], ["systemctl", "stop", "example.service"]])
+
+    def test_strip_crashkernel_preserves_trailing_shell_comments(self):
+        comment_only = 'GRUB_CMDLINE_LINUX_DEFAULT="quiet" # crashkernel=512M\n'
+        unchanged, changed = mod.strip_crashkernel_from_grub(comment_only)
+        self.assertFalse(changed)
+        self.assertEqual(unchanged, comment_only)
+        active = 'GRUB_CMDLINE_LINUX_DEFAULT="quiet crashkernel=512M" # crashkernel=1G\n'
+        updated, changed = mod.strip_crashkernel_from_grub(active)
+        self.assertTrue(changed)
+        self.assertIn('# crashkernel=1G', updated)
+        self.assertNotIn('quiet crashkernel=512M', updated)
+        operator_comment = 'GRUB_CMDLINE_LINUX_DEFAULT="quiet crashkernel=512M";# crashkernel=1G\n'
+        updated, changed = mod.strip_crashkernel_from_grub(operator_comment)
+        self.assertTrue(changed)
+        self.assertIn(';# crashkernel=1G', updated)
+        self.assertNotIn('quiet crashkernel=512M', updated)
 
     def test_strip_crashkernel_ignores_commented_grub_lines(self):
         original = '#GRUB_CMDLINE_LINUX_DEFAULT="crashkernel=512M"\nGRUB_CMDLINE_LINUX_DEFAULT="quiet crashkernel=512M splash"\n'
