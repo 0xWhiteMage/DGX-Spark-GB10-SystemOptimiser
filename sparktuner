@@ -388,14 +388,22 @@ def git_repo_command(root, *args):
     raise RuntimeError(f"checkout {root} is owned by uid {owner_uid}, not the current account; refusing to run repository-controlled Git commands across accounts")
 
 
+def git_repo_probe(root, *args, timeout=20):
+    command = git_repo_command(root, *args)
+    try:
+        return subprocess.run(command, text=True, errors="replace", capture_output=True, timeout=timeout, check=False, env=official_git_network_env())
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return subprocess.CompletedProcess(command, 127, "", str(exc))
+
+
 def local_source_info():
     script = Path(__file__).resolve()
     root = script.parent
     info = {"path": script, "root": root, "source": "installed", "revision": None, "branch": None, "dirty": False}
     if (root / ".git").exists():
-        revision_result = probe(git_repo_command(root, "rev-parse", "HEAD"))
-        branch_result = probe(git_repo_command(root, "branch", "--show-current"))
-        status_result = probe(git_repo_command(root, "status", "--porcelain"))
+        revision_result = git_repo_probe(root, "rev-parse", "HEAD")
+        branch_result = git_repo_probe(root, "branch", "--show-current")
+        status_result = git_repo_probe(root, "status", "--porcelain")
         revision = revision_result.stdout.strip()
         info.update(
             source="checkout",
@@ -493,16 +501,14 @@ def validated_update_payload(revision):
 
 
 def checkout_status_clean(root):
-    status = probe(git_repo_command(root, "status", "--porcelain"))
+    status = git_repo_probe(root, "status", "--porcelain")
     return status.returncode == 0 and not status.stdout.strip()
 
 
 def rollback_checkout_update(root, previous_revision):
     if not valid_revision(previous_revision) or not checkout_status_clean(root):
         return False
-    env = os.environ.copy()
-    env["GIT_TERMINAL_PROMPT"] = "0"
-    reset = subprocess.run(git_repo_command(root, "reset", "--hard", previous_revision), text=True, capture_output=True, timeout=30, check=False, env=env)
+    reset = subprocess.run(git_repo_command(root, "reset", "--hard", previous_revision), text=True, capture_output=True, timeout=30, check=False, env=official_git_network_env())
     return reset.returncode == 0
 
 
@@ -523,22 +529,20 @@ def perform_update(result):
     local = result["local"]
     if local["source"] == "checkout":
         validated_update_payload(revision)
-        previous = probe(git_repo_command(local["root"], "rev-parse", "HEAD"))
+        previous = git_repo_probe(local["root"], "rev-parse", "HEAD")
         previous_revision = previous.stdout.strip()
         if previous.returncode or not valid_revision(previous_revision):
             raise RuntimeError("could not determine the checkout's current revision; refusing to update it")
-        env = os.environ.copy()
-        env["GIT_TERMINAL_PROMPT"] = "0"
         merged = False
         try:
-            fetch = subprocess.run(git_repo_command(local["root"], "fetch", "--no-tags", f"{REPO_URL}.git", "main"), text=True, capture_output=True, timeout=30, check=False, env=env)
+            fetch = subprocess.run(git_repo_command(local["root"], "fetch", "--no-tags", f"{REPO_URL}.git", "main"), text=True, capture_output=True, timeout=30, check=False, env=official_git_network_env())
             if fetch.returncode:
                 raise RuntimeError(fetch.stderr.strip() or "git fetch from the official repository failed")
-            merge = subprocess.run(git_repo_command(local["root"], "merge", "--ff-only", "FETCH_HEAD"), text=True, capture_output=True, timeout=30, check=False, env=env)
+            merge = subprocess.run(git_repo_command(local["root"], "merge", "--ff-only", "FETCH_HEAD"), text=True, capture_output=True, timeout=30, check=False, env=official_git_network_env())
             if merge.returncode:
                 raise RuntimeError(merge.stderr.strip() or "git fast-forward to the approved main revision failed")
             merged = True
-            head = probe(git_repo_command(local["root"], "rev-parse", "HEAD")).stdout.strip()
+            head = git_repo_probe(local["root"], "rev-parse", "HEAD").stdout.strip()
             if head != revision:
                 raise RuntimeError("main advanced during the update check; no unapproved newer revision was installed")
             script = local["root"] / "sparktuner"
@@ -5831,6 +5835,31 @@ DEFAULT_OOM_AVOID = "systemd|sshd|dockerd|containerd|dbus|NetworkManager|pipewir
 DEFAULT_GUARD_PROTECT = "systemd|sshd|dockerd|containerd|dbus|NetworkManager|pipewire|wireplumber|Xorg|Xwayland|gnome-shell|dgxgb10-memory"
 
 
+def regex_backslash_in_character_class(pattern):
+    in_class = False
+    first = False
+    index = 0
+    while index < len(pattern):
+        char = pattern[index]
+        if char == "\\":
+            if in_class:
+                return True
+            index += 2
+            continue
+        if not in_class and char == "[":
+            in_class = True
+            first = True
+        elif in_class:
+            if first and char == "^":
+                index += 1
+                continue
+            if char == "]" and not first:
+                in_class = False
+            first = False
+        index += 1
+    return False
+
+
 def validate_oom_regex(value, option):
     if value is None:
         return ""
@@ -5847,6 +5876,8 @@ def validate_oom_regex(value, option):
         raise SystemExit(f"error: {option} POSIX character classes such as [[:alpha:]] are unsupported because the memory guard uses Python regex semantics")
     if re.search(r"(?:[*+?]|\{\d+(?:,\d*)?\})[?+]", text):
         raise SystemExit(f"error: {option} lazy or possessive quantifiers are unsupported because earlyoom and the memory guard use different regex engines")
+    if regex_backslash_in_character_class(text):
+        raise SystemExit(f"error: {option} backslashes inside bracket expressions are unsupported because earlyoom and the memory guard interpret them differently")
     try:
         re.compile(text)
     except re.error as exc:

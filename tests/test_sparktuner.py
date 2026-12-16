@@ -5600,6 +5600,18 @@ yes
         self.assertNotIn("GIT_CONFIG_PARAMETERS", env)
         self.assertNotIn("GIT_SSH_COMMAND", env)
 
+    def test_checkout_git_probe_neutralises_git_config_environment(self):
+        result = types.SimpleNamespace(returncode=0, stdout="", stderr="")
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(mod.os.environ, {"GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": "url.https://example.invalid/.insteadOf", "GIT_CONFIG_VALUE_0": "https://github.com/", "GIT_SSH_COMMAND": "false"}, clear=False), mock.patch.object(mod.subprocess, "run", return_value=result) as run:
+            mod.git_repo_probe(tmp, "status", "--porcelain")
+        env = run.call_args.kwargs["env"]
+        self.assertEqual(env["GIT_CONFIG_GLOBAL"], os.devnull)
+        self.assertEqual(env["GIT_CONFIG_SYSTEM"], os.devnull)
+        self.assertNotIn("GIT_CONFIG_COUNT", env)
+        self.assertNotIn("GIT_CONFIG_KEY_0", env)
+        self.assertNotIn("GIT_CONFIG_VALUE_0", env)
+        self.assertNotIn("GIT_SSH_COMMAND", env)
+
     def test_checkout_git_command_refuses_cross_account_execution(self):
         if not hasattr(os, "geteuid"):
             self.skipTest("POSIX ownership test")
@@ -5755,9 +5767,11 @@ yes
             (root / "sparktuner").write_bytes(payload)
             git_result = types.SimpleNamespace(returncode=0, stderr="")
             result = {"remote": revision, "local": {"source": "checkout", "root": root}}
-            with mock.patch.object(mod, "fetch_remote_script", return_value=payload), mock.patch.object(mod.subprocess, "run", return_value=git_result) as run, mock.patch.object(mod, "probe", return_value=types.SimpleNamespace(stdout=revision + "\n", returncode=0)):
+            revision_probe = types.SimpleNamespace(stdout=revision + "\n", returncode=0)
+            with mock.patch.object(mod, "fetch_remote_script", return_value=payload), mock.patch.object(mod.subprocess, "run", return_value=git_result) as run, mock.patch.object(mod, "git_repo_probe", return_value=revision_probe):
                 self.assertEqual(mod.perform_update(result), "checkout")
             self.assertEqual(run.call_args.kwargs["env"]["GIT_TERMINAL_PROMPT"], "0")
+            self.assertEqual(run.call_args.kwargs["env"]["GIT_CONFIG_GLOBAL"], os.devnull)
 
 
     def test_checkout_update_rollback_only_runs_on_clean_checkout(self):
@@ -5765,12 +5779,12 @@ yes
             root = Path(tmp)
             clean = types.SimpleNamespace(returncode=0, stdout="", stderr="")
             reset = types.SimpleNamespace(returncode=0, stdout="", stderr="")
-            with mock.patch.object(mod, "probe", return_value=clean), mock.patch.object(mod.subprocess, "run", return_value=reset) as run:
+            with mock.patch.object(mod, "git_repo_probe", return_value=clean), mock.patch.object(mod.subprocess, "run", return_value=reset) as run:
                 self.assertTrue(mod.rollback_checkout_update(root, "a" * 40))
             self.assertIn("reset", run.call_args.args[0])
 
             dirty = types.SimpleNamespace(returncode=0, stdout=" M sparktuner\n", stderr="")
-            with mock.patch.object(mod, "probe", return_value=dirty), mock.patch.object(mod.subprocess, "run") as no_reset:
+            with mock.patch.object(mod, "git_repo_probe", return_value=dirty), mock.patch.object(mod.subprocess, "run") as no_reset:
                 self.assertFalse(mod.rollback_checkout_update(root, "a" * 40))
             no_reset.assert_not_called()
 
@@ -6896,6 +6910,12 @@ class PlatformCorrectnessRegressionTests(unittest.TestCase):
             with self.subTest(pattern=pattern), self.assertRaises(SystemExit):
                 mod.validate_oom_regex(pattern, "--oom-prefer")
         self.assertEqual(mod.validate_oom_regex(r"vllm\bserver", "--oom-prefer"), r"vllm\bserver")
+
+    def test_oom_regex_rejects_backslashes_inside_character_classes(self):
+        for pattern in (r"[\b]server", r"worker[\]]", r"[a\-z]server"):
+            with self.subTest(pattern=pattern), self.assertRaises(SystemExit):
+                mod.validate_oom_regex(pattern, "--oom-prefer")
+        self.assertEqual(mod.validate_oom_regex(r"\[worker\]\b", "--oom-prefer"), r"\[worker\]\b")
 
     def test_earlyoom_environment_file_escapes_regex_backslashes_for_systemd(self):
         args = types.SimpleNamespace(oom_policy="backstop", oom_term_mib=None, oom_kill_mib=None, oom_prefer=r"\bfoo", oom_avoid=None, oom_prefer_explicit=True, oom_avoid_explicit=False, oom_kill_group=False, memguard_soft_gib=8, memguard_hard_gib=3, oom_regex_flags_captured=False)
