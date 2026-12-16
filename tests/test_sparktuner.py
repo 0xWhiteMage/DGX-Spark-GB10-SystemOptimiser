@@ -7155,9 +7155,11 @@ class PlatformCorrectnessRegressionTests(unittest.TestCase):
 
 
     def test_key_ssh_runs_as_sudo_invoking_user_to_preserve_ssh_config(self):
-        with mock.patch.object(mod.os, "geteuid", return_value=0), mock.patch.dict(mod.os.environ, {"SUDO_USER": "ubuntu", "SSH_AUTH_SOCK": "/run/user/1000/agent"}, clear=False), mock.patch.object(mod.shutil, "which", return_value="/usr/bin/sudo"):
+        user = mod.pwd.getpwuid(mod.os.getuid()).pw_name
+        agent = "/run/user/1000/agent"
+        with mock.patch.object(mod.os, "geteuid", return_value=0), mock.patch.dict(mod.os.environ, {"SUDO_USER": user, "SSH_AUTH_SOCK": agent}, clear=False), mock.patch.object(mod.shutil, "which", return_value="/usr/bin/sudo"):
             command = mod.ssh_command("example-host", "true")
-        self.assertEqual(command[:7], ["/usr/bin/sudo", "-n", "-u", "ubuntu", "env", "SSH_AUTH_SOCK=/run/user/1000/agent", "ssh"])
+        self.assertEqual(command[:7], ["/usr/bin/sudo", "-n", "-u", user, "env", "SSH_AUTH_SOCK=" + agent, "ssh"])
 
     def test_password_ssh_does_not_drop_sudo_sshpass_environment(self):
         with mock.patch.object(mod.os, "geteuid", return_value=0), mock.patch.dict(mod.os.environ, {"SUDO_USER": "ubuntu"}, clear=False), mock.patch.object(mod.shutil, "which", return_value="/usr/bin/sudo"):
