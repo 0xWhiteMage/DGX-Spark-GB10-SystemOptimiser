@@ -5034,8 +5034,8 @@ WantedBy=multi-user.target
 """
 
 
-def cpufreq_snapshot():
-    root = Path("/sys/devices/system/cpu/cpufreq")
+def cpufreq_snapshot(root=None, strict=False):
+    root = Path("/sys/devices/system/cpu/cpufreq") if root is None else Path(root)
     rows = {}
     if not root.exists():
         return rows
@@ -5053,6 +5053,8 @@ def cpufreq_snapshot():
                 pass
             rows[policy.name] = row
         except (OSError, ValueError) as exc:
+            if strict:
+                raise RuntimeError(f"incomplete cpufreq policy {policy.name}; refusing because rollback would be incomplete: {exc}") from exc
             print(f"warning: skipping incomplete cpufreq policy {policy.name}: {exc}")
             continue
     return rows
@@ -5065,8 +5067,8 @@ def validate_cpu_mhz(mhz, force):
         raise SystemExit("error: --cpu below 2808 can shift hot threads to E-cores; use --force if intentional")
 
 
-def apply_cpu_uncapped(dry_run, state):
-    snapshot = cpufreq_snapshot()
+def apply_cpu_uncapped(dry_run, state, strict_validation=False):
+    snapshot = cpufreq_snapshot(strict=(not dry_run) or strict_validation)
     if snapshot:
         remember(state, "cpu_policies", snapshot)
     elif not dry_run:
@@ -5115,10 +5117,10 @@ def apply_cpu_uncapped(dry_run, state):
 def apply_cpu(mhz, governor, force, dry_run, state, strict_validation=False):
     mhz = parse_cpu_value(mhz, force)
     if mhz == "uncapped":
-        return apply_cpu_uncapped(dry_run, state)
+        return apply_cpu_uncapped(dry_run, state, strict_validation)
     if governor not in {"schedutil", "performance", "powersave", "conservative", "ondemand", "userspace"}:
         raise SystemExit("error: unsupported CPU governor")
-    snapshot = cpufreq_snapshot()
+    snapshot = cpufreq_snapshot(strict=(not dry_run) or strict_validation)
     if snapshot:
         remember(state, "cpu_policies", snapshot)
         if not any(row.get("hardware_max", 0) > 3000000 for row in snapshot.values()) and (not dry_run or strict_validation):

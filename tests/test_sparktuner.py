@@ -2181,6 +2181,19 @@ class UtilityTests(unittest.TestCase):
             self.assertEqual(state["originals"]["gpu_locked_clocks"], {"1": 2100, "0": 0})
             self.assertEqual(state["originals"]["gpu_locked_clock_indices"], [1, 0])
 
+    def test_cpufreq_snapshot_strictly_refuses_incomplete_policy_capture(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            policy = root / "policy0"
+            policy.mkdir()
+            (policy / "cpuinfo_max_freq").write_text("3900000\n")
+            (policy / "scaling_min_freq").write_text("400000\n")
+            (policy / "scaling_max_freq").write_text("3000000\n")
+            with contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(mod.cpufreq_snapshot(root), {})
+            with self.assertRaisesRegex(RuntimeError, "rollback would be incomplete"):
+                mod.cpufreq_snapshot(root, strict=True)
+
     def test_apply_cpu_captures_managed_file_originals(self):
         with tempfile.TemporaryDirectory() as directory:
             helper = Path(directory) / "cpu-helper"

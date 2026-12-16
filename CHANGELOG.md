@@ -96,6 +96,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   - Update hardening fast-forwards a checkout only to the exact reviewed GitHub-main revision rather than a raced newer `FETCH_HEAD`.
   - Persistent GPU unit migration now canonicalises numeric, PCI-bus, and UUID aliases for the same GPU, avoiding duplicate conflicting boot-time clock or power commands.
   - Persistent GPU unit generation now rejects existing `nvidia-smi` executable paths that are not root-owned and non-writable before embedding them in boot-time systemd commands.
+  - CPU applies now refuse incomplete cpufreq policy captures because the generated helper could otherwise tune a policy whose original frequency or governor was never recorded.
 
 - **Adaptive preflight detection** before local and remote apply:
   - OS, kernel, DGX release where present, NVIDIA driver, and firmware versions where exposed through fwupd;
