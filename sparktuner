@@ -812,6 +812,17 @@ def restore_managed_files(files, dry_run):
         raise RuntimeError("managed file restoration incomplete: " + "; ".join(failures))
 
 
+STOP_ONLY_UNIT_STATES = {"static", "indirect", "generated", "transient", "alias", "linked", "linked-runtime", "masked", "masked-runtime"}
+
+
+def unit_stop_only_state(prior):
+    return prior.get("enabled") in STOP_ONLY_UNIT_STATES
+
+
+def unit_reduction_needed(prior):
+    return prior.get("active") in {"active", "activating"} or (not unit_stop_only_state(prior) and prior.get("enabled") != "disabled")
+
+
 def unit_exists(unit):
     return probe(["systemctl", "cat", unit]).returncode == 0
 
@@ -902,6 +913,11 @@ def nvidia_persistent_selector(row):
     if bus and NVIDIA_PCI_BUS_RE.fullmatch(bus):
         return bus
     return str(row["index"])
+
+
+def stable_nvidia_persistent_selector_text(selector):
+    text = str(selector)
+    return bool(NVIDIA_UUID_RE.fullmatch(text) or NVIDIA_PCI_BUS_RE.fullmatch(text))
 
 
 def nvidia_gpu_identity_rows(smi):
@@ -1400,8 +1416,9 @@ def ssh_user_file_options():
     known_hosts = home / ".ssh" / "known_hosts"
     if config.exists():
         options.extend(["-F", str(config)])
-    if known_hosts.exists():
-        options.extend(["-o", f"UserKnownHostsFile={known_hosts}"])
+    known_paths = [path for path in (known_hosts, home / ".ssh" / "known_hosts2") if path.exists()]
+    if known_paths:
+        options.extend(["-o", "UserKnownHostsFile=" + ":".join(str(path) for path in known_paths)])
     return options
 
 
@@ -1437,9 +1454,27 @@ def ssh_options(connect_timeout=4, password_auth=False, strict_known=False, jump
     return options
 
 
+def ssh_execution_prefix(password_auth=False):
+    if password_auth or not hasattr(os, "geteuid") or os.geteuid() != 0:
+        return []
+    user = os.environ.get("SUDO_USER", "")
+    sudo = shutil.which("sudo")
+    if not user or user == "root" or not sudo:
+        return []
+    try:
+        pwd.getpwnam(user)
+    except KeyError:
+        return []
+    prefix = [sudo, "-n", "-u", user]
+    agent = os.environ.get("SSH_AUTH_SOCK", "")
+    if agent:
+        prefix.extend(["env", "SSH_AUTH_SOCK=" + agent])
+    return prefix
+
+
 def ssh_command(host, remote_command, connect_timeout=4, tty=False, password=None, strict_known=False, jump=None):
     password_auth = uses_password_auth(password)
-    cmd = ["sshpass", "-e"] if password_auth else []
+    cmd = ["sshpass", "-e"] if password_auth else ssh_execution_prefix()
     cmd.append("ssh")
     if tty:
         cmd.append("-t")
@@ -1626,7 +1661,7 @@ def validate_ssh_via(args):
     if jump:
         _user, hostname = split_ssh_target(str(jump))
         if any(char.isspace() for char in str(jump)) or str(jump).startswith("@") or not hostname or "," in str(jump):
-            raise SystemExit("error: invalid SSH relay target; use user@host or [user@host]:port")
+            raise SystemExit("error: invalid SSH relay target; use user@host or user@[host]:port")
         if not bracketed_ssh_target_parts(str(jump)) and ":" in hostname and not literal_ip(hostname):
             raise SystemExit("error: invalid SSH relay target; use [host]:port for a custom port")
     if jump and getattr(args, "ssh_password_auth", False):
@@ -1931,23 +1966,23 @@ def ssh_candidates(limit=16):
         for token in ssh_config_hosts(config, set()):
             add(token)
 
-    known_hosts = controller_ssh_home() / ".ssh" / "known_hosts"
-    try:
-        for line in known_hosts.read_text(errors="ignore").splitlines():
-            parts = line.strip().split()
-            if not parts or line.startswith("#"):
-                continue
-            if parts[0].startswith("@"):
-                continue
-            host_field = parts[0]
-            if host_field.startswith("|"):
-                continue
-            for token in host_field.split(","):
-                add(token)
-            if len(candidates) >= limit:
-                break
-    except OSError:
-        pass
+    for known_hosts in (controller_ssh_home() / ".ssh" / "known_hosts", controller_ssh_home() / ".ssh" / "known_hosts2"):
+        try:
+            for line in known_hosts.read_text(errors="ignore").splitlines():
+                parts = line.strip().split()
+                if not parts or line.startswith("#"):
+                    continue
+                if parts[0].startswith("@"):
+                    continue
+                host_field = parts[0]
+                if host_field.startswith("|"):
+                    continue
+                for token in host_field.split(","):
+                    add(token)
+                if len(candidates) >= limit:
+                    break
+        except OSError:
+            pass
     return candidates[:limit]
 
 
@@ -2250,9 +2285,19 @@ def validate_remote_plan(host, remote_path, targets, args, password, strict_know
     validation_args.dry_run = True
     validation_args.strict_validation = True
     validation_argv = remote_argv(remote_path, targets, validation_args)
+    sudo_secret = sudo_password_value(args)
+    input_data = None
+    probe_info = getattr(args, "remote_probe_info", {})
+    if not remote_probe_is_root(probe_info):
+        if sudo_secret:
+            validation_argv = ["sudo", "-S", "-p", ""] + validation_argv
+            input_data = (sudo_secret + "\n").encode()
+        elif probe_info.get("sudo_nopasswd", False):
+            validation_argv = ["sudo", "-n"] + validation_argv
     validation_command = remote_shell_command(validation_argv)
     validation = run_ssh_isolated(
         ssh_command(host, validation_command, password=password, strict_known=strict_known, jump=jump),
+        input_data=input_data,
         capture_output=True,
         timeout=max(60, 20 + len(targets) * 15),
         **ssh_kwargs(password),
@@ -2968,13 +3013,11 @@ def prepare_target(args):
 
 
 def disable_rtcsync_text(original):
-    replacement, count = re.subn(
+    replacement = re.sub(
         r"(?m)^\s*rtcsync\b.*$",
         "# rtcsync  # systemoptimiser: keep STA_UNSYNC set so the kernel does not write the EFI RTC",
         original,
     )
-    if count == 0 and not any(marker in original for marker in ("dgxgb10tweak", "sparktuner", "systemoptimiser")):
-        replacement = original.rstrip() + "\n\n# rtcsync is intentionally absent: systemoptimiser avoids kernel writes to the EFI RTC\n"
     return replacement
 
 
@@ -4057,20 +4100,20 @@ def apply_amd_memory(dry_run, state, args):
     except (ValueError, OSError, AttributeError):
         pass
     gib, pages = parse_amd_memory_limit(getattr(args, "amd_memory_limit", "65%"), meminfo_value("MemTotal") // 1024, page_size)
-    if not dry_run and AMD_TTM_CONF.exists():
+    if not dry_run and path_lexists(AMD_TTM_CONF):
         existing = require_text_capture(capture_file_original(AMD_TTM_CONF)[0], AMD_TTM_CONF) or ""
         if existing.strip() and not managed_by_optimiser(existing):
             raise SystemExit(f"error: {AMD_TTM_CONF} already exists and is not managed by this utility; refusing to overwrite user TTM configuration")
     if rows and not any(row.get("integrated_hint") for row in rows):
         print("warning: no integrated/unified-memory AMD GPU was positively identified; TTM/GTT tuning is mainly useful on Ryzen APU unified-memory systems")
+    remember_file_original(state, AMD_TTM_CONF)
+    desired = amd_ttm_conf_text(pages)
+    if not dry_run and managed_text_file_matches(AMD_TTM_CONF, desired):
+        print("skip amdmem: persistent TTM pages_limit already matches the requested ceiling")
+        return False
     included = ttm_in_initramfs()
     if included is True and not initramfs_regen_command() and not dry_run:
         raise RuntimeError("TTM is present in initramfs but no supported initramfs regeneration tool was found; refusing to write a boot option that may not take effect")
-    remember_file_original(state, AMD_TTM_CONF)
-    desired = amd_ttm_conf_text(pages)
-    if managed_text_file_matches(AMD_TTM_CONF, desired):
-        print("skip amdmem: persistent TTM pages_limit already matches the requested ceiling")
-        return False
     write_change(AMD_TTM_CONF, desired, dry_run)
     if included is True:
         regenerate_initramfs_portable(state, AMD_TTM_CONF, dry_run)
@@ -4103,6 +4146,17 @@ def apply_time(dry_run, state):
     config_changed = False
     if dry_run:
         print(f"+ disable rtcsync in {CHRONY_CONF}")
+        planned_snippets = []
+        for snippet in chrony_rtcsync_snippets():
+            try:
+                snippet_original = require_text_capture(capture_file_original(snippet)[0], snippet)
+            except RuntimeError as exc:
+                print(f"note: could not inspect {snippet} in dry run: {exc}")
+                continue
+            if disable_rtcsync_text(snippet_original) != snippet_original:
+                planned_snippets.append((snippet, disable_rtcsync_text(snippet_original)))
+        for snippet, snippet_replacement in planned_snippets:
+            write_change(snippet, snippet_replacement, dry_run)
     else:
         if not CHRONY_CONF.exists():
             raise RuntimeError(f"{CHRONY_CONF} does not exist after installing chrony")
@@ -4131,13 +4185,17 @@ def apply_time(dry_run, state):
     chrony_prior = preexisting_chrony_state.get(chrony_unit, unit_state(chrony_unit) if unit_exists(chrony_unit) else {})
     if unit_exists(chrony_unit) and chrony_unit in preexisting_chrony:
         remember(state, f"service.{chrony_unit}", chrony_prior)
-    timesyncd_changed = bool(timesyncd_prior) and (timesyncd_prior.get("enabled") != "disabled" or timesyncd_prior.get("active") in {"active", "activating"})
+    timesyncd_stop_only = unit_stop_only_state(timesyncd_prior)
+    timesyncd_changed = bool(timesyncd_prior) and unit_reduction_needed(timesyncd_prior)
     chrony_enablement_changed = bool(chrony_prior) and (chrony_prior.get("enabled") != "enabled" or chrony_prior.get("active") not in {"active", "activating"})
     if not dry_run and not config_changed and not timesyncd_changed and not chrony_enablement_changed and not chrony_missing:
         print("skip time: chrony RTC configuration and time-service states already match")
         return False
     if timesyncd_changed:
-        result = disable_unit_now("systemd-timesyncd.service", dry_run)
+        if timesyncd_stop_only:
+            result = run_change(["systemctl", "stop", "systemd-timesyncd.service"], dry_run, check=False)
+        else:
+            result = disable_unit_now("systemd-timesyncd.service", dry_run)
         if isinstance(result, subprocess.CompletedProcess) and result.returncode:
             raise RuntimeError(f"could not disable systemd-timesyncd.service ({result.returncode})")
     if unit_exists(chrony_unit):
@@ -4265,10 +4323,12 @@ def remember_gpu_clock(state, smi, dry_run, selected=None, rows=None):
         print("note: this driver cannot report locked GPU clocks; undo will reset the selected clocks to the driver default rather than restoring exact prior values")
     elif "0" in clocks:
         remember(state, "gpu_locked_clock", clocks["0"])
+    return clocks
 
 
-def selected_gpu_indices(smi, gpu_index, dry_run):
-    rows = nvidia_gpu_inventory(smi) if smi else []
+def selected_gpu_indices(smi, gpu_index, dry_run, rows=None):
+    if rows is None:
+        rows = nvidia_gpu_inventory(smi) if smi else []
     if rows:
         return parse_gpu_indices(gpu_index, rows)
     if not dry_run:
@@ -4281,8 +4341,19 @@ def apply_gpu_uncapped(dry_run, state=None, gpu_index=None):
     smi = shutil.which("nvidia-smi")
     if not smi and not dry_run:
         raise RuntimeError("nvidia-smi was not found")
-    indices = selected_gpu_indices(smi, gpu_index, dry_run)
-    remember_gpu_clock(state, smi, dry_run, indices, rows=nvidia_gpu_inventory(smi) if smi else [])
+    rows = nvidia_gpu_inventory(smi) if smi else []
+    indices = selected_gpu_indices(smi, gpu_index, dry_run, rows=rows)
+    clocks = gpu_locked_clocks(smi) if smi else {}
+    selector_by_index = {row["index"]: nvidia_persistent_selector(row) for row in rows}
+    runtime_uncapped = bool(indices) and all(
+        index is not None and int(clocks.get(selector_by_index.get(index, str(index)), clocks.get(str(index)), -1) or 0) == 0
+        for index in indices
+    )
+    persistent_units_present = any(unit_exists(unit.name) or unit.exists() for unit in (GPU_UNIT, LEGACY_GPU_UNIT))
+    if runtime_uncapped and not persistent_units_present:
+        print("skip gpu: selected clocks are already unlocked and no persistent clock unit is installed")
+        return False
+    remember_gpu_clock(state, smi, dry_run, indices, rows=rows)
     for unit in (GPU_UNIT, LEGACY_GPU_UNIT):
         if unit_exists(unit.name):
             remember(state, f"service.{unit.name}", unit_state(unit.name))
@@ -4299,6 +4370,7 @@ def apply_gpu_uncapped(dry_run, state=None, gpu_index=None):
         remove_path(unit, dry_run)
     run_change(["systemctl", "daemon-reload"], dry_run)
     print("GPU clock cap removed; firmware, power, and thermal limits still apply")
+    return True
 
 
 def validate_clock_rows(rows, selected, mhz, require_reported_max=False):
@@ -4321,27 +4393,40 @@ def apply_gpu(mhz, dry_run, state=None, gpu_index=None):
     if mhz == "uncapped":
         if gpu_index not in {None, "", "all"}:
             raise SystemExit("error: --gpu-index cannot be combined with --gpu uncapped because uncapped removes the persistent all-GPU clock unit; reset the GPU target or apply a clock value instead")
-        apply_gpu_uncapped(dry_run, state, gpu_index)
-        return
+        return apply_gpu_uncapped(dry_run, state, gpu_index)
     smi = shutil.which("nvidia-smi")
     if not smi and not dry_run:
         raise RuntimeError("nvidia-smi was not found")
-    indices = selected_gpu_indices(smi, gpu_index, dry_run)
     rows = nvidia_gpu_inventory(smi) if smi else []
+    indices = selected_gpu_indices(smi, gpu_index, dry_run, rows=rows)
     validate_clock_rows(rows, indices, mhz, require_reported_max=hardware_kind() == "nvidia-pcie")
-    remember_gpu_clock(state, smi, dry_run, indices, rows=rows)
+    current_clocks = remember_gpu_clock(state, smi, dry_run, indices, rows=rows) or {}
+    if dry_run and smi:
+        current_clocks = gpu_locked_clocks(smi)
+    gpu_unit_existed = unit_exists(GPU_UNIT.name)
+    gpu_unit_prior = unit_state(GPU_UNIT.name) if gpu_unit_existed else {}
+    legacy_unit_existed = unit_exists(LEGACY_GPU_UNIT.name)
+    if gpu_unit_existed:
+        remember(state, f"service.{GPU_UNIT.name}", gpu_unit_prior)
+    if legacy_unit_existed:
+        remember(state, f"service.{LEGACY_GPU_UNIT.name}", unit_state(LEGACY_GPU_UNIT.name))
     for unit in (GPU_UNIT, LEGACY_GPU_UNIT):
-        if unit_exists(unit.name):
-            remember(state, f"service.{unit.name}", unit_state(unit.name))
         remember_file_original(state, unit)
-    for index in indices:
-        command = [smi or "/usr/bin/nvidia-smi"]
-        if index is not None:
-            command += ["-i", str(index)]
-        command += ["-lgc", f"0,{mhz}"]
-        if smi or dry_run:
-            run_change(command, dry_run)
     selector_by_index = {row["index"]: nvidia_persistent_selector(row) for row in rows}
+    runtime_matches = bool(indices) and all(
+        index is not None
+        and numeric_field(current_clocks.get(selector_by_index.get(index, str(index)), current_clocks.get(str(index)))) is not None
+        and int(float(current_clocks.get(selector_by_index.get(index, str(index)), current_clocks.get(str(index))))) == int(mhz)
+        for index in indices
+    )
+    if not runtime_matches:
+        for index in indices:
+            command = [smi or "/usr/bin/nvidia-smi"]
+            if index is not None:
+                command += ["-i", str(index)]
+            command += ["-lgc", f"0,{mhz}"]
+            if smi or dry_run:
+                run_change(command, dry_run)
     if not dry_run and smi:
         applied_clocks = gpu_locked_clocks(smi)
         for index in indices:
@@ -4356,20 +4441,33 @@ def apply_gpu(mhz, dry_run, state=None, gpu_index=None):
         existing_text = GPU_UNIT.read_text()
     except OSError:
         existing_text = ""
-    current_selectors = set(selector_by_index.values())
-    existing_entries = gpu_clock_unit_entries(existing_text)
-    legacy_selectors = {str(index): selector for index, selector in selector_by_index.items()}
-    existing_entries = {legacy_selectors.get(selector, selector): clock for selector, clock in existing_entries.items() if selector is not None} | ({None: existing_entries[None]} if None in existing_entries else {})
-    wildcard_clock = existing_entries.pop(None, None)
-    if wildcard_clock is not None:
-        for selector in current_selectors:
-            existing_entries.setdefault(selector, wildcard_clock)
-    persisted = {selector: clock for selector, clock in existing_entries.items() if (selector in current_selectors or NVIDIA_UUID_RE.fullmatch(str(selector))) and selector not in entries}
-    persisted.update(entries)
+    try:
+        legacy_text = LEGACY_GPU_UNIT.read_text()
+    except OSError:
+        legacy_text = ""
+    existing_entries = gpu_clock_unit_entries(legacy_text)
+    existing_entries.update(gpu_clock_unit_entries(existing_text))
+    persisted = merge_persistent_gpu_entries(existing_entries, selector_by_index, entries)
     unit_entries = sorted(persisted.items()) if persisted else [(None if index is None else str(index), mhz) for index in indices]
-    write_change(GPU_UNIT, gpu_clock_unit_text(unit_entries, smi or "/usr/bin/nvidia-smi"), dry_run)
-    run_change(["systemctl", "daemon-reload"], dry_run)
-    run_change(["systemctl", "enable", "--now", GPU_UNIT.name], dry_run)
+    desired_unit = gpu_clock_unit_text(unit_entries, smi or "/usr/bin/nvidia-smi")
+    unit_changed = not managed_text_file_matches(GPU_UNIT, desired_unit)
+    legacy_present = legacy_unit_existed or LEGACY_GPU_UNIT.exists()
+    enablement_changed = not gpu_unit_existed or gpu_unit_prior.get("enabled") != "enabled"
+    if not unit_changed and not legacy_present and not enablement_changed and runtime_matches:
+        print(f"skip gpu: locked clock {mhz} MHz and persistent unit already match")
+        return False
+    if unit_changed:
+        write_change(GPU_UNIT, desired_unit, dry_run)
+    if legacy_present:
+        disable_managed_unit(LEGACY_GPU_UNIT.name, dry_run)
+        remove_path(LEGACY_GPU_UNIT, dry_run)
+    if unit_changed or legacy_present:
+        run_change(["systemctl", "daemon-reload"], dry_run)
+    if enablement_changed:
+        run_change(["systemctl", "enable", "--now", GPU_UNIT.name], dry_run)
+    elif unit_changed and gpu_unit_prior.get("active") == "active":
+        run_change(["systemctl", "restart", GPU_UNIT.name], dry_run)
+    return True
 
 
 def remember_original_mapping(state, key, values):
@@ -4387,6 +4485,20 @@ def remember_original_mapping(state, key, values):
             current.setdefault(item_key, value)
     if "active_apply" in state:
         save_state(state)
+
+
+def merge_persistent_gpu_entries(existing_entries, selector_by_index, new_entries):
+    entries = dict(existing_entries)
+    legacy_selectors = {str(index): selector for index, selector in selector_by_index.items()}
+    entries = {legacy_selectors.get(selector, selector): value for selector, value in entries.items() if selector is not None} | ({None: entries[None]} if None in entries else {})
+    wildcard = entries.pop(None, None)
+    stable_selectors = set(selector_by_index.values())
+    if wildcard is not None:
+        for selector in stable_selectors:
+            entries.setdefault(selector, wildcard)
+    persisted = {selector: value for selector, value in entries.items() if (selector in stable_selectors or stable_nvidia_persistent_selector_text(selector)) and selector not in new_entries}
+    persisted.update(new_entries)
+    return persisted
 
 
 def parse_gpu_indices(value, rows):
@@ -4429,6 +4541,18 @@ def parse_power_limit(value):
     if not math.isfinite(watts) or watts <= 0:
         raise SystemExit("error: --power-limit must be positive")
     return ("watts", watts)
+
+
+def replacement_hwmon_power_path(recorded_path, attribute):
+    text = str(recorded_path)
+    if "/hwmon/" not in text:
+        return Path(text)
+    device = Path(text.split("/hwmon/", 1)[0])
+    try:
+        matches = sorted((device / "hwmon").glob(f"hwmon*/{attribute}"))
+    except OSError:
+        return Path(text)
+    return matches[0] if matches else Path(text)
 
 
 def fmt_watts(value):
@@ -4530,8 +4654,10 @@ def apply_power(dry_run, state, args):
     validate_power_rows(rows, selected, watts_by_index, allow_above_default=getattr(args, "force", False))
     if state is not None and not dry_run:
         remember_original_mapping(state, "gpu_power_limits", {nvidia_persistent_selector(row): row.get("power_limit") for row in rows if row["index"] in selected})
-    if unit_exists(GPU_POWER_UNIT.name):
-        remember(state, f"service.{GPU_POWER_UNIT.name}", unit_state(GPU_POWER_UNIT.name))
+    power_unit_existed = unit_exists(GPU_POWER_UNIT.name)
+    power_unit_prior = unit_state(GPU_POWER_UNIT.name) if power_unit_existed else {}
+    if power_unit_existed:
+        remember(state, f"service.{GPU_POWER_UNIT.name}", power_unit_prior)
     remember_file_original(state, GPU_POWER_UNIT)
     selector_by_index = {row["index"]: nvidia_persistent_selector(row) for row in rows}
     entries = {selector_by_index.get(index, str(index)): watts for index, watts in sorted(watts_by_index.items())}
@@ -4539,20 +4665,24 @@ def apply_power(dry_run, state, args):
         existing_text = GPU_POWER_UNIT.read_text()
     except OSError:
         existing_text = ""
-    current_selectors = set(selector_by_index.values())
     existing_entries = gpu_power_unit_entries(existing_text)
-    legacy_selectors = {str(index): selector for index, selector in selector_by_index.items()}
-    existing_entries = {legacy_selectors.get(selector, selector): watts for selector, watts in existing_entries.items() if selector is not None} | ({None: existing_entries[None]} if None in existing_entries else {})
-    wildcard_watts = existing_entries.pop(None, None)
-    if wildcard_watts is not None:
-        for selector in current_selectors:
-            existing_entries.setdefault(selector, wildcard_watts)
-    persisted = {selector: watts for selector, watts in existing_entries.items() if (selector in current_selectors or NVIDIA_UUID_RE.fullmatch(str(selector))) and selector not in entries}
-    persisted.update(entries)
+    persisted = merge_persistent_gpu_entries(existing_entries, selector_by_index, entries)
     unit_entries = sorted(persisted.items())
-    for index, watts in sorted(watts_by_index.items()):
-        run_change([smi or "/usr/bin/nvidia-smi", "-i", str(index), "-pl", fmt_watts(watts)], dry_run)
-    if not dry_run:
+    desired_unit = gpu_power_unit_text(unit_entries, smi or "/usr/bin/nvidia-smi")
+    unit_changed = not managed_text_file_matches(GPU_POWER_UNIT, desired_unit)
+    enablement_changed = not power_unit_existed or power_unit_prior.get("enabled") != "enabled"
+    row_by_index = {row["index"]: row for row in rows}
+    runtime_matches = all(
+        row_by_index.get(index, {}).get("power_limit") is not None and abs(row_by_index[index]["power_limit"] - watts) <= 0.05
+        for index, watts in watts_by_index.items()
+    )
+    if not unit_changed and not enablement_changed and runtime_matches:
+        print("skip power: NVIDIA power limits and persistent unit already match")
+        return False
+    if not runtime_matches:
+        for index, watts in sorted(watts_by_index.items()):
+            run_change([smi or "/usr/bin/nvidia-smi", "-i", str(index), "-pl", fmt_watts(watts)], dry_run)
+    if not dry_run and not runtime_matches:
         refreshed = {row["index"]: row.get("power_limit") for row in nvidia_gpu_inventory(smi)}
         for index, watts in sorted(watts_by_index.items()):
             actual = refreshed.get(index)
@@ -4560,10 +4690,13 @@ def apply_power(dry_run, state, args):
                 raise RuntimeError(f"could not verify the NVIDIA power limit written to GPU {index}")
             if abs(actual - watts) > 0.05:
                 print(f"warning: GPU {index} firmware/driver reported {fmt_watts(actual)} W after writing {fmt_watts(watts)} W; the driver may clamp or quantise power limits")
-    write_change(GPU_POWER_UNIT, gpu_power_unit_text(unit_entries, smi or "/usr/bin/nvidia-smi"), dry_run)
-    run_change(["systemctl", "daemon-reload"], dry_run)
-    run_change(["systemctl", "enable", GPU_POWER_UNIT.name], dry_run)
+    if unit_changed:
+        write_change(GPU_POWER_UNIT, desired_unit, dry_run)
+        run_change(["systemctl", "daemon-reload"], dry_run)
+    if enablement_changed:
+        run_change(["systemctl", "enable", GPU_POWER_UNIT.name], dry_run)
     print("note: experimental GPU power limiting is workload- and board-specific; benchmark tokens/s, watts, temperature, and stability before keeping it")
+    return True
 
 
 def cpu_helper_text():
@@ -4686,6 +4819,11 @@ def apply_cpu_uncapped(dry_run, state):
         remember(state, "cpu_policies", snapshot)
     elif not dry_run:
         raise RuntimeError("no cpufreq policies were found; refusing to remove the persistent CPU cap without restoring runtime limits")
+    runtime_uncapped = bool(snapshot) and all(row.get("hardware_max", 0) <= 3000000 or row.get("scaling_max") == row.get("hardware_max") for row in snapshot.values())
+    persistent_cap_present = unit_exists(CPU_UNIT.name) or CPU_UNIT.exists() or CPU_HELPER.exists()
+    if runtime_uncapped and not persistent_cap_present:
+        print("skip cpu: P-cores are already uncapped and no persistent cap is installed")
+        return False
     print("+ remove CPU P-core cap; restore hardware maximum")
     if unit_exists(CPU_UNIT.name):
         remember(state, f"service.{CPU_UNIT.name}", unit_state(CPU_UNIT.name))
@@ -4719,13 +4857,13 @@ def apply_cpu_uncapped(dry_run, state):
         raise RuntimeError("CPU uncapped restore incomplete: " + "; ".join(failures))
     run_change(["systemctl", "daemon-reload"], dry_run)
     print("CPU clock cap removed; governor is left unchanged")
+    return True
 
 
 def apply_cpu(mhz, governor, force, dry_run, state, strict_validation=False):
     mhz = parse_cpu_value(mhz, force)
     if mhz == "uncapped":
-        apply_cpu_uncapped(dry_run, state)
-        return
+        return apply_cpu_uncapped(dry_run, state)
     if governor not in {"schedutil", "performance", "powersave", "conservative", "ondemand", "userspace"}:
         raise SystemExit("error: unsupported CPU governor")
     snapshot = cpufreq_snapshot()
@@ -4737,18 +4875,42 @@ def apply_cpu(mhz, governor, force, dry_run, state, strict_validation=False):
         raise RuntimeError("no cpufreq policies were found")
     if dry_run and not snapshot:
         print("+ detect GB10 P-core cpufreq policies")
-    if unit_exists(CPU_UNIT.name):
-        remember(state, f"service.{CPU_UNIT.name}", unit_state(CPU_UNIT.name))
+    unit_existed = unit_exists(CPU_UNIT.name)
+    prior = unit_state(CPU_UNIT.name) if unit_existed else {}
+    if unit_existed:
+        remember(state, f"service.{CPU_UNIT.name}", prior)
     remember_file_original(state, CPU_HELPER)
     remember_file_original(state, CPU_UNIT)
-    write_change(CPU_HELPER, cpu_helper_text(), dry_run, mode=0o755)
-    write_change(CPU_UNIT, cpu_unit_text(mhz, governor), dry_run)
+    helper_content = cpu_helper_text()
+    unit_content = cpu_unit_text(mhz, governor)
+    helper_changed = not managed_text_file_matches(CPU_HELPER, helper_content, 0o755)
+    unit_changed = not managed_text_file_matches(CPU_UNIT, unit_content)
+    target_khz = int(mhz) * 1000
+    runtime_matches = bool(snapshot) and all(
+        row.get("governor") == governor
+        and (row.get("hardware_max", 0) <= 3000000 or (row.get("scaling_max") == target_khz and row.get("scaling_min", 0) <= target_khz))
+        for row in snapshot.values()
+    )
+    enablement_changed = not unit_existed or prior.get("enabled") != "enabled"
+    active = prior.get("active") == "active"
+    restart_needed = not active or helper_changed or unit_changed or not runtime_matches
+    if not helper_changed and not unit_changed and not enablement_changed and not restart_needed:
+        print(f"skip cpu: P-core cap {mhz} MHz, governor {governor}, and persistent service already match")
+        return False
+    if helper_changed:
+        write_change(CPU_HELPER, helper_content, dry_run, mode=0o755)
+    if unit_changed:
+        write_change(CPU_UNIT, unit_content, dry_run)
     print(f"+ cap CPU P-cores at {mhz} MHz; set governor to {governor}")
-    run_change(["systemctl", "daemon-reload"], dry_run)
-    run_change(["systemctl", "enable", CPU_UNIT.name], dry_run)
-    run_change(["systemctl", "restart", CPU_UNIT.name], dry_run)
+    if helper_changed or unit_changed:
+        run_change(["systemctl", "daemon-reload"], dry_run)
+    if enablement_changed:
+        run_change(["systemctl", "enable", CPU_UNIT.name], dry_run)
+    if restart_needed or dry_run:
+        run_change(["systemctl", "restart", CPU_UNIT.name], dry_run)
     if mhz < 2808:
         print("warning: below 2808 MHz hot threads can migrate to E-cores")
+    return True
 
 
 def memory_sysctl_text(min_free_mb, watermark):
@@ -5195,7 +5357,7 @@ def main():
     log(
         "started: kill="
         + ("on" if KILL_ENABLED else "dry-run")
-        + f" soft={SOFT_KIB // (1024 * 1024)} GiB hard={HARD_KIB // (1024 * 1024)} GiB"
+        + f" soft={SOFT_KIB / (1024 * 1024):g} GiB hard={HARD_KIB / (1024 * 1024):g} GiB"
     )
     last_compact = float("-inf")
     next_compact_check = 0.0
@@ -5394,7 +5556,10 @@ def managed_text_file_matches(path, content, mode=0o644):
             return False
         if path.read_bytes() != str(content).encode():
             return False
-        return path.stat().st_mode & 0o7777 == mode
+        stat_result = path.stat()
+        if hasattr(os, "geteuid") and stat_result.st_uid != os.geteuid():
+            return False
+        return stat_result.st_mode & 0o7777 == mode
     except OSError:
         return False
 
@@ -5807,7 +5972,11 @@ def apply_oom(dry_run, state, args=None, install_watchdog=True):
         write_change(path, content, dry_run)
     if guard_changed:
         write_change(MEMORY_WATCHDOG_GUARD_DROPIN, guard_content, dry_run)
-    dropins_changed = earlyoom_dropin_changed or bool(protection_changes) or guard_changed
+    legacy_journald_dropin = PROTECT_JOURNALD_DROPIN
+    legacy_journald_owned = managed_text_file_matches(legacy_journald_dropin, oom_protection_dropin_text("systemd-journald.service"))
+    if legacy_journald_owned:
+        remove_path(legacy_journald_dropin, dry_run)
+    dropins_changed = earlyoom_dropin_changed or bool(protection_changes) or guard_changed or legacy_journald_owned
     if dropins_changed:
         run_change(["systemctl", "daemon-reload"], dry_run)
     if guard_changed and unit_exists(MEMORY_WATCHDOG_UNIT.name):
@@ -6052,7 +6221,7 @@ def headless_fan_check(dry_run, force, strict_validation=False):
     module, fan_units, fan_active = fan_control_state()
     if module and not fan_active:
         message = "dgx_ec_fan_control is loaded without an active fan daemon; restore fan control or reboot before switching to headless"
-        if not dry_run or strict_validation:
+        if (not dry_run or strict_validation) and not force:
             raise SystemExit("error: " + message)
         print("warning: " + message)
     return fan_units
@@ -6088,6 +6257,7 @@ def apply_headless(dry_run, state, force=False, strict_validation=False):
     run_change(["systemctl", "set-default", "multi-user.target"], dry_run)
     print("note: this takes effect at the next boot; desktop packages remain installed")
     print("note: recovery without reinstalling: use SSH or Ctrl+Alt+F2, run `sudo systemoptimiser reset headless`, then reboot or run `sudo systemctl isolate graphical.target`")
+    return True
 
 
 def protect_service_content(memory_min="256M"):
@@ -6124,8 +6294,9 @@ def apply_protect(dry_run, state):
     else:
         print("skip systemd-journald.service: not installed")
     planned.append((PROTECT_USER_SLICE_DROPIN, protect_user_slice_content()))
-    originals = {path: remember_file_original(state, path) for path, _content in planned}
-    changed = [path for path, content in planned if originals[path] != content]
+    for path, _content in planned:
+        remember_file_original(state, path)
+    changed = [path for path, content in planned if not managed_text_file_matches(path, content)]
     if not changed:
         print("skip protect: managed service resource-weight drop-ins already match")
         return False
@@ -6138,8 +6309,12 @@ def apply_protect(dry_run, state):
     return True
 
 
+def path_lexists(path):
+    return os.path.lexists(path)
+
+
 def refuse_unmanaged_modprobe_config(path, dry_run=False):
-    if dry_run or not path.exists():
+    if dry_run or not path_lexists(path):
         return
     try:
         existing = path.read_text(errors="ignore")
@@ -6153,6 +6328,13 @@ def coherent_conf_content():
     return (
         "# Managed by systemoptimiser. Remove with: systemoptimiser undo driver\n"
         "options nvidia NVreg_CoherentGPUMemoryMode=numa\n"
+    )
+
+
+def cppc_conf_content():
+    return (
+        "# Managed by systemoptimiser. Remove with: systemoptimiser undo cppc\n"
+        "options cppc_cpufreq auto_sel_mode=1\n"
     )
 
 
@@ -6227,8 +6409,8 @@ def apply_thp(dry_run, state, args=None):
             details = unreadable + [f"{path}: active mode unknown" for path in unknown]
             raise RuntimeError("could not read the current THP mode; rollback would be incomplete (" + "; ".join(details) + ")")
     desired_conf = thp_conf_content(mode)
-    original_conf = remember_file_original(state, THP_CONF)
-    conf_changed = original_conf != desired_conf
+    remember_file_original(state, THP_CONF)
+    conf_changed = not managed_text_file_matches(THP_CONF, desired_conf)
     if conf_changed:
         write_change(THP_CONF, desired_conf, dry_run)
     failures = []
@@ -6281,7 +6463,7 @@ def apply_driver(mode, dry_run, state):
     if conflicts and not dry_run:
         raise SystemExit("error: conflicting NVIDIA coherent-memory configuration exists in " + ", ".join(str(path) for path in conflicts))
     if mode == "driver":
-        if not COHERENT_CONF.exists() and not dry_run and file_original_key(COHERENT_CONF) not in (state or {}).get("originals", {}):
+        if not path_lexists(COHERENT_CONF) and not dry_run and file_original_key(COHERENT_CONF) not in (state or {}).get("originals", {}):
             print("coherent memory mode is already the driver default; no managed file to remove")
             return False
         if not initramfs_regen_command() and not dry_run:
@@ -6292,22 +6474,20 @@ def apply_driver(mode, dry_run, state):
         regenerate_initramfs(state, COHERENT_CONF, dry_run)
         print("note: coherent memory mode returned to the driver default; reboot required")
         print("note: verify after reboot with: grep CoherentGPUMemoryMode /proc/driver/nvidia/params")
-        return
+        return True
+    refuse_unmanaged_modprobe_config(COHERENT_CONF, dry_run)
+    if not dry_run and managed_text_file_matches(COHERENT_CONF, coherent_conf_content()):
+        state_text = "already numa" if coherent_mode() == "numa" else "persistent and waiting for reboot"
+        print(f"coherent memory mode is {state_text}; no initramfs regeneration needed")
+        return False
     if not initramfs_regen_command() and not dry_run:
         raise RuntimeError("no supported initramfs regeneration tool was found; cannot persist a driver module option")
-    refuse_unmanaged_modprobe_config(COHERENT_CONF, dry_run)
-    try:
-        existing_conf = COHERENT_CONF.read_text() if COHERENT_CONF.exists() else ""
-    except OSError as exc:
-        raise RuntimeError(f"could not inspect {COHERENT_CONF}: {exc}") from exc
-    if not dry_run and existing_conf == coherent_conf_content() and coherent_mode() == "numa":
-        print("coherent memory mode is already numa and persistent")
-        return False
     remember_file_original(state, COHERENT_CONF)
     write_change(COHERENT_CONF, coherent_conf_content(), dry_run)
     regenerate_initramfs(state, COHERENT_CONF, dry_run)
     print("note: coherent memory mode set to numa; reboot required")
     print("note: verify after reboot with: grep CoherentGPUMemoryMode /proc/driver/nvidia/params")
+    return True
 
 
 def apply_cppc(dry_run, state):
@@ -6324,20 +6504,14 @@ def apply_cppc(dry_run, state):
     conflicts = conflicting_module_option_configs("cppc_cpufreq", "auto_sel_mode", CPPC_CONF)
     if conflicts and not dry_run:
         raise SystemExit("error: conflicting cppc_cpufreq auto_sel_mode configuration exists in " + ", ".join(str(path) for path in conflicts))
+    refuse_unmanaged_modprobe_config(CPPC_CONF, dry_run)
+    content = cppc_conf_content()
+    if not dry_run and managed_text_file_matches(CPPC_CONF, content):
+        state_text = "already enabled" if runtime_enabled else "persistent and waiting for reboot"
+        print(f"cppc auto_sel_mode is {state_text}; no initramfs regeneration needed")
+        return False
     if not initramfs_regen_command() and not dry_run:
         raise RuntimeError("no supported initramfs regeneration tool was found; cannot persist a cppc module option")
-    refuse_unmanaged_modprobe_config(CPPC_CONF, dry_run)
-    content = (
-        "# Managed by systemoptimiser. Remove with: systemoptimiser undo cppc\n"
-        "options cppc_cpufreq auto_sel_mode=1\n"
-    )
-    try:
-        existing_conf = CPPC_CONF.read_text() if CPPC_CONF.exists() else ""
-    except OSError as exc:
-        raise RuntimeError(f"could not inspect {CPPC_CONF}: {exc}") from exc
-    if not dry_run and runtime_enabled and existing_conf == content:
-        print("cppc auto_sel_mode is already enabled and persistent")
-        return False
     remember_file_original(state, CPPC_CONF)
     write_change(CPPC_CONF, content, dry_run)
     regenerate_initramfs(state, CPPC_CONF, dry_run)
@@ -6345,6 +6519,7 @@ def apply_cppc(dry_run, state):
         print("note: cppc auto_sel_mode was already enabled at runtime and is now persistent")
     else:
         print("note: cppc auto_sel_mode=1 will apply after reboot")
+    return True
 
 
 def selected_services(mode, keep_dashboard):
@@ -6382,7 +6557,7 @@ def apply_firmware_refresh(refresh_time, dry_run, state):
     schedule_changed = False
     if refresh_time != "vendor":
         desired = firmware_refresh_dropin_content(refresh_time)
-        if original_dropin != desired:
+        if not managed_text_file_matches(FWUPD_REFRESH_DROPIN, desired):
             write_change(FWUPD_REFRESH_DROPIN, desired, dry_run)
             schedule_changed = True
     elif FWUPD_REFRESH_DROPIN.exists():
@@ -6427,9 +6602,13 @@ def apply_services(mode, keep_dashboard, refresh_time, dry_run, state):
             continue
         prior = unit_state(unit)
         remember(state, f"service.{unit}", prior)
-        if prior.get("enabled") != "disabled" or prior.get("active") in {"active", "activating"}:
+        unit_changed = unit_reduction_needed(prior)
+        if unit_changed:
             changed = True
-        if prior.get("enabled") in {"static", "indirect", "generated", "transient", "alias", "linked", "linked-runtime", "masked", "masked-runtime"}:
+        else:
+            print(f"skip {unit}: already disabled and inactive")
+            continue
+        if unit_stop_only_state(prior):
             result = run_change(["systemctl", "stop", unit], dry_run, check=False)
         else:
             result = disable_unit_now(unit, dry_run)
@@ -6449,6 +6628,7 @@ def firmware_update(dry_run):
     if result.returncode:
         raise RuntimeError(f"fwupdmgr upgrade failed ({result.returncode}); see fwupdmgr output above")
     print("note: NVIDIA documents this path for DGX Spark Founders Edition; OEM GB10 systems may use maker-specific firmware channels")
+    return True
 
 
 def merge_missing_defaults(current, defaults, prefix=""):
@@ -6628,8 +6808,8 @@ def apply_wifi(dry_run, state):
         print("skip Wi-Fi power-save tuning: no NetworkManager Wi-Fi interface detected")
         return False
     desired = wifi_powersave_text()
-    original = remember_file_original(state, WIFI_POWERSAVE_CONF)
-    if original == desired:
+    remember_file_original(state, WIFI_POWERSAVE_CONF)
+    if managed_text_file_matches(WIFI_POWERSAVE_CONF, desired):
         print("skip Wi-Fi power-save tuning: managed NetworkManager configuration already matches")
         return False
     write_change(WIFI_POWERSAVE_CONF, desired, dry_run)
@@ -6715,9 +6895,12 @@ def apply_kdump(dry_run, state):
     if service_seen:
         prior = unit_state(service)
         remember(state, f"service.{service}", prior)
-        service_changed = prior.get("enabled") != "disabled" or prior.get("active") in {"active", "activating"}
+        service_changed = unit_reduction_needed(prior)
         if service_changed:
-            result = disable_unit_now(service, dry_run)
+            if unit_stop_only_state(prior):
+                result = run_change(["systemctl", "stop", service], dry_run, check=False)
+            else:
+                result = disable_unit_now(service, dry_run)
             if isinstance(result, subprocess.CompletedProcess) and result.returncode:
                 raise RuntimeError(f"could not disable {service} ({result.returncode})")
         else:
@@ -6830,10 +7013,10 @@ def ssh_recovery_available():
     for unit in ("ssh.service", "sshd.service"):
         if unit_exists(unit):
             state = unit_state(unit)
-            if state.get("enabled") in {"enabled", "indirect"}:
+            if state.get("enabled") in {"enabled", "enabled-runtime", "indirect"}:
                 return True
     for unit in ("ssh.socket", "sshd.socket"):
-        if unit_exists(unit) and unit_state(unit).get("enabled") in {"enabled", "static", "indirect"}:
+        if unit_exists(unit) and unit_state(unit).get("enabled") in {"enabled", "enabled-runtime", "static", "indirect"}:
             return True
     return False
 
@@ -7179,6 +7362,8 @@ def memory_copy_benchmark(size_mib=64, min_seconds=0.5, max_passes=10000, cancel
     source = bytearray(size)
     destination = bytearray(size)
     for offset in range(0, size, 4096):
+        if cancel is not None and cancel.is_set():
+            raise KeyboardInterrupt
         source[offset] = 1
         destination[offset] = 1
     started = time.perf_counter()
@@ -7186,7 +7371,12 @@ def memory_copy_benchmark(size_mib=64, min_seconds=0.5, max_passes=10000, cancel
     while passes < max_passes:
         if cancel is not None and cancel.is_set():
             raise KeyboardInterrupt
-        destination[:] = source
+        chunk_size = 1024 * 1024
+        for offset in range(0, size, chunk_size):
+            end = min(offset + chunk_size, size)
+            destination[offset:end] = source[offset:end]
+            if cancel is not None and cancel.is_set():
+                raise KeyboardInterrupt
         passes += 1
         if time.perf_counter() - started >= min_seconds:
             break
@@ -7479,6 +7669,10 @@ def save_benchmark_report(report, path=None, replace=False):
     path = BENCHMARK_PATH if path is None else Path(path)
     try:
         with benchmark_file_lock(path):
+            try:
+                os.chmod(path.parent, 0o711)
+            except OSError:
+                pass
             reports = load_benchmark_reports(path)
             report_id = report.get("report_id")
             replaced = False
@@ -7492,7 +7686,7 @@ def save_benchmark_report(report, path=None, replace=False):
             if not replaced:
                 reports.append(report)
             payload = {"version": 1, "reports": reports[-10:]}
-            atomic_write_bytes(Path(path), (json.dumps(payload, indent=2, sort_keys=True) + "\n").encode(), 0o600)
+            atomic_write_bytes(Path(path), (json.dumps(payload, indent=2, sort_keys=True) + "\n").encode(), 0o644)
     except (OSError, TypeError, ValueError) as exc:
         print(f"warning: could not save benchmark evidence: {exc}", file=sys.stderr)
 
@@ -10007,7 +10201,7 @@ def validate_experiment_values(targets, args):
             raise SystemExit("error: no verifiable AMD power1_cap sysfs interface was detected")
         amd_power_cap_plan(getattr(args, "amd_power_cap", "90%"), selected or [])
     if "amdmem" in targets:
-        parse_amd_memory_limit(getattr(args, "amd_memory_limit", "65%"), meminfo_value("MemTotal") // 1024)
+        _amd_gib, amd_pages = parse_amd_memory_limit(getattr(args, "amd_memory_limit", "65%"), meminfo_value("MemTotal") // 1024)
         amd_rows = amd_gpu_inventory()
         if not amd_rows and (not args.dry_run or getattr(args, "strict_validation", False)):
             raise SystemExit("error: no AMD DRM GPU was detected")
@@ -10027,9 +10221,10 @@ def validate_experiment_values(targets, args):
         conflicts = conflicting_ttm_pages_limit_configs()
         if conflicts and (not args.dry_run or getattr(args, "strict_validation", False)):
             raise SystemExit("error: conflicting TTM pages_limit configuration exists in " + ", ".join(str(path) for path in conflicts))
-        if (not args.dry_run or getattr(args, "strict_validation", False)) and ttm_in_initramfs() is True and not initramfs_regen_command():
+        amdmem_exact = managed_text_file_matches(AMD_TTM_CONF, amd_ttm_conf_text(amd_pages))
+        if (not args.dry_run or getattr(args, "strict_validation", False)) and not amdmem_exact and ttm_in_initramfs() is True and not initramfs_regen_command():
             raise SystemExit("error: TTM is present in initramfs but no supported initramfs regeneration tool was found")
-        if (not args.dry_run or getattr(args, "strict_validation", False)) and AMD_TTM_CONF.exists():
+        if (not args.dry_run or getattr(args, "strict_validation", False)) and path_lexists(AMD_TTM_CONF):
             existing = require_text_capture(capture_file_original(AMD_TTM_CONF)[0], AMD_TTM_CONF) or ""
             if existing.strip() and not managed_by_optimiser(existing):
                 raise SystemExit(f"error: {AMD_TTM_CONF} already exists and is not managed by this utility; refusing to overwrite user TTM configuration")
@@ -10043,7 +10238,8 @@ def validate_experiment_values(targets, args):
         conflicts = conflicting_module_option_configs("nvidia", "NVreg_CoherentGPUMemoryMode", COHERENT_CONF)
         if conflicts and (not args.dry_run or getattr(args, "strict_validation", False)):
             raise SystemExit("error: conflicting NVIDIA coherent-memory configuration exists in " + ", ".join(str(path) for path in conflicts))
-        if not initramfs_regen_command() and (not args.dry_run or getattr(args, "strict_validation", False)):
+        driver_exact = mode == "numa" and managed_text_file_matches(COHERENT_CONF, coherent_conf_content())
+        if not initramfs_regen_command() and not driver_exact and (not args.dry_run or getattr(args, "strict_validation", False)):
             raise SystemExit("error: no supported initramfs regeneration tool was found; cannot persist a driver module option")
         if not args.dry_run or getattr(args, "strict_validation", False):
             refuse_unmanaged_modprobe_config(COHERENT_CONF)
@@ -10061,7 +10257,8 @@ def validate_experiment_values(targets, args):
         conflicts = conflicting_module_option_configs("cppc_cpufreq", "auto_sel_mode", CPPC_CONF)
         if conflicts and (not args.dry_run or getattr(args, "strict_validation", False)):
             raise SystemExit("error: conflicting cppc_cpufreq auto_sel_mode configuration exists in " + ", ".join(str(path) for path in conflicts))
-        if not initramfs_regen_command() and (not args.dry_run or getattr(args, "strict_validation", False)):
+        cppc_exact = managed_text_file_matches(CPPC_CONF, cppc_conf_content())
+        if not initramfs_regen_command() and not cppc_exact and (not args.dry_run or getattr(args, "strict_validation", False)):
             raise SystemExit("error: no supported initramfs regeneration tool was found; cannot persist a cppc module option")
         if not args.dry_run or getattr(args, "strict_validation", False):
             refuse_unmanaged_modprobe_config(CPPC_CONF)
@@ -10316,6 +10513,7 @@ def rollback_failed_apply(args, original_error):
         print(f"automatic rollback incomplete: {exception_text(rollback_error)}", file=sys.stderr)
         print("run `sudo systemoptimiser reset --interrupted-rollback` after checking the machine state", file=sys.stderr)
     else:
+        args.apply_started = False
         print("automatic rollback finished", file=sys.stderr)
 
 
@@ -10812,7 +11010,7 @@ def print_preflight(targets, args=None):
             pages = sysfs_int(AMD_TTM_PARAM_PATH)
             total_mb = meminfo_value("MemTotal") // 1024
             current = f"{pages} pages" if pages else "unavailable"
-            print(f"preflight amd ttm: current={current}; total_memory={total_mb or 'unknown'} MiB; config={'present' if AMD_TTM_CONF.exists() else 'absent'}")
+            print(f"preflight amd ttm: current={current}; total_memory={total_mb or 'unknown'} MiB; config={'present' if path_lexists(AMD_TTM_CONF) else 'absent'}")
     if "intelpowercap" in targets:
         rows = intel_gpu_inventory()
         for row in rows:
@@ -10984,7 +11182,7 @@ def print_linux_generic_status():
                 page_size = 4096
             gib = pages * page_size / (1024**3)
             percent = f" ({gib / (total_mb / 1024) * 100:.0f}% of RAM)" if total_mb else ""
-            print(f"amd ttm: pages_limit={pages} pages, about {gib:.1f} GiB{percent}; config={'present' if AMD_TTM_CONF.exists() else 'absent'}")
+            print(f"amd ttm: pages_limit={pages} pages, about {gib:.1f} GiB{percent}; config={'present' if path_lexists(AMD_TTM_CONF) else 'absent'}")
     print(f"applied targets: {applied_targets_status_text()}")
 
 
@@ -11131,6 +11329,7 @@ def print_status():
     if mem_available:
         conservative = mem_available - meminfo_value("KReclaimable") + meminfo_value("SReclaimable")
         print(f"memory: MemAvailable={mem_available // 1024} MiB; conservative estimate={max(conservative, 0) // 1024} MiB")
+    print(f"applied targets: {applied_targets_status_text()}")
     print("\nchecks: chronyc tracking | grep 'Leap status'; nvidia-smi")
 
 
@@ -11720,7 +11919,7 @@ def remove_path(path, dry_run):
             pass
 
 
-def cpufreq_restore_order(row, current_min=None, current_max=None):
+def cpufreq_restore_order(row, current_max=None):
     target_min = numeric_field(row.get("scaling_min")) if isinstance(row, dict) else None
     order = ["scaling_max", "scaling_min"] if target_min is not None and current_max is not None and target_min > current_max else ["scaling_min", "scaling_max"]
     order.append("governor")
@@ -11799,7 +11998,7 @@ def undo_expand_targets(targets, args=None):
 def clear_completed_undo_originals(state, target):
     originals = state.get("originals", {})
     applied = state.get("applied_targets")
-    if isinstance(applied, list) and target in applied:
+    if target != "firmware" and isinstance(applied, list) and target in applied:
         applied.remove(target)
 
     def file_keys(*paths):
@@ -11896,9 +12095,9 @@ def _undo_unlocked(args):
     if args.host:
         if getattr(args, "interrupted_rollback", False):
             password = prepare_ssh_connection(args)
-            probe = ssh_probe_host(args.host, password=password, jump=effective_ssh_jump(args, args.host))
-            if not probe.get("error"):
-                args.remote_probe_info = probe
+            probe_info = ssh_probe_host(args.host, password=password, jump=effective_ssh_jump(args, args.host))
+            if not probe_info.get("error"):
+                args.remote_probe_info = probe_info
         else:
             validate_remote_target(args)
         targets = list(args.targets or [])
@@ -11953,8 +12152,15 @@ def _undo_unlocked(args):
                     write_change(CHRONY_CONF, text, args.dry_run)
                 else:
                     print(f"+ restore rtcsync in {CHRONY_CONF}")
-                for snippet_name in originals.get("chrony_conf_d_files", []):
-                    snippet_path = Path(str(snippet_name))
+                snippet_names = [str(item) for item in originals.get("chrony_conf_d_files", []) if isinstance(item, str)]
+                for key in originals:
+                    if not key.startswith("file."):
+                        continue
+                    candidate = Path(key[5:])
+                    if candidate.parent == CHRONY_CONF_D and candidate.name.endswith(".conf") and str(candidate) not in snippet_names:
+                        snippet_names.append(str(candidate))
+                for snippet_name in snippet_names:
+                    snippet_path = Path(snippet_name)
                     if snippet_path.parent != CHRONY_CONF_D or not snippet_path.name.endswith(".conf"):
                         raise RuntimeError(f"invalid recorded chrony snippet path {snippet_name!r}")
                     restore_file_original(originals, snippet_path, args.dry_run)
@@ -11992,15 +12198,11 @@ def _undo_unlocked(args):
                         continue
                     policy = Path("/sys/devices/system/cpu/cpufreq") / str(name)
                     try:
-                        current_min = int((policy / "scaling_min_freq").read_text().strip())
-                    except (OSError, ValueError):
-                        current_min = None
-                    try:
                         current_max = int((policy / "scaling_max_freq").read_text().strip())
                     except (OSError, ValueError):
                         current_max = None
                     filenames = {"scaling_min": "scaling_min_freq", "scaling_max": "scaling_max_freq", "governor": "scaling_governor"}
-                    for field in cpufreq_restore_order(row, current_min, current_max):
+                    for field in cpufreq_restore_order(row, current_max):
                         if field not in row:
                             continue
                         filename = filenames[field]
@@ -12081,7 +12283,9 @@ def _undo_unlocked(args):
                                 continue
                             actual = verified_clocks.get(str(index), numeric_clock_aliases.get(str(index)))
                             expected = int(float(clock))
-                            if actual is not None and int(float(actual)) != expected:
+                            if actual is None:
+                                clock_failures.append(f"GPU {index}: could not verify restored locked clock")
+                            elif int(float(actual)) != expected:
                                 clock_failures.append(f"GPU {index}: driver reported locked clock {actual} MHz after restoring {expected} MHz")
                 elif smi or args.dry_run:
                     legacy_clock = originals.get("gpu_locked_clock")
@@ -12193,15 +12397,18 @@ def _undo_unlocked(args):
                     if not re.fullmatch(r"/sys/class/drm/card\d+/device/hwmon/hwmon\d+/power1_cap", str(path)) or not isinstance(micro, int) or isinstance(micro, bool) or micro <= 0:
                         amd_cap_failures.append(f"{path}: invalid recorded power cap")
                         continue
-                    print(f"+ restore {path} to {micro} microW")
+                    restore_path = replacement_hwmon_power_path(path, "power1_cap")
+                    if restore_path != path:
+                        print(f"note: AMD power-cap hwmon path moved from {path} to {restore_path}")
+                    print(f"+ restore {restore_path} to {micro} microW")
                     if not args.dry_run:
                         try:
-                            path.write_text(str(micro) + "\n")
-                            actual = sysfs_int(path)
+                            restore_path.write_text(str(micro) + "\n")
+                            actual = sysfs_int(restore_path)
                             if actual != micro:
-                                amd_cap_failures.append(f"{path}: driver reported {actual!r} microW after restoring {micro} microW")
+                                amd_cap_failures.append(f"{restore_path}: driver reported {actual!r} microW after restoring {micro} microW")
                         except OSError as exc:
-                            amd_cap_failures.append(f"{path}: {exc}")
+                            amd_cap_failures.append(f"{restore_path}: {exc}")
                 if amd_cap_failures:
                     raise RuntimeError("AMD GPU power-cap undo incomplete: " + "; ".join(amd_cap_failures))
             elif target == "amdmem":
@@ -12223,15 +12430,18 @@ def _undo_unlocked(args):
                     if not re.fullmatch(r"/sys/bus/pci/devices/[0-9a-f]{4}:[0-9a-f]{2}:[0-9a-f]{2}\.[0-7]/hwmon/hwmon\d+/power1_max", str(path)) or not isinstance(micro, int) or isinstance(micro, bool) or micro <= 0:
                         intel_cap_failures.append(f"{path}: invalid recorded power cap")
                         continue
-                    print(f"+ restore {path} to {micro} microW")
+                    restore_path = replacement_hwmon_power_path(path, "power1_max")
+                    if restore_path != path:
+                        print(f"note: Intel power-cap hwmon path moved from {path} to {restore_path}")
+                    print(f"+ restore {restore_path} to {micro} microW")
                     if not args.dry_run:
                         try:
-                            path.write_text(str(micro) + "\n")
-                            actual = sysfs_int(path)
+                            restore_path.write_text(str(micro) + "\n")
+                            actual = sysfs_int(restore_path)
                             if actual != micro:
-                                intel_cap_failures.append(f"{path}: driver reported {actual!r} microW after restoring {micro} microW")
+                                intel_cap_failures.append(f"{restore_path}: driver reported {actual!r} microW after restoring {micro} microW")
                         except OSError as exc:
-                            intel_cap_failures.append(f"{path}: {exc}")
+                            intel_cap_failures.append(f"{restore_path}: {exc}")
                 if intel_cap_failures:
                     raise RuntimeError("Intel GPU power-cap undo incomplete: " + "; ".join(intel_cap_failures))
             elif target == "linuxpower":
@@ -12334,6 +12544,8 @@ def _undo_unlocked(args):
                             write_captured_content(EARLYOOM_DEFAULT, original, args.dry_run, originals.get("earlyoom_default_meta", {}))
                     for path in OOM_PROTECT_DROPINS.values():
                         restore_file_original(originals, path, args.dry_run)
+                    if managed_text_file_matches(PROTECT_JOURNALD_DROPIN, oom_protection_dropin_text("systemd-journald.service")):
+                        remove_path(PROTECT_JOURNALD_DROPIN, args.dry_run)
                     restore_file_original(originals, MEMORY_WATCHDOG_GUARD_DROPIN, args.dry_run)
                     run_change(["systemctl", "daemon-reload"], args.dry_run, check=False)
                     memory_applied = file_original_key(MEMORY_SYSCTL) in originals or "memory_sysctls" in originals

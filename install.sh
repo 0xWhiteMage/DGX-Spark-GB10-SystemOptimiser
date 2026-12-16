@@ -10,6 +10,10 @@ else
   bindir=/usr/local/sbin
   state_dir=/var/lib/dgxgb10tweak
 fi
+user_bindir=/usr/local/bin
+if [ "$system" = Darwin ] || [ "$bindir" != /usr/local/sbin ]; then
+  user_bindir="$bindir"
+fi
 target="$bindir/systemoptimiser"
 if ! command -v python3 >/dev/null 2>&1; then
   echo "error: python3 is required before installing systemoptimiser" >&2
@@ -95,6 +99,31 @@ for alias_name in aituner sparktuner sparktweak dgxgb10tweak; do
     echo "warning: could not install optional compatibility alias $alias_name" >&2
   fi
 done
+if [ "$user_bindir" != "$bindir" ]; then
+  if [ ! -d "$user_bindir" ]; then
+    mkdir -p "$user_bindir" 2>/dev/null || true
+  fi
+  user_link="$user_bindir/systemoptimiser"
+  if [ ! -w "$user_bindir" ]; then
+    echo "warning: $user_bindir is not writable; systemoptimiser may only be in root shell paths" >&2
+  elif link_tmp="$(mktemp "$user_bindir/.systemoptimiser-link.XXXXXX")"; then
+    trap 'rm -f "$link_tmp"' EXIT HUP INT TERM
+    rm -f "$link_tmp"
+    if ! ln -s "$target" "$link_tmp"; then
+      rm -f "$link_tmp"
+      echo "warning: could not install user-path command $user_link" >&2
+    elif { [ -e "$user_link" ] || [ -L "$user_link" ]; } && ! existing_project_alias "$user_link"; then
+      rm -f "$link_tmp"
+      echo "warning: $user_link already exists; user-path command not replaced" >&2
+    elif ! mv -f "$link_tmp" "$user_link"; then
+      rm -f "$link_tmp"
+      echo "warning: could not install user-path command $user_link" >&2
+    fi
+    trap - EXIT HUP INT TERM
+  else
+    echo "warning: could not install user-path command $user_link" >&2
+  fi
+fi
 python3 - "$bindir" <<'FSYNC_ALIAS_DIR_EOF'
 import os
 import sys
@@ -105,6 +134,18 @@ try:
 finally:
     os.close(fd)
 FSYNC_ALIAS_DIR_EOF
+if [ "$user_bindir" != "$bindir" ] && [ -d "$user_bindir" ]; then
+python3 - "$user_bindir" <<'FSYNC_USER_DIR_EOF'
+import os
+import sys
+
+fd = os.open(sys.argv[1], os.O_RDONLY)
+try:
+    os.fsync(fd)
+finally:
+    os.close(fd)
+FSYNC_USER_DIR_EOF
+fi
 if command -v git >/dev/null 2>&1; then
   revision="$(git -c safe.directory="$root" -C "$root" rev-parse HEAD 2>/dev/null || true)"
   branch="$(git -c safe.directory="$root" -C "$root" branch --show-current 2>/dev/null || true)"
