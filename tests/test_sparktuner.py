@@ -84,8 +84,8 @@ class UtilityTests(unittest.TestCase):
     def test_installer_git_provenance_respects_checkout_ownership(self):
         script = (MODULE_PATH.parent / "install.sh").read_text()
         self.assertIn("provenance_git()", script)
-        self.assertIn('sudo -n -H -u "$owner_user" git -C "$root" "$@"', script)
-        self.assertIn("checkout ownership differs from the installer account", script)
+        self.assertIn('sudo -n -H -u "$owner_user" env -i PATH="$PATH" GIT_TERMINAL_PROMPT=0', script)
+        self.assertIn("checkout ownership is not safely unprivileged", script)
         self.assertNotIn("safe.directory", script)
 
     def test_installer_secures_and_validates_state_directory_before_metadata(self):
@@ -97,6 +97,13 @@ class UtilityTests(unittest.TestCase):
         self.assertIn("os.chmod(path, 0o711)", script)
         self.assertIn('if prepare_state_dir "$state_dir"', script)
         self.assertIn('prepare_state_dir "$state_dir" inspect', script)
+
+    def test_installer_git_provenance_skips_root_owned_or_unknown_checkouts(self):
+        script = (MODULE_PATH.parent / "install.sh").read_text()
+        self.assertIn('if [ -z "$owner_uid" ]; then', script)
+        self.assertIn('elif [ "$current_uid" = 0 ]; then', script)
+        self.assertIn('env -i PATH="$PATH" GIT_TERMINAL_PROMPT=0 GIT_CONFIG_NOSYSTEM=1', script)
+        self.assertIn("git provenance skipped rather than running repository-controlled Git commands with unnecessary privilege", script)
 
     def test_installer_does_not_inherit_provenance_from_a_parent_git_checkout(self):
         if not mod.shutil.which("git"):
@@ -119,6 +126,16 @@ class UtilityTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertFalse((state_dir / "install.json").exists())
         self.assertIn("clean git provenance was unavailable", result.stderr)
+
+    def test_release_documentation_treats_v03_as_current_stable_main(self):
+        readme = (MODULE_PATH.parent / "README.md").read_text()
+        changelog = (MODULE_PATH.parent / "CHANGELOG.md").read_text()
+        self.assertIn("| v0.3 | Stable release on `main` |", readme)
+        self.assertIn("| v0.2 | Previous stable release |", readme)
+        self.assertIn("Current `main` is v0.3.0", readme)
+        self.assertNotIn("| v0.2 | Current `main` |", readme)
+        self.assertNotIn("before v0.3 is promoted", changelog)
+        self.assertNotIn("reset linuxpower --yes", readme)
 
     def test_bare_invocation_defaults_to_interactive_setup(self):
         self.assertEqual(mod.parse_cli_args([]).command, "setup")
@@ -965,11 +982,21 @@ class UtilityTests(unittest.TestCase):
         report = {"kind": "apply", "report_id": "rid", "targets": []}
         args = types.SimpleNamespace(dry_run=False, apply_started=True, benchmark_report=report)
         saved = []
-        with mock.patch.object(mod, "load_state", return_value={"active_apply": {}}), mock.patch.object(mod, "save_benchmark_report", side_effect=lambda row, replace=False: saved.append((row, replace))):
+        state = {"active_apply": {"targets": [], "files": {}, "originals": {}, "preexisting_applied": []}, "originals": {}}
+        with mock.patch.object(mod, "load_state", return_value=state), mock.patch.object(mod, "save_state"), mock.patch.object(mod, "save_benchmark_report", side_effect=lambda row, replace=False: saved.append((row, replace))):
             mod.rollback_failed_apply(args, RuntimeError("boom"))
         self.assertIn("interrupted_utc", report)
         self.assertEqual(report["interrupted_error"], "boom")
         self.assertEqual(saved, [(report, True)])
+
+    def test_failed_apply_clears_empty_interrupted_journal(self):
+        args = types.SimpleNamespace(dry_run=False, apply_started=True, benchmark_report=None)
+        state = {"active_apply": {"targets": [], "files": {}, "originals": {}, "preexisting_applied": []}, "originals": {}}
+        with mock.patch.object(mod, "load_state", return_value=state), mock.patch.object(mod, "save_state") as save, contextlib.redirect_stderr(io.StringIO()):
+            mod.rollback_failed_apply(args, RuntimeError("baseline interrupted"))
+        self.assertNotIn("active_apply", state)
+        self.assertFalse(args.apply_started)
+        save.assert_called_once_with(state)
 
     def test_power_percent_inputs_accept_space_before_percent_sign(self):
         self.assertEqual(mod.parse_power_limit("90 %"), ("percent", 90.0))
@@ -5639,6 +5666,23 @@ yes
         self.assertNotIn("GIT_CONFIG_VALUE_0", env)
         self.assertNotIn("GIT_SSH_COMMAND", env)
 
+    def test_checkout_git_probe_neutralises_repository_and_exec_overrides(self):
+        result = types.SimpleNamespace(returncode=0, stdout="", stderr="")
+        overrides = {
+            "GIT_DIR": "/untrusted.git",
+            "GIT_WORK_TREE": "/untrusted",
+            "GIT_EXEC_PATH": "/untrusted-git-exec",
+            "GIT_OBJECT_DIRECTORY": "/untrusted-objects",
+            "GIT_ALTERNATE_OBJECT_DIRECTORIES": "/untrusted-alternates",
+            "GIT_INDEX_FILE": "/untrusted-index",
+            "GIT_NAMESPACE": "untrusted",
+        }
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(mod.os.environ, overrides, clear=False), mock.patch.object(mod.subprocess, "run", return_value=result) as run:
+            mod.git_repo_probe(tmp, "status", "--porcelain")
+        env = run.call_args.kwargs["env"]
+        for key in overrides:
+            self.assertNotIn(key, env)
+
     def test_checkout_git_command_refuses_cross_account_execution(self):
         if not hasattr(os, "geteuid"):
             self.skipTest("POSIX ownership test")
@@ -6318,7 +6362,7 @@ yes
         with mock.patch.dict(mod.os.environ, {"SPARKTUNER_MEMGUARD_PREFER": "vllm"}):
             exec(mod.memory_watchdog_text(), namespace)  # nosec B102 - intentionally executes the generated watchdog for regression coverage  # noqa: S102
         info = {"pid": 1234, "comm": "python", "cmdline": "python -m vllm.entrypoints.openai.api_server", "rss": 2 * 1024**3, "vmsize": 4 * 1024**3, "oom_adj": 0}
-        self.assertTrue(namespace["PREFER"].search(namespace["process_match_text"](info)))
+        self.assertTrue(namespace["process_regex_matches"](namespace["PREFER"], info))
 
 
     def test_watchdog_default_has_no_harness_specific_prefer_regex(self):
@@ -6327,6 +6371,22 @@ yes
             mod.os.environ.pop("SPARKTUNER_MEMGUARD_PREFER", None)
             exec(mod.memory_watchdog_text(), namespace)  # nosec B102 - intentionally executes the generated watchdog for regression coverage  # noqa: S102
         self.assertIsNone(namespace["PREFER"])
+
+    def test_watchdog_posix_regex_semantics_match_newline_and_absolute_end(self):
+        namespace = {}
+        with mock.patch.dict(mod.os.environ, {"SPARKTUNER_MEMGUARD_PREFER": "python$"}):
+            exec(mod.memory_watchdog_text(), namespace)  # nosec B102 - intentionally executes the generated watchdog for regression coverage  # noqa: S102
+        self.assertTrue(namespace["PREFER"].search("python"))
+        self.assertFalse(namespace["PREFER"].search("python\n"))
+        dotall = namespace["re"].compile(namespace["posix_ere_python_pattern"]("py.thon"), namespace["re"].DOTALL)
+        self.assertTrue(dotall.search("py\nthon"))
+        self.assertFalse(mod.re.search(mod.posix_ere_python_pattern("python$"), "python\n"))
+        self.assertTrue(mod.re.search(mod.posix_ere_python_pattern("python$"), "python"))
+        with mock.patch.dict(mod.os.environ, {"SPARKTUNER_MEMGUARD_PREFER": "python$"}):
+            anchored = {}
+            exec(mod.memory_watchdog_text(), anchored)  # nosec B102 - intentionally executes the generated watchdog for regression coverage  # noqa: S102
+        launcher = {"comm": "python", "cmdline": "python -m vllm"}
+        self.assertTrue(anchored["process_regex_matches"](anchored["PREFER"], launcher))
 
     def test_watchdog_nvml_sampler_backs_off_after_driver_failures(self):
         script = mod.memory_watchdog_text()
@@ -6773,6 +6833,24 @@ class PlatformCorrectnessRegressionTests(unittest.TestCase):
         with self.assertRaisesRegex(SystemExit, "between 1 and 32"):
             mod.validate_oom_options(args)
 
+    def test_ttm_initramfs_probe_considers_newer_images_beyond_running_kernel(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            running = root / "initrd.img-6.8.0-current"
+            newer = root / "initrd.img-6.9.0-newer"
+            running.write_bytes(b"")
+            newer.write_bytes(b"")
+            images = mod.initramfs_image_paths(root, release="6.8.0-current")
+            self.assertEqual(images[:2], [running, newer])
+
+            def fake_probe(command, timeout=30):
+                image = command[1]
+                stdout = "usr/lib/modules/ttm.ko.zst\n" if image == str(newer) else "usr/lib/modules/other.ko\n"
+                return types.SimpleNamespace(returncode=0, stdout=stdout)
+
+            with mock.patch.object(mod.shutil, "which", side_effect=lambda name: "/usr/bin/lsinitramfs" if name == "lsinitramfs" else None), mock.patch.object(mod, "probe", side_effect=fake_probe):
+                self.assertTrue(mod.ttm_in_initramfs([running, newer]))
+
     def test_module_option_conflict_parser_ignores_comments(self):
         real_path = mod.Path
         managed = real_path(REMOTE_TEST_ROOT / "managed.conf")
@@ -6785,9 +6863,10 @@ class PlatformCorrectnessRegressionTests(unittest.TestCase):
             root.glob.return_value = [comment_only, conflict]
             def path_factory(value):
                 return root if value == "/etc/modprobe.d" else real_path(value)
-            with mock.patch.object(mod, "Path", side_effect=path_factory):
+            with mock.patch.object(mod, "Path", side_effect=path_factory) as path_mock:
                 conflicts = mod.conflicting_module_option_configs("nvidia", "NVreg_CoherentGPUMemoryMode", managed)
         self.assertEqual(conflicts, [conflict])
+        self.assertIn(mock.call("/usr/local/lib/modprobe.d"), path_mock.mock_calls)
 
     def test_gpu_clock_unit_entries_parse_indexed_and_all_gpu_commands(self):
         text = "ExecStart=/usr/bin/nvidia-smi -lgc 0,2200\nExecStart=/usr/bin/nvidia-smi -i 2 -lgc 0,1800\n"
@@ -6952,6 +7031,14 @@ class PlatformCorrectnessRegressionTests(unittest.TestCase):
             with self.subTest(pattern=pattern), self.assertRaises(SystemExit):
                 mod.validate_oom_regex(pattern, "--oom-prefer")
         self.assertEqual(mod.validate_oom_regex(r"\[worker\]\b", "--oom-prefer"), r"\[worker\]\b")
+
+    def test_oom_regex_rejects_posix_invalid_or_oversized_brace_intervals(self):
+        for pattern in (r"a{", r"a{2", r"a{}", r"a{1,2,3}", r"a{32768}", r"a{0,40000}"):
+            with self.subTest(pattern=pattern), self.assertRaises(SystemExit):
+                mod.validate_oom_regex(pattern, "--oom-prefer")
+        for pattern in (r"a{1,2}", r"a{,2}", r"a{32767}", r"[{]", r"\{a"):
+            with self.subTest(pattern=pattern):
+                self.assertEqual(mod.validate_oom_regex(pattern, "--oom-prefer"), pattern)
 
     def test_earlyoom_environment_file_escapes_regex_backslashes_for_systemd(self):
         args = types.SimpleNamespace(oom_policy="backstop", oom_term_mib=None, oom_kill_mib=None, oom_prefer=r"\bfoo", oom_avoid=None, oom_prefer_explicit=True, oom_avoid_explicit=False, oom_kill_group=False, memguard_soft_gib=8, memguard_hard_gib=3, oom_regex_flags_captured=False)
@@ -7459,6 +7546,38 @@ class PlatformCorrectnessRegressionTests(unittest.TestCase):
             failures = mod.restore_service("example.service", {"enabled": "enabled-runtime", "active": "inactive"}, False)
         self.assertEqual(failures, [])
         self.assertEqual(commands, [["systemctl", "disable", "example.service"], ["systemctl", "enable", "--runtime", "example.service"], ["systemctl", "stop", "example.service"]])
+
+    def test_strip_crashkernel_handles_shell_line_continuation(self):
+        continued = 'GRUB_CMDLINE_LINUX_DEFAULT="quiet ' + '\\' + '\n  crashkernel=512M splash"\n'
+        updated, changed = mod.strip_crashkernel_from_grub(continued)
+        self.assertTrue(changed)
+        self.assertNotIn("crashkernel", updated)
+        self.assertNotIn('\\' + '\n', updated)
+        self.assertIn("quiet", updated)
+        self.assertIn("splash", updated)
+
+        unchanged_input = 'GRUB_CMDLINE_LINUX_DEFAULT="quiet" ' + '\\' + '\n  # crashkernel=512M\n'
+        unchanged, changed = mod.strip_crashkernel_from_grub(unchanged_input)
+        self.assertFalse(changed)
+        self.assertEqual(unchanged, unchanged_input)
+
+        commented_continuation = 'GRUB_CMDLINE_LINUX_DEFAULT="quiet crashkernel=512M" # comment ' + '\\' + '\nCUSTOM=value\n'
+        updated, changed = mod.strip_crashkernel_from_grub(commented_continuation)
+        self.assertTrue(changed)
+        self.assertIn('\nCUSTOM=value\n', updated)
+        self.assertIn('# comment ' + '\\' + '\n', updated)
+
+        multiline_double = 'GRUB_CMDLINE_LINUX_DEFAULT="quiet\ncrashkernel=512M splash"\n'
+        updated, changed = mod.strip_crashkernel_from_grub(multiline_double)
+        self.assertTrue(changed)
+        self.assertNotIn("crashkernel", updated)
+        self.assertIn('"quiet\n splash"', updated)
+
+        multiline_single = "GRUB_CMDLINE_LINUX_DEFAULT='quiet\ncrashkernel=512M splash'\n"
+        updated, changed = mod.strip_crashkernel_from_grub(multiline_single)
+        self.assertTrue(changed)
+        self.assertNotIn("crashkernel", updated)
+        self.assertIn("'quiet\n splash'", updated)
 
     def test_strip_crashkernel_preserves_trailing_shell_comments(self):
         comment_only = 'GRUB_CMDLINE_LINUX_DEFAULT="quiet" # crashkernel=512M\n'

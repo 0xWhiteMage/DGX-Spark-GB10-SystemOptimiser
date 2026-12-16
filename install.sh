@@ -196,24 +196,28 @@ OWNER_EOF
   current_uid="$(id -u 2>/dev/null || printf 0)"
   use_owner_git=0
   provenance_unsafe=0
-  if [ -n "$owner_uid" ] && [ "$owner_uid" != "$current_uid" ]; then
+  if [ -z "$owner_uid" ]; then
+    provenance_unsafe=1
+  elif [ "$owner_uid" != "$current_uid" ]; then
     if [ "$current_uid" = 0 ] && [ "$owner_uid" != 0 ] && [ -n "$owner_user" ] && command -v sudo >/dev/null 2>&1; then
       use_owner_git=1
     else
       provenance_unsafe=1
     fi
+  elif [ "$current_uid" = 0 ]; then
+    provenance_unsafe=1
   fi
   provenance_git() {
     if [ "$use_owner_git" = 1 ]; then
-      sudo -n -H -u "$owner_user" git -C "$root" "$@"
+      sudo -n -H -u "$owner_user" env -i PATH="$PATH" GIT_TERMINAL_PROMPT=0 GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_SYSTEM=/dev/null git -C "$root" "$@"
     else
-      git -C "$root" "$@"
+      env -i PATH="$PATH" GIT_TERMINAL_PROMPT=0 GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_SYSTEM=/dev/null git -C "$root" "$@"
     fi
   }
   if [ "$provenance_unsafe" = 1 ]; then
     revision=""
     branch=""
-    echo "warning: checkout ownership differs from the installer account; git provenance skipped rather than running repository-controlled Git commands across accounts" >&2
+    echo "warning: checkout ownership is not safely unprivileged; git provenance skipped rather than running repository-controlled Git commands with unnecessary privilege" >&2
   else
     revision="$(provenance_git rev-parse HEAD 2>/dev/null || true)"
     branch="$(provenance_git branch --show-current 2>/dev/null || true)"

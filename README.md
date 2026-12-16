@@ -169,7 +169,7 @@ On non-Omarchy Linux with power-profiles-daemon, `linuxpower` is an explicit exp
 ```bash
 sudo systemoptimiser apply linuxpower --linux-power performance --dry-run --yes
 sudo systemoptimiser apply linuxpower --linux-power performance --yes
-sudo systemoptimiser reset linuxpower --yes
+sudo systemoptimiser reset linuxpower
 ```
 
 It changes the current daemon profile and records the original profile for rollback, but the desktop/OS may later retake power policy. It is refused when an active TuneD, auto-cpufreq, or TLP service already owns power policy. On Omarchy it is deliberately refused; use `omarchy powerprofiles set ac performance` so Omarchy remembers the per-source choice correctly.
@@ -731,11 +731,11 @@ This utility packages community research; it does not claim those discoveries as
 | Release | Status | Notes |
 | --- | --- | --- |
 | v0.4 | Development branch | Generic local-AI positioning, `systemoptimiser` naming, RTX 20/30/40/50 capability detection, PCIe power/clock experiments, multi-GPU rollback, hardware-adaptive plans, and evidence-matrix documentation. See [CHANGELOG.md](CHANGELOG.md#unreleased). |
-| v0.3 | GB10 validation branch | Adaptive preflight detection, UMA-aware memory guarding, cross-Spark sync, friction-reduced TUI review/apply flow, `doctor`, hardware guards, and opt-in driver/CPPC/protect targets. See [CHANGELOG.md](CHANGELOG.md#unreleased). |
-| v0.2 | Current `main` | Guided TUI, reversible tuning, SSH targets, update checks, rollback hardening, firmware scheduling, and polished documentation. See [CHANGELOG.md](CHANGELOG.md#020---2026-12-10). |
+| v0.3 | Stable release on `main` | Adaptive preflight detection, UMA-aware memory guarding, cross-Spark sync, friction-reduced TUI review/apply flow, `doctor`, hardware guards, and opt-in driver/CPPC/protect targets. See the [v0.3.0 release](https://github.com/0xWhiteMage/DGX-Spark-GB10-SystemOptimiser/releases/tag/v0.3.0). |
+| v0.2 | Previous stable release | Guided TUI, reversible tuning, SSH targets, update checks, rollback hardening, firmware scheduling, and polished documentation. See [CHANGELOG.md](CHANGELOG.md#020---2026-12-10). |
 | v0.1 | Initial release | Dependency-free CLI baseline for clock, memory, display, storage, service, and firmware tuning. See [CHANGELOG.md](CHANGELOG.md#010---2026-12-09). |
 
-The changelog follows the [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) structure. v0.3/v0.4 entries remain under **Unreleased** until the branches are validated on physical systems and promoted.
+The changelog follows the [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) structure. v0.4 entries remain under **Unreleased** until the branch is validated on physical systems and promoted; v0.3.0 is the current stable release on `main`.
 
 ## 🧪 Development
 

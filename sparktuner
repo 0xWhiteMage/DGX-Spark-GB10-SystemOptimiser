@@ -339,8 +339,21 @@ def official_git_network_env():
     env["GIT_CONFIG_NOSYSTEM"] = "1"
     env["GIT_CONFIG_GLOBAL"] = os.devnull
     env["GIT_CONFIG_SYSTEM"] = os.devnull
+    git_environment_overrides = {
+        "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+        "GIT_ASKPASS",
+        "GIT_DIR",
+        "GIT_EXEC_PATH",
+        "GIT_INDEX_FILE",
+        "GIT_NAMESPACE",
+        "GIT_OBJECT_DIRECTORY",
+        "GIT_SSH",
+        "GIT_SSH_COMMAND",
+        "GIT_WORK_TREE",
+        "SSH_ASKPASS",
+    }
     for key in list(env):
-        if key == "GIT_CONFIG_COUNT" or key == "GIT_CONFIG_PARAMETERS" or key.startswith(("GIT_CONFIG_KEY_", "GIT_CONFIG_VALUE_")) or key in {"GIT_SSH", "GIT_SSH_COMMAND", "GIT_ASKPASS", "SSH_ASKPASS"}:
+        if key == "GIT_CONFIG_COUNT" or key == "GIT_CONFIG_PARAMETERS" or key.startswith(("GIT_CONFIG_KEY_", "GIT_CONFIG_VALUE_")) or key in git_environment_overrides:
             env.pop(key, None)
     return env
 
@@ -4100,34 +4113,55 @@ def apply_intel_power_cap(dry_run, state, args):
     return True
 
 
-def initramfs_image_path():
-    release = platform.release()
+def initramfs_image_paths(boot_root=None, release=None):
+    boot_root = Path("/boot") if boot_root is None else Path(boot_root)
+    release = platform.release() if release is None else release
     candidates = [
-        Path(f"/boot/initrd.img-{release}"),
-        Path(f"/boot/initramfs-{release}.img"),
-        Path("/boot/initramfs-linux.img"),
+        boot_root / f"initrd.img-{release}",
+        boot_root / f"initramfs-{release}.img",
+        boot_root / "initramfs-linux.img",
     ]
+    for pattern in ("initrd.img-*", "initramfs-*.img"):
+        try:
+            candidates.extend(sorted(boot_root.glob(pattern)))
+        except OSError:
+            pass
+    images = []
     for path in candidates:
-        if path.exists():
-            return path
+        if path not in images and path.exists():
+            images.append(path)
+    return images
+
+
+def initramfs_image_path():
+    images = initramfs_image_paths()
+    return images[0] if images else None
+
+
+def ttm_in_initramfs(images=None):
+    images = initramfs_image_paths() if images is None else [Path(image) for image in images]
+    if not images:
+        return None
+    statuses = []
+    failures = False
+    for image in images:
+        command = None
+        if shutil.which("lsinitramfs"):
+            command = ["lsinitramfs", str(image)]
+        elif shutil.which("lsinitrd"):
+            command = ["lsinitrd", str(image)]
+        if not command:
+            return None
+        result = probe(command, timeout=30)
+        if getattr(result, "returncode", 1):
+            failures = True
+            continue
+        statuses.append("ttm.ko" in result.stdout)
+    if any(statuses):
+        return True
+    if statuses and not failures:
+        return False
     return None
-
-
-def ttm_in_initramfs():
-    image = initramfs_image_path()
-    if not image:
-        return None
-    command = None
-    if shutil.which("lsinitramfs"):
-        command = ["lsinitramfs", str(image)]
-    elif shutil.which("lsinitrd"):
-        command = ["lsinitrd", str(image)]
-    if not command:
-        return None
-    result = probe(command, timeout=30)
-    if getattr(result, "returncode", 1):
-        return None
-    return "ttm.ko" in result.stdout
 
 
 def initramfs_regen_command():
@@ -4213,7 +4247,7 @@ def conflicting_module_option_configs(module, parameter, managed_path, directori
     conflicts = []
     pattern = re.compile(r"(?m)^[ \t]*options[ \t]+" + re.escape(module) + r"[ \t]+[^\n#]*\b" + re.escape(parameter) + r"[ \t]*=")
     paths = []
-    for directory in directories or (Path("/run/modprobe.d"), Path("/etc/modprobe.d"), Path("/usr/lib/modprobe.d"), Path("/lib/modprobe.d")):
+    for directory in directories or (Path("/run/modprobe.d"), Path("/etc/modprobe.d"), Path("/usr/local/lib/modprobe.d"), Path("/usr/lib/modprobe.d"), Path("/lib/modprobe.d")):
         try:
             paths.extend(directory.glob("*.conf"))
         except OSError:
@@ -5147,12 +5181,43 @@ PROTECT_TEXT = os.environ.get(
     "SPARKTUNER_MEMGUARD_PROTECT",
     "systemd|sshd|dockerd|containerd|dbus|NetworkManager|pipewire|wireplumber|Xorg|Xwayland|gnome-shell|dgxgb10-memory",
 )
+def posix_ere_python_pattern(pattern):
+    output = []
+    in_class = False
+    first = False
+    index = 0
+    while index < len(pattern):
+        char = pattern[index]
+        if char == "\\\\":
+            output.append(pattern[index:index + 2])
+            index += 2
+            continue
+        if not in_class and char == "[":
+            in_class = True
+            first = True
+        elif in_class:
+            if first and char == "^":
+                output.append(char)
+                index += 1
+                continue
+            if char == "]" and not first:
+                in_class = False
+            first = False
+        elif char == "$":
+            output.append(r"\\Z")
+            index += 1
+            continue
+        output.append(char)
+        index += 1
+    return "".join(output)
+
+
 try:
-    PREFER = re.compile(PREFER_TEXT) if PREFER_TEXT else None
+    PREFER = re.compile(posix_ere_python_pattern(PREFER_TEXT), re.DOTALL) if PREFER_TEXT else None
 except re.error:
     PREFER = None
 try:
-    PROTECT = re.compile(PROTECT_TEXT)
+    PROTECT = re.compile(posix_ere_python_pattern(PROTECT_TEXT), re.DOTALL)
 except re.error:
     PROTECT = re.compile("systemd|sshd|dockerd|containerd|dgxgb10-memory")
 
@@ -5427,12 +5492,16 @@ def process_start_time(pid):
         return None
 
 
-def process_match_text(info):
-    return info.get("comm", "") + " " + info.get("cmdline", "")
+def process_match_texts(info):
+    return tuple(text for text in (info.get("comm", ""), info.get("cmdline", "")) if text)
+
+
+def process_regex_matches(pattern, info):
+    return any(pattern.search(text) for text in process_match_texts(info))
 
 
 def victim_score(footprint, info):
-    score = footprint * 2 if PREFER is not None and PREFER.search(process_match_text(info)) else footprint
+    score = footprint * 2 if PREFER is not None and process_regex_matches(PREFER, info) else footprint
     adjustment = max(0, min(1000, int(info.get("oom_adj", 0) or 0)))
     return score * (1000 + adjustment) // 1000
 
@@ -5440,7 +5509,7 @@ def victim_score(footprint, info):
 def protected_process(info):
     if info is None or info["pid"] in (0, 1, os.getpid()):
         return True
-    if PROTECT.search(process_match_text(info)):
+    if process_regex_matches(PROTECT, info):
         return True
     return info.get("oom_adj", 0) < 0
 
@@ -5860,6 +5929,70 @@ def regex_backslash_in_character_class(pattern):
     return False
 
 
+def posix_ere_python_pattern(pattern):
+    output = []
+    in_class = False
+    first = False
+    index = 0
+    while index < len(pattern):
+        char = pattern[index]
+        if char == "\\":
+            output.append(pattern[index:index + 2])
+            index += 2
+            continue
+        if not in_class and char == "[":
+            in_class = True
+            first = True
+        elif in_class:
+            if first and char == "^":
+                output.append(char)
+                index += 1
+                continue
+            if char == "]" and not first:
+                in_class = False
+            first = False
+        elif char == "$":
+            output.append(r"\Z")
+            index += 1
+            continue
+        output.append(char)
+        index += 1
+    return "".join(output)
+
+
+def regex_interval_problem(pattern):
+    in_class = False
+    first = False
+    index = 0
+    while index < len(pattern):
+        char = pattern[index]
+        if char == "\\":
+            if in_class:
+                index += 1
+            else:
+                index += 2
+                continue
+        if not in_class and char == "[":
+            in_class = True
+            first = True
+        elif in_class:
+            if first and char == "^":
+                index += 1
+                continue
+            if char == "]" and not first:
+                in_class = False
+            first = False
+        elif char == "{":
+            match = re.match(r"\{(\d+(?:,\d*)?|,\d+)\}", pattern[index:])
+            if not match:
+                return "malformed or unmatched brace interval"
+            bounds = [int(part) for part in match.group(1).split(",") if part]
+            if any(bound > 32767 for bound in bounds):
+                return "brace interval exceeds the POSIX RE_DUP_MAX limit of 32767"
+        index += 1
+    return ""
+
+
 def validate_oom_regex(value, option):
     if value is None:
         return ""
@@ -5878,8 +6011,11 @@ def validate_oom_regex(value, option):
         raise SystemExit(f"error: {option} lazy or possessive quantifiers are unsupported because earlyoom and the memory guard use different regex engines")
     if regex_backslash_in_character_class(text):
         raise SystemExit(f"error: {option} backslashes inside bracket expressions are unsupported because earlyoom and the memory guard interpret them differently")
+    interval_problem = regex_interval_problem(text)
+    if interval_problem:
+        raise SystemExit(f"error: {option} has a {interval_problem}; use an escaped literal brace or a POSIX-valid interval")
     try:
-        re.compile(text)
+        re.compile(posix_ere_python_pattern(text), re.DOTALL)
     except re.error as exc:
         raise SystemExit(f"error: invalid {option} regex: {exc}") from exc
     return text
@@ -7054,16 +7190,99 @@ def shell_body_and_comment(line):
     return line, ""
 
 
+def split_line_ending(line):
+    if line.endswith("\r\n"):
+        return line[:-2], "\r\n"
+    if line.endswith("\n"):
+        return line[:-1], "\n"
+    return line, ""
+
+
+def shell_unclosed_quote(line):
+    in_single = False
+    in_double = False
+    escaped = False
+    for index, char in enumerate(line):
+        if escaped:
+            escaped = False
+            continue
+        if char == "\\" and not in_single:
+            escaped = True
+            continue
+        if char == "'" and not in_double:
+            in_single = not in_single
+            continue
+        if char == '"' and not in_single:
+            in_double = not in_double
+            continue
+        if char == "#" and not in_single and not in_double and (index == 0 or line[index - 1].isspace() or line[index - 1] in ";|&()"):
+            break
+    if in_single:
+        return "'"
+    if in_double:
+        return '"'
+    return ""
+
+
+def shell_line_continues(body):
+    in_single = False
+    in_double = False
+    escaped = False
+    for index, char in enumerate(body):
+        if escaped:
+            escaped = False
+            continue
+        if char == "\\" and not in_single:
+            escaped = True
+            continue
+        if char == "'" and not in_double:
+            in_single = not in_single
+            continue
+        if char == '"' and not in_single:
+            in_double = not in_double
+            continue
+        if char == "#" and not in_single and not in_double and (index == 0 or body[index - 1].isspace() or body[index - 1] in ";|&()"):
+            return False
+    return escaped
+
+
 def strip_crashkernel_from_grub(text):
+    physical = text.splitlines(keepends=True)
     lines = []
     changed = False
-    for line in text.splitlines(keepends=True):
-        if line.lstrip().startswith("GRUB_CMDLINE"):
-            body, comment = shell_body_and_comment(line)
-            updated = re.sub(r"(^|[\"'\s])crashkernel(?:=[^\s\"']*)?(?=$|[\"'\s])", r"\1", body)
-            changed = changed or updated != body
-            line = updated + comment
-        lines.append(line)
+    index = 0
+    while index < len(physical):
+        line = physical[index]
+        index += 1
+        if not line.lstrip().startswith("GRUB_CMDLINE"):
+            lines.append(line)
+            continue
+        original = line
+        body, ending = split_line_ending(line)
+        logical = body
+        while index < len(physical):
+            if shell_line_continues(logical):
+                logical = logical[:-1]
+                separator = ""
+            elif shell_unclosed_quote(logical):
+                separator = ending
+            else:
+                break
+            line = physical[index]
+            index += 1
+            original += line
+            next_body, ending = split_line_ending(line)
+            logical += separator + next_body
+        if shell_line_continues(logical) or shell_unclosed_quote(logical):
+            lines.append(original)
+            continue
+        shell_body, comment = shell_body_and_comment(logical)
+        updated = re.sub(r"(^|[\"'\s])crashkernel(?:=[^\s\"']*)?(?=$|[\"'\s])", r"\1", shell_body)
+        if updated != shell_body:
+            changed = True
+            lines.append(updated + comment + ending)
+        else:
+            lines.append(original)
     return "".join(lines), changed
 
 
@@ -10744,12 +10963,20 @@ def rollback_failed_apply(args, original_error):
         return
     annotate_interrupted_benchmark(args, original_error)
     try:
-        active = load_state().get("active_apply", {}).get("targets", [])
+        state = load_state()
+        active = state.get("active_apply", {}).get("targets", [])
     except RuntimeError as state_error:
         print(f"warning: automatic rollback could not inspect the rollback state: {exception_text(state_error)}", file=sys.stderr)
         print("warning: system changes may remain applied; preserve the state file and inspect the machine manually", file=sys.stderr)
         return
     if not active:
+        if "active_apply" in state:
+            state.pop("active_apply", None)
+            try:
+                save_state(state)
+            except (OSError, RuntimeError, TypeError, ValueError) as state_error:
+                print(f"warning: could not clear the empty interrupted-apply journal: {exception_text(state_error)}", file=sys.stderr)
+        args.apply_started = False
         return
     print(f"\napply failed: {exception_text(original_error)}", file=sys.stderr)
     print("rolling back the partially applied invocation before exiting...", file=sys.stderr, flush=True)
