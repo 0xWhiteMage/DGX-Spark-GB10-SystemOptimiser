@@ -707,14 +707,16 @@ def write_captured_content(path, content, dry_run, meta=None):
         raise RuntimeError(f"recorded content for {path} is invalid")
     if not isinstance(content, (str, dict)):
         raise RuntimeError(f"recorded content for {path} is invalid")  # noqa: TRY004 - rollback state shape error
+    restoring_symlink = isinstance(content, dict) and content.get("kind") == "symlink"
     preexisting_xattrs = None
     preexisting_xattr_error = None
-    if not dry_run and meta and "xattrs" not in meta:
+    if not dry_run and "xattrs" not in meta and not restoring_symlink:
         try:
             preexisting_xattrs = {name: os.getxattr(path, name, follow_symlinks=False) for name in os.listxattr(path, follow_symlinks=False)}
+        except FileNotFoundError:
+            preexisting_xattrs = {}
         except (AttributeError, PermissionError, OSError) as exc:
             preexisting_xattr_error = exc
-    restoring_symlink = isinstance(content, dict) and content.get("kind") == "symlink"
     if restoring_symlink:
         if not isinstance(content.get("target"), str):
             raise RuntimeError(f"recorded symlink target for {path} is invalid")
@@ -743,7 +745,7 @@ def write_captured_content(path, content, dry_run, meta=None):
             write_change(path, content, dry_run)
         else:
             write_change(path, content, dry_run, mode=mode)
-    if dry_run or not meta:
+    if dry_run:
         return
     metadata_errors = []
     if preexisting_xattr_error is not None:
@@ -790,23 +792,24 @@ def write_captured_content(path, content, dry_run, meta=None):
                     print(f"warning: could not remove extra xattr {name} on {path}: {exc}", file=sys.stderr)
                     metadata_errors.append(f"could not remove xattr {name}: {exc}")
 
-    uid = meta.get("uid", -1)
-    gid = meta.get("gid", -1)
-    if not isinstance(uid, int) or isinstance(uid, bool) or not isinstance(gid, int) or isinstance(gid, bool):
-        print(f"warning: recorded owner/group metadata for {path} is invalid; leaving ownership unchanged", file=sys.stderr)
-        metadata_errors.append("invalid recorded owner/group metadata")
-    elif uid >= 0 or gid >= 0:
-        try:
-            os.chown(path, uid, gid, follow_symlinks=False)
-            if not dry_run and not restoring_symlink:
-                try:
-                    os.chmod(path, mode, follow_symlinks=False)
-                except (AttributeError, NotImplementedError, PermissionError, OSError) as exc:
-                    print(f"warning: could not restore permission bits after owner/group restoration for {path}: {exc}", file=sys.stderr)
-                    metadata_errors.append(f"could not restore permission bits: {exc}")
-        except (AttributeError, PermissionError, OSError) as exc:
-            print(f"warning: could not restore owner/group for {path}: {exc}", file=sys.stderr)
-            metadata_errors.append(f"could not restore owner/group: {exc}")
+    if meta:
+        uid = meta.get("uid", -1)
+        gid = meta.get("gid", -1)
+        if not isinstance(uid, int) or isinstance(uid, bool) or not isinstance(gid, int) or isinstance(gid, bool):
+            print(f"warning: recorded owner/group metadata for {path} is invalid; leaving ownership unchanged", file=sys.stderr)
+            metadata_errors.append("invalid recorded owner/group metadata")
+        elif uid >= 0 or gid >= 0:
+            try:
+                os.chown(path, uid, gid, follow_symlinks=False)
+                if not dry_run and not restoring_symlink:
+                    try:
+                        os.chmod(path, mode, follow_symlinks=False)
+                    except (AttributeError, NotImplementedError, PermissionError, OSError) as exc:
+                        print(f"warning: could not restore permission bits after owner/group restoration for {path}: {exc}", file=sys.stderr)
+                        metadata_errors.append(f"could not restore permission bits: {exc}")
+            except (AttributeError, PermissionError, OSError) as exc:
+                print(f"warning: could not restore owner/group for {path}: {exc}", file=sys.stderr)
+                metadata_errors.append(f"could not restore owner/group: {exc}")
     restore_xattrs_after_owner_and_mode()
     if metadata_errors:
         raise RuntimeError(f"metadata restoration incomplete for {path}: " + "; ".join(metadata_errors[:4]))
@@ -2251,7 +2254,7 @@ def stream_ssh_lines(host, remote_command, password, line_callback, input_text=N
                 raise KeyboardInterrupt
             if deadline is not None and time.monotonic() >= deadline:
                 stop_process()
-                raise RuntimeError(f"remote apply timed out after {timeout}s")
+                raise RuntimeError(f"remote command timed out after {timeout}s")
             try:
                 line = lines.get(timeout=0.2)
             except queue.Empty:
@@ -2264,7 +2267,7 @@ def stream_ssh_lines(host, remote_command, password, line_callback, input_text=N
                     return process.wait(timeout=remaining)
                 except subprocess.TimeoutExpired:
                     stop_process()
-                    raise RuntimeError(f"remote apply timed out after {timeout}s") from None
+                    raise RuntimeError(f"remote command timed out after {timeout}s") from None
             line_callback(line.rstrip("\r\n"))
     except BaseException:
         if process.poll() is None:
@@ -2401,14 +2404,16 @@ def remote_apply(host, targets, args, line_callback=None, strict_known=None):
     if strict_known is None:
         strict_known = bool(getattr(args, "cluster", False))
     jump = effective_ssh_jump(args, host)
+    # Initialise before entering the cleanup path: SIGTERM/SIGHUP is converted to
+    # KeyboardInterrupt and can arrive between any two bytecodes.
+    completed_targets = []
+    interrupted_recovered = False
+    target_in_progress = False
     remote_path = copy_remote_script(host, password, strict_known=strict_known, jump=jump)
     try:
         streaming = line_callback is not None
         sudo_secret = sudo_password_value(args)
         sudo_password = bool(sudo_secret) and not args.dry_run and not remote_probe_is_root(getattr(args, "remote_probe_info", {}))
-        completed_targets = []
-        interrupted_recovered = False
-        target_in_progress = False
 
         def recover_interrupted_target(target_label, detail=None):
             nonlocal interrupted_recovered
@@ -10452,6 +10457,9 @@ def _apply_targets_unlocked(targets, args):
         for target in targets:
             if cancel is not None and cancel.is_set():
                 raise KeyboardInterrupt
+            if benchmark_report is not None and current_measurement is None:
+                current_measurement = execute_benchmark(args)
+                print_benchmark_measurement(f"before {target}", current_measurement)
             print(f"\n== {target} ==")
             snapshot_managed_files(state, target)
             journal.append(target)
@@ -10523,6 +10531,7 @@ def _apply_targets_unlocked(targets, args):
                         entry["status"] = "skipped"
                     elif target in BENCHMARK_DELAYED_TARGETS:
                         entry["status"] = "delayed"
+                        current_measurement = None
                     else:
                         measurement = execute_benchmark(args)
                         after = benchmark_metric_values(measurement)
@@ -11596,7 +11605,7 @@ def print_linux_ai_guidance():
         print("  cgroup dmem: " + dmem_status_text(dmem))
         if not dmem.get("capacity"):
             print("  note: no device-memory regions are registered by current drivers, so ordinary cgroup/container memory limits may not contain device allocations on this stack")
-        print("  memory-policy advisory: compressed RAM swap/zswap can avoid slow disk I/O, while disabling it or changing swappiness/cache pressure is workload-specific and not automated")
+    print("  memory-policy advisory: compressed RAM swap/zswap can avoid slow disk I/O, while disabling it or changing swappiness/cache pressure is workload-specific and not automated")
     print_numa_topology_guidance()
     print("  measurement: compare pp/tg tokens/s, TTFT/TPOT, CPU/GPU frequency, temperature, power, swap, and memory bandwidth before changing kernels, THP, zram, affinity, or runtime flags")
 

@@ -626,6 +626,21 @@ class UtilityTests(unittest.TestCase):
         self.assertEqual(entry["after"]["memory_copy_mib_s"], 110.0)
         self.assertIn("+10.0%", entry["delta_text"])
 
+    def test_apply_benchmark_remeasures_before_target_after_delayed_target(self):
+        args = types.SimpleNamespace(dry_run=False, benchmark=True, benchmark_command=None, benchmark_runs=1, benchmark_timeout=10, benchmark_memory_mib=16, strict_validation=True, cancel_apply=None, cpu="3000", governor="schedutil", force=False)
+        measurements = [
+            {"ok": True, "memory_copy": {"ok": True, "copy_mib_s": 100.0, "telemetry": {}}, "telemetry": {}},
+            {"ok": True, "memory_copy": {"ok": True, "copy_mib_s": 105.0, "telemetry": {}}, "telemetry": {}},
+            {"ok": True, "memory_copy": {"ok": True, "copy_mib_s": 110.0, "telemetry": {}}, "telemetry": {}},
+        ]
+        with mock.patch.object(mod, "validate_targets_for_platform"), mock.patch.object(mod, "validate_experiment_values"), mock.patch.object(mod, "print_preflight"), mock.patch.object(mod, "load_state", return_value={}), mock.patch.object(mod, "save_state"), mock.patch.object(mod, "snapshot_managed_files"), mock.patch.object(mod, "apply_cppc", return_value=True), mock.patch.object(mod, "apply_cpu", return_value=True), mock.patch.object(mod, "execute_benchmark", side_effect=measurements) as execute, mock.patch.object(mod, "save_benchmark_report") as save, contextlib.redirect_stdout(io.StringIO()):
+            mod._apply_targets_unlocked(["cppc", "cpu"], args)
+        self.assertEqual(execute.call_count, 3)
+        entries = save.call_args.args[0]["targets"]
+        self.assertEqual(entries[0]["status"], "delayed")
+        self.assertEqual(entries[1]["before"]["memory_copy_mib_s"], 105.0)
+        self.assertEqual(entries[1]["after"]["memory_copy_mib_s"], 110.0)
+
     def test_apply_benchmark_keeps_completed_target_evidence_after_failure(self):
         args = types.SimpleNamespace(dry_run=False, benchmark=True, benchmark_command=None, benchmark_runs=1, benchmark_timeout=10, benchmark_memory_mib=16, strict_validation=True, cancel_apply=None, cpu="3000", governor="schedutil", force=False, gpu=2200, gpu_index=None)
         measurements = [
@@ -5208,6 +5223,47 @@ yes
             mod.write_captured_content(path, "old", False, {"mode": 0o644})
             self.assertEqual(os.getxattr(path, "user.sparktuner-test"), b"yes")
 
+    def test_empty_legacy_file_metadata_still_preserves_unknown_xattrs(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "managed"
+            path.write_text("new")
+            try:
+                os.setxattr(path, "user.sparktuner-test", b"yes")
+            except OSError as exc:
+                self.skipTest(f"xattrs unsupported here: {exc}")
+            mod.write_captured_content(path, "old", False, {})
+            self.assertEqual(os.getxattr(path, "user.sparktuner-test"), b"yes")
+
+    def test_missing_pre_replacement_file_is_not_a_legacy_xattr_restore_failure(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "managed"
+            mod.write_captured_content(path, "old", False, {"mode": 0o644})
+            self.assertEqual(path.read_text(), "old")
+
+    def test_linux_memory_policy_advisory_does_not_depend_on_dmem_support(self):
+        patches = [
+            mock.patch.object(mod, "linux_power_snapshot", return_value={}),
+            mock.patch.object(mod, "linux_memory_policy_summary", return_value="swappiness=60"),
+            mock.patch.object(mod, "dmem_status", return_value={"controller": False, "capacity": False}),
+            mock.patch.object(mod, "print_numa_topology_guidance"),
+        ]
+        output = io.StringIO()
+        with patches[0], patches[1], patches[2], patches[3], contextlib.redirect_stdout(output):
+            mod.print_linux_ai_guidance()
+        self.assertIn("memory-policy advisory", output.getvalue())
+
+    def test_symlink_rollback_does_not_copy_regular_file_xattrs_onto_symlink(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "managed"
+            path.write_text("managed")
+            try:
+                os.setxattr(path, "user.sparktuner-test", b"yes")
+            except OSError as exc:
+                self.skipTest(f"xattrs unsupported here: {exc}")
+            mod.write_captured_content(path, {"kind": "symlink", "target": "original-target"}, False, {})
+            self.assertTrue(path.is_symlink())
+            self.assertEqual(os.readlink(path), "original-target")
+
     def test_write_captured_content_reapplies_mode_after_chown(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "managed"
@@ -7412,6 +7468,24 @@ class PlatformCorrectnessRegressionTests(unittest.TestCase):
         ]
         with patches[0], patches[1], patches[2], patches[3], patches[4], patches[5], patches[6], patches[7], patches[8], patches[9], contextlib.redirect_stdout(io.StringIO()):
             mod._undo_unlocked(args)
+
+
+    def test_remote_apply_interruption_bookkeeping_is_initialised_before_cleanup_path(self):
+        source = Path("sparktuner").read_text()
+        function = source[source.index("def remote_apply("):source.index("def remote_undo_argv")]
+        initialised = function.index("completed_targets = []")
+        copied = function.index("remote_path = copy_remote_script")
+        self.assertLess(initialised, copied)
+        self.assertLess(function.index("interrupted_recovered = False"), copied)
+        self.assertLess(function.index("target_in_progress = False"), copied)
+
+    def test_streaming_ssh_timeout_is_not_mislabelled_as_apply_only(self):
+        process = mock.Mock()
+        process.stdout = io.StringIO("")
+        process.wait.side_effect = subprocess.TimeoutExpired(cmd="ssh", timeout=0.1)
+        process.poll.return_value = 0
+        with mock.patch.object(mod.subprocess, "Popen", return_value=process), mock.patch.object(mod, "terminate_process_group"), self.assertRaisesRegex(RuntimeError, "remote command timed out"):
+            mod.stream_ssh_lines("user@example-host", "true", None, lambda line: None, timeout=1)
 
 
 if __name__ == "__main__":
