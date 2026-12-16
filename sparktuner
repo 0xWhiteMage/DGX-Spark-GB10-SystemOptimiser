@@ -4558,14 +4558,19 @@ def apply_gpu_uncapped(dry_run, state=None, gpu_index=None):
     indices = selected_gpu_indices(smi, gpu_index, dry_run, rows=rows)
     clocks = gpu_locked_clocks(smi) if smi else {}
     selector_by_index = {row["index"]: nvidia_persistent_selector(row) for row in rows}
-    runtime_uncapped = bool(indices) and all(
-        index is not None and int(clocks.get(selector_by_index.get(index, str(index)), clocks.get(str(index)), -1) or 0) == 0
-        for index in indices
-    )
+    def clock_is_unlocked(index):
+        if index is None:
+            return False
+        value = clocks.get(selector_by_index.get(index, str(index)), clocks.get(str(index), -1))
+        return value == 0
+
+    runtime_uncapped = bool(indices) and all(clock_is_unlocked(index) for index in indices)
     persistent_units_present = any(unit_exists(unit.name) or unit.exists() for unit in (GPU_UNIT, LEGACY_GPU_UNIT))
     if runtime_uncapped and not persistent_units_present:
         print("skip gpu: selected clocks are already unlocked and no persistent clock unit is installed")
         return False
+    if rows and not clocks:
+        print("note: locked-clock query is unavailable; resetting selected GPUs rather than assuming they are unlocked")
     remember_gpu_clock(state, smi, dry_run, indices, rows=rows)
     for unit in (GPU_UNIT, LEGACY_GPU_UNIT):
         if unit_exists(unit.name):
@@ -5817,7 +5822,7 @@ def managed_text_file_matches(path, content, mode=0o644):
         if path.read_bytes() != str(content).encode():
             return False
         stat_result = path.stat()
-        if hasattr(os, "geteuid") and stat_result.st_uid != os.geteuid():
+        if hasattr(os, "geteuid") and stat_result.st_uid not in {0, os.geteuid()}:
             return False
         return stat_result.st_mode & 0o7777 == mode
     except OSError:

@@ -7751,6 +7751,22 @@ class PlatformCorrectnessRegressionTests(unittest.TestCase):
             with mock.patch.object(mod.os, "geteuid", return_value=path.stat().st_uid + 1):
                 self.assertFalse(mod.managed_text_file_matches(path, "exact\n"))
 
+    def test_managed_text_file_matches_accepts_root_owned_files_for_unprivileged_dry_runs(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "managed"
+            path.write_text("exact\n")
+            path.chmod(0o644)
+            real_stat = Path.stat
+            root_owned = os.stat_result((0o100644, 1, 1, 1, 0, 0, 1, 0, 0, 0))
+
+            def fake_stat(self, *args, **kwargs):
+                if self == path:
+                    return root_owned
+                return real_stat(self, *args, **kwargs)
+
+            with mock.patch.object(Path, "stat", fake_stat), mock.patch.object(mod.os, "geteuid", return_value=1000):
+                self.assertTrue(mod.managed_text_file_matches(path, "exact\n"))
+
 
     def test_modprobe_refusal_treats_broken_symlink_as_existing_configuration(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -7792,6 +7808,21 @@ class PlatformCorrectnessRegressionTests(unittest.TestCase):
             self.assertFalse(mod.apply_cpu("uncapped", "schedutil", False, False, {}))
         with mock.patch.object(mod, "apply_gpu_uncapped", return_value=False):
             self.assertFalse(mod.apply_gpu("uncapped", False, {}))
+
+    def test_gpu_uncapped_unknown_clock_query_resets_instead_of_assuming_unlocked(self):
+        row = {"index": 0, "uuid": "GPU-12345678-1234-1234-1234-123456789abc", "pci_bus_id": "00000000:01:00.0"}
+        calls = []
+        with mock.patch.object(mod.shutil, "which", return_value="/usr/bin/nvidia-smi"), mock.patch.object(mod, "nvidia_gpu_inventory", return_value=[row]), mock.patch.object(mod, "gpu_locked_clocks", return_value={}), mock.patch.object(mod, "unit_exists", return_value=False), mock.patch.object(mod, "disable_managed_unit"), mock.patch.object(mod, "remove_path"), mock.patch.object(mod, "remember_file_original"), mock.patch.object(mod, "run_change", side_effect=lambda command, dry_run, **kwargs: calls.append(command)), contextlib.redirect_stdout(io.StringIO()):
+            self.assertTrue(mod.apply_gpu_uncapped(False, {}))
+        self.assertTrue(any(command[-1] == "-rgc" for command in calls), calls)
+
+    def test_gpu_uncapped_verified_unlocked_clock_is_truthful_noop(self):
+        row = {"index": 0, "uuid": "GPU-12345678-1234-1234-1234-123456789abc", "pci_bus_id": "00000000:01:00.0"}
+        calls = []
+        clocks = {row["uuid"]: 0}
+        with mock.patch.object(mod.shutil, "which", return_value="/usr/bin/nvidia-smi"), mock.patch.object(mod, "nvidia_gpu_inventory", return_value=[row]), mock.patch.object(mod, "gpu_locked_clocks", return_value=clocks), mock.patch.object(mod, "unit_exists", return_value=False), mock.patch.object(mod, "disable_managed_unit"), mock.patch.object(mod, "remove_path"), mock.patch.object(mod, "remember_file_original"), mock.patch.object(mod, "run_change", side_effect=lambda command, dry_run, **kwargs: calls.append(command)), contextlib.redirect_stdout(io.StringIO()):
+            self.assertFalse(mod.apply_gpu_uncapped(False, {}))
+        self.assertFalse(any(command[-1:] == ["-rgc"] for command in calls), calls)
 
 
     def test_time_dry_run_plans_chrony_conf_d_snippets(self):
