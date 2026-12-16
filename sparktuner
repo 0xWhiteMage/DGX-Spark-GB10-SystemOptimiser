@@ -192,15 +192,6 @@ def run_change(cmd, dry_run=False, check=True, passthrough=False, timeout=120, e
         except OSError as exc:
             raise RuntimeError(f"could not start command: {q(cmd)}: {exc}") from exc
 
-        def terminate_process_group():
-            try:
-                os.killpg(process.pid, signal.SIGTERM)
-            except (ProcessLookupError, PermissionError, OSError):
-                try:
-                    process.terminate()
-                except ProcessLookupError:
-                    pass
-
         def kill_process_group():
             try:
                 os.killpg(process.pid, signal.SIGKILL)
@@ -211,15 +202,7 @@ def run_change(cmd, dry_run=False, check=True, passthrough=False, timeout=120, e
                     pass
 
         def stop_process_group():
-            terminate_process_group()
-            try:
-                process.wait(timeout=2)
-            except subprocess.TimeoutExpired:
-                kill_process_group()
-                try:
-                    process.wait(timeout=2)
-                except subprocess.TimeoutExpired:
-                    pass
+            terminate_process_group(process)
 
         deadline = time.monotonic() + timeout
         cancel = ACTIVE_CANCEL_EVENT
@@ -1051,10 +1034,13 @@ def gpu_ai_capability_text(row):
 
 def normalized_pci_bus_id(value):
     text = str(value or "").strip().lower()
-    match = re.fullmatch(r"([0-9a-f]{1,4}):([0-9a-f]{2}):([0-9a-f]{2}\.[0-7])", text)
+    match = re.fullmatch(r"([0-9a-f]{1,8}):([0-9a-f]{2}):([0-9a-f]{2}\.[0-7])", text)
     if not match:
         return ""
-    return f"{match.group(1)[-4:].rjust(4, '0')}:{match.group(2)}:{match.group(3)}"
+    domain = int(match.group(1), 16)
+    if domain > 0xFFFF:
+        return ""
+    return f"{domain:04x}:{match.group(2)}:{match.group(3)}"
 
 
 def pci_largest_memory_bar_mib(device):
@@ -1681,7 +1667,7 @@ SSH_PROBE_SCRIPT = (
     "for f in /sys/class/drm/card[0-9]*/device/power_dpm_force_performance_level; do if [ -r \"$f\" ]; then echo \"amd-dpm:$f\"; fi; done; "
     "for d in /sys/class/drm/card[0-9]*/device; do if [ -r \"$d/vendor\" ] && [ \"$(cat \"$d/vendor\" 2>/dev/null)\" = 0x1002 ]; then echo amd-gpu:yes; pci=$(sed -n \"s/^PCI_ID=.*://p\" \"$d/uevent\" 2>/dev/null | head -n 1); vram=$(cat \"$d/mem_info_vram_total\" 2>/dev/null); gtt=$(cat \"$d/mem_info_gtt_total\" 2>/dev/null); apu=no; for label in \"$d\"/hwmon/hwmon*/in*_label; do if [ -r \"$label\" ] && [ \"$(cat \"$label\" 2>/dev/null)\" = vddnb ]; then apu=yes; fi; done; echo \"amd-device:${pci:-unknown}:${vram}:${gtt}:${apu}\"; fi; done; "
     "for d in /sys/bus/pci/devices/*; do if [ -r \"$d/vendor\" ] && [ \"$(cat \"$d/vendor\" 2>/dev/null)\" = 0x8086 ]; then for f in \"$d\"/hwmon/hwmon*/power1_max; do if [ -r \"$f\" ] && [ -r \"${f%power1_max}power1_rated_max\" ]; then echo intel-powercap:yes; fi; done; fi; done; "
-    "for f in /sys/class/drm/card[0-9]*/device/hwmon/hwmon*/power1_cap; do if [ -r \"$f\" ] && [ -r \"${f}_default\" ] && [ -r \"${f}_min\" ] && [ -r \"${f}_max\" ]; then cap=$(cat \"$f\" 2>/dev/null); def=$(cat \"${f}_default\" 2>/dev/null); min=$(cat \"${f}_min\" 2>/dev/null); max=$(cat \"${f}_max\" 2>/dev/null); case \"$cap\" in \"\"|*[!0-9]*) continue;; esac; case \"$def\" in \"\"|*[!0-9]*) continue;; esac; case \"$min\" in \"\"|*[!0-9]*) continue;; esac; case \"$max\" in \"\"|*[!0-9]*) continue;; esac; if [ \"$def\" -gt 0 ] && [ \"$max\" -gt 0 ]; then echo \"amd-cap:$f\"; fi; fi; done; if [ -e /sys/module/ttm/parameters/pages_limit ]; then echo ttm-pages:yes; fi; "
+    'for d in /sys/class/drm/card[0-9]*/device; do if [ -r "$d/vendor" ] && [ "$(cat "$d/vendor" 2>/dev/null)" = 0x1002 ]; then for f in "$d"/hwmon/hwmon*/power1_cap; do if [ -r "$f" ] && [ -r "${f}_default" ] && [ -r "${f}_min" ] && [ -r "${f}_max" ]; then cap=$(cat "$f" 2>/dev/null); def=$(cat "${f}_default" 2>/dev/null); min=$(cat "${f}_min" 2>/dev/null); max=$(cat "${f}_max" 2>/dev/null); case "$cap" in ""|*[!0-9]*) continue;; esac; case "$def" in ""|*[!0-9]*) continue;; esac; case "$min" in ""|*[!0-9]*) continue;; esac; case "$max" in ""|*[!0-9]*) continue;; esac; if [ "$def" -gt 0 ] && [ "$max" -gt 0 ]; then echo "amd-cap:$f"; fi; fi; done; fi; done; if [ -e /sys/module/ttm/parameters/pages_limit ]; then echo ttm-pages:yes; fi; '
     "if command -v omarchy >/dev/null 2>&1 || [ -x \"$HOME/.local/share/omarchy/bin/omarchy\" ] || [ -x \"$HOME/.local/share/omarchy/omarchy\" ]; then echo omarchy:yes; fi; if command -v powerprofilesctl >/dev/null 2>&1; then pp=$(powerprofilesctl get 2>/dev/null); case \"$pp\" in performance|balanced|power-saver) echo powerprofiles:yes;; esac; fi; if command -v systemctl >/dev/null 2>&1; then for unit in tuned.service auto-cpufreq.service tlp.service; do if systemctl is-active --quiet \"$unit\" 2>/dev/null; then echo \"power-policy-conflict:$unit\"; fi; done; fi; "
     "if [ \"$(uname -s)\" = Darwin ]; then if sysctl -n iogpu.wired_limit_mb >/dev/null 2>&1; then echo iogpu-wired:yes; fi; if command -v pmset >/dev/null 2>&1; then echo pmset:yes; fi; fi; "
     "printf \"\\n--SUDO--\\n\"; if sudo -n true 2>/dev/null; then echo yes; else echo no; fi; "
@@ -1706,10 +1692,10 @@ def ssh_probe_host(host, connect_timeout=4, password=None, strict_known=False, j
         error = (result.stderr or result.stdout).strip().splitlines()
         return {"host": host, "system": "", "linux": False, "detected": False, "gb10": False, "nvidia": False, "description": "", "sudo_nopasswd": False, "python": False, "error": ssh_probe_error_text(error[-1] if error else "ssh failed", host)}
     lines = result.stdout.splitlines()
-    uname_line = next((line for line in lines if line.startswith("__SPARKTUNER_UNAME__")), "")
+    uname_line = next((line for line in lines if "__SPARKTUNER_UNAME__" in line), "")
     if not uname_line:
         return {"host": host, "system": "", "linux": False, "detected": False, "gb10": False, "nvidia": False, "description": "", "sudo_nopasswd": False, "python": False, "error": "remote probe output did not contain the expected marker"}
-    system = uname_line.removeprefix("__SPARKTUNER_UNAME__").strip()
+    system = uname_line.split("__SPARKTUNER_UNAME__", 1)[1].strip()
     sudo_nopasswd = False
     python_available = False
     hardware_start = lines.index(uname_line) + 1 if uname_line in lines else 1
@@ -2028,11 +2014,11 @@ def copy_remote_script(host, password=None, strict_known=False, jump=None):
     except (OSError, subprocess.TimeoutExpired) as exc:
         raise RuntimeError(f"could not copy systemoptimiser to {host}: {exc}") from exc
     stdout = result.stdout.decode(errors="ignore")
-    marker = next((line for line in stdout.splitlines() if line.startswith("__SPARKTUNER_TMP__")), "")
+    marker = next((line for line in stdout.splitlines() if "__SPARKTUNER_TMP__" in line), "")
     if result.returncode or not marker:
         error = result.stderr.decode(errors="ignore").strip()
         raise RuntimeError(f"could not copy systemoptimiser to {host}: {error or 'unexpected ssh response'}")
-    remote_path = marker.removeprefix("__SPARKTUNER_TMP__")
+    remote_path = marker.split("__SPARKTUNER_TMP__", 1)[1].strip()
     if not re.fullmatch(r"/[^\r\n]+", remote_path):
         raise RuntimeError(f"could not copy systemoptimiser to {host}: remote temporary path had an unexpected shape")
     return remote_path
@@ -2151,27 +2137,7 @@ def stream_ssh_lines(host, remote_command, password, line_callback, input_text=N
     reader_thread.start()
 
     def stop_process():
-        try:
-            os.killpg(process.pid, signal.SIGTERM)
-        except (ProcessLookupError, PermissionError, OSError):
-            try:
-                process.terminate()
-            except ProcessLookupError:
-                pass
-        try:
-            process.wait(timeout=1)
-        except subprocess.TimeoutExpired:
-            try:
-                os.killpg(process.pid, signal.SIGKILL)
-            except (ProcessLookupError, PermissionError, OSError):
-                try:
-                    process.kill()
-                except ProcessLookupError:
-                    pass
-            try:
-                process.wait(timeout=1)
-            except subprocess.TimeoutExpired:
-                pass
+        terminate_process_group(process)
         while True:
             try:
                 lines.get_nowait()
@@ -2208,6 +2174,18 @@ def stream_ssh_lines(host, remote_command, password, line_callback, input_text=N
         raise
 
 
+def process_group_alive(process):
+    try:
+        os.killpg(process.pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+    return True
+
+
 def terminate_process_group(process):
     try:
         os.killpg(process.pid, signal.SIGTERM)
@@ -2219,17 +2197,20 @@ def terminate_process_group(process):
     try:
         process.wait(timeout=1)
     except subprocess.TimeoutExpired:
+        pass
+    if not process_group_alive(process):
+        return
+    try:
+        os.killpg(process.pid, signal.SIGKILL)
+    except (ProcessLookupError, PermissionError, OSError):
         try:
-            os.killpg(process.pid, signal.SIGKILL)
-        except (ProcessLookupError, PermissionError, OSError):
-            try:
-                process.kill()
-            except ProcessLookupError:
-                pass
-        try:
-            process.wait(timeout=1)
-        except subprocess.TimeoutExpired:
+            process.kill()
+        except ProcessLookupError:
             pass
+    try:
+        process.wait(timeout=1)
+    except subprocess.TimeoutExpired:
+        pass
 
 
 def run_ssh_isolated(command, input_data=None, timeout=None, **kwargs):
@@ -2307,14 +2288,18 @@ def remote_apply(host, targets, args, line_callback=None, strict_known=None):
         sudo_secret = sudo_password_value(args)
         sudo_password = bool(sudo_secret) and not args.dry_run and not remote_probe_is_root(getattr(args, "remote_probe_info", {}))
         completed_targets = []
+        interrupted_recovered = False
+        target_in_progress = False
 
         def recover_interrupted_target(target_label, detail=None):
+            nonlocal interrupted_recovered
             if args.dry_run:
                 return
             detail = detail or "the remote apply did not confirm clean completion"
             print(f"warning: {detail} during {target_label}; attempting interrupted remote rollback", file=sys.stderr, flush=True)
             try:
                 remote_undo(host, [], args, interrupted=True, strict_known=strict_known)
+                interrupted_recovered = True
             except (KeyboardInterrupt, RuntimeError, OSError, subprocess.CalledProcessError, SystemExit) as recovery_error:
                 print(f"warning: interrupted remote rollback on {host} is incomplete: {exception_text(recovery_error)}", file=sys.stderr)
 
@@ -2332,6 +2317,7 @@ def remote_apply(host, targets, args, line_callback=None, strict_known=None):
             target_label = ",".join(target_group)
             argv = remote_argv(remote_path, target_group, args, streaming=streaming, sudo_password=sudo_password)
             remote_command = remote_shell_command(argv)
+            target_in_progress = True
             try:
                 if streaming:
                     if index == 0:
@@ -2357,15 +2343,20 @@ def remote_apply(host, targets, args, line_callback=None, strict_known=None):
                     detail = "SSH to the host dropped" if returncode == 255 else "the remote apply exited before confirming clean completion"
                     recover_interrupted_target(target_label, detail)
                 raise RuntimeError(f"remote apply failed on {host} while applying {target_label} ({returncode})")
+            target_in_progress = False
             completed_targets.extend(target_group)
         args.apply_started = False
     except BaseException:
+        rollback_complete = not getattr(args, "apply_started", False) or not target_in_progress or interrupted_recovered
         if completed_targets and not args.dry_run:
             print(f"warning: rolling back {len(completed_targets)} completed remote target(s) on {host}", file=sys.stderr, flush=True)
             try:
                 remote_undo(host, list(completed_targets), args, strict_known=strict_known)
             except (KeyboardInterrupt, RuntimeError, OSError, subprocess.CalledProcessError, SystemExit) as rollback_error:
+                rollback_complete = False
                 print(f"warning: rollback of completed remote targets on {host} is incomplete: {exception_text(rollback_error)}", file=sys.stderr)
+        if rollback_complete:
+            args.apply_started = False
         raise
     finally:
         cleanup_remote_script(host, remote_path, password, strict_known=strict_known, jump=jump)
@@ -2583,7 +2574,7 @@ def incompatible_targets_for_kind(targets, kind):
     if kind == "nvidia-pcie":
         return [target for target in selected if target in APPLE_ONLY_TARGETS | GB10_ONLY_TARGETS]
     if kind in {"linux-generic", "unknown"}:
-        return [target for target in selected if target in APPLE_ONLY_TARGETS | GB10_ONLY_TARGETS | {"gpu", "power", "persistence"}]
+        return [target for target in selected if target in APPLE_ONLY_TARGETS | GB10_ONLY_TARGETS | {"gpu", "power", "persistence", "docker"}]
     return selected
 
 
@@ -2869,6 +2860,8 @@ def perform_cluster_apply(targets, args, line_callback=None):
         raise RuntimeError(f"cluster apply stopped at {current}: {exception_text(exc)}; completed peers were rolled back best-effort: {', '.join(completed) or 'none'}") from exc
     finally:
         args.host = None
+        args.remote_probe_info = {}
+        args.remote_hardware_kind = None
         clear_remote_passwords(args, preserve_sudo=True)
     print("\nCluster sync complete for: " + ", ".join(completed))
     print("Run `systemoptimiser cluster` to inspect the topology again, or verify each peer with `systemoptimiser status --host <peer>`.")
@@ -3749,12 +3742,21 @@ def normalized_intel_device_selector(value):
     names = [part.strip() for part in text.split(",")]
     if not names or any(not name for name in names) or len(names) != len(set(names)) or not all(re.fullmatch(r"(?:[0-9a-f]+:)?[0-9a-f]{2}:[0-9a-f]{2}\.[0-7]", name) for name in names):
         return None
-    for position, name in enumerate(names):
-        for other in names[position + 1:]:
-            full = normalized_pci_bus_id(name) if name.count(":") == 2 else normalized_pci_bus_id(other)
-            short = name if name.count(":") == 1 else other if other.count(":") == 1 else ""
-            if full and short and full.endswith(short):
+    canonical = []
+    for name in names:
+        if name.count(":") == 2:
+            normalized = normalized_pci_bus_id(name)
+            if not normalized:
                 return None
+            canonical.append(normalized)
+        else:
+            canonical.append(name)
+    if len(canonical) != len(set(canonical)):
+        return None
+    full_names = [name for name in canonical if name.count(":") == 2]
+    short_names = [name for name in canonical if name.count(":") == 1]
+    if any(full.endswith(short) for full in full_names for short in short_names):
+        return None
     return names
 
 
@@ -4336,7 +4338,7 @@ def apply_gpu(mhz, dry_run, state=None, gpu_index=None):
     if wildcard_clock is not None:
         for selector in current_selectors:
             existing_entries.setdefault(selector, wildcard_clock)
-    persisted = {selector: clock for selector, clock in existing_entries.items() if selector in current_selectors and selector not in entries}
+    persisted = {selector: clock for selector, clock in existing_entries.items() if (selector in current_selectors or NVIDIA_UUID_RE.fullmatch(str(selector))) and selector not in entries}
     persisted.update(entries)
     unit_entries = sorted(persisted.items()) if persisted else [(None if index is None else str(index), mhz) for index in indices]
     write_change(GPU_UNIT, gpu_clock_unit_text(unit_entries, smi or "/usr/bin/nvidia-smi"), dry_run)
@@ -4519,7 +4521,7 @@ def apply_power(dry_run, state, args):
     if wildcard_watts is not None:
         for selector in current_selectors:
             existing_entries.setdefault(selector, wildcard_watts)
-    persisted = {selector: watts for selector, watts in existing_entries.items() if selector in current_selectors and selector not in entries}
+    persisted = {selector: watts for selector, watts in existing_entries.items() if (selector in current_selectors or NVIDIA_UUID_RE.fullmatch(str(selector))) and selector not in entries}
     persisted.update(entries)
     unit_entries = sorted(persisted.items())
     for index, watts in sorted(watts_by_index.items()):
@@ -5442,8 +5444,8 @@ def validate_oom_regex(value, option):
     text = value.strip()
     if not text:
         return ""
-    if len(text) > 240 or any(ch in text for ch in "\r\n'%\"") or any(ch.isspace() for ch in text):
-        raise SystemExit(f"error: {option} must be a single-line regex without whitespace, quotes, or percent signs")
+    if len(text) > 240 or any(ch in text for ch in "\r\n'%\"") or any(ch.isspace() or not ch.isprintable() for ch in text):
+        raise SystemExit(f"error: {option} must be a single-line printable regex without whitespace, quotes, or percent signs")
     if re.search(r"\(\?", text):
         raise SystemExit(f"error: {option} must use POSIX ERE; Python/Perl-style constructs such as (?=...) are unsupported")
     if re.search(r"\\(?:[0-9]|(?![bB])[A-Za-z])", text):
@@ -5896,13 +5898,23 @@ def remove_display_request(dry_run):
         result = run_change(["chattr", "-i", str(DISPLAY_REQUEST)], dry_run, check=False)
         if result.returncode:
             raise RuntimeError(f"could not clear immutable flag on {DISPLAY_REQUEST}")
+    unlink_error = None
+    relock_error = None
     try:
         DISPLAY_REQUEST.unlink()
     except OSError as exc:
-        raise RuntimeError(f"could not remove {DISPLAY_REQUEST}: {exc}") from exc
+        unlink_error = RuntimeError(f"could not remove {DISPLAY_REQUEST}: {exc}")
     finally:
         if unlock and DISPLAY_REQUEST.exists():
-            run_change(["chattr", "+i", str(DISPLAY_REQUEST)], dry_run, check=False)
+            result = run_change(["chattr", "+i", str(DISPLAY_REQUEST)], dry_run, check=False)
+            if result.returncode:
+                relock_error = RuntimeError(f"EFI display request could not be relocked; run: sudo chattr +i {DISPLAY_REQUEST}")
+    if unlink_error is not None:
+        if relock_error is not None:
+            raise RuntimeError(f"{unlink_error}; additionally, {relock_error}") from unlink_error
+        raise unlink_error
+    if relock_error is not None:
+        raise relock_error
 
 
 def display_supported():
@@ -5961,8 +5973,8 @@ def apply_headless(dry_run, state, force=False, strict_validation=False):
         if not dry_run and not force:
             raise RuntimeError(message + "; refusing to switch to headless while cooling is uncertain")
         print("warning: " + message)
-    if not dry_run and not ssh_recovery_available():
-        message = "no active or enabled SSH service/socket was detected; headless boot can remove the graphical recovery path"
+    if (not dry_run or strict_validation) and not ssh_recovery_available():
+        message = "no enabled SSH service/socket was detected; headless boot can remove the graphical recovery path after reboot"
         if not force:
             raise RuntimeError(message + "; enable SSH first or rerun with --force only if local-console recovery is acceptable")
         print("warning: " + message)
@@ -6239,8 +6251,9 @@ def firmware_refresh_dropin_content(refresh_time):
 def apply_firmware_refresh(refresh_time, dry_run, state):
     if not unit_exists(FWUPD_REFRESH_TIMER):
         print(f"skip {FWUPD_REFRESH_TIMER}: not installed")
-        return
-    remember(state, f"service.{FWUPD_REFRESH_TIMER}", unit_state(FWUPD_REFRESH_TIMER))
+        return False
+    prior = unit_state(FWUPD_REFRESH_TIMER)
+    remember(state, f"service.{FWUPD_REFRESH_TIMER}", prior)
     original_dropin, _dropin_meta = capture_file_original(FWUPD_REFRESH_DROPIN)
     if original_dropin is not None:
         require_text_capture(original_dropin, FWUPD_REFRESH_DROPIN)
@@ -6249,23 +6262,28 @@ def apply_firmware_refresh(refresh_time, dry_run, state):
         remember(state, "fwupd_refresh_dropin_meta", _dropin_meta)
     schedule_changed = False
     if refresh_time != "vendor":
-        write_change(FWUPD_REFRESH_DROPIN, firmware_refresh_dropin_content(refresh_time), dry_run)
-        schedule_changed = True
+        desired = firmware_refresh_dropin_content(refresh_time)
+        if original_dropin != desired:
+            write_change(FWUPD_REFRESH_DROPIN, desired, dry_run)
+            schedule_changed = True
     elif FWUPD_REFRESH_DROPIN.exists():
         existing = require_text_capture(original_dropin, FWUPD_REFRESH_DROPIN) or ""
         if not managed_by_optimiser(existing) and not dry_run:
             raise SystemExit(f"error: {FWUPD_REFRESH_DROPIN} is not managed by this utility; refusing to remove a custom fwupd schedule")
         remove_path(FWUPD_REFRESH_DROPIN, dry_run)
         schedule_changed = True
+    enablement_changed = prior.get("enabled") != "enabled" or prior.get("active") not in {"active", "activating"}
     if schedule_changed:
         run_change(["systemctl", "daemon-reload"], dry_run)
-    run_change(["systemctl", "enable", "--now", FWUPD_REFRESH_TIMER], dry_run)
+    if enablement_changed:
+        run_change(["systemctl", "enable", "--now", FWUPD_REFRESH_TIMER], dry_run)
     if schedule_changed:
         run_change(["systemctl", "restart", FWUPD_REFRESH_TIMER], dry_run)
     if refresh_time != "vendor":
         print(f"note: firmware metadata refresh is scheduled daily at {refresh_time}")
     else:
         print("note: firmware metadata refresh remains on the vendor fwupd timer")
+    return bool(schedule_changed or enablement_changed)
 
 
 def validate_firmware_refresh_choice(refresh_time, dry_run):
@@ -6283,21 +6301,25 @@ def apply_services(mode, keep_dashboard, refresh_time, dry_run, state):
     if mode not in {"basic", "standard", "extended"}:
         raise SystemExit("error: --services must be basic, standard, or extended")
     validate_firmware_refresh_choice(refresh_time, dry_run)
+    changed = False
     for unit in selected_services(mode, keep_dashboard):
         if not unit_exists(unit):
             print(f"skip {unit}: not installed")
             continue
         prior = unit_state(unit)
         remember(state, f"service.{unit}", prior)
+        if prior.get("enabled") != "disabled" or prior.get("active") in {"active", "activating"}:
+            changed = True
         if prior.get("enabled") in {"static", "indirect", "generated", "transient", "alias", "linked", "linked-runtime", "masked", "masked-runtime"}:
             result = run_change(["systemctl", "stop", unit], dry_run, check=False)
         else:
             result = disable_unit_now(unit, dry_run)
         if isinstance(result, subprocess.CompletedProcess) and result.returncode:
             raise RuntimeError(f"could not disable {unit} ({result.returncode}); service reduction is incomplete")
-    apply_firmware_refresh(refresh_time, dry_run, state)
+    firmware_changed = apply_firmware_refresh(refresh_time, dry_run, state)
     if keep_dashboard:
         print("note: DGX Dashboard left enabled")
+    return bool(changed or firmware_changed)
 
 
 def firmware_update(dry_run):
@@ -6790,29 +6812,7 @@ def run_benchmark_shell(command, timeout, cancel=None):
         reader.start()
 
     def terminate():
-        try:
-            os.killpg(process.pid, signal.SIGTERM)
-        except (ProcessLookupError, PermissionError, OSError):
-            try:
-                process.terminate()
-            except ProcessLookupError:
-                pass
-        try:
-            process.wait(timeout=1)
-            return
-        except subprocess.TimeoutExpired:
-            pass
-        try:
-            os.killpg(process.pid, signal.SIGKILL)
-        except (ProcessLookupError, PermissionError, OSError):
-            try:
-                process.kill()
-            except ProcessLookupError:
-                pass
-        try:
-            process.wait(timeout=1)
-        except subprocess.TimeoutExpired:
-            pass
+        terminate_process_group(process)
 
     deadline = time.monotonic() + timeout
     timed_out = False
@@ -7435,8 +7435,8 @@ def review_messages(targets, args, cluster_mode=False):
         warning("Display memory writes a UEFI boot request and applies/rolls back only after reboot")
     if "headless" in targets:
         warning("Headless mode disables the graphical desktop at next boot; local terminal/SSH remain available")
-        if planned_hardware_kind(args) == "gb10" and not args.dry_run and not ssh_recovery_available():
-            warning("No active SSH service was detected; headless recovery may require a local terminal such as Ctrl+Alt+F2")
+        if not remote and not args.dry_run and not ssh_recovery_available():
+            warning("No enabled SSH service/socket was detected; headless recovery after reboot may require a local terminal such as Ctrl+Alt+F2")
     boot_targets = selected_boot_recovery_targets(targets)
     if boot_targets:
         warning(BOOT_RECOVERY_WARNING + ": " + ", ".join(boot_targets))
@@ -10718,13 +10718,10 @@ def print_preflight(targets, args=None):
 
 def configured_earlyoom_args():
     try:
-        for line in EARLYOOM_DEFAULT.read_text().splitlines():
-            match = re.match(r'^\s*EARLYOOM_ARGS=["\']?(.*?)["\']?\s*$', line)
-            if match:
-                return match.group(1)
+        matches = [match for line in EARLYOOM_DEFAULT.read_text().splitlines() if (match := re.match(r'^\s*EARLYOOM_ARGS=["\']?(.*?)["\']?\s*$', line))]
     except OSError:
-        pass
-    return "not configured"
+        matches = []
+    return matches[-1].group(1) if matches else "not configured"
 
 
 def running_earlyoom_args():
