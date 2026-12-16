@@ -1687,7 +1687,7 @@ def ssh_configured_port(hostname, password_auth=False):
         if bracketed:
             user, bare_hostname, _port = bracketed
             query_target = f"{user + '@' if user else ''}{bare_hostname}"
-        result = probe([*prefix, "ssh", *file_options, "-G", query_target], timeout=2)
+        result = probe([*prefix, "ssh", *file_options, "-G", "--", query_target], timeout=2)
         if result.returncode == 0:
             for line in result.stdout.splitlines():
                 parts = line.split()
@@ -1778,14 +1778,23 @@ def validate_password_auth(password):
         raise SystemExit("error: password SSH requires sshpass on this controller; install sshpass or use key/agent authentication")
 
 
+SSH_ENDPOINT_PORT_CACHE = {}
+
+
+def ssh_endpoint_port(target):
+    bracketed = bracketed_ssh_target_parts(target or "")
+    if bracketed and bracketed_ssh_target_has_explicit_port(target or ""):
+        return bracketed[2]
+    if target not in SSH_ENDPOINT_PORT_CACHE:
+        SSH_ENDPOINT_PORT_CACHE[target] = ssh_configured_port(target)
+    return SSH_ENDPOINT_PORT_CACHE[target]
+
+
 def ssh_hostname_key(value):
-    bracketed = bracketed_ssh_target_parts(value or "")
-    if bracketed:
-        user, hostname, port = bracketed
-        hostkey = hostname.lower() if port == 22 else f"{hostname.lower()}:{port}"
-        return f"{user or ''}@{hostkey}"
     user, hostname = split_ssh_target(value or "")
-    return f"{user or ''}@{hostname.strip('[]').lower()}"
+    port = ssh_endpoint_port(value or "")
+    hostkey = hostname.strip("[]").lower() if port == 22 else f"{hostname.strip('[]').lower()}:{port}"
+    return f"{user or ''}@{hostkey}"
 
 
 def ssh_machine_key(value):
@@ -4186,8 +4195,11 @@ def regenerate_initramfs_portable(state, path, dry_run, require=False):
         run_change(command, dry_run, timeout=900)
     except (OSError, RuntimeError):
         print(f"warning: initramfs regeneration failed; restoring {path}")
-        restore_file_original((state or {}).get("originals", {}), path, dry_run)
-        run_change(command, dry_run, check=False, timeout=900)
+        restored = restore_file_original((state or {}).get("originals", {}), path, dry_run)
+        if restored:
+            run_change(command, dry_run, check=False, timeout=900)
+        else:
+            print(f"warning: no rollback baseline is recorded for {path}; not regenerating initramfs with unowned configuration")
         raise
 
 
@@ -4246,6 +4258,7 @@ def ttm_builtin_in_kernel():
 def conflicting_module_option_configs(module, parameter, managed_path, directories=None):
     conflicts = []
     pattern = re.compile(r"(?m)^[ \t]*options[ \t]+" + re.escape(module) + r"[ \t]+[^\n#]*\b" + re.escape(parameter) + r"[ \t]*=")
+    install_pattern = re.compile(r"(?m)^[ \t]*install[ \t]+" + re.escape(module) + r"(?:[ \t]+|$)")
     paths = []
     for directory in directories or (Path("/run/modprobe.d"), Path("/etc/modprobe.d"), Path("/usr/local/lib/modprobe.d"), Path("/usr/lib/modprobe.d"), Path("/lib/modprobe.d")):
         try:
@@ -4260,7 +4273,7 @@ def conflicting_module_option_configs(module, parameter, managed_path, directori
         except OSError:
             continue
         text = re.sub(r"\\\r?\n[ \t]*", " ", text)
-        if pattern.search(text):
+        if pattern.search(text) or install_pattern.search(text):
             conflicts.append(path)
     return conflicts
 
@@ -6690,8 +6703,11 @@ def regenerate_initramfs(state, path, dry_run):
         run_change(command, dry_run, timeout=900)
     except (OSError, RuntimeError):
         print(f"warning: initramfs regeneration failed; restoring {path}")
-        restore_file_original((state or {}).get("originals", {}), path, dry_run)
-        run_change(command, dry_run, check=False, timeout=900)
+        restored = restore_file_original((state or {}).get("originals", {}), path, dry_run)
+        if restored:
+            run_change(command, dry_run, check=False, timeout=900)
+        else:
+            print(f"warning: no rollback baseline is recorded for {path}; not regenerating initramfs with unowned configuration")
         raise
 
 
@@ -10613,6 +10629,11 @@ def tui_setup(args):
         raise SystemExit("apply failed: " + applied["error"] + "; if rollback was incomplete, run `sudo systemoptimiser reset --interrupted-rollback` after checking the machine")
     return result["targets"], True
 
+def initialise_applied_target_history(state):
+    if "applied_targets" not in state and not state.get("originals"):
+        state["applied_targets"] = []
+
+
 def record_applied_target(state, target):
     if "applied_targets" not in state:
         # shortcut: legacy states cannot identify exactly which targets wrote their originals,
@@ -10788,6 +10809,7 @@ def _apply_targets_unlocked(targets, args):
         existing_active = state.get("active_apply") or {}
         if existing_active.get("targets"):
             raise SystemExit("error: an interrupted apply journal already exists; run `sudo systemoptimiser reset --interrupted-rollback` to inspect/rollback before applying again")
+        initialise_applied_target_history(state)
         state["active_apply"] = {"targets": journal, "preexisting_applied": list(state.get("applied_targets", []))}
         save_state(state)
         args.apply_started = True

@@ -11,6 +11,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import types
 import unittest
 from pathlib import Path
@@ -488,13 +489,23 @@ class UtilityTests(unittest.TestCase):
 
     def test_benchmark_shell_cancellation_gives_children_a_sigterm_chance(self):
         cancel = threading.Event()
-        threading.Timer(0.3, cancel.set).start()
         with tempfile.TemporaryDirectory() as td:
             marker = Path(td) / "terminated"
-            code = "import signal,time,sys;signal.signal(signal.SIGTERM,lambda s,f:(open(sys.argv[1],'w').write('term'),sys.exit(0)));time.sleep(30)"
-            command = "python3 -c " + shlex.quote(code) + " " + shlex.quote(str(marker))
+            ready = Path(td) / "ready"
+            code = "import signal,time,sys;signal.signal(signal.SIGTERM,lambda s,f:(open(sys.argv[1],'w').write('term'),sys.exit(0)));open(sys.argv[2],'w').write('ready');time.sleep(30)"
+            command = "python3 -c " + shlex.quote(code) + " " + shlex.quote(str(marker)) + " " + shlex.quote(str(ready))
+
+            def cancel_when_ready():
+                deadline = time.monotonic() + 5
+                while time.monotonic() < deadline and not ready.exists():
+                    time.sleep(0.01)
+                cancel.set()
+
+            watcher = threading.Thread(target=cancel_when_ready, daemon=True)
+            watcher.start()
             with self.assertRaises(KeyboardInterrupt):
                 mod.run_benchmark_shell(command, 10, cancel=cancel)
+            watcher.join(timeout=1)
             self.assertEqual(marker.read_text(), "term")
 
     def test_memory_copy_benchmark_honours_cancellation(self):
@@ -1321,6 +1332,27 @@ class UtilityTests(unittest.TestCase):
             (vendor / "ttm.conf").write_text("options ttm pages_limit=100\n")
             self.assertEqual(mod.conflicting_module_option_configs("nvidia", "NVreg_CoherentGPUMemoryMode", root / "managed.conf", directories=(etc, vendor)), [vendor / "vendor.conf"])
             self.assertEqual(mod.conflicting_ttm_pages_limit_configs(directories=(etc, vendor)), [vendor / "ttm.conf"])
+
+    def test_initramfs_failure_does_not_regenerate_unrestored_configuration(self):
+        calls = []
+        def fail_first(command, dry_run, check=True, timeout=None):
+            calls.append(command)
+            if len(calls) == 1:
+                raise RuntimeError("regeneration failed")
+            return subprocess.CompletedProcess(command, 0)
+        with mock.patch.object(mod, "initramfs_regen_command", return_value=["update-initramfs", "-u", "-k", "all"]), mock.patch.object(mod, "run_change", side_effect=fail_first), contextlib.redirect_stdout(io.StringIO()), self.assertRaisesRegex(RuntimeError, "regeneration failed"):
+            mod.regenerate_initramfs({"originals": {}}, mod.COHERENT_CONF, False)
+        self.assertEqual(len(calls), 1)
+
+    def test_modprobe_scanner_refuses_custom_install_command_ownership(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            managed = root / "managed.conf"
+            custom = root / "custom.conf"
+            custom.write_text("install ttm /sbin/insmod /lib/modules/ttm.ko $CMDLINE_OPTS\n")
+            self.assertEqual(mod.conflicting_module_option_configs("ttm", "pages_limit", managed, directories=(root,)), [custom])
+            custom.write_text("# install ttm /sbin/insmod /lib/modules/ttm.ko\n")
+            self.assertEqual(mod.conflicting_module_option_configs("ttm", "pages_limit", managed, directories=(root,)), [])
 
     def test_modprobe_conflict_scan_understands_line_continuations(self):
         continuation = "\\" + "\n"
@@ -4961,7 +4993,7 @@ yes
         result = types.SimpleNamespace(returncode=0, stdout="port 2222\n", stderr="")
         with mock.patch.object(mod.shutil, "which", return_value="/usr/bin/ssh"), mock.patch.object(mod, "probe", return_value=result) as probe_call:
             self.assertEqual(mod.ssh_configured_port("user@[192.0.2.10]"), 2222)
-        self.assertEqual(probe_call.call_args[0][0][-2:], ["-G", "user@192.0.2.10"])
+        self.assertEqual(probe_call.call_args[0][0][-3:], ["-G", "--", "user@192.0.2.10"])
 
     def test_bare_bracketed_ip_normalization_preserves_user_and_port(self):
         args = types.SimpleNamespace(host="192.0.2.10]:2222", ssh_user=None)
@@ -6199,6 +6231,16 @@ yes
 
 
 
+    def test_noop_first_apply_does_not_become_legacy_all_target_history(self):
+        state = {}
+        args = self.wizard_args(dry_run=False)
+        args.benchmark = False
+        args.benchmark_command = None
+        with mock.patch.object(mod, "validate_targets_for_platform"), mock.patch.object(mod, "validate_experiment_values"), mock.patch.object(mod, "print_preflight"), mock.patch.object(mod, "load_state", return_value=state), mock.patch.object(mod, "save_state"), mock.patch.object(mod, "apply_storage", return_value=False), contextlib.redirect_stdout(io.StringIO()):
+            mod._apply_targets_unlocked(["storage"], args)
+        self.assertEqual(state.get("applied_targets"), [])
+        self.assertIn(mod.file_original_key(mod.READAHEAD_RULE), state.get("originals", {}))
+
     def test_legacy_state_migration_retains_existing_undo_reach(self):
         state = {"originals": {"cpu_policies": {}}}
         mod.record_applied_target(state, "memory")
@@ -6491,6 +6533,16 @@ yes
     def test_gpu_unit_does_not_start_separate_persistence_target(self):
         self.assertNotIn("Wants=nvidia-persistenced.service", mod.gpu_clock_unit_text([(None, 2200)]))
 
+
+    def test_ssh_configured_port_uses_option_terminator_for_hyphen_targets(self):
+        calls = []
+        def fake_probe(command, timeout=20):
+            calls.append(command)
+            return subprocess.CompletedProcess(command, 0, "port 22\n", "")
+        with mock.patch.object(mod, "probe", side_effect=fake_probe), mock.patch.object(mod.shutil, "which", return_value="/usr/bin/ssh"):
+            self.assertEqual(mod.ssh_configured_port("-odd-alias"), 22)
+        self.assertIn("--", calls[0])
+        self.assertEqual(calls[0][-1], "-odd-alias")
 
     def test_ssh_configured_port_uses_openssh_effective_configuration(self):
         result = subprocess.CompletedProcess(["ssh"], 0, "user nvidia\nport 2222\n", "")
@@ -7050,6 +7102,15 @@ class PlatformCorrectnessRegressionTests(unittest.TestCase):
         self.assertEqual(mod.ssh_hostname_key("user@[spark]:22"), mod.ssh_hostname_key("user@spark"))
         self.assertNotEqual(mod.ssh_hostname_key("user@[spark]:2222"), mod.ssh_hostname_key("user@spark"))
         self.assertNotEqual(mod.ssh_hostname_key("root@spark"), mod.ssh_hostname_key("user@spark"))
+
+    def test_ssh_hostname_key_respects_configured_nondefault_port(self):
+        mod.SSH_ENDPOINT_PORT_CACHE.clear()
+        def configured_port(target, password_auth=False):
+            return 2222 if target == "user@spark" else 22
+        with mock.patch.object(mod, "ssh_configured_port", side_effect=configured_port):
+            self.assertNotEqual(mod.ssh_hostname_key("user@[spark]:22"), mod.ssh_hostname_key("user@spark"))
+            self.assertEqual(mod.ssh_hostname_key("user@[spark]:2222"), mod.ssh_hostname_key("user@spark"))
+        mod.SSH_ENDPOINT_PORT_CACHE.clear()
 
     def test_oom_regex_rejects_posix_classes_the_python_guard_cannot_match(self):
         with self.assertRaises(SystemExit):
