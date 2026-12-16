@@ -769,6 +769,16 @@ class UtilityTests(unittest.TestCase):
             with self.subTest(check=check), self.assertRaises(SystemExit):
                 check()
 
+    def test_keyboard_interrupt_rollback_marks_benchmark_report_interrupted(self):
+        report = {"kind": "apply", "report_id": "rid", "targets": []}
+        args = types.SimpleNamespace(dry_run=False, apply_started=True, benchmark_report=report, host=None, cluster_interrupted_host=None)
+        with mock.patch.object(mod, "load_state", return_value={"active_apply": {"targets": ["storage"]}}), mock.patch.object(mod, "undo"), mock.patch.object(mod, "save_benchmark_report") as save, contextlib.redirect_stderr(io.StringIO()):
+            result = mod.rollback_interrupted_apply(args)
+        self.assertEqual(result, "done")
+        self.assertIn("interrupted_utc", report)
+        self.assertEqual(report["interrupted_error"], "KeyboardInterrupt")
+        save.assert_called_once_with(report, replace=True)
+
     def test_duplicate_gpu_indices_are_rejected(self):
         with self.assertRaisesRegex(SystemExit, "duplicate"):
             mod.parse_gpu_indices("0,0", [{"index": 0}])
@@ -933,6 +943,29 @@ class UtilityTests(unittest.TestCase):
             normal = {"comm": "worker", "cmdline": "worker", "oom_adj": 0}
             adjusted = {"comm": "worker", "cmdline": "worker", "oom_adj": 500}
             self.assertGreater(fixture.victim_score(1000, adjusted), fixture.victim_score(1000, normal))
+
+    def test_state_lock_fails_fast_when_already_held(self):
+        with tempfile.TemporaryDirectory() as directory:
+            state_path = Path(directory) / "state.json"
+            first = os.open(state_path.with_name("state.lock"), os.O_CREAT | os.O_RDWR, 0o600)
+            try:
+                mod.fcntl.flock(first, mod.fcntl.LOCK_EX)
+                with mock.patch.object(mod, "STATE_PATH", state_path), self.assertRaisesRegex(RuntimeError, "already active"), mod.state_lock(False):
+                    pass
+            finally:
+                os.close(first)
+
+    def test_empty_ssh_user_relay_and_skip_are_rejected(self):
+        args = types.SimpleNamespace(host="192.0.2.10", ssh_user="")
+        with self.assertRaisesRegex(SystemExit, "--ssh-user must not be empty"):
+            mod.normalize_bare_ip_host(args)
+        with self.assertRaisesRegex(SystemExit, "--ssh-via must not be empty"):
+            mod.validate_ssh_via(types.SimpleNamespace(ssh_via="", ssh_password_auth=False))
+        with self.assertRaisesRegex(SystemExit, "--skip must not be empty"):
+            mod.apply_skips(["storage"], [""])
+        cluster_args = types.SimpleNamespace(host=None, hosts="192.0.2.10", cluster_hosts=None, cluster=False, ssh_user="", ssh_via=None, ssh_password_auth=False)
+        with self.assertRaisesRegex(SystemExit, "--ssh-user must not be empty"):
+            mod.validate_cluster_request(cluster_args)
 
     def test_display_value_accepts_spaced_gb_suffix(self):
         self.assertEqual(mod.display_value("0.5 GB"), "0.5")
@@ -1369,6 +1402,18 @@ class UtilityTests(unittest.TestCase):
             self.assertEqual(enabled.read_text(), "madvise")
             self.assertEqual(defrag.read_text(), "defer+madvise")
 
+
+    def test_nvidia_identity_query_falls_back_to_uuid_without_pci_bus(self):
+        calls = []
+        def fake_probe(command, timeout=20):
+            calls.append(command)
+            if "pci.bus_id" in command[1]:
+                return subprocess.CompletedProcess(command, 1, "", "unsupported field")
+            return subprocess.CompletedProcess(command, 0, "0, GPU-aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee\n", "")
+        with mock.patch.object(mod, "probe", side_effect=fake_probe):
+            rows = mod.nvidia_gpu_identity_rows("/usr/bin/nvidia-smi")
+        self.assertEqual(rows[0]["uuid"], "GPU-aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee")
+        self.assertEqual(len(calls), 2)
 
     def test_nvidia_inventory_parses_generation_power_and_pcie_fields(self):
         output = '0, NVIDIA GeForce RTX 3090, 8.6, 580.1, 350.00, 100.00, 420.00, 350.00, 2100, 3, 16, 4, 16, 24576, 1024\n'
@@ -2934,6 +2979,12 @@ yes
         with mock.patch.object(mod, "sudo_password_value", return_value=None), contextlib.redirect_stdout(io.StringIO()):
             mod.cluster_greenlight([dict(base, nv_powercap=True, nv_clock=True)], args, require_sudo_nopasswd=True, targets=["power", "gpu"])
 
+    def test_cluster_greenlight_rejects_gb10_clock_outside_safe_range(self):
+        gb10 = {"host": "spark", "linux": True, "detected": True, "gb10": True, "nvidia": True, "python": True, "sudo_nopasswd": True, "description": "DGX Spark", "source": "manual", "nv_clock": True}
+        args = types.SimpleNamespace(dry_run=False, allow_non_gb10=True, ssh_via=None, hosts="spark", gpu=300)
+        with mock.patch.object(mod, "sudo_password_value", return_value=None), contextlib.redirect_stdout(io.StringIO()), self.assertRaisesRegex(SystemExit, "outside the 1800-3003 MHz range"):
+            mod.cluster_greenlight([gb10], args, require_sudo_nopasswd=True, targets=["gpu"])
+
     def test_cluster_greenlight_checks_amd_capabilities_before_mutation(self):
         base = {"host": "amd", "linux": True, "detected": True, "python": True, "sudo_nopasswd": True, "description": "AMD Linux", "source": "manual", "amd_power": True}
         args = types.SimpleNamespace(dry_run=False, allow_non_gb10=True, ssh_via=None, hosts="amd")
@@ -3511,6 +3562,16 @@ yes
             mod.apply_driver("numa", True, state)
         write.assert_called_once_with(mod.COHERENT_CONF, mod.coherent_conf_content(), True)
         self.assertIn(["update-initramfs", "-u"], [call.args[0] for call in run.call_args_list])
+
+    def test_driver_regeneration_uses_available_portable_initramfs_tool(self):
+        calls = []
+        def fake_which(name):
+            return {
+                "dracut": "/usr/bin/dracut",
+            }.get(name)
+        with mock.patch.object(mod.shutil, "which", side_effect=fake_which), mock.patch.object(mod, "run_change", side_effect=lambda cmd, dry, **kwargs: calls.append(cmd)):
+            mod.regenerate_initramfs({}, mod.COHERENT_CONF, False)
+        self.assertEqual(calls, [["dracut", "--force"]])
 
     def test_driver_requires_explicit_coherent_mode(self):
         with self.assertRaises(SystemExit):
@@ -5780,8 +5841,14 @@ class CoreHardeningRegressionTests(unittest.TestCase):
         with mock.patch.object(mod, "probe", return_value=result):
             self.assertEqual(mod.gpu_locked_clocks("/usr/bin/nvidia-smi"), {})
 
+    def test_gpu_locked_clocks_treats_na_as_driver_default(self):
+        uuid = "GPU-aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
+        result = subprocess.CompletedProcess(["nvidia-smi"], 0, f"0, {uuid}, N/A\n", "")
+        with mock.patch.object(mod, "probe", return_value=result):
+            self.assertEqual(mod.gpu_locked_clocks("/usr/bin/nvidia-smi"), {uuid: 0})
+
     def test_gpu_locked_clocks_reject_unparseable_value(self):
-        result = subprocess.CompletedProcess([], 0, "0, N/A\n", "")
+        result = subprocess.CompletedProcess([], 0, "0, not-a-clock\n", "")
         with mock.patch.object(mod, "probe", return_value=result), self.assertRaisesRegex(RuntimeError, "locked clock"):
             mod.gpu_locked_clocks("/usr/bin/nvidia-smi")
 

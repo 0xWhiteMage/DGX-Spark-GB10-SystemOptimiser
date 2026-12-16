@@ -611,7 +611,10 @@ def state_lock(dry_run=False):
     except PermissionError as exc:
         raise RuntimeError(f"could not create the rollback state lock in {STATE_PATH.parent}: {exc}") from exc
     try:
-        fcntl.flock(fd, fcntl.LOCK_EX)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as exc:
+            raise RuntimeError("another systemoptimiser apply/rollback is already active; wait for it to finish or inspect the interrupted-apply state before retrying") from exc
         yield
     finally:
         try:
@@ -908,11 +911,18 @@ def nvidia_persistent_selector(row):
 
 
 def nvidia_gpu_identity_rows(smi):
-    result = probe([smi, "--query-gpu=index,uuid,pci.bus_id", "--format=csv,noheader,nounits"], timeout=8)
-    if getattr(result, "returncode", 0) or not result.stdout.strip():
+    keys = ["index", "uuid", "pci.bus_id"]
+    output = ""
+    for query_keys in (keys, keys[:2]):
+        result = probe([smi, "--query-gpu=" + ",".join(query_keys), "--format=csv,noheader,nounits"], timeout=8)
+        if getattr(result, "returncode", 0) == 0 and result.stdout.strip():
+            keys = query_keys
+            output = result.stdout.strip()
+            break
+    if not output:
         return {}
     rows = {}
-    for parts in csv.reader(result.stdout.strip().splitlines()):
+    for parts in csv.reader(output.splitlines()):
         if len(parts) < 2:
             continue
         index = numeric_field(parts[0])
@@ -1523,6 +1533,8 @@ def normalize_bare_ip_host(args):
     if not original or not hostname or original.startswith("@") or any(char.isspace() for char in original):
         raise SystemExit("error: invalid SSH target")
     requested_user = getattr(args, "ssh_user", None)
+    if requested_user is not None and not str(requested_user).strip():
+        raise SystemExit("error: --ssh-user must not be empty")
     if user is not None and requested_user and user != requested_user:
         raise SystemExit(f"error: --ssh-user {requested_user} conflicts with SSH target user {user}")
     if not bracketed_ssh_target_parts(original) and ":" in hostname and not literal_ip(hostname):
@@ -1610,6 +1622,8 @@ def effective_ssh_jump(args, host):
 
 def validate_ssh_via(args):
     jump = getattr(args, "ssh_via", None)
+    if jump is not None and not str(jump).strip():
+        raise SystemExit("error: --ssh-via must not be empty")
     if jump and getattr(args, "ssh_password_auth", False):
         raise SystemExit("error: --ssh-via requires key/agent SSH authentication; password mode is direct-host only")
 
@@ -2371,6 +2385,9 @@ def cluster_batch_requested(args):
 
 
 def validate_cluster_request(args):
+    requested_user = getattr(args, "ssh_user", None)
+    if requested_user is not None and not str(requested_user).strip():
+        raise SystemExit("error: --ssh-user must not be empty")
     if getattr(args, "ssh_password_auth", False) and not getattr(args, "host", None) and not cluster_batch_requested(args):
         raise SystemExit("error: --ssh-password is only valid with --host; cluster mode requires key/agent SSH")
     if getattr(args, "ssh_user", None) and not getattr(args, "host", None) and not manual_cluster_hosts(args):
@@ -2504,6 +2521,14 @@ def cluster_greenlight(infos, args, require_sudo_nopasswd=False, targets=None):
             reasons.append("NVIDIA power-limit constraints not detected")
         if "gpu" in (targets or []) and ssh_info_kind(info) == "nvidia-pcie" and not info.get("nv_clock", False):
             reasons.append("NVIDIA clock-limit reporting not detected")
+        if "gpu" in (targets or []) and getattr(args, "gpu", None) not in {None, "uncapped"}:
+            try:
+                requested_gpu_mhz = int(getattr(args, "gpu", 0))
+            except (TypeError, ValueError):
+                requested_gpu_mhz = 0
+            gpu_bounds = {"gb10": (1800, 3003), "nvidia-pcie": (300, 4000)}.get(ssh_info_kind(info))
+            if gpu_bounds and not gpu_bounds[0] <= requested_gpu_mhz <= gpu_bounds[1]:
+                reasons.append(f"requested GPU clock {requested_gpu_mhz} MHz is outside the {gpu_bounds[0]}-{gpu_bounds[1]} MHz range for {ssh_info_kind(info)}")
         if "amdpower" in (targets or []) and not info.get("amd_power"):
             reasons.append("AMD GPU power interface not detected")
         if "amdpower" in (targets or []) and not info.get("amd_integrated"):
@@ -4054,7 +4079,11 @@ def gpu_locked_clocks(smi):
         else:
             clock_text = parts[1]
             selector = str(int(index))
-        clock = numeric_field(clock_text)
+        clock_text = str(clock_text).strip()
+        if clock_text.upper() in {"N/A", "[N/A]", "NA"}:
+            clock = 0
+        else:
+            clock = numeric_field(clock_text)
         if clock is None:
             raise RuntimeError(f"could not parse the locked clock for GPU {int(index)}; rollback would be incomplete")
         values[selector] = int(clock)
@@ -5864,12 +5893,16 @@ def coherent_conf_content():
 
 
 def regenerate_initramfs(state, path, dry_run):
+    command = initramfs_regen_command()
+    if not command and not dry_run:
+        raise RuntimeError("no supported initramfs regeneration tool was found")
+    command = command or ["update-initramfs", "-u"]
     try:
-        run_change(["update-initramfs", "-u"], dry_run, timeout=600)
+        run_change(command, dry_run, timeout=600)
     except (OSError, RuntimeError):
         print(f"warning: initramfs regeneration failed; restoring {path}")
         restore_file_original((state or {}).get("originals", {}), path, dry_run)
-        run_change(["update-initramfs", "-u"], dry_run, check=False, timeout=600)
+        run_change(command, dry_run, check=False, timeout=600)
         raise
 
 
@@ -5976,16 +6009,16 @@ def apply_driver(mode, dry_run, state):
         if not COHERENT_CONF.exists() and not dry_run and file_original_key(COHERENT_CONF) not in (state or {}).get("originals", {}):
             print("coherent memory mode is already the driver default; no managed file to remove")
             return False
-        if not shutil.which("update-initramfs") and not dry_run:
-            raise RuntimeError("update-initramfs was not found; cannot restore the driver default")
+        if not initramfs_regen_command() and not dry_run:
+            raise RuntimeError("no supported initramfs regeneration tool was found; cannot restore the driver default")
         remember_file_original(state, COHERENT_CONF)
         remove_path(COHERENT_CONF, dry_run)
         regenerate_initramfs(state, COHERENT_CONF, dry_run)
         print("note: coherent memory mode returned to the driver default; reboot required")
         print("note: verify after reboot with: grep CoherentGPUMemoryMode /proc/driver/nvidia/params")
         return
-    if not shutil.which("update-initramfs") and not dry_run:
-        raise RuntimeError("update-initramfs was not found; cannot persist a driver module option")
+    if not initramfs_regen_command() and not dry_run:
+        raise RuntimeError("no supported initramfs regeneration tool was found; cannot persist a driver module option")
     remember_file_original(state, COHERENT_CONF)
     write_change(COHERENT_CONF, coherent_conf_content(), dry_run)
     regenerate_initramfs(state, COHERENT_CONF, dry_run)
@@ -6007,8 +6040,8 @@ def apply_cppc(dry_run, state):
     conflicts = conflicting_module_option_configs("cppc_cpufreq", "auto_sel_mode", CPPC_CONF)
     if conflicts and not dry_run:
         raise SystemExit("error: conflicting cppc_cpufreq auto_sel_mode configuration exists in " + ", ".join(str(path) for path in conflicts))
-    if not shutil.which("update-initramfs") and not dry_run:
-        raise RuntimeError("update-initramfs was not found; cannot persist a cppc module option")
+    if not initramfs_regen_command() and not dry_run:
+        raise RuntimeError("no supported initramfs regeneration tool was found; cannot persist a cppc module option")
     remember_file_original(state, CPPC_CONF)
     content = (
         "# Managed by systemoptimiser. Remove with: systemoptimiser undo cppc\n"
@@ -6412,6 +6445,8 @@ def split_names(values):
 
 
 def apply_skips(targets, skips, keep_desktop=False):
+    if any(not str(value or "").strip() for value in (skips or [])):
+        raise SystemExit("error: --skip must not be empty")
     skipped = set(split_names(skips))
     if keep_desktop:
         skipped.add("headless")
@@ -9668,8 +9703,8 @@ def validate_experiment_values(targets, args):
         conflicts = conflicting_module_option_configs("nvidia", "NVreg_CoherentGPUMemoryMode", COHERENT_CONF)
         if conflicts and (not args.dry_run or getattr(args, "strict_validation", False)):
             raise SystemExit("error: conflicting NVIDIA coherent-memory configuration exists in " + ", ".join(str(path) for path in conflicts))
-        if not shutil.which("update-initramfs") and (not args.dry_run or getattr(args, "strict_validation", False)):
-            raise SystemExit("error: update-initramfs was not found; cannot persist a driver module option")
+        if not initramfs_regen_command() and (not args.dry_run or getattr(args, "strict_validation", False)):
+            raise SystemExit("error: no supported initramfs regeneration tool was found; cannot persist a driver module option")
     if "cppc" in targets:
         mode = cppc_mode()
         strict_check = not args.dry_run or getattr(args, "strict_validation", False)
@@ -9684,8 +9719,8 @@ def validate_experiment_values(targets, args):
         conflicts = conflicting_module_option_configs("cppc_cpufreq", "auto_sel_mode", CPPC_CONF)
         if conflicts and (not args.dry_run or getattr(args, "strict_validation", False)):
             raise SystemExit("error: conflicting cppc_cpufreq auto_sel_mode configuration exists in " + ", ".join(str(path) for path in conflicts))
-        if not shutil.which("update-initramfs") and (not args.dry_run or getattr(args, "strict_validation", False)):
-            raise SystemExit("error: update-initramfs was not found; cannot persist a cppc module option")
+        if not initramfs_regen_command() and (not args.dry_run or getattr(args, "strict_validation", False)):
+            raise SystemExit("error: no supported initramfs regeneration tool was found; cannot persist a cppc module option")
     if "intelpowercap" in targets:
         inventory = intel_gpu_inventory()
         rows = intel_power_cap_rows(inventory)
@@ -9905,14 +9940,18 @@ def exception_text(exc):
     return exc.__class__.__name__
 
 
-def rollback_failed_apply(args, original_error):
-    if getattr(args, "dry_run", False) or not getattr(args, "apply_started", False):
-        return
+def annotate_interrupted_benchmark(args, original_error):
     report = getattr(args, "benchmark_report", None)
     if isinstance(report, dict) and "finished_utc" not in report and "interrupted_utc" not in report:
         report["interrupted_utc"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
         report["interrupted_error"] = exception_text(original_error)
         save_benchmark_report(report, replace=True)
+
+
+def rollback_failed_apply(args, original_error):
+    if getattr(args, "dry_run", False) or not getattr(args, "apply_started", False):
+        return
+    annotate_interrupted_benchmark(args, original_error)
     try:
         active = load_state().get("active_apply", {}).get("targets", [])
     except RuntimeError as state_error:
@@ -12165,6 +12204,7 @@ def rollback_interrupted_apply(args):
             return "failed"
         if not active:
             return "none"
+    annotate_interrupted_benchmark(args, KeyboardInterrupt())
     print("\nInterrupted; rolling back applied steps...", file=sys.stderr, flush=True)
     rollback_args = copy.copy(args)
     rollback_args.targets = []
