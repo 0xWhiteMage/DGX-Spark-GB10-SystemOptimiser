@@ -15,6 +15,31 @@ if [ "$system" = Darwin ] || [ "$bindir" != /usr/local/sbin ]; then
   user_bindir="$bindir"
 fi
 target="$bindir/systemoptimiser"
+prepare_state_dir() {
+  python3 - "$1" <<'STATE_DIR_EOF'
+import os
+import stat
+import sys
+
+path = sys.argv[1]
+create = len(sys.argv) < 3 or sys.argv[2] == "create"
+try:
+    if create:
+        os.makedirs(path, exist_ok=True)
+    stat_result = os.lstat(path)
+    if not stat.S_ISDIR(stat_result.st_mode):
+        raise SystemExit(f"state path {path} is not a real directory")
+    if stat_result.st_uid != 0:
+        raise SystemExit(f"state directory {path} is not root-owned")
+    if stat_result.st_mode & 0o022:
+        os.chmod(path, 0o711)
+        stat_result = os.lstat(path)
+    if stat_result.st_mode & 0o022:
+        raise SystemExit(f"state directory {path} remains group/world-writable")
+except OSError as exc:
+    raise SystemExit(f"could not prepare state directory {path}: {exc}") from exc
+STATE_DIR_EOF
+}
 if ! command -v python3 >/dev/null 2>&1; then
   echo "error: python3 is required before installing systemoptimiser" >&2
   exit 1
@@ -201,7 +226,7 @@ case "$revision" in
   *[!0-9a-f]*|"") revision="" ;;
 esac
 if [ -n "$revision" ]; then
-  if mkdir -p "$state_dir" 2>/dev/null && [ -w "$state_dir" ]; then
+  if prepare_state_dir "$state_dir" 2>/dev/null && [ -w "$state_dir" ]; then
     metadata_tmp="$(mktemp "$state_dir/.install.json.XXXXXX")"
     trap 'rm -f "$metadata_tmp"' EXIT HUP INT TERM
     python3 - "$revision" "$branch" "$metadata_tmp" <<'PY'
@@ -231,7 +256,9 @@ FSYNC_STATE_EOF
     echo "warning: $state_dir is not writable; update provenance metadata was not recorded" >&2
   fi
 else
-  rm -f "$state_dir/install.json" 2>/dev/null || true
+  if prepare_state_dir "$state_dir" inspect 2>/dev/null; then
+    rm -f "$state_dir/install.json" 2>/dev/null || true
+  fi
   echo "warning: clean git provenance was unavailable; future update checks may fall back to file comparison" >&2
 fi
 echo "installed Local AI System Optimiser as $target"

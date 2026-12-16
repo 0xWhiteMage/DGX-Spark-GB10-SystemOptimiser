@@ -623,7 +623,13 @@ def load_state():
 
 def ensure_secure_state_directory(path=None):
     state_dir = Path(STATE_DIR if path is None else path)
+    newly_created = not os.path.lexists(state_dir)
     mkdir_persistently(state_dir)
+    if newly_created:
+        try:
+            os.chmod(state_dir, 0o711)
+        except OSError as exc:
+            raise RuntimeError(f"could not secure new rollback state directory {state_dir}: {exc}") from exc
     try:
         stat_result = state_dir.lstat()
     except OSError as exc:
@@ -3889,7 +3895,7 @@ def amd_power_cap_plan(value, rows):
             raise SystemExit(f"error: {row['card']} power cap {target_watts:g} W is below the driver minimum {minimum:g} W")
         if maximum is not None and micro > round(maximum * 1_000_000):
             raise SystemExit(f"error: {row['card']} power cap {target_watts:g} W is above the driver maximum {maximum:g} W")
-        if row.get("power_cap_default") is not None and micro > round(row["power_cap_default"] * 1_000_000) + 1000:
+        if row.get("power_cap_default") is not None and micro > round(row["power_cap_default"] * 1_000_000):
             raise SystemExit(f"error: refusing to raise {row['card']} above its factory default power cap {row['power_cap_default']:g} W")
         plan[row["card"]] = micro
     return plan
@@ -4590,6 +4596,8 @@ def apply_gpu(mhz, dry_run, state=None, gpu_index=None):
                 continue
             selector = selector_by_index.get(index, str(index))
             actual = applied_clocks.get(selector, applied_clocks.get(str(index)))
+            if actual is None and applied_clocks:
+                raise RuntimeError(f"could not verify the locked clock written to GPU {index}")
             if actual is not None and int(float(actual)) != int(mhz):
                 print(f"warning: GPU {index} driver reported locked clock {actual} MHz after writing {mhz} MHz; the driver may clamp or quantise clock limits")
     entries = {selector_by_index.get(index, str(index)): mhz for index in indices if index is not None}
@@ -4667,11 +4675,12 @@ def merge_persistent_gpu_entries(existing_entries, selector_by_index, new_entrie
 
 def parse_gpu_indices(value, rows):
     available = [row["index"] for row in rows]
-    if value in {None, "all"}:
+    text = str(value).strip().lower() if value is not None else ""
+    if value is None or text == "all":
         return available
-    if str(value).strip() == "":
+    if not text:
         raise SystemExit("error: --gpu-index must not be empty; omit it or use all")
-    parts = [part.strip() for part in str(value).split(",")]
+    parts = [part.strip() for part in text.split(",")]
     if any(not part for part in parts):
         raise SystemExit("error: --gpu-index must not contain empty entries")
     try:
@@ -7531,7 +7540,7 @@ def memory_copy_benchmark(size_mib=64, min_seconds=0.5, max_passes=10000, cancel
     size = int(size_mib) * 1024 * 1024
     source = bytearray(size)
     destination = bytearray(size)
-    for offset in range(0, size, 4096):
+    for offset in range(0, size, system_page_size()):
         if cancel is not None and cancel.is_set():
             raise KeyboardInterrupt
         source[offset] = 1

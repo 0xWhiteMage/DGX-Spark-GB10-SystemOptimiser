@@ -88,6 +88,16 @@ class UtilityTests(unittest.TestCase):
         self.assertIn("checkout ownership differs from the installer account", script)
         self.assertNotIn("safe.directory", script)
 
+    def test_installer_secures_and_validates_state_directory_before_metadata(self):
+        script = (MODULE_PATH.parent / "install.sh").read_text()
+        self.assertIn("prepare_state_dir()", script)
+        self.assertIn("os.lstat(path)", script)
+        self.assertIn("stat.S_ISDIR", script)
+        self.assertIn("stat_result.st_uid != 0", script)
+        self.assertIn("os.chmod(path, 0o711)", script)
+        self.assertIn('if prepare_state_dir "$state_dir"', script)
+        self.assertIn('prepare_state_dir "$state_dir" inspect', script)
+
     def test_installer_does_not_inherit_provenance_from_a_parent_git_checkout(self):
         if not mod.shutil.which("git"):
             self.skipTest("git unavailable")
@@ -655,6 +665,12 @@ class UtilityTests(unittest.TestCase):
         self.assertEqual(entry["after"]["memory_copy_mib_s"], 110.0)
         self.assertIn("+10.0%", entry["delta_text"])
 
+    def test_memory_benchmark_uses_system_page_size_for_initialisation(self):
+        with mock.patch.object(mod, "system_page_size", return_value=65536) as page_size:
+            result = mod.memory_copy_benchmark(16, min_seconds=0, max_passes=1)
+        self.assertTrue(result["ok"])
+        page_size.assert_called()
+
     def test_apply_benchmark_preserves_before_measurement_errors(self):
         args = types.SimpleNamespace(dry_run=False, benchmark=True, benchmark_command=None, benchmark_runs=1, benchmark_timeout=10, benchmark_memory_mib=16, strict_validation=True, cancel_apply=None, cpu="3000", governor="schedutil", force=False)
         measurements = [
@@ -1124,6 +1140,18 @@ class UtilityTests(unittest.TestCase):
             state_path = state_dir / "state.json"
             with mock.patch.object(mod, "STATE_DIR", state_dir), mock.patch.object(mod, "STATE_PATH", state_path), mock.patch.object(mod.os, "geteuid", return_value=0), self.assertRaisesRegex(RuntimeError, "insecure ownership or permissions"), mod.state_lock(False):
                 pass
+
+    def test_new_state_directory_uses_secure_mode_despite_umask(self):
+        if not hasattr(os, "umask"):
+            self.skipTest("POSIX umask test")
+        with tempfile.TemporaryDirectory() as temp:
+            state_dir = Path(temp) / "state"
+            old_umask = os.umask(0o002)
+            try:
+                mod.ensure_secure_state_directory(state_dir)
+            finally:
+                os.umask(old_umask)
+            self.assertEqual(state_dir.stat().st_mode & 0o777, 0o711)
 
     def test_state_lock_rejects_symlink_state_directory(self):
         if not hasattr(os, "geteuid"):
@@ -2026,6 +2054,11 @@ class UtilityTests(unittest.TestCase):
 
 
 
+    def test_gpu_index_selector_normalises_all_and_list_whitespace(self):
+        rows = [{"index": 0}, {"index": 1}]
+        self.assertEqual(mod.parse_gpu_indices(" all ", rows), [0, 1])
+        self.assertEqual(mod.parse_gpu_indices(" 0, 1 ", rows), [0, 1])
+
     def test_apply_gpu_can_target_one_pcie_gpu_and_capture_its_clock(self):
         with tempfile.TemporaryDirectory() as directory:
             unit = Path(directory) / "gpu.service"
@@ -2165,6 +2198,11 @@ class UtilityTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory, mock.patch.object(mod, "GPU_UNIT", Path(directory) / "gpu.service"), mock.patch.object(mod, "LEGACY_GPU_UNIT", Path(directory) / "legacy.service"), mock.patch.object(mod.shutil, "which", return_value="/usr/bin/nvidia-smi"), mock.patch.object(mod, "nvidia_gpu_inventory", return_value=rows), mock.patch.object(mod, "gpu_locked_clocks", side_effect=[{"0": 0}, {"0": 2000}]), mock.patch.object(mod, "unit_exists", return_value=False), mock.patch.object(mod, "run_change"), contextlib.redirect_stdout(output):
             mod.apply_gpu(1800, False, {}, gpu_index=None)
         self.assertIn("reported locked clock 2000 MHz after writing 1800 MHz", output.getvalue())
+
+    def test_apply_gpu_requires_post_write_clock_row_when_queryable(self):
+        rows = [{"index": 0, "name": "RTX 3090", "max_graphics_clock": 3000}]
+        with tempfile.TemporaryDirectory() as directory, mock.patch.object(mod, "GPU_UNIT", Path(directory) / "gpu.service"), mock.patch.object(mod, "LEGACY_GPU_UNIT", Path(directory) / "legacy.service"), mock.patch.object(mod.shutil, "which", return_value="/usr/bin/nvidia-smi"), mock.patch.object(mod, "nvidia_gpu_inventory", return_value=rows), mock.patch.object(mod, "gpu_locked_clocks", side_effect=[{"0": 0}, {"1": 0}]), mock.patch.object(mod, "unit_exists", return_value=False), mock.patch.object(mod, "run_change"), contextlib.redirect_stdout(io.StringIO()), self.assertRaisesRegex(RuntimeError, "could not verify"):
+            mod.apply_gpu(1800, False, {}, gpu_index=None)
 
     def test_apply_power_requires_post_write_inventory_verification(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -2560,6 +2598,8 @@ AC Power:
         high = dict(row, power_cap_max=350.0)
         with self.assertRaisesRegex(SystemExit, "factory default"):
             mod.amd_power_cap_plan("310", [high])
+        with self.assertRaisesRegex(SystemExit, "factory default"):
+            mod.amd_power_cap_plan("303.000001", [row])
 
         missing_default = dict(row)
         missing_default.pop("power_cap_default")
