@@ -839,6 +839,17 @@ def unit_state(unit):
     return {"enabled": enabled, "active": active}
 
 
+def disable_unit_now(unit, dry_run):
+    result = run_change(["systemctl", "disable", "--now", unit], dry_run, check=False)
+    if dry_run or not isinstance(result, subprocess.CompletedProcess) or result.returncode:
+        return result
+    if unit_state(unit).get("enabled") == "enabled-runtime":
+        runtime_result = run_change(["systemctl", "disable", "--runtime", unit], dry_run, check=False)
+        if isinstance(runtime_result, subprocess.CompletedProcess) and runtime_result.returncode:
+            return runtime_result
+    return result
+
+
 def apt_install(packages, dry_run):
     if not shutil.which("apt-get"):
         raise RuntimeError("apt-get is required; install these packages manually: " + ", ".join(packages))
@@ -1624,6 +1635,12 @@ def validate_ssh_via(args):
     jump = getattr(args, "ssh_via", None)
     if jump is not None and not str(jump).strip():
         raise SystemExit("error: --ssh-via must not be empty")
+    if jump:
+        _user, hostname = split_ssh_target(str(jump))
+        if any(char.isspace() for char in str(jump)) or str(jump).startswith("@") or not hostname or "," in str(jump):
+            raise SystemExit("error: invalid SSH relay target; use user@host or [user@host]:port")
+        if not bracketed_ssh_target_parts(str(jump)) and ":" in hostname and not literal_ip(hostname):
+            raise SystemExit("error: invalid SSH relay target; use [host]:port for a custom port")
     if jump and getattr(args, "ssh_password_auth", False):
         raise SystemExit("error: --ssh-via requires key/agent SSH authentication; password mode is direct-host only")
 
@@ -1846,6 +1863,15 @@ def validate_remote_target(args):
     if remote_probe_is_local_machine(info):
         raise SystemExit(f"error: remote target {host} appears to be this machine; use local apply instead of SSH so rollback state cannot deadlock")
     sudo_secret = sudo_password_value(args)
+    if (
+        getattr(args, "command", None) != "status"
+        and not getattr(args, "dry_run", False)
+        and not remote_probe_is_root(info)
+        and not info.get("sudo_nopasswd", False)
+        and not sudo_secret
+        and not sys.stdin.isatty()
+    ):
+        raise SystemExit(f"error: remote target {host} requires a sudo password but this session is noninteractive; configure passwordless sudo or use --sudo-password")
     if (
         getattr(args, "command", None) != "status"
         and not getattr(args, "dry_run", False)
@@ -2144,6 +2170,11 @@ def stream_ssh_lines(host, remote_command, password, line_callback, input_text=N
                 process.wait(timeout=1)
             except subprocess.TimeoutExpired:
                 pass
+        while True:
+            try:
+                lines.get_nowait()
+            except queue.Empty:
+                break
         reader_thread.join(timeout=1)
 
     deadline = time.monotonic() + timeout if timeout else None
@@ -2173,6 +2204,47 @@ def stream_ssh_lines(host, remote_command, password, line_callback, input_text=N
         if process.poll() is None:
             stop_process()
         raise
+
+
+def terminate_process_group(process):
+    try:
+        os.killpg(process.pid, signal.SIGTERM)
+    except (ProcessLookupError, PermissionError, OSError):
+        try:
+            process.terminate()
+        except ProcessLookupError:
+            pass
+    try:
+        process.wait(timeout=1)
+    except subprocess.TimeoutExpired:
+        try:
+            os.killpg(process.pid, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError, OSError):
+            try:
+                process.kill()
+            except ProcessLookupError:
+                pass
+        try:
+            process.wait(timeout=1)
+        except subprocess.TimeoutExpired:
+            pass
+
+
+def run_ssh_isolated(command, input_data=None, timeout=None, **kwargs):
+    popen_kwargs = dict(kwargs)
+    if input_data is not None:
+        popen_kwargs["stdin"] = subprocess.PIPE
+    process = subprocess.Popen(command, start_new_session=True, **popen_kwargs)
+    try:
+        process.communicate(input=input_data, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        terminate_process_group(process)
+        try:
+            process.communicate(timeout=1)
+        except subprocess.TimeoutExpired:
+            pass
+        raise
+    return subprocess.CompletedProcess(command, process.returncode)
 
 
 def cleanup_remote_script(host, remote_path, password, strict_known=False, jump=None):
@@ -2263,7 +2335,11 @@ def remote_apply(host, targets, args, line_callback=None, strict_known=None):
                     if index == 0:
                         print(f"+ ssh {host}: apply {', '.join(targets)} one target at a time", flush=True)
                     input_data = (sudo_secret + "\n").encode() if sudo_password else None
-                    result = subprocess.run(ssh_command(host, remote_command, tty=tty, password=password, strict_known=strict_known, jump=jump), input=input_data, check=False, timeout=remote_apply_timeout(target_group, args), **ssh_kwargs(password))
+                    ssh_argv = ssh_command(host, remote_command, tty=tty, password=password, strict_known=strict_known, jump=jump)
+                    if tty:
+                        result = subprocess.run(ssh_argv, input=input_data, check=False, timeout=remote_apply_timeout(target_group, args), **ssh_kwargs(password))
+                    else:
+                        result = run_ssh_isolated(ssh_argv, input_data=input_data, timeout=remote_apply_timeout(target_group, args), **ssh_kwargs(password))
                     returncode = result.returncode
             except BaseException:
                 recover_interrupted_target(target_label)
@@ -2320,7 +2396,11 @@ def remote_undo(host, targets, args, interrupted=False, strict_known=None):
             returncode = stream_ssh_lines(host, remote_command, password, lambda line: print(line, flush=True), sudo_secret + "\n", strict_known=strict_known, jump=jump, timeout=1800)
         else:
             tty = not args.dry_run and sys.stdin.isatty()
-            result = subprocess.run(ssh_command(host, remote_command, tty=tty, password=password, strict_known=strict_known, jump=jump), check=False, timeout=1800, **ssh_kwargs(password))
+            ssh_argv = ssh_command(host, remote_command, tty=tty, password=password, strict_known=strict_known, jump=jump)
+            if tty:
+                result = subprocess.run(ssh_argv, check=False, timeout=1800, **ssh_kwargs(password))
+            else:
+                result = run_ssh_isolated(ssh_argv, timeout=1800, **ssh_kwargs(password))
             returncode = result.returncode
         if returncode:
             raise RuntimeError(f"remote undo failed on {host} ({returncode})")
@@ -2340,12 +2420,14 @@ def remote_status(host, password=None, jump=None):
 
 
 def split_cluster_hosts(value):
-    if not value:
+    if value is None or value == []:
         return []
     if isinstance(value, (list, tuple)):
         raw = [str(item).strip() for item in value]
     else:
-        raw = [part.strip() for part in re.split(r"[,]+", str(value))]
+        raw = [part.strip() for part in str(value).split(",")]
+    if any(not item for item in raw):
+        raise SystemExit("error: --hosts must not contain empty entries")
     hosts = []
     for item in raw:
         if item and item not in hosts:
@@ -2366,6 +2448,14 @@ def normalize_cluster_host(value, args):
         user = getattr(args, "ssh_user", None) or getpass.getuser()
         return ssh_target_with_user(value, user)
     return value
+
+
+def cluster_hosts_need_user(value):
+    for item in split_cluster_hosts(value):
+        user, hostname = split_ssh_target(item)
+        if user is None and literal_ip(hostname):
+            return True
+    return False
 
 
 def manual_cluster_hosts(args):
@@ -2853,6 +2943,11 @@ def validate_tune_options(args):
     validate_benchmark_options(args)
     parse_mac_power(getattr(args, "mac_power", "high"))
     parse_amd_power(getattr(args, "amd_power", "high"))
+    parse_amd_power_cap_value(getattr(args, "amd_power_cap", "90%"))
+    parse_intel_power_cap_value(getattr(args, "intel_power_cap", "90%"))
+    parse_amd_device_selector(getattr(args, "amd_device", "all"))
+    if normalized_intel_device_selector(getattr(args, "intel_device", "all")) is None:
+        raise SystemExit("error: --intel-device must be all or comma-separated PCI addresses such as 0000:03:00.0 or 03:00.0")
     parse_linux_power(getattr(args, "linux_power", "performance"))
     if getattr(args, "coherent_mode", None) not in {None, "numa", "driver"}:
         raise SystemExit("error: --coherent-mode must be numa or driver")
@@ -3158,6 +3253,7 @@ def amd_gpu_inventory():
                 hwmon=hwmon,
                 power_cap_path=cap if cap.exists() else None,
                 power_cap=sysfs_watts(hwmon / "power1_cap"),
+                power_cap_micro=sysfs_int(hwmon / "power1_cap"),
                 power_cap_min=sysfs_watts(hwmon / "power1_cap_min"),
                 power_cap_max=sysfs_watts(hwmon / "power1_cap_max"),
                 power_cap_default=sysfs_watts(hwmon / "power1_cap_default"),
@@ -3450,8 +3546,8 @@ def parse_amd_device_selector(selector="all"):
     text = str("all" if selector is None else selector).strip().lower()
     if text in {"all", "*"}:
         return None
-    wanted = [part.strip() for part in text.split(",") if part.strip()]
-    if not wanted or any(not re.fullmatch(r"card[0-9]+", name) for name in wanted):
+    wanted = [part.strip() for part in text.split(",")]
+    if not wanted or any(not name for name in wanted) or any(not re.fullmatch(r"card[0-9]+", name) for name in wanted):
         raise SystemExit("error: --amd-device must be all or a comma-separated list such as card0,card1")
     if len(wanted) != len(set(wanted)):
         raise SystemExit("error: --amd-device must not contain duplicate GPU names")
@@ -3605,7 +3701,8 @@ def apply_amd_power_cap(dry_run, state, args):
     plan = amd_power_cap_plan(getattr(args, "amd_power_cap", "90%"), selected or [])
     originals = {}
     for row in selected:
-        originals[str(row["power_cap_path"])] = round((row.get("power_cap") or 0) * 1_000_000)
+        micro = row.get("power_cap_micro")
+        originals[str(row["power_cap_path"])] = int(micro) if isinstance(micro, int) and not isinstance(micro, bool) and micro > 0 else round((row.get("power_cap") or 0) * 1_000_000)
     remember_original_mapping(state, "amd_power_caps", originals)
     for row in selected:
         write_change(row["power_cap_path"], str(plan[row["card"]]) + "\n", dry_run)
@@ -3642,9 +3739,15 @@ def normalized_intel_device_selector(value):
         return None
     if text in {"all", "*"}:
         return []
-    names = [part for part in re.split(r"[,\s]+", text) if part]
-    if len(names) != len(set(names)) or not all(re.fullmatch(r"(?:[0-9a-f]+:)?[0-9a-f]{2}:[0-9a-f]{2}\.[0-7]", name) for name in names):
+    names = [part.strip() for part in text.split(",")]
+    if not names or any(not name for name in names) or len(names) != len(set(names)) or not all(re.fullmatch(r"(?:[0-9a-f]+:)?[0-9a-f]{2}:[0-9a-f]{2}\.[0-7]", name) for name in names):
         return None
+    for position, name in enumerate(names):
+        for other in names[position + 1:]:
+            full = normalized_pci_bus_id(name) if name.count(":") == 2 else normalized_pci_bus_id(other)
+            short = name if name.count(":") == 1 else other if other.count(":") == 1 else ""
+            if full and short and full.endswith(short):
+                return None
     return names
 
 
@@ -3983,7 +4086,7 @@ def apply_time(dry_run, state):
     if unit_exists(chrony_unit) and chrony_unit in preexisting_chrony:
         remember(state, f"service.{chrony_unit}", preexisting_chrony_state[chrony_unit])
     if unit_exists("systemd-timesyncd.service"):
-        result = run_change(["systemctl", "disable", "--now", "systemd-timesyncd.service"], dry_run, check=False)
+        result = disable_unit_now("systemd-timesyncd.service", dry_run)
         if isinstance(result, subprocess.CompletedProcess) and result.returncode:
             raise RuntimeError(f"could not disable systemd-timesyncd.service ({result.returncode})")
     if unit_exists(chrony_unit):
@@ -4154,7 +4257,7 @@ def apply_gpu_uncapped(dry_run, state=None, gpu_index=None):
         if smi or dry_run:
             run_change(command, dry_run)
     for unit in (GPU_UNIT, LEGACY_GPU_UNIT):
-        run_change(["systemctl", "disable", "--now", unit.name], dry_run, check=False)
+        disable_unit_or_raise(unit.name, dry_run)
         remove_path(unit, dry_run)
     run_change(["systemctl", "daemon-reload"], dry_run)
     print("GPU clock cap removed; firmware, power, and thermal limits still apply")
@@ -4254,8 +4357,11 @@ def parse_gpu_indices(value, rows):
         return available
     if str(value).strip() == "":
         raise SystemExit("error: --gpu-index must not be empty; omit it or use all")
+    parts = [part.strip() for part in str(value).split(",")]
+    if any(not part for part in parts):
+        raise SystemExit("error: --gpu-index must not contain empty entries")
     try:
-        selected = [int(part.strip()) for part in str(value).split(",") if part.strip()]
+        selected = [int(part) for part in parts]
     except ValueError:
         raise SystemExit("error: --gpu-index must be a comma-separated list of GPU indices") from None
     unknown = [index for index in selected if index not in available]
@@ -4535,7 +4641,7 @@ def apply_cpu_uncapped(dry_run, state):
         remember(state, f"service.{CPU_UNIT.name}", unit_state(CPU_UNIT.name))
     remember_file_original(state, CPU_UNIT)
     remember_file_original(state, CPU_HELPER)
-    run_change(["systemctl", "disable", "--now", CPU_UNIT.name], dry_run, check=False)
+    disable_unit_or_raise(CPU_UNIT.name, dry_run)
     remove_path(CPU_UNIT, dry_run)
     remove_path(CPU_HELPER, dry_run)
     failures = []
@@ -4587,7 +4693,8 @@ def apply_cpu(mhz, governor, force, dry_run, state, strict_validation=False):
     write_change(CPU_UNIT, cpu_unit_text(mhz, governor), dry_run)
     print(f"+ cap CPU P-cores at {mhz} MHz; set governor to {governor}")
     run_change(["systemctl", "daemon-reload"], dry_run)
-    run_change(["systemctl", "enable", "--now", CPU_UNIT.name], dry_run)
+    run_change(["systemctl", "enable", CPU_UNIT.name], dry_run)
+    run_change(["systemctl", "restart", CPU_UNIT.name], dry_run)
     if mhz < 2808:
         print("warning: below 2808 MHz hot threads can migrate to E-cores")
 
@@ -5108,7 +5215,7 @@ def main():
             active = pressure and (pressure_count >= 2 or emergency)
 
             for pid, (term_time, start_time) in list(terminated.items()):
-                if not same_process(pid, start_time):
+                if not same_process(pid, start_time) or now - term_time >= 30.0:
                     terminated.pop(pid, None)
                 elif now - term_time >= TERM_GRACE_SECONDS and active and KILL_ENABLED:
                     if signal_process(pid, signal.SIGKILL):
@@ -5885,6 +5992,17 @@ def apply_protect(dry_run, state):
     print("note: MemoryMin/CPUWeight/IOWeight apply when each unit next starts; no services were restarted")
 
 
+def refuse_unmanaged_modprobe_config(path, dry_run=False):
+    if dry_run or not path.exists():
+        return
+    try:
+        existing = path.read_text(errors="ignore")
+    except OSError as exc:
+        raise RuntimeError(f"could not inspect {path}; refusing to overwrite existing module configuration: {exc}") from exc
+    if existing.strip() and not managed_by_optimiser(existing):
+        raise SystemExit(f"error: {path} already exists and is not managed by this utility; refusing to overwrite or remove user module configuration")
+
+
 def coherent_conf_content():
     return (
         "# Managed by systemoptimiser. Remove with: systemoptimiser undo driver\n"
@@ -6011,6 +6129,7 @@ def apply_driver(mode, dry_run, state):
             return False
         if not initramfs_regen_command() and not dry_run:
             raise RuntimeError("no supported initramfs regeneration tool was found; cannot restore the driver default")
+        refuse_unmanaged_modprobe_config(COHERENT_CONF, dry_run)
         remember_file_original(state, COHERENT_CONF)
         remove_path(COHERENT_CONF, dry_run)
         regenerate_initramfs(state, COHERENT_CONF, dry_run)
@@ -6019,6 +6138,14 @@ def apply_driver(mode, dry_run, state):
         return
     if not initramfs_regen_command() and not dry_run:
         raise RuntimeError("no supported initramfs regeneration tool was found; cannot persist a driver module option")
+    refuse_unmanaged_modprobe_config(COHERENT_CONF, dry_run)
+    try:
+        existing_conf = COHERENT_CONF.read_text() if COHERENT_CONF.exists() else ""
+    except OSError as exc:
+        raise RuntimeError(f"could not inspect {COHERENT_CONF}: {exc}") from exc
+    if not dry_run and existing_conf == coherent_conf_content() and coherent_mode() == "numa":
+        print("coherent memory mode is already numa and persistent")
+        return False
     remember_file_original(state, COHERENT_CONF)
     write_change(COHERENT_CONF, coherent_conf_content(), dry_run)
     regenerate_initramfs(state, COHERENT_CONF, dry_run)
@@ -6042,11 +6169,19 @@ def apply_cppc(dry_run, state):
         raise SystemExit("error: conflicting cppc_cpufreq auto_sel_mode configuration exists in " + ", ".join(str(path) for path in conflicts))
     if not initramfs_regen_command() and not dry_run:
         raise RuntimeError("no supported initramfs regeneration tool was found; cannot persist a cppc module option")
-    remember_file_original(state, CPPC_CONF)
+    refuse_unmanaged_modprobe_config(CPPC_CONF, dry_run)
     content = (
         "# Managed by systemoptimiser. Remove with: systemoptimiser undo cppc\n"
         "options cppc_cpufreq auto_sel_mode=1\n"
     )
+    try:
+        existing_conf = CPPC_CONF.read_text() if CPPC_CONF.exists() else ""
+    except OSError as exc:
+        raise RuntimeError(f"could not inspect {CPPC_CONF}: {exc}") from exc
+    if not dry_run and runtime_enabled and existing_conf == content:
+        print("cppc auto_sel_mode is already enabled and persistent")
+        return False
+    remember_file_original(state, CPPC_CONF)
     write_change(CPPC_CONF, content, dry_run)
     regenerate_initramfs(state, CPPC_CONF, dry_run)
     if runtime_enabled:
@@ -6131,7 +6266,7 @@ def apply_services(mode, keep_dashboard, refresh_time, dry_run, state):
         if prior.get("enabled") in {"static", "indirect", "generated", "transient", "alias", "linked", "linked-runtime", "masked", "masked-runtime"}:
             result = run_change(["systemctl", "stop", unit], dry_run, check=False)
         else:
-            result = run_change(["systemctl", "disable", "--now", unit], dry_run, check=False)
+            result = disable_unit_now(unit, dry_run)
         if isinstance(result, subprocess.CompletedProcess) and result.returncode:
             raise RuntimeError(f"could not disable {unit} ({result.returncode}); service reduction is incomplete")
     apply_firmware_refresh(refresh_time, dry_run, state)
@@ -6356,8 +6491,47 @@ def crashkernel_active(cmdline):
     return any(part == "crashkernel" or part.startswith("crashkernel=") for part in cmdline.split())
 
 
+def grub_rebuild_command():
+    if shutil.which("update-grub"):
+        return ["update-grub"]
+    if shutil.which("grub2-mkconfig") and Path("/boot/grub2/grub.cfg").exists():
+        return ["grub2-mkconfig", "-o", "/boot/grub2/grub.cfg"]
+    if shutil.which("grub-mkconfig") and Path("/boot/grub/grub.cfg").exists():
+        return ["grub-mkconfig", "-o", "/boot/grub/grub.cfg"]
+    return None
+
+
+def kdump_recorded_grub_paths(originals):
+    grub_dir = GRUB_MAIN.parent / "grub.d"
+    paths = []
+    for key in originals or {}:
+        if not key.startswith("file."):
+            continue
+        path = Path(key[5:])
+        if path == GRUB_MAIN or (path.parent == grub_dir and path.suffix == ".cfg"):
+            paths.append(path)
+    return paths
+
+
 def apply_kdump(dry_run, state):
     service = "kdump-tools.service"
+    grub_paths = [GRUB_MAIN]
+    grub_dir = GRUB_MAIN.parent / "grub.d"
+    try:
+        grub_paths.extend(sorted(grub_dir.glob("*.cfg")))
+    except OSError:
+        pass
+    planned_grub = []
+    for path in dict.fromkeys(grub_paths):
+        if not path.exists():
+            continue
+        original = require_text_capture(remember_file_original(state, path), path)
+        updated, changed = strip_crashkernel_from_grub(original)
+        if changed:
+            planned_grub.append((path, updated))
+    rebuild = grub_rebuild_command()
+    if planned_grub and not rebuild and not dry_run:
+        raise RuntimeError("no supported GRUB regeneration command was found; refusing to change crashkernel boot configuration")
     service_seen = unit_exists(service)
     service_changed = False
     if service_seen:
@@ -6365,26 +6539,17 @@ def apply_kdump(dry_run, state):
         remember(state, f"service.{service}", prior)
         service_changed = prior.get("enabled") != "disabled" or prior.get("active") in {"active", "activating"}
         if service_changed:
-            run_change(["systemctl", "disable", "--now", service], dry_run)
+            result = disable_unit_now(service, dry_run)
+            if isinstance(result, subprocess.CompletedProcess) and result.returncode:
+                raise RuntimeError(f"could not disable {service} ({result.returncode})")
         else:
             print(f"skip {service}: already disabled and inactive")
     grub_changed = False
-    grub_paths = [GRUB_MAIN]
-    grub_dir = GRUB_MAIN.parent / "grub.d"
-    try:
-        grub_paths.extend(sorted(grub_dir.glob("*.cfg")))
-    except OSError:
-        pass
-    for path in dict.fromkeys(grub_paths):
-        if not path.exists():
-            continue
-        original = require_text_capture(remember_file_original(state, path), path)
-        updated, changed = strip_crashkernel_from_grub(original)
-        if changed:
-            write_change(path, updated, dry_run)
-            grub_changed = True
+    for path, updated in planned_grub:
+        write_change(path, updated, dry_run)
+        grub_changed = True
     if grub_changed:
-        run_change(["update-grub"], dry_run, timeout=600)
+        run_change(rebuild or ["update-grub"], dry_run, timeout=600)
     cmdline = ""
     try:
         cmdline = Path("/proc/cmdline").read_text()
@@ -6440,7 +6605,10 @@ def split_names(values):
         values = [values]
     names = []
     for value in values or []:
-        names.extend(part.strip() for part in value.split(",") if part.strip())
+        parts = [part.strip() for part in value.split(",")]
+        if any(not part for part in parts):
+            raise SystemExit("error: --skip must not contain empty entries")
+        names.extend(parts)
     return [canonical_name(name) for name in names]
 
 
@@ -6502,9 +6670,9 @@ def services_affected_text(args):
     return ", ".join(groups)
 
 
-TOKEN_RATE_LABEL_RE = re.compile(r"(?:tokens?[_ -]*(?:per[_ -]*sec(?:ond)?|/s(?:ec)?)|tok/s(?:ec)?)(?!\w)\s*[:=]?\s*([0-9]+(?:\.[0-9]+)?)", re.IGNORECASE)
-TOKEN_RATE_JSON_RE = re.compile(r'"(?:tokens_per_second|tokens_per_sec|decode_tokens_per_second|tps)"\s*:\s*([0-9]+(?:\.[0-9]+)?)', re.IGNORECASE)
-TOKEN_RATE_NUMBER_RE = re.compile(r"([0-9]+(?:\.[0-9]+)?)\s*(?:tokens?/s(?:ec)?|tok/s(?:ec)?|tokens?\s+per\s+sec(?:ond)?)(?!\w)", re.IGNORECASE)
+TOKEN_RATE_LABEL_RE = re.compile(r"(?:tokens?[_ -]*(?:per[_ -]*sec(?:ond)?|/s(?:ec)?)|tok/s(?:ec)?)(?!\w)\s*[:=]?\s*([0-9]+(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?)", re.IGNORECASE)
+TOKEN_RATE_JSON_RE = re.compile(r'"(?:tokens_per_second|tokens_per_sec|decode_tokens_per_second|tps)"\s*:\s*([0-9]+(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?)', re.IGNORECASE)
+TOKEN_RATE_NUMBER_RE = re.compile(r"([0-9]+(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?)\s*(?:tokens?/s(?:ec)?|tok/s(?:ec)?|tokens?\s+per\s+sec(?:ond)?)(?!\w)", re.IGNORECASE)
 BENCHMARK_DELAYED_TARGETS = {"time", "display", "headless", "driver", "cppc", "amdmem", "kdump", "protect", "firmware"}
 
 
@@ -6524,8 +6692,8 @@ def parse_explicit_tokens_per_second(text):
         for pattern in (TOKEN_RATE_JSON_RE, TOKEN_RATE_LABEL_RE, TOKEN_RATE_NUMBER_RE):
             match = pattern.search(line)
             if match:
-                value = float(match.group(1))
-                if value > 0:
+                value = numeric_field(match.group(1))
+                if value is not None and value > 0:
                     return value
     return None
 
@@ -6536,9 +6704,9 @@ def parse_tokens_per_second(text):
         return explicit
     lines = [line.strip() for line in str(text or "").splitlines() if line.strip()]
     for line in reversed(lines):
-        if re.fullmatch(r"[0-9]+(?:\.[0-9]+)?", line):
-            value = float(line)
-            if value > 0:
+        if re.fullmatch(r"[0-9]+(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?", line):
+            value = numeric_field(line)
+            if value is not None and value > 0:
                 return value
     return None
 
@@ -6651,6 +6819,9 @@ def run_benchmark_shell(command, timeout, cancel=None):
     return subprocess.CompletedProcess(argv, process.returncode, stdout, stderr)
 
 
+_NVIDIA_LOAD_QUERY_KEYS = {}
+
+
 def nvidia_load_metrics(smi):
     if not smi:
         return {}
@@ -6659,7 +6830,8 @@ def nvidia_load_metrics(smi):
         ["index", "power.draw", "utilization.gpu", "temperature.gpu", "clocks.current.graphics", "memory.used"],
         ["index", "power.draw", "utilization.gpu", "memory.used"],
     )
-    for keys in key_rows:
+    cached_keys = _NVIDIA_LOAD_QUERY_KEYS.get(smi)
+    for keys in ([cached_keys] if cached_keys else key_rows):
         result = probe([smi, "--query-gpu=" + ",".join(keys), "--format=csv,noheader,nounits"], timeout=5)
         if getattr(result, "returncode", 0) or not result.stdout.strip():
             continue
@@ -6683,6 +6855,7 @@ def nvidia_load_metrics(smi):
                 "memory_used_mib": value_for("memory.used"),
                 "fan_speed": value_for("fan.speed") if "fan.speed" in keys else None,
             }
+        _NVIDIA_LOAD_QUERY_KEYS[smi] = keys
         return rows
     return {}
 
@@ -6765,7 +6938,7 @@ def run_monitored(operation):
     finally:
         elapsed = time.perf_counter() - started
         stop.set()
-        thread.join()
+        thread.join(timeout=2)
         try:
             samples.append(benchmark_telemetry_snapshot())
         except Exception as exc:  # noqa: BLE001
@@ -6842,7 +7015,7 @@ def combine_telemetry_summaries(summaries):
     return combined
 
 
-def memory_copy_benchmark(size_mib=64, min_seconds=0.5, max_passes=10000, cancel=None):
+def memory_copy_benchmark(size_mib=64, min_seconds=0.5, max_passes=10000, cancel=None, keepalive=None):
     size = int(size_mib) * 1024 * 1024
     source = bytearray(size)
     destination = bytearray(size)
@@ -6860,6 +7033,8 @@ def memory_copy_benchmark(size_mib=64, min_seconds=0.5, max_passes=10000, cancel
             break
     elapsed = max(time.perf_counter() - started, 0.000001)
     copied = size * passes
+    if keepalive is not None:
+        keepalive.extend((source, destination))
     return {"ok": True, "copy_mib_s": copied / elapsed / (1024 * 1024), "seconds": elapsed, "passes": passes, "size_mib": int(size_mib)}
 
 
@@ -6869,7 +7044,8 @@ def run_builtin_benchmark(size_mib=64, cancel=None):
     if available_kib is not None and available_kib < required_kib:
         return {"ok": False, "error": f"insufficient available memory for a safe memory-copy benchmark: need about {required_kib // 1024} MiB, have {available_kib // 1024} MiB"}
     try:
-        result, samples, _elapsed, sampler_errors = run_monitored(lambda: memory_copy_benchmark(size_mib, cancel=cancel))
+        benchmark_buffers = []
+        result, samples, _elapsed, sampler_errors = run_monitored(lambda: memory_copy_benchmark(size_mib, cancel=cancel, keepalive=benchmark_buffers))
     except (MemoryError, OSError, RuntimeError) as exc:
         return {"ok": False, "error": str(exc)}
     result["telemetry"] = benchmark_telemetry_summary(samples)
@@ -7157,7 +7333,7 @@ def save_benchmark_report(report, path=None, replace=False):
             if not replaced:
                 reports.append(report)
             payload = {"version": 1, "reports": reports[-10:]}
-            atomic_write_bytes(Path(path), (json.dumps(payload, indent=2, sort_keys=True) + "\n").encode(), 0o644)
+            atomic_write_bytes(Path(path), (json.dumps(payload, indent=2, sort_keys=True) + "\n").encode(), 0o600)
     except (OSError, TypeError, ValueError) as exc:
         print(f"warning: could not save benchmark evidence: {exc}", file=sys.stderr)
 
@@ -7239,8 +7415,7 @@ def review_messages(targets, args, cluster_mode=False):
     if boot_targets:
         warning(BOOT_RECOVERY_WARNING + ": " + ", ".join(boot_targets))
     if remote:
-        if getattr(args, "host", None) or manual_cluster_hosts(args) or getattr(args, "ssh_via", None):
-            warning(HOST_KEY_WARNING)
+        warning(HOST_KEY_WARNING)
         note(CLUSTER_PAYLOAD_WARNING)
     if cluster_mode and not args.dry_run:
         warning("Every host is probed first; noninteractive sudo must work or a verified sudo password must be set")
@@ -7368,10 +7543,12 @@ def configure_interactive_target(args):
         return
     if "," in entered:
         default_user = args.ssh_user or getpass.getuser()
-        try:
-            bare_user = input(f"SSH user for bare IPs in the list [{default_user}]: ").strip() or default_user
-        except EOFError:
-            raise SystemExit("aborted") from None
+        bare_user = default_user
+        if cluster_hosts_need_user(entered):
+            try:
+                bare_user = input(f"SSH user for bare IPs in the list [{default_user}]: ").strip() or default_user
+            except EOFError:
+                raise SystemExit("aborted") from None
         previous_user = getattr(args, "ssh_user", None)
         args.ssh_user = bare_user
         try:
@@ -7938,7 +8115,8 @@ def wizard_customise_value(args, key):
             args.intel_power_cap = entered
     except (ValueError, SystemExit) as exc:
         args.cpu, args.gpu, args.min_free_mb, args.watermark, args.oom_policy, args.oom_term_mib, args.oom_kill_mib, args.display, args.services, args.power_limit, args.thp_mode, args.mac_gpu_limit, args.mac_power, args.amd_power, args.amd_power_cap, args.amd_memory_limit, args.linux_power, args.intel_power_cap = old
-        print(f"invalid value; keeping {current}" + (f" ({exc})" if isinstance(exc, ValueError) else ""))
+        detail = str(exc).strip() or "invalid value"
+        print(f"invalid value; keeping {current} ({detail})")
 
 
 def interactive_setup(args):
@@ -9282,11 +9460,13 @@ def tui_loop(stdscr, args, specs, ssh_targets, scan_status=None):
                 set_notice("target reset to local")
             elif entered and "," in entered:
                 default_user = getattr(args, "ssh_user", None) or getpass.getuser()
-                bare_user_input = tui_text_input(stdscr, f"SSH user for bare IPs [{default_user}]")
-                if bare_user_input is None:
-                    set_notice("host list unchanged")
-                    continue
-                bare_user = bare_user_input or default_user
+                bare_user = default_user
+                if cluster_hosts_need_user(entered):
+                    bare_user_input = tui_text_input(stdscr, f"SSH user for bare IPs [{default_user}]")
+                    if bare_user_input is None:
+                        set_notice("host list unchanged")
+                        continue
+                    bare_user = bare_user_input or default_user
                 host_args = types.SimpleNamespace(hosts=entered, cluster_hosts=None, ssh_user=bare_user)
                 try:
                     tui_manual_hosts = manual_cluster_hosts(host_args)
@@ -9705,6 +9885,8 @@ def validate_experiment_values(targets, args):
             raise SystemExit("error: conflicting NVIDIA coherent-memory configuration exists in " + ", ".join(str(path) for path in conflicts))
         if not initramfs_regen_command() and (not args.dry_run or getattr(args, "strict_validation", False)):
             raise SystemExit("error: no supported initramfs regeneration tool was found; cannot persist a driver module option")
+        if not args.dry_run or getattr(args, "strict_validation", False):
+            refuse_unmanaged_modprobe_config(COHERENT_CONF)
     if "cppc" in targets:
         mode = cppc_mode()
         strict_check = not args.dry_run or getattr(args, "strict_validation", False)
@@ -9721,6 +9903,8 @@ def validate_experiment_values(targets, args):
             raise SystemExit("error: conflicting cppc_cpufreq auto_sel_mode configuration exists in " + ", ".join(str(path) for path in conflicts))
         if not initramfs_regen_command() and (not args.dry_run or getattr(args, "strict_validation", False)):
             raise SystemExit("error: no supported initramfs regeneration tool was found; cannot persist a cppc module option")
+        if not args.dry_run or getattr(args, "strict_validation", False):
+            refuse_unmanaged_modprobe_config(CPPC_CONF)
     if "intelpowercap" in targets:
         inventory = intel_gpu_inventory()
         rows = intel_power_cap_rows(inventory)
@@ -10101,13 +10285,21 @@ def apply(args):
     perform_apply(targets, args)
 
 
+def adjtimex_status_offset():
+    alignment = ctypes.alignment(ctypes.c_long)
+    long_size = ctypes.sizeof(ctypes.c_long)
+    padding = (alignment - (ctypes.sizeof(ctypes.c_int) % alignment)) % alignment
+    return ctypes.sizeof(ctypes.c_int) + padding + 4 * long_size
+
+
 def rtc_status():
     try:
         buf = ctypes.create_string_buffer(256)
         result = ctypes.CDLL(None).adjtimex(buf)
         if result < 0:
             return None, "unknown"
-        status = int.from_bytes(buf.raw[40:44], "little")
+        offset = adjtimex_status_offset()
+        status = int.from_bytes(buf.raw[offset:offset + 4], sys.byteorder)
         return bool(status & 0x40), f"0x{status:x}"
     except (AttributeError, OSError):
         return None, "unknown"
@@ -11378,6 +11570,19 @@ def cpufreq_restore_order(row, current_min=None, current_max=None):
     return order
 
 
+def disable_unit_or_raise(unit, dry_run):
+    result = disable_unit_now(unit, dry_run)
+    if isinstance(result, subprocess.CompletedProcess) and result.returncode:
+        raise RuntimeError(f"could not disable {unit} ({result.returncode})")
+
+
+def disable_managed_unit(unit, dry_run):
+    if dry_run or unit_exists(unit):
+        disable_unit_or_raise(unit, dry_run)
+    else:
+        disable_unit_now(unit, dry_run)
+
+
 def restore_service(unit, prior, dry_run):
     failures = []
     if not prior:
@@ -11394,6 +11599,7 @@ def restore_service(unit, prior, dry_run):
     if enabled == "enabled":
         checked(["systemctl", "enable", unit])
     elif enabled == "enabled-runtime":
+        checked(["systemctl", "disable", unit])
         checked(["systemctl", "enable", "--runtime", unit])
     elif enabled == "disabled":
         checked(["systemctl", "disable", unit])
@@ -11401,7 +11607,7 @@ def restore_service(unit, prior, dry_run):
         checked(["systemctl", "mask", unit])
     active = prior.get("active")
     if active in {"active", "activating"} and enabled != "masked":
-        checked(["systemctl", "start", unit])
+        checked(["systemctl", "restart", unit])
     elif active in {"inactive", "failed", "deactivating"}:
         checked(["systemctl", "stop", unit])
     return failures
@@ -11608,12 +11814,12 @@ def _undo_unlocked(args):
                     restore_services_or_raise([
                         ("systemd-timesyncd.service", originals.get("service.systemd-timesyncd.service", {})),
                     ], args.dry_run)
-                    run_change(["systemctl", "disable", "--now", chrony_unit_name()], args.dry_run, check=False)
-                if chrony_prior.get("active") == "active":
-                    run_change(["systemctl", "restart", chrony_unit], args.dry_run)
+                    disable_unit_or_raise(chrony_unit_name(), args.dry_run)
             elif target == "cpu":
                 cpu_prior = originals.get(f"service.{CPU_UNIT.name}", {})
                 cpu_recorded = "cpu_policies" in originals or file_original_key(CPU_UNIT) in originals or file_original_key(CPU_HELPER) in originals
+                if not cpu_prior:
+                    disable_managed_unit(CPU_UNIT.name, args.dry_run)
                 for path in (CPU_UNIT, CPU_HELPER):
                     if not restore_file_original(originals, path, args.dry_run):
                         if cpu_recorded:
@@ -11623,8 +11829,6 @@ def _undo_unlocked(args):
                 run_change(["systemctl", "daemon-reload"], args.dry_run)
                 if cpu_prior:
                     restore_services_or_raise([(CPU_UNIT.name, cpu_prior)], args.dry_run)
-                else:
-                    run_change(["systemctl", "disable", "--now", CPU_UNIT.name], args.dry_run, check=False)
                 cpu_failures = []
                 for name, row in originals.get("cpu_policies", {}).items():
                     if not re.fullmatch(r"policy\d+", str(name)) or not isinstance(row, dict):
@@ -11670,6 +11874,10 @@ def _undo_unlocked(args):
                     raise RuntimeError("CPU undo incomplete: " + "; ".join(cpu_failures))
             elif target == "gpu":
                 gpu_recorded = "gpu_locked_clock" in originals or "gpu_locked_clocks" in originals or any(file_original_key(unit) in originals for unit in (GPU_UNIT, LEGACY_GPU_UNIT))
+                gpu_priors = {unit.name: originals.get(f"service.{unit.name}", {}) for unit in (GPU_UNIT, LEGACY_GPU_UNIT)}
+                for unit in (GPU_UNIT, LEGACY_GPU_UNIT):
+                    if not gpu_priors[unit.name]:
+                        disable_managed_unit(unit.name, args.dry_run)
                 for unit in (GPU_UNIT, LEGACY_GPU_UNIT):
                     if not restore_file_original(originals, unit, args.dry_run):
                         if gpu_recorded:
@@ -11678,11 +11886,9 @@ def _undo_unlocked(args):
                             print(f"no recorded gpu apply for {unit}; leaving current file unchanged")
                 run_change(["systemctl", "daemon-reload"], args.dry_run)
                 for unit in (GPU_UNIT, LEGACY_GPU_UNIT):
-                    prior = originals.get(f"service.{unit.name}", {})
+                    prior = gpu_priors[unit.name]
                     if prior:
                         restore_services_or_raise([(unit.name, prior)], args.dry_run)
-                    else:
-                        run_change(["systemctl", "disable", "--now", unit.name], args.dry_run, check=False)
                 smi = shutil.which("nvidia-smi")
                 if gpu_recorded and not smi and not args.dry_run:
                     raise RuntimeError("nvidia-smi is unavailable; persistent clock rollback completed but current runtime clocks could not be restored")
@@ -11743,13 +11949,13 @@ def _undo_unlocked(args):
                     raise RuntimeError("GPU clock undo incomplete: " + "; ".join(clock_failures))
             elif target == "power":
                 power_prior = originals.get(f"service.{GPU_POWER_UNIT.name}", {})
+                if not power_prior:
+                    disable_managed_unit(GPU_POWER_UNIT.name, args.dry_run)
                 if not restore_file_original(originals, GPU_POWER_UNIT, args.dry_run):
                     print(f"no recorded power apply for {GPU_POWER_UNIT}; leaving current file unchanged")
                 run_change(["systemctl", "daemon-reload"], args.dry_run)
                 if power_prior:
                     restore_services_or_raise([(GPU_POWER_UNIT.name, power_prior)], args.dry_run)
-                else:
-                    run_change(["systemctl", "disable", "--now", GPU_POWER_UNIT.name], args.dry_run, check=False)
                 smi = shutil.which("nvidia-smi")
                 power_originals = originals.get("gpu_power_limits", {})
                 if not isinstance(power_originals, dict):
@@ -11914,10 +12120,11 @@ def _undo_unlocked(args):
                     or file_original_key(MEMORY_WATCHDOG_GUARD_DROPIN) in originals
                     or any(file_original_key(path) in originals for path in OOM_PROTECT_DROPINS.values())
                 )
+                watchdog_prior = originals.get(f"service.{MEMORY_WATCHDOG_UNIT.name}", {})
                 if oom_still_applied:
                     print("note: keeping the memory watchdog because the oom target still depends on it")
-                else:
-                    run_change(["systemctl", "disable", "--now", MEMORY_WATCHDOG_UNIT.name], args.dry_run, check=False)
+                elif not watchdog_prior:
+                    disable_managed_unit(MEMORY_WATCHDOG_UNIT.name, args.dry_run)
                 for watchdog_path in (MEMORY_WATCHDOG_UNIT, MEMORY_WATCHDOG):
                     if oom_still_applied:
                         continue
@@ -11951,6 +12158,8 @@ def _undo_unlocked(args):
                 if memory_failures:
                     raise RuntimeError("memory undo incomplete: " + "; ".join(memory_failures))
                 run_change(["systemctl", "daemon-reload"], args.dry_run, check=False)
+                if not oom_still_applied and watchdog_prior:
+                    restore_services_or_raise([(MEMORY_WATCHDOG_UNIT.name, watchdog_prior)], args.dry_run)
             elif target == "oom":
                 oom_recorded = (
                     "earlyoom_default" in originals
@@ -11983,14 +12192,12 @@ def _undo_unlocked(args):
                         if watchdog_prior:
                             restore_services_or_raise([(MEMORY_WATCHDOG_UNIT.name, watchdog_prior)], args.dry_run)
                         else:
-                            run_change(["systemctl", "disable", "--now", MEMORY_WATCHDOG_UNIT.name], args.dry_run, check=False)
+                            disable_managed_unit(MEMORY_WATCHDOG_UNIT.name, args.dry_run)
                     prior = originals.get("service.earlyoom.service", {})
                     if prior:
                         restore_services_or_raise([("earlyoom.service", prior)], args.dry_run)
-                        if prior.get("active") == "active":
-                            run_change(["systemctl", "restart", "earlyoom"], args.dry_run)
                     else:
-                        run_change(["systemctl", "disable", "--now", "earlyoom"], args.dry_run, check=False)
+                        disable_unit_or_raise("earlyoom", args.dry_run)
             elif target == "storage":
                 rule_key = file_original_key(READAHEAD_RULE)
                 has_recorded_apply = rule_key in originals or any(key.startswith("readahead_kb.") for key in originals)
@@ -12096,8 +12303,6 @@ def _undo_unlocked(args):
                 if unit_exists("docker.service"):
                     prior = originals.get("service.docker.service", {})
                     restore_services_or_raise([("docker.service", prior)], args.dry_run)
-                    if prior.get("active") == "active":
-                        run_change(["systemctl", "try-restart", "docker"], args.dry_run)
             elif target == "wifi":
                 restore_file_original(originals, WIFI_POWERSAVE_CONF, args.dry_run)
                 reapply_wifi_interfaces(args.dry_run)
@@ -12111,10 +12316,14 @@ def _undo_unlocked(args):
                     grub_paths.extend(sorted(grub_dir.glob("*.cfg")))
                 except OSError:
                     pass
-                for path in dict.fromkeys(grub_paths):
+                all_grub_paths = list(dict.fromkeys(grub_paths + kdump_recorded_grub_paths(originals)))
+                rebuild = grub_rebuild_command()
+                if any(file_original_key(path) in originals for path in all_grub_paths) and not rebuild and not args.dry_run:
+                    raise RuntimeError("no supported GRUB regeneration command was found; crashkernel rollback cannot be made boot-persistent")
+                for path in all_grub_paths:
                     grub_restored = restore_file_original(originals, path, args.dry_run) or grub_restored
                 if grub_restored:
-                    run_change(["update-grub"], args.dry_run, timeout=600)
+                    run_change(rebuild or ["update-grub"], args.dry_run, timeout=600)
                 service_prior = originals.get("service.kdump-tools.service", {})
                 restore_services_or_raise([("kdump-tools.service", service_prior)], args.dry_run)
                 if grub_restored or service_prior:
@@ -12344,7 +12553,7 @@ def build_parser():
 
     for name in ("undo", "revert", "reset"):
         undo_p = sub.add_parser(name, help="best-effort rollback of managed changes")
-        undo_p.add_argument("targets", nargs="*", help="tweak names; default is the setup set")
+        undo_p.add_argument("targets", nargs="*", help="tweak names; default is the recorded applied-target history")
         undo_p.add_argument("--dry-run", action="store_true")
         undo_p.add_argument("--host", help="SSH target, user@host or a bare IP")
         undo_p.add_argument("--ssh-user", help="SSH username when --host is a bare IP address")

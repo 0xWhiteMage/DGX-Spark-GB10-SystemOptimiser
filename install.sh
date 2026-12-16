@@ -126,9 +126,9 @@ import sys
 with open(sys.argv[3], "w", encoding="utf-8") as handle:
     handle.write(json.dumps({"revision": sys.argv[1], "branch": sys.argv[2]}) + "\n")
     handle.flush()
+    os.fchmod(handle.fileno(), 0o600)
     os.fsync(handle.fileno())
 PY
-    chmod 0600 "$metadata_tmp"
     mv "$metadata_tmp" "$state_dir/install.json"
     python3 - "$state_dir" <<'FSYNC_STATE_EOF'
 import os

@@ -127,7 +127,7 @@ sudo systemoptimiser apply macgpu macpower --dry-run --yes
 sudo systemoptimiser apply macgpu macpower --yes
 
 # Restore the first-recorded wired-limit and charger power mode.
-sudo systemoptimiser reset macgpu macpower --yes
+sudo systemoptimiser reset macgpu macpower
 ```
 
 `macgpu` accepts MiB, a percentage such as `--mac-gpu-limit 80%`, or `default`. It must leave at least 2 GiB for macOS/applications, warns below 4 GiB, and now also warns below the independent-guidance 8–16 GiB headroom band. `doctor` explains that it is a capacity unlock rather than a speed tweak and reports Low Power Mode plus active swap use. It resets at reboot. `macpower` changes only the charger power mode (`automatic`, `low`, or `high`); battery policy is unchanged, and unsupported Macs are refused when the power mode cannot be read.
@@ -141,7 +141,7 @@ systemoptimiser doctor
 # Test the measured Strix Point-style fabric-clock workaround on an affected AMD system.
 sudo systemoptimiser apply amdpower --amd-power high --dry-run --yes
 sudo systemoptimiser apply amdpower --amd-power high --yes
-sudo systemoptimiser reset amdpower --yes
+sudo systemoptimiser reset amdpower
 ```
 
 `amdpower` writes only the AMD sysfs performance level, records the original value, supports the same `--amd-device card0,card1` selection as `amdpowercap`, and normally resets at reboot. It can substantially increase power, heat, fan noise, and battery drain; benchmark tokens/sec, temperature, power, and memory-bandwidth behaviour before keeping it.
@@ -152,12 +152,12 @@ Broader AMD RDNA/RDNA3.5 experiments are explicit and reversible:
 # Inspect the power cap first; percentages are of the factory default cap.
 sudo systemoptimiser apply amdpowercap --amd-power-cap 90% --dry-run --yes
 sudo systemoptimiser apply amdpowercap --amd-power-cap 272 --yes
-sudo systemoptimiser reset amdpowercap --yes
+sudo systemoptimiser reset amdpowercap
 
 # On unified-memory Ryzen/RDNA3.5 systems, inspect the boot-time TTM/GTT plan.
 sudo systemoptimiser apply amdmem --amd-memory-limit 65% --dry-run --yes
 sudo systemoptimiser apply amdmem --amd-memory-limit 96 --yes
-sudo systemoptimiser reset amdmem --yes
+sudo systemoptimiser reset amdmem
 ```
 
 `amdpowercap` writes `power1_cap` within the driver/vBIOS-reported range, refuses cards that do not expose the factory-default and current cap needed for safety/rollback, refuses to raise a card above its factory default, accepts watts, percent, `minimum`, or `default`, and can target cards with `--amd-device card0,card1`. `minimum` means the positive driver-reported `power1_cap_min`, never a guessed hard-coded wattage. It is immediate and normally resets at reboot. The 90% starting point is only an experiment: one RX 7900 XTX measurement log found about 2.2% less decode throughput for 9.9% less board power at 272 W versus 303 W, but another card, cooler, model, engine, or prompt/decode mix can behave differently.
@@ -537,7 +537,7 @@ systemoptimiser reset cpu gpu --host user@spark
 | `amdpowercap` | `sudo systemoptimiser reset amdpowercap` | Restores exact per-card AMD microWatt power caps. |
 | `amdmem` | `sudo systemoptimiser reset amdmem` | Restores the prior managed TTM configuration and regenerates initramfs where required; reboot required. |
 | `linuxpower` | `sudo systemoptimiser reset linuxpower` | Restores the recorded power-profiles-daemon profile. |
-| `intelpowercap` | `sudo systemoptimiser reset intelpowercap` | Restores exact per-device Intel xe microWatt power limits, including a recorded disabled (`0`) state. |
+| `intelpowercap` | `sudo systemoptimiser reset intelpowercap` | Restores exact positive per-device Intel xe microWatt power limits; disabled (`0`) protection limits are deliberately unsupported. |
 | `memory` | `sudo systemoptimiser reset memory` | Restores or removes the recorded sysctl and watchdog files, then restores recorded values. |
 | `thp` | `sudo systemoptimiser reset thp` | Restores recorded transparent-hugepage modes and removes or restores the tmpfiles rule. |
 | `oom` | `sudo systemoptimiser reset oom` | Restores the prior earlyoom config/service state, watchdog kill-mode drop-in, and OOM-score drop-ins; package remains installed. |
