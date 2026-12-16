@@ -342,18 +342,22 @@ def official_git_network_env():
     git_environment_overrides = {
         "GIT_ALTERNATE_OBJECT_DIRECTORIES",
         "GIT_ASKPASS",
+        "GIT_COMMON_DIR",
         "GIT_DIR",
         "GIT_EXEC_PATH",
+        "GIT_GRAFT_FILE",
         "GIT_INDEX_FILE",
         "GIT_NAMESPACE",
         "GIT_OBJECT_DIRECTORY",
+        "GIT_REPLACE_REF_BASE",
+        "GIT_SHALLOW_FILE",
         "GIT_SSH",
         "GIT_SSH_COMMAND",
         "GIT_WORK_TREE",
         "SSH_ASKPASS",
     }
     for key in list(env):
-        if key == "GIT_CONFIG_COUNT" or key == "GIT_CONFIG_PARAMETERS" or key.startswith(("GIT_CONFIG_KEY_", "GIT_CONFIG_VALUE_")) or key in git_environment_overrides:
+        if key == "GIT_CONFIG_COUNT" or key == "GIT_CONFIG_PARAMETERS" or key.startswith(("GIT_CONFIG_KEY_", "GIT_CONFIG_VALUE_", "GIT_SSL_")) or key in git_environment_overrides:
             env.pop(key, None)
     return env
 
@@ -2478,7 +2482,7 @@ def validate_remote_plan(host, remote_path, targets, args, password, strict_know
 def remote_apply_timeout(target_group, args):
     timeout = 900
     long_package_or_firmware_targets = {"time", "oom", "firmware"}
-    initramfs_recovery_timeouts = {"driver": 1320, "cppc": 1320, "amdmem": 1920}
+    initramfs_recovery_timeouts = {"driver": 1920, "cppc": 1920, "amdmem": 1920}
     if long_package_or_firmware_targets.intersection(target_group):
         timeout = max(timeout, 2520)
     for target in target_group:
@@ -4166,9 +4170,9 @@ def ttm_in_initramfs(images=None):
 
 def initramfs_regen_command():
     if shutil.which("update-initramfs"):
-        return ["update-initramfs", "-u"]
+        return ["update-initramfs", "-u", "-k", "all"]
     if shutil.which("dracut"):
-        return ["dracut", "--force"]
+        return ["dracut", "--force", "--regenerate-all"]
     if shutil.which("mkinitcpio"):
         return ["mkinitcpio", "-P"]
     return None
@@ -4401,6 +4405,13 @@ def apply_time(dry_run, state):
     print("note: an already-latched EC is not cleared by software; shut down, remove AC power for 1-5 minutes, then boot")
     return True
 
+def validate_systemd_executable_path(path, label):
+    text = str(path)
+    if not text.startswith("/") or not re.fullmatch(r"[A-Za-z0-9_./+@:-]+", text):
+        raise RuntimeError(f"{label} path {text!r} cannot be represented safely in a persistent systemd unit")
+    return text
+
+
 def shell_exec_all_line(commands):
     actions = [f"{command} && applied=$((applied + 1)) || failed=$((failed + 1))" for command in commands]
     shell = "applied=0; failed=0; " + "; ".join(actions) + '; [ "$applied" -gt 0 ] && [ "$failed" -eq 0 ]'
@@ -4408,6 +4419,7 @@ def shell_exec_all_line(commands):
 
 
 def gpu_clock_unit_text(entries, smi_path="/usr/bin/nvidia-smi"):
+    smi_path = validate_systemd_executable_path(smi_path, "nvidia-smi")
     stops = ""
     commands = []
     for index, mhz in entries:
@@ -4819,6 +4831,7 @@ def gpu_power_unit_entries(text):
 
 
 def gpu_power_unit_text(entries, smi_path="/usr/bin/nvidia-smi"):
+    smi_path = validate_systemd_executable_path(smi_path, "nvidia-smi")
     commands = []
     for index, watts in entries:
         argv = [smi_path]
@@ -5463,7 +5476,7 @@ class Reclaimer:
 
 def process_info(pid):
     try:
-        comm = Path(f"/proc/{pid}/comm").read_text().strip()
+        comm = Path(f"/proc/{pid}/comm").read_bytes().decode("utf-8", "replace").strip()
     except OSError:
         return None
     try:
@@ -5487,7 +5500,7 @@ def process_info(pid):
 
 def process_start_time(pid):
     try:
-        return int(Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[19])
+        return int(Path(f"/proc/{pid}/stat").read_bytes().rsplit(b")", 1)[1].split()[19])
     except (OSError, ValueError, IndexError):
         return None
 
@@ -5983,7 +5996,7 @@ def regex_interval_problem(pattern):
                 in_class = False
             first = False
         elif char == "{":
-            match = re.match(r"\{(\d+(?:,\d*)?|,\d+)\}", pattern[index:])
+            match = re.match(r"\{(\d+(?:,\d*)?|,\d*)\}", pattern[index:])
             if not match:
                 return "malformed or unmatched brace interval"
             bounds = [int(part) for part in match.group(1).split(",") if part]
@@ -6006,7 +6019,7 @@ def validate_oom_regex(value, option):
     if re.search(r"\\(?:[0-9]|(?![bB])[A-Za-z])", text):
         raise SystemExit(f"error: {option} must use POSIX ERE; backreferences and Python-only alphabetic escapes are unsupported")
     if re.search(r"\[\[:|\[\[\.|\[\[=", text):
-        raise SystemExit(f"error: {option} POSIX character classes such as [[:alpha:]] are unsupported because the memory guard uses Python regex semantics")
+        raise SystemExit(f"error: {option} POSIX character classes such as [[:alpha:]] are unsupported because Python regex does not implement them")
     if re.search(r"(?:[*+?]|\{\d+(?:,\d*)?\})[?+]", text):
         raise SystemExit(f"error: {option} lazy or possessive quantifiers are unsupported because earlyoom and the memory guard use different regex engines")
     if regex_backslash_in_character_class(text):
@@ -6676,13 +6689,13 @@ def regenerate_initramfs(state, path, dry_run):
     command = initramfs_regen_command()
     if not command and not dry_run:
         raise RuntimeError("no supported initramfs regeneration tool was found")
-    command = command or ["update-initramfs", "-u"]
+    command = command or ["update-initramfs", "-u", "-k", "all"]
     try:
-        run_change(command, dry_run, timeout=600)
+        run_change(command, dry_run, timeout=900)
     except (OSError, RuntimeError):
         print(f"warning: initramfs regeneration failed; restoring {path}")
         restore_file_original((state or {}).get("originals", {}), path, dry_run)
-        run_change(command, dry_run, check=False, timeout=600)
+        run_change(command, dry_run, check=False, timeout=900)
         raise
 
 
@@ -13163,14 +13176,14 @@ def _undo_unlocked(args):
                     command = initramfs_regen_command()
                     if not command and not args.dry_run:
                         raise RuntimeError("no supported initramfs regeneration tool was found; coherent-memory rollback cannot be made boot-persistent")
-                    run_change(command or ["update-initramfs", "-u"], args.dry_run, timeout=600)
+                    run_change(command or ["update-initramfs", "-u", "-k", "all"], args.dry_run, timeout=900)
                     print("note: reboot required to restore the prior coherent-memory mode")
             elif target == "cppc":
                 if restore_file_original(originals, CPPC_CONF, args.dry_run):
                     command = initramfs_regen_command()
                     if not command and not args.dry_run:
                         raise RuntimeError("no supported initramfs regeneration tool was found; CPPC rollback cannot be made boot-persistent")
-                    run_change(command or ["update-initramfs", "-u"], args.dry_run, timeout=600)
+                    run_change(command or ["update-initramfs", "-u", "-k", "all"], args.dry_run, timeout=900)
                     print("note: reboot required to restore the prior cppc setting")
             elif target == "docker":
                 restore_file_original(originals, DOCKER_DAEMON_JSON, args.dry_run)

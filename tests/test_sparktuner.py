@@ -1270,9 +1270,9 @@ class UtilityTests(unittest.TestCase):
             state = {"originals": {mod.file_original_key(conf): None}, "applied_targets": ["driver"]}
             args = types.SimpleNamespace(host=None, dry_run=False, targets=["driver"], interrupted_rollback=False)
             commands = []
-            with mock.patch.object(mod, "COHERENT_CONF", conf), mock.patch.object(mod, "require_root"), mock.patch.object(mod, "load_state", return_value=state), mock.patch.object(mod, "save_state"), mock.patch.object(mod, "initramfs_regen_command", return_value=["dracut", "--force"]), mock.patch.object(mod, "run_change", side_effect=lambda cmd, dry, **kwargs: commands.append(cmd)), contextlib.redirect_stdout(io.StringIO()):
+            with mock.patch.object(mod, "COHERENT_CONF", conf), mock.patch.object(mod, "require_root"), mock.patch.object(mod, "load_state", return_value=state), mock.patch.object(mod, "save_state"), mock.patch.object(mod, "initramfs_regen_command", return_value=["dracut", "--force", "--regenerate-all"]), mock.patch.object(mod, "run_change", side_effect=lambda cmd, dry, **kwargs: commands.append(cmd)), contextlib.redirect_stdout(io.StringIO()):
                 mod._undo_unlocked(args)
-        self.assertEqual(commands, [["dracut", "--force"]])
+        self.assertEqual(commands, [["dracut", "--force", "--regenerate-all"]])
 
     def test_custom_oom_avoid_regex_is_grouped_when_merged_into_guard_protect(self):
         args = types.SimpleNamespace(oom_policy="backstop", oom_term_mib=None, oom_kill_mib=None, oom_prefer=None, oom_avoid="^critical$", oom_prefer_explicit=False, oom_avoid_explicit=True, oom_kill_group=False, memguard_soft_gib=8, memguard_hard_gib=3)
@@ -2237,6 +2237,14 @@ class UtilityTests(unittest.TestCase):
             mod.validate_experiment_values(["power"], args)
         self.assertIn("outside VBIOS constraints", str(raised.exception))
 
+    def test_persistent_gpu_units_reject_unrepresentable_smi_paths(self):
+        with self.assertRaisesRegex(RuntimeError, "cannot be represented safely"):
+            mod.gpu_clock_unit_text([(None, 2200)], "/opt/nvidia bin/nvidia-smi")
+        with self.assertRaisesRegex(RuntimeError, "cannot be represented safely"):
+            mod.gpu_power_unit_text([(None, 300)], "/opt/nvidia%bin/nvidia-smi")
+        with self.assertRaisesRegex(RuntimeError, "cannot be represented safely"):
+            mod.gpu_power_unit_text([(None, 300)], "opt/nvidia/bin/nvidia-smi")
+
     def test_power_unit_entries_parse_managed_commands(self):
         text = "ExecStart=/usr/bin/nvidia-smi -i 0 -pl 280\nExecStart=/usr/bin/nvidia-smi -i 2 -pl 297.5\n"
         self.assertEqual(mod.gpu_power_unit_entries(text), {"0": 280.0, "2": 297.5})
@@ -2885,7 +2893,7 @@ AC Power:
             if len(calls) == 1:
                 raise RuntimeError("regeneration failed")
             return subprocess.CompletedProcess(command, 0, "", "")
-        with mock.patch.object(mod, "initramfs_regen_command", return_value=["update-initramfs", "-u"]), mock.patch.object(mod, "run_change", side_effect=run_side_effect), mock.patch.object(mod, "restore_file_original") as restore, self.assertRaisesRegex(RuntimeError, "regeneration failed"):
+        with mock.patch.object(mod, "initramfs_regen_command", return_value=["update-initramfs", "-u", "-k", "all"]), mock.patch.object(mod, "run_change", side_effect=run_side_effect), mock.patch.object(mod, "restore_file_original") as restore, self.assertRaisesRegex(RuntimeError, "regeneration failed"):
             mod.regenerate_initramfs_portable(state, path, False)
         restore.assert_called_once_with(state["originals"], path, False)
         self.assertEqual(len(calls), 2)
@@ -4140,7 +4148,7 @@ yes
         with mock.patch.object(mod.shutil, "which", return_value="/usr/sbin/update-initramfs"), mock.patch.object(mod, "write_change") as write, mock.patch.object(mod, "run_change") as run:
             mod.apply_driver("numa", True, state)
         write.assert_called_once_with(mod.COHERENT_CONF, mod.coherent_conf_content(), True)
-        self.assertIn(["update-initramfs", "-u"], [call.args[0] for call in run.call_args_list])
+        self.assertIn(["update-initramfs", "-u", "-k", "all"], [call.args[0] for call in run.call_args_list])
 
     def test_driver_regeneration_uses_available_portable_initramfs_tool(self):
         calls = []
@@ -4150,7 +4158,7 @@ yes
             }.get(name)
         with mock.patch.object(mod.shutil, "which", side_effect=fake_which), mock.patch.object(mod, "run_change", side_effect=lambda cmd, dry, **kwargs: calls.append(cmd)):
             mod.regenerate_initramfs({}, mod.COHERENT_CONF, False)
-        self.assertEqual(calls, [["dracut", "--force"]])
+        self.assertEqual(calls, [["dracut", "--force", "--regenerate-all"]])
 
     def test_driver_requires_explicit_coherent_mode(self):
         with self.assertRaises(SystemExit):
@@ -4162,10 +4170,10 @@ yes
             cppc = Path(directory) / "cppc.conf"
             coherent.write_text("options nvidia NVreg_CoherentGPUMemoryMode=driver\n")
             cppc.write_text("options cppc_cpufreq auto_sel_mode=1\n")
-            with mock.patch.object(mod, "COHERENT_CONF", coherent), mock.patch.object(mod, "conflicting_module_option_configs", return_value=[]), mock.patch.object(mod, "initramfs_regen_command", return_value=["update-initramfs", "-u"]), self.assertRaisesRegex(SystemExit, "not managed"):
+            with mock.patch.object(mod, "COHERENT_CONF", coherent), mock.patch.object(mod, "conflicting_module_option_configs", return_value=[]), mock.patch.object(mod, "initramfs_regen_command", return_value=["update-initramfs", "-u", "-k", "all"]), self.assertRaisesRegex(SystemExit, "not managed"):
                 mod.apply_driver("numa", False, {})
             self.assertEqual(coherent.read_text(), "options nvidia NVreg_CoherentGPUMemoryMode=driver\n")
-            with mock.patch.object(mod, "CPPC_CONF", cppc), mock.patch.object(mod, "cppc_mode", return_value="N"), mock.patch.object(mod, "conflicting_module_option_configs", return_value=[]), mock.patch.object(mod, "initramfs_regen_command", return_value=["update-initramfs", "-u"]), self.assertRaisesRegex(SystemExit, "not managed"):
+            with mock.patch.object(mod, "CPPC_CONF", cppc), mock.patch.object(mod, "cppc_mode", return_value="N"), mock.patch.object(mod, "conflicting_module_option_configs", return_value=[]), mock.patch.object(mod, "initramfs_regen_command", return_value=["update-initramfs", "-u", "-k", "all"]), self.assertRaisesRegex(SystemExit, "not managed"):
                 mod.apply_cppc(False, {})
             self.assertEqual(cppc.read_text(), "options cppc_cpufreq auto_sel_mode=1\n")
 
@@ -4178,7 +4186,7 @@ yes
             mod.apply_cppc(True, state)
         write.assert_called_once()
         self.assertIn("auto_sel_mode=1", write.call_args.args[1])
-        self.assertIn(["update-initramfs", "-u"], [call.args[0] for call in run.call_args_list])
+        self.assertIn(["update-initramfs", "-u", "-k", "all"], [call.args[0] for call in run.call_args_list])
 
     def test_headless_refuses_unmanaged_fan_control_without_force(self):
         with mock.patch.object(mod, "fan_control_state", return_value=(True, ["fan.service"], False)), self.assertRaises(SystemExit):
@@ -5676,6 +5684,14 @@ yes
             "GIT_ALTERNATE_OBJECT_DIRECTORIES": "/untrusted-alternates",
             "GIT_INDEX_FILE": "/untrusted-index",
             "GIT_NAMESPACE": "untrusted",
+            "GIT_COMMON_DIR": "/untrusted-common",
+            "GIT_GRAFT_FILE": "/untrusted-graft",
+            "GIT_REPLACE_REF_BASE": "refs/untrusted-replace",
+            "GIT_SHALLOW_FILE": "/untrusted-shallow",
+            "GIT_SSL_NO_VERIFY": "1",
+            "GIT_SSL_CAINFO": "/untrusted-ca",
+            "GIT_SSL_CERT": "/untrusted-cert",
+            "GIT_SSL_KEY": "/untrusted-key",
         }
         with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(mod.os.environ, overrides, clear=False), mock.patch.object(mod.subprocess, "run", return_value=result) as run:
             mod.git_repo_probe(tmp, "status", "--porcelain")
@@ -6399,6 +6415,31 @@ yes
         info = namespace["process_info"](os.getpid())
         self.assertEqual(info["start"], namespace["process_start_time"](os.getpid()))
 
+    def test_watchdog_process_info_tolerates_non_utf8_process_names(self):
+        if mod.platform.system() != "Linux":
+            self.skipTest("requires Linux /proc")
+        namespace = {}
+        exec(mod.memory_watchdog_text(), namespace)  # nosec B102 - intentionally executes the generated watchdog for regression coverage  # noqa: S102
+        child = subprocess.Popen([
+            sys.executable,
+            "-c",
+            "import ctypes,time; ctypes.CDLL(None).prctl(15, ctypes.c_char_p(b'\\xffbad'), 0, 0, 0); time.sleep(5)",
+        ])
+        try:
+            deadline = mod.time.monotonic() + 2
+            info = None
+            while mod.time.monotonic() < deadline:
+                info = namespace["process_info"](child.pid)
+                if info and "bad" in info["comm"] and info["start"] is not None:
+                    break
+                mod.time.sleep(0.02)
+        finally:
+            child.kill()
+            child.wait()
+        self.assertIsNotNone(info)
+        self.assertIn("bad", info["comm"])
+        self.assertIsNotNone(info["start"])
+
     def test_undo_expansion_reverses_apply_order(self):
         self.assertEqual(mod.undo_expand_targets(["time", "cpu", "memory"]), ["memory", "cpu", "time"])
 
@@ -7032,6 +7073,10 @@ class PlatformCorrectnessRegressionTests(unittest.TestCase):
                 mod.validate_oom_regex(pattern, "--oom-prefer")
         self.assertEqual(mod.validate_oom_regex(r"\[worker\]\b", "--oom-prefer"), r"\[worker\]\b")
 
+    def test_oom_regex_accepts_posix_empty_upper_interval(self):
+        self.assertEqual(mod.validate_oom_regex("python{,}", "--oom-prefer"), "python{,}")
+        self.assertEqual(mod.validate_oom_regex("python{,2}", "--oom-prefer"), "python{,2}")
+
     def test_oom_regex_rejects_posix_invalid_or_oversized_brace_intervals(self):
         for pattern in (r"a{", r"a{2", r"a{}", r"a{1,2,3}", r"a{32768}", r"a{0,40000}"):
             with self.subTest(pattern=pattern), self.assertRaises(SystemExit):
@@ -7347,7 +7392,7 @@ class PlatformCorrectnessRegressionTests(unittest.TestCase):
             conf = Path(directory) / "nvidia.conf"
             conf.write_text(mod.coherent_conf_content())
             state = {}
-            with mock.patch.object(mod, "COHERENT_CONF", conf), mock.patch.object(mod, "conflicting_module_option_configs", return_value=[]), mock.patch.object(mod, "initramfs_regen_command", return_value=["update-initramfs", "-u"]), mock.patch.object(mod, "coherent_mode", return_value="numa"), mock.patch.object(mod, "write_change") as write, mock.patch.object(mod, "regenerate_initramfs") as regen, contextlib.redirect_stdout(io.StringIO()) as output:
+            with mock.patch.object(mod, "COHERENT_CONF", conf), mock.patch.object(mod, "conflicting_module_option_configs", return_value=[]), mock.patch.object(mod, "initramfs_regen_command", return_value=["update-initramfs", "-u", "-k", "all"]), mock.patch.object(mod, "coherent_mode", return_value="numa"), mock.patch.object(mod, "write_change") as write, mock.patch.object(mod, "regenerate_initramfs") as regen, contextlib.redirect_stdout(io.StringIO()) as output:
                 result = mod.apply_driver("numa", False, state)
             self.assertFalse(result)
             write.assert_not_called()
@@ -7360,7 +7405,7 @@ class PlatformCorrectnessRegressionTests(unittest.TestCase):
             conf = Path(directory) / "cppc.conf"
             conf.write_text(content)
             state = {}
-            with mock.patch.object(mod, "CPPC_CONF", conf), mock.patch.object(mod, "cppc_mode", return_value="1"), mock.patch.object(mod, "conflicting_module_option_configs", return_value=[]), mock.patch.object(mod, "initramfs_regen_command", return_value=["update-initramfs", "-u"]), mock.patch.object(mod, "write_change") as write, mock.patch.object(mod, "regenerate_initramfs") as regen, contextlib.redirect_stdout(io.StringIO()) as output:
+            with mock.patch.object(mod, "CPPC_CONF", conf), mock.patch.object(mod, "cppc_mode", return_value="1"), mock.patch.object(mod, "conflicting_module_option_configs", return_value=[]), mock.patch.object(mod, "initramfs_regen_command", return_value=["update-initramfs", "-u", "-k", "all"]), mock.patch.object(mod, "write_change") as write, mock.patch.object(mod, "regenerate_initramfs") as regen, contextlib.redirect_stdout(io.StringIO()) as output:
                 result = mod.apply_cppc(False, state)
             self.assertFalse(result)
             write.assert_not_called()
@@ -7818,8 +7863,8 @@ class PlatformCorrectnessRegressionTests(unittest.TestCase):
 
     def test_remote_apply_timeout_covers_initramfs_failure_recovery(self):
         args = types.SimpleNamespace(benchmark=False, benchmark_command=None, benchmark_runs=1, benchmark_timeout=180)
-        self.assertEqual(mod.remote_apply_timeout(["driver"], args), 1320)
-        self.assertEqual(mod.remote_apply_timeout(["cppc"], args), 1320)
+        self.assertEqual(mod.remote_apply_timeout(["driver"], args), 1920)
+        self.assertEqual(mod.remote_apply_timeout(["cppc"], args), 1920)
         self.assertEqual(mod.remote_apply_timeout(["amdmem"], args), 1920)
 
     def test_remote_undo_timeout_scales_for_boot_recovery_targets(self):
