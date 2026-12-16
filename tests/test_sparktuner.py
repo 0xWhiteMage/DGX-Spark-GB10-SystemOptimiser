@@ -2296,6 +2296,17 @@ class UtilityTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "cannot be represented safely"):
             mod.gpu_power_unit_text([(None, 300)], "opt/nvidia/bin/nvidia-smi")
 
+    def test_persistent_gpu_units_reject_insecure_existing_smi_paths(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            fake = Path(tmp) / "nvidia-smi"
+            fake.write_text("#!/bin/sh\n")
+            fake.chmod(0o755)
+            with self.assertRaisesRegex(RuntimeError, "root-owned non-writable executable"):
+                mod.gpu_clock_unit_text([(None, 2200)], str(fake))
+            with self.assertRaisesRegex(RuntimeError, "root-owned non-writable executable"):
+                mod.gpu_power_unit_text([(None, 300)], str(fake))
+        self.assertIn("ExecStart=", mod.gpu_clock_unit_text([(None, 2200)], "/missing/nvidia-smi"))
+
     def test_power_unit_entries_parse_managed_commands(self):
         text = "ExecStart=/usr/bin/nvidia-smi -i 0 -pl 280\nExecStart=/usr/bin/nvidia-smi -i 2 -pl 297.5\n"
         self.assertEqual(mod.gpu_power_unit_entries(text), {"0": 280.0, "2": 297.5})
@@ -2425,7 +2436,8 @@ class UtilityTests(unittest.TestCase):
             fake = bindir / "nvidia-smi"
             fake.write_text("#!/bin/sh\nprintf '%s\\n' \"$*\" >> " + shlex.quote(str(log)) + "\ncase \"$*\" in *GPU-a*) exit 1;; esac\n")
             fake.chmod(0o755)
-            text = mod.gpu_clock_unit_text([("GPU-a", 1800), ("GPU-b", 2200)], smi_path=str(fake))
+            with mock.patch.object(mod, "root_secure_executable", return_value=True):
+                text = mod.gpu_clock_unit_text([("GPU-a", 1800), ("GPU-b", 2200)], smi_path=str(fake))
             self.assertEqual(text.count("ExecStart="), 1)
             self.assertEqual(mod.gpu_clock_unit_entries(text), {"GPU-a": 1800, "GPU-b": 2200})
             line = next(line for line in text.splitlines() if line.startswith("ExecStart="))

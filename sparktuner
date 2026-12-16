@@ -4418,6 +4418,8 @@ def validate_systemd_executable_path(path, label):
     text = str(path)
     if not text.startswith("/") or not re.fullmatch(r"[A-Za-z0-9_./+@:-]+", text):
         raise RuntimeError(f"{label} path {text!r} cannot be represented safely in a persistent systemd unit")
+    if os.path.lexists(text) and not root_secure_executable(text):
+        raise RuntimeError(f"{label} path {text!r} is not a root-owned non-writable executable; refusing to persist it in a boot service")
     return text
 
 
