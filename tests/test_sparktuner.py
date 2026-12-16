@@ -53,6 +53,26 @@ class UtilityTests(unittest.TestCase):
         self.assertEqual((bindir / "systemoptimiser").read_text(), "unrelated user executable\n")
         self.assertIn("refusing to overwrite", result.stderr)
 
+    def test_installer_refuses_symlink_to_unrelated_same_basename(self):
+        directory = tempfile.TemporaryDirectory()
+        root = Path(directory.name)
+        for name in ("install.sh", "sparktuner"):
+            (root / name).write_text((MODULE_PATH.parent / name).read_text())
+        bindir = root / "bin"
+        state_dir = root / "state"
+        bindir.mkdir()
+        script = (root / "install.sh").read_text().replace("bindir=/usr/local/sbin", f"bindir={bindir}").replace("state_dir=/var/lib/dgxgb10tweak", f"state_dir={state_dir}")
+        (root / "install.sh").write_text(script)
+        unrelated = root / "unrelated" / "systemoptimiser"
+        unrelated.parent.mkdir()
+        unrelated.write_text("unrelated user executable\n")
+        os.symlink(unrelated, bindir / "systemoptimiser")
+        result = subprocess.run(["sh", str(root / "install.sh")], text=True, capture_output=True, check=False, timeout=20)
+        self.addCleanup(directory.cleanup)
+        self.assertNotEqual(result.returncode, 0, result.stderr)
+        self.assertTrue((bindir / "systemoptimiser").is_symlink())
+        self.assertIn("refusing to overwrite", result.stderr)
+
     def test_installer_installs_primary_command_and_project_aliases(self):
         directory, bindir, result = self.run_installer_fixture("# System Optimiser\n")
         self.addCleanup(directory.cleanup)
@@ -1059,7 +1079,7 @@ class UtilityTests(unittest.TestCase):
 
     def test_copy_remote_script_rejects_malformed_temporary_path(self):
         result = types.SimpleNamespace(returncode=0, stdout=b"__SPARKTUNER_TMP__relative\n", stderr=b"")
-        with mock.patch.object(mod, "controller_script_payload", return_value=b"#!/usr/bin/env python3\n"), mock.patch.object(mod.subprocess, "run", return_value=result), self.assertRaisesRegex(RuntimeError, "unexpected shape"):
+        with mock.patch.object(mod, "controller_script_payload", return_value=b"#!/usr/bin/env python3\n"), mock.patch.object(mod, "run_ssh_isolated", return_value=result), self.assertRaisesRegex(RuntimeError, "unexpected shape"):
             mod.copy_remote_script("user@spark")
 
     def test_modprobe_conflict_scans_vendor_and_runtime_directories(self):
@@ -1213,6 +1233,12 @@ class UtilityTests(unittest.TestCase):
             with mock.patch.object(fixture, "process_info", side_effect=info):
                 victim = fixture.select_victim({10: 20 * 1024**3, 11: 8 * 1024**3, 12: 4 * 1024**3}, 0.5)
             self.assertEqual(victim[1], 12)
+
+    def test_memory_watchdog_fallback_checks_descriptors_before_process_details(self):
+        script = mod.memory_watchdog_text()
+        scan = script.split("def scan_nvidia_fallback():", 1)[1].split("def select_victim", 1)[0]
+        self.assertLess(scan.index("if not nvidia_descriptor_present(pid):"), scan.index("info = process_info(pid)"))
+
 
     def test_memory_watchdog_fallback_uses_nvidia_descriptors(self):
         script = mod.memory_watchdog_text()
@@ -2709,7 +2735,7 @@ yes
 yes
 """
         result = types.SimpleNamespace(returncode=0, stdout=output, stderr="")
-        with mock.patch.object(mod.subprocess, "run", return_value=result):
+        with mock.patch.object(mod, "run_ssh_isolated", return_value=result):
             info = mod.ssh_probe_host("rtx.example")
         self.assertTrue(info["nvidia"])
         self.assertTrue(info["nv_powercap"])
@@ -2743,7 +2769,7 @@ yes
 yes
 """
         result = types.SimpleNamespace(returncode=0, stdout=output, stderr="")
-        with mock.patch.object(mod.subprocess, "run", return_value=result):
+        with mock.patch.object(mod, "run_ssh_isolated", return_value=result):
             info = mod.ssh_probe_host("rtx.example")
         self.assertFalse(info["nv_powercap"])
         self.assertFalse(info["nv_clock"])
@@ -2761,7 +2787,7 @@ yes
 yes
 """
         result = types.SimpleNamespace(returncode=0, stdout=output, stderr="")
-        with mock.patch.object(mod.subprocess, "run", return_value=result):
+        with mock.patch.object(mod, "run_ssh_isolated", return_value=result):
             info = mod.ssh_probe_host("rtx.example")
         self.assertTrue(info["nv_powercap"])
         self.assertTrue(info["nv_clock"])
@@ -2780,7 +2806,7 @@ yes
 yes
 """
         result = types.SimpleNamespace(returncode=0, stdout=output, stderr="")
-        with mock.patch.object(mod.subprocess, "run", return_value=result):
+        with mock.patch.object(mod, "run_ssh_isolated", return_value=result):
             info = mod.ssh_probe_host("rtx.example")
         self.assertFalse(info["nv_powercap"])
         self.assertFalse(info["nv_clock"])
@@ -2810,7 +2836,7 @@ yes
 yes
 """
         result = types.SimpleNamespace(returncode=0, stdout=output, stderr="")
-        with mock.patch.object(mod.subprocess, "run", return_value=result):
+        with mock.patch.object(mod, "run_ssh_isolated", return_value=result):
             info = mod.ssh_probe_host("mac.example")
         self.assertTrue(info["apple_silicon"])
         self.assertTrue(info["detected"])
@@ -2831,7 +2857,7 @@ yes
 yes
 """
         result = types.SimpleNamespace(returncode=0, stdout=output, stderr="")
-        with mock.patch.object(mod.subprocess, "run", return_value=result):
+        with mock.patch.object(mod, "run_ssh_isolated", return_value=result):
             info = mod.ssh_probe_host("linux.example")
         self.assertTrue(info["linux"])
         self.assertTrue(info["detected"])
@@ -2857,7 +2883,7 @@ yes
 yes
 """
         result = types.SimpleNamespace(returncode=0, stdout=output, stderr="")
-        with mock.patch.object(mod.subprocess, "run", return_value=result):
+        with mock.patch.object(mod, "run_ssh_isolated", return_value=result):
             info = mod.ssh_probe_host("amd.example")
         self.assertTrue(info["amd_power"])
         self.assertTrue(info["amd_gpu"])
@@ -2878,18 +2904,18 @@ yes
 yes
 """
         result = types.SimpleNamespace(returncode=0, stdout=output, stderr="")
-        with mock.patch.object(mod.subprocess, "run", return_value=result):
+        with mock.patch.object(mod, "run_ssh_isolated", return_value=result):
             info = mod.ssh_probe_host("amd-apu.example")
         self.assertTrue(info["amd_integrated"])
         self.assertNotIn("amd-device:", info["description"])
         sparse = types.SimpleNamespace(returncode=0, stdout=output.replace("amd-device:1506:536870912:33285996544", "amd-device:1506::"), stderr="")
-        with mock.patch.object(mod.subprocess, "run", return_value=sparse):
+        with mock.patch.object(mod, "run_ssh_isolated", return_value=sparse):
             self.assertTrue(mod.ssh_probe_host("amd-apu.example")["amd_integrated"])
         sensor = types.SimpleNamespace(returncode=0, stdout=output.replace("amd-device:1506:536870912:33285996544", "amd-device:ffff:536870912:33285996544:yes"), stderr="")
-        with mock.patch.object(mod.subprocess, "run", return_value=sensor):
+        with mock.patch.object(mod, "run_ssh_isolated", return_value=sensor):
             self.assertTrue(mod.ssh_probe_host("amd-apu.example")["amd_integrated"])
         intel = types.SimpleNamespace(returncode=0, stdout=output.replace("ttm-pages:yes", "ttm-pages:yes\nintel-powercap:yes"), stderr="")
-        with mock.patch.object(mod.subprocess, "run", return_value=intel):
+        with mock.patch.object(mod, "run_ssh_isolated", return_value=intel):
             info = mod.ssh_probe_host("intel-arc.example")
         self.assertTrue(info["intel_powercap"])
         self.assertNotIn("intel-powercap:", info["description"])
@@ -3311,7 +3337,7 @@ yes
         self.assertEqual(state["originals"][f"service.{mod.PERSISTENCE_UNIT}"]["enabled"], "disabled")
 
     def test_strict_cpu_and_memory_validation_reject_missing_kernel_interfaces(self):
-        with mock.patch.object(mod, "cpufreq_snapshot", return_value={}), self.assertRaisesRegex(RuntimeError, "cpufreq"):
+        with mock.patch.object(mod, "cpufreq_snapshot", return_value={"policy0": {"hardware_max": 2808000}}), self.assertRaisesRegex(RuntimeError, "cpufreq"):
             mod.apply_cpu(3000, "schedutil", False, True, {}, strict_validation=True)
         missing = types.SimpleNamespace(returncode=1, stdout="")
         with mock.patch.object(mod, "probe", return_value=missing), self.assertRaisesRegex(RuntimeError, "could not read"):
@@ -4526,7 +4552,7 @@ yes
 
     def test_ssh_probe_parses_linux_gb10(self):
         result = types.SimpleNamespace(returncode=0, stdout="login noise\n__SPARKTUNER_UNAME__Linux\n--HARDWARE--\nnvidia-gpu:NVIDIA GB10\n--SUDO--\nyes\n--PYTHON--\nyes\n", stderr="")
-        with mock.patch.object(mod.subprocess, "run", return_value=result):
+        with mock.patch.object(mod, "run_ssh_isolated", return_value=result):
             info = mod.ssh_probe_host("user@dgx")
         self.assertTrue(info["linux"])
         self.assertTrue(info["detected"])
@@ -4538,7 +4564,7 @@ yes
     def test_ssh_probe_parses_remote_root_uid(self):
         output = "__SPARKTUNER_UNAME__Linux\n--HARDWARE--\nnvidia-gpu:NVIDIA GB10\n--SUDO--\nno\n--PYTHON--\nyes\n--UID--\n0\n"
         result = types.SimpleNamespace(returncode=0, stdout=output, stderr="")
-        with mock.patch.object(mod.subprocess, "run", return_value=result):
+        with mock.patch.object(mod, "run_ssh_isolated", return_value=result):
             info = mod.ssh_probe_host("root@dgx")
         self.assertEqual(info["uid"], 0)
         self.assertTrue(info["python"])
@@ -4547,7 +4573,7 @@ yes
     def test_ssh_probe_parses_boot_id_without_describing_it(self):
         output = "__SPARKTUNER_UNAME__Linux\n--HARDWARE--\nboot-id:a80c3513-70a1-4ca9-898c-5afa36c46502\nnvidia-gpu:NVIDIA GB10\n--SUDO--\nyes\n--PYTHON--\nyes\n"
         result = types.SimpleNamespace(returncode=0, stdout=output, stderr="")
-        with mock.patch.object(mod.subprocess, "run", return_value=result):
+        with mock.patch.object(mod, "run_ssh_isolated", return_value=result):
             info = mod.ssh_probe_host("user@dgx")
         self.assertEqual(info["boot_id"], "a80c3513-70a1-4ca9-898c-5afa36c46502")
         self.assertNotIn("boot-id", info["description"])
@@ -4563,7 +4589,7 @@ yes
 
     def test_ssh_probe_parses_pcie_rtx_as_supported_not_gb10(self):
         result = types.SimpleNamespace(returncode=0, stdout="__SPARKTUNER_UNAME__Linux\n--HARDWARE--\nnvidia-gpu:NVIDIA GeForce RTX 4090\n--SUDO--\nyes\n--PYTHON--\nyes\n", stderr="")
-        with mock.patch.object(mod.subprocess, "run", return_value=result):
+        with mock.patch.object(mod, "run_ssh_isolated", return_value=result):
             info = mod.ssh_probe_host("user@rtx")
         self.assertTrue(info["detected"])
         self.assertTrue(info["nvidia"])
@@ -4574,7 +4600,7 @@ yes
     def test_ssh_probe_does_not_treat_dmi_nvidia_text_as_a_gpu(self):
         output = "__SPARKTUNER_UNAME__Linux\n--HARDWARE--\nWorkstation\nNVIDIA\n--SUDO--\nyes\n--PYTHON--\nyes\n"
         result = types.SimpleNamespace(returncode=0, stdout=output, stderr="")
-        with mock.patch.object(mod.subprocess, "run", return_value=result):
+        with mock.patch.object(mod, "run_ssh_isolated", return_value=result):
             info = mod.ssh_probe_host("user@linux")
         self.assertFalse(info["nvidia"])
         self.assertEqual(mod.ssh_info_kind(info), "linux-generic")
@@ -4630,12 +4656,12 @@ yes
         display = next(spec for spec in specs if spec["key"] == "display")
         self.assertEqual(display["value"], "auto")
 
-    def test_cli_manual_hosts_do_not_add_discovered_cluster_peers(self):
+    def test_cli_manual_hosts_combine_with_discovered_cluster_peers(self):
         args = types.SimpleNamespace(cluster=True, cluster_hosts=None, hosts="spark-a", ssh_user=None)
         with mock.patch.object(mod, "discover_ssh_target_details", return_value=[{"host": "spark-b"}]) as discover:
             entries = mod.cluster_candidates(args)
-        self.assertEqual([entry["host"] for entry in entries], ["spark-a"])
-        discover.assert_not_called()
+        self.assertEqual([entry["host"] for entry in entries], ["spark-a", "spark-b"])
+        discover.assert_called_once()
 
     def test_tui_reviewed_cluster_hosts_are_frozen_for_apply(self):
         args = types.SimpleNamespace(cluster=True, cluster_hosts=["spark-a", "spark-b"], hosts=None, ssh_user=None)
@@ -4646,7 +4672,7 @@ yes
 
     def test_ssh_host_key_error_tells_user_to_verify_with_normal_ssh(self):
         result = subprocess.CompletedProcess([], 255, "", "Host key verification failed.\n")
-        with mock.patch.object(mod.subprocess, "run", return_value=result), mock.patch.object(mod.shutil, "which", return_value="/usr/bin/ssh"):
+        with mock.patch.object(mod, "run_ssh_isolated", return_value=result), mock.patch.object(mod.shutil, "which", return_value="/usr/bin/ssh"):
             info = mod.ssh_probe_host("user@spark")
         self.assertIn("connect once with normal", info["error"])
 
@@ -4662,14 +4688,14 @@ yes
         remote_path = str(Path(tempfile.gettempdir()) / "sparktuner.abc123")
         stdout = f"__SPARKTUNER_TMP__{remote_path}\n".encode()
         result = types.SimpleNamespace(returncode=0, stdout=stdout, stderr=b"")
-        with mock.patch.object(mod.subprocess, "run", return_value=result):
+        with mock.patch.object(mod, "run_ssh_isolated", return_value=result):
             self.assertEqual(mod.copy_remote_script("user@dgx"), remote_path)
 
     def test_copy_remote_script_accepts_spaces_in_absolute_temp_path(self):
         remote_path = str(REMOTE_TEST_ROOT / "user dir" / "sparktuner.abc123")
         stdout = ("__SPARKTUNER_TMP__" + remote_path + "\n").encode()
         result = types.SimpleNamespace(returncode=0, stdout=stdout, stderr=b"")
-        with mock.patch.object(mod.subprocess, "run", return_value=result):
+        with mock.patch.object(mod, "run_ssh_isolated", return_value=result):
             self.assertEqual(mod.copy_remote_script("user@dgx"), remote_path)
 
     def test_ssh_candidates_read_config_and_known_hosts(self):
@@ -5424,13 +5450,37 @@ yes
         mod.record_applied_target(fresh, "memory")
         self.assertEqual(fresh["applied_targets"], ["memory"])
 
+    def test_cpu_helper_fails_unwritable_detected_p_core_policy(self):
+        script = mod.cpu_helper_text()
+        self.assertIn('$p/scaling_max_freq is not writable', script)
+        self.assertLess(script.index('hwmax=$(cat "$p/cpuinfo_max_freq")'), script.index('[ ! -w "$p/scaling_max_freq" ]'))
+        governor = script.index('if [ -r "$p/scaling_available_governors" ]; then')
+        self.assertIn('else\n        if ! printf', script[governor:script.index('# X925 reports', governor)])
+
+
+    def test_time_apply_records_all_planned_chrony_snippets_before_writing(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            main_conf = root / "chrony.conf"
+            main_conf.write_text("rtcsync\n")
+            first = root / "conf.d" / "10-one.conf"
+            second = root / "conf.d" / "20-two.conf"
+            writes = []
+            remembered = []
+            with mock.patch.object(mod, "CHRONY_CONF", main_conf), mock.patch.object(mod, "chrony_rtcsync_snippets", return_value=[first, second]), mock.patch.object(mod, "remember_file_original", side_effect=lambda state, path: "rtcsync\n"), mock.patch.object(mod, "remember", side_effect=lambda state, key, value: remembered.append((key, list(value) if isinstance(value, list) else value))), mock.patch.object(mod, "write_change", side_effect=lambda path, text, dry: writes.append(str(path))), mock.patch.object(mod, "unit_exists", return_value=True), mock.patch.object(mod, "unit_state", return_value={"enabled":"disabled","active":"inactive"}), mock.patch.object(mod.shutil, "which", return_value="/usr/sbin/chronyd"), mock.patch.object(mod, "run_change"):
+                mod.apply_time(False, {})
+        self.assertIn(("chrony_conf_d_files", [str(first), str(second)]), remembered)
+        self.assertEqual(writes[-2:], [str(first), str(second)])
+
+
     def test_undo_skips_target_without_completed_apply_history(self):
-        state = {"originals": {}, "applied_targets": []}
+        state = {"originals": {"cpu_policies": {"policy0": {}}}, "applied_targets": []}
         args = types.SimpleNamespace(targets=["cpu"], host=None, dry_run=True)
         output = io.StringIO()
         with mock.patch.object(mod, "load_state", return_value=state), mock.patch.object(mod, "run_change") as run, contextlib.redirect_stdout(output):
             mod.undo(args)
         self.assertIn("skip cpu: no completed apply is recorded", output.getvalue())
+        self.assertIn("cpu_policies", state["originals"])
         run.assert_not_called()
 
     def test_completed_apply_history_marker_is_cleared_after_undo(self):
@@ -5547,7 +5597,7 @@ yes
 
     def test_ssh_probe_reports_missing_python(self):
         result = types.SimpleNamespace(returncode=0, stdout="__SPARKTUNER_UNAME__Linux\n--HARDWARE--\nnvidia-gpu:NVIDIA GB10\n--SUDO--\nyes\n--PYTHON--\nno\n", stderr="")
-        with mock.patch.object(mod.subprocess, "run", return_value=result):
+        with mock.patch.object(mod, "run_ssh_isolated", return_value=result):
             info = mod.ssh_probe_host("user@dgx")
         self.assertFalse(info["python"])
 
@@ -5801,7 +5851,7 @@ yes
                 mod.capture_file_original(path)
 
     def test_ssh_probe_allows_slow_multi_gpu_hosts_time_to_answer(self):
-        with mock.patch.object(mod.subprocess, "run", return_value=subprocess.CompletedProcess(["ssh"], 0, "", "")) as run:
+        with mock.patch.object(mod, "run_ssh_isolated", return_value=subprocess.CompletedProcess(["ssh"], 0, "", "")) as run:
             mod.ssh_probe_host("user@spark", connect_timeout=4)
         self.assertEqual(run.call_args.kwargs["timeout"], 16)
 
@@ -6110,7 +6160,7 @@ class PlatformCorrectnessRegressionTests(unittest.TestCase):
 
     def test_probe_without_marker_fails_closed(self):
         result = subprocess.CompletedProcess([], 0, "profile noise\nLinux\n", "")
-        with mock.patch.object(mod.subprocess, "run", return_value=result):
+        with mock.patch.object(mod, "run_ssh_isolated", return_value=result):
             info = mod.ssh_probe_host("user@spark")
         self.assertFalse(info["linux"])
         self.assertIn("marker", info["error"])
@@ -6489,6 +6539,13 @@ class PlatformCorrectnessRegressionTests(unittest.TestCase):
         self.assertFalse(marker.exists())
 
 
+    def test_run_ssh_isolated_captures_stdout_and_stderr(self):
+        result = mod.run_ssh_isolated(["/bin/sh", "-c", "printf out; printf err >&2"], capture_output=True, text=True, timeout=2)
+        self.assertEqual(result.returncode, 0)
+        self.assertEqual(result.stdout, "out")
+        self.assertEqual(result.stderr, "err")
+
+
     def test_watchdog_sigterm_escalation_state_expires(self):
         script = mod.memory_watchdog_text()
         escalation = script.index("for pid, (term_time, start_time) in list(terminated.items()):")
@@ -6511,10 +6568,43 @@ class PlatformCorrectnessRegressionTests(unittest.TestCase):
         self.assertEqual(commands, [["systemctl", "disable", "--now", "example.service"]])
 
 
+    def test_cpu_uncapped_tolerates_absent_persistent_unit(self):
+        with mock.patch.object(mod, "cpufreq_snapshot", return_value={"policy0": {"hardware_max": 2808000}}), mock.patch.object(mod, "unit_exists", return_value=False), mock.patch.object(mod, "remember_file_original"), mock.patch.object(mod, "disable_unit_now", return_value=subprocess.CompletedProcess(["systemctl"], 1)) as disable, mock.patch.object(mod, "remove_path"), mock.patch.object(mod, "run_change"):
+            mod.apply_cpu_uncapped(False, {"originals": {}})
+        self.assertTrue(disable.called)
+
+
     def test_benchmark_rejects_overflowing_scientific_token_rate(self):
         self.assertIsNone(mod.parse_tokens_per_second("tokens_per_second=1e999"))
         self.assertIsNone(mod.parse_tokens_per_second("1e999"))
         self.assertEqual(mod.parse_tokens_per_second("tokens_per_second=1e2"), 100.0)
+
+
+    def test_cluster_hosts_combines_manual_and_discovered_targets(self):
+        args = types.SimpleNamespace(cluster=True, hosts="spark-manual", cluster_hosts=None, ssh_user=None)
+        discovered = [{"host": "spark-discovered", "description": "DGX Spark"}]
+        with mock.patch.object(mod, "discover_ssh_target_details", return_value=discovered):
+            entries = mod.cluster_candidates(args)
+        self.assertEqual([entry["host"] for entry in entries], ["spark-manual", "spark-discovered"])
+        self.assertEqual(entries[0]["source"], "manual")
+        self.assertEqual(entries[1]["source"], "discovered")
+
+
+    def test_dry_run_apply_does_not_require_root_owned_rollback_state(self):
+        args = types.SimpleNamespace(dry_run=True, cancel_apply=None, benchmark=False, benchmark_command=None, readahead=8192, disk=None, strict_validation=False)
+        with mock.patch.object(mod, "validate_targets_for_platform"), mock.patch.object(mod, "validate_experiment_values"), mock.patch.object(mod, "print_preflight"), mock.patch.object(mod, "load_state", side_effect=PermissionError("denied")), mock.patch.object(mod, "apply_storage", return_value=False), mock.patch.object(mod, "save_state"):
+            mod._apply_targets_unlocked(["storage"], args)
+
+
+    def test_docker_apply_accepts_daemon_without_cli(self):
+        with mock.patch.object(mod.shutil, "which", side_effect=lambda name: "/usr/bin/dockerd" if name == "dockerd" else None), mock.patch.object(mod, "unit_exists", return_value=True), mock.patch.object(mod, "unit_state", return_value={"enabled": "enabled", "active": "inactive"}), mock.patch.object(mod, "remember_file_original", return_value="{}"), mock.patch.object(mod, "docker_config_text", return_value=("{}", False, [])), mock.patch.object(mod, "docker_config_nvidia_runtime_available", return_value=True):
+            self.assertFalse(mod.apply_docker(False, {"originals": {}}))
+
+
+    def test_docker_target_is_refused_without_nvidia_platform(self):
+        args = types.SimpleNamespace(host=None, remote_hardware_kind="linux-generic")
+        with mock.patch.object(mod, "hardware_kind", return_value="linux-generic"), self.assertRaisesRegex(SystemExit, "docker hardening"):
+            mod.validate_targets_for_platform(["docker"], args)
 
 
     def test_memory_copy_keepalive_holds_buffers_for_final_telemetry_sample(self):

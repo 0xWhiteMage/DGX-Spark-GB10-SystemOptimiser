@@ -29,10 +29,15 @@ fi
 existing_project_alias() {
   path="$1"
   if [ -L "$path" ]; then
-    case "$(readlink "$path" 2>/dev/null || true)" in
-      systemoptimiser|sparktuner|aituner|*/systemoptimiser|*/sparktuner|*/aituner) return 0 ;;
-    esac
-    return 1
+    resolved="$(python3 - "$path" <<'RESOLVE_EOF'
+import os
+import sys
+
+print(os.path.realpath(sys.argv[1]))
+RESOLVE_EOF
+)"
+    [ -n "$resolved" ] && [ -f "$resolved" ] && grep -q 'System Optimiser' "$resolved" 2>/dev/null
+    return
   fi
   [ -f "$path" ] && grep -q 'System Optimiser' "$path" 2>/dev/null
 }

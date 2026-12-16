@@ -1349,6 +1349,8 @@ def validate_targets_for_platform(targets, args=None):
         raise SystemExit("error: gpu clock tuning requires a detected GB10 or PCIe NVIDIA GPU")
     if kind not in {"gb10", "nvidia-pcie"} and "persistence" in targets:
         raise SystemExit("error: persistence requires a detected NVIDIA GPU")
+    if kind not in {"gb10", "nvidia-pcie"} and "docker" in targets:
+        raise SystemExit("error: docker hardening currently installs NVIDIA container runtime defaults and requires a detected NVIDIA GPU platform")
     if kind in {"nvidia-pcie", "linux-generic", "unknown", "mac-intel"}:
         blocked = [target for target in targets if target in GB10_ONLY_TARGETS]
         if blocked:
@@ -1697,7 +1699,7 @@ def ssh_probe_error_text(error, host):
 def ssh_probe_host(host, connect_timeout=4, password=None, strict_known=False, jump=None):
     cmd = ssh_command(host, SSH_PROBE_SCRIPT, connect_timeout, password=password, strict_known=strict_known, jump=jump)
     try:
-        result = subprocess.run(cmd, text=True, errors="replace", capture_output=True, timeout=connect_timeout + 12, check=False, **ssh_kwargs(password))
+        result = run_ssh_isolated(cmd, text=True, errors="replace", capture_output=True, timeout=connect_timeout + 12, **ssh_kwargs(password))
     except (OSError, subprocess.TimeoutExpired) as exc:
         return {"host": host, "system": "", "linux": False, "detected": False, "gb10": False, "nvidia": False, "description": "", "sudo_nopasswd": False, "python": False, "error": str(exc)}
     if result.returncode:
@@ -2022,7 +2024,7 @@ def copy_remote_script(host, password=None, strict_known=False, jump=None):
     payload = controller_script_payload()
     remote_copy = "umask 077; base=${TMPDIR:-$HOME}; [ -d \"$base\" ] && [ -w \"$base\" ] || base=$HOME; tmp=$(mktemp \"$base/sparktuner.XXXXXX\") || exit 1; trap 'rm -f -- \"$tmp\"' EXIT HUP INT TERM; cat > \"$tmp\" && chmod 700 \"$tmp\" && printf \"__SPARKTUNER_TMP__%s\\n\" \"$tmp\" && trap - EXIT HUP INT TERM"
     try:
-        result = subprocess.run(ssh_command(host, remote_copy, password=password, strict_known=strict_known, jump=jump), input=payload, capture_output=True, timeout=45, check=False, **ssh_kwargs(password))
+        result = run_ssh_isolated(ssh_command(host, remote_copy, password=password, strict_known=strict_known, jump=jump), input=payload, capture_output=True, timeout=45, **ssh_kwargs(password))
     except (OSError, subprocess.TimeoutExpired) as exc:
         raise RuntimeError(f"could not copy systemoptimiser to {host}: {exc}") from exc
     stdout = result.stdout.decode(errors="ignore")
@@ -2232,11 +2234,18 @@ def terminate_process_group(process):
 
 def run_ssh_isolated(command, input_data=None, timeout=None, **kwargs):
     popen_kwargs = dict(kwargs)
+    if "input" in popen_kwargs:
+        if input_data is not None:
+            raise TypeError("input and input_data cannot both be supplied")
+        input_data = popen_kwargs.pop("input")
+    if popen_kwargs.pop("capture_output", False):
+        popen_kwargs.setdefault("stdout", subprocess.PIPE)
+        popen_kwargs.setdefault("stderr", subprocess.PIPE)
     if input_data is not None:
         popen_kwargs["stdin"] = subprocess.PIPE
     process = subprocess.Popen(command, start_new_session=True, **popen_kwargs)
     try:
-        process.communicate(input=input_data, timeout=timeout)
+        stdout, stderr = process.communicate(input=input_data, timeout=timeout)
     except subprocess.TimeoutExpired:
         terminate_process_group(process)
         try:
@@ -2244,13 +2253,13 @@ def run_ssh_isolated(command, input_data=None, timeout=None, **kwargs):
         except subprocess.TimeoutExpired:
             pass
         raise
-    return subprocess.CompletedProcess(command, process.returncode)
+    return subprocess.CompletedProcess(command, process.returncode, stdout, stderr)
 
 
 def cleanup_remote_script(host, remote_path, password, strict_known=False, jump=None):
     cleanup = "rm -f -- " + shlex.quote(remote_path)
     try:
-        result = subprocess.run(ssh_command(host, cleanup, password=password, strict_known=strict_known, jump=jump), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False, timeout=10, **ssh_kwargs(password))
+        result = run_ssh_isolated(ssh_command(host, cleanup, password=password, strict_known=strict_known, jump=jump), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=10, **ssh_kwargs(password))
     except (OSError, subprocess.TimeoutExpired) as exc:
         print(f"warning: could not remove temporary remote payload {remote_path} on {host}: {exc}", file=sys.stderr)
     else:
@@ -2264,11 +2273,10 @@ def validate_remote_plan(host, remote_path, targets, args, password, strict_know
     validation_args.strict_validation = True
     validation_argv = remote_argv(remote_path, targets, validation_args)
     validation_command = remote_shell_command(validation_argv)
-    validation = subprocess.run(
+    validation = run_ssh_isolated(
         ssh_command(host, validation_command, password=password, strict_known=strict_known, jump=jump),
         capture_output=True,
         timeout=max(60, 20 + len(targets) * 15),
-        check=False,
         **ssh_kwargs(password),
     )
     if validation.returncode:
@@ -2410,7 +2418,7 @@ def remote_undo(host, targets, args, interrupted=False, strict_known=None):
 def remote_status(host, password=None, jump=None):
     remote_path = copy_remote_script(host, password, jump=jump)
     try:
-        result = subprocess.run(ssh_command(host, remote_shell_command(["python3", remote_path, "status"]), password=password, jump=jump), check=False, timeout=90, **ssh_kwargs(password))
+        result = run_ssh_isolated(ssh_command(host, remote_shell_command(["python3", remote_path, "status"]), password=password, jump=jump), timeout=90, **ssh_kwargs(password))
         if result.returncode:
             raise RuntimeError(f"remote status failed on {host} ({result.returncode})")
     finally:
@@ -2499,7 +2507,7 @@ def cluster_candidates(args):
     manual_hosts = manual_cluster_hosts(args)
     for host in manual_hosts:
         entries.append({"host": host, "source": "manual", "strict_known": False})
-    if getattr(args, "cluster", False) and not manual_hosts:
+    if getattr(args, "cluster", False) and getattr(args, "cluster_hosts", None) is None:
         for info in discover_ssh_target_details():
             entries.append({"host": info["host"], "source": "discovered", "strict_known": True, "description": info.get("description")})
     unique = []
@@ -2540,13 +2548,12 @@ def probe_cluster_candidates(entries, args=None):
 
 def ssh_probe_sudo_with_password(host, sudo_secret, strict_known=False, jump=None, password=None):
     try:
-        result = subprocess.run(
+        result = run_ssh_isolated(
             ssh_command(host, "sudo -S -p '' true", password=password, strict_known=strict_known, jump=jump),
             input=(sudo_secret + "\n").encode(),
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
             timeout=8,
-            check=False,
             **ssh_kwargs(password),
         )
     except (OSError, subprocess.TimeoutExpired):
@@ -4060,6 +4067,8 @@ def apply_time(dry_run, state):
     if not (shutil.which("chronyd") or shutil.which("chronyc") or Path("/usr/sbin/chronyd").exists()):
         apt_install(["chrony"], dry_run)
     chrony_unit = chrony_unit_name()
+    if not dry_run and not unit_exists(chrony_unit):
+        raise RuntimeError(f"{chrony_unit} is unavailable after installing chrony; refusing to change time configuration without service management")
     if dry_run:
         print(f"+ disable rtcsync in {CHRONY_CONF}")
     else:
@@ -4073,14 +4082,15 @@ def apply_time(dry_run, state):
         replacement = disable_rtcsync_text(original or "")
         if replacement != original:
             write_change(CHRONY_CONF, replacement, dry_run)
-        snippet_names = []
+        planned_snippets = []
         for snippet in chrony_rtcsync_snippets():
             snippet_original = require_text_capture(remember_file_original(state, snippet), snippet)
             snippet_replacement = disable_rtcsync_text(snippet_original)
             if snippet_replacement != snippet_original:
-                write_change(snippet, snippet_replacement, dry_run)
-                snippet_names.append(str(snippet))
-        remember(state, "chrony_conf_d_files", snippet_names)
+                planned_snippets.append((snippet, snippet_replacement))
+        remember(state, "chrony_conf_d_files", [str(snippet) for snippet, _replacement in planned_snippets])
+        for snippet, snippet_replacement in planned_snippets:
+            write_change(snippet, snippet_replacement, dry_run)
     if unit_exists("systemd-timesyncd.service"):
         remember(state, "service.systemd-timesyncd.service", unit_state("systemd-timesyncd.service"))
     if unit_exists(chrony_unit) and chrony_unit in preexisting_chrony:
@@ -4093,7 +4103,7 @@ def apply_time(dry_run, state):
         result = run_change(["systemctl", "enable", "--now", chrony_unit], dry_run, check=False)
         if isinstance(result, subprocess.CompletedProcess) and result.returncode:
             raise RuntimeError(f"could not enable {chrony_unit} ({result.returncode})")
-    run_change(["systemctl", "restart", chrony_unit], dry_run)
+        run_change(["systemctl", "restart", chrony_unit], dry_run)
     print("note: an already-latched EC is not cleared by software; shut down, remove AC power for 1-5 minutes, then boot")
 
 
@@ -4257,7 +4267,7 @@ def apply_gpu_uncapped(dry_run, state=None, gpu_index=None):
         if smi or dry_run:
             run_change(command, dry_run)
     for unit in (GPU_UNIT, LEGACY_GPU_UNIT):
-        disable_unit_or_raise(unit.name, dry_run)
+        disable_managed_unit(unit.name, dry_run)
         remove_path(unit, dry_run)
     run_change(["systemctl", "daemon-reload"], dry_run)
     print("GPU clock cap removed; firmware, power, and thermal limits still apply")
@@ -4542,7 +4552,6 @@ failed=0
 governor_failed=0
 for p in "$SYS"/policy*; do
     [ -r "$p/cpuinfo_max_freq" ] || continue
-    [ -w "$p/scaling_max_freq" ] || continue
     hwmax=$(cat "$p/cpuinfo_max_freq")
     if [ -r "$p/scaling_available_governors" ]; then
         case " $(cat "$p/scaling_available_governors") " in
@@ -4560,9 +4569,22 @@ for p in "$SYS"/policy*; do
                 governor_failed=$((governor_failed + 1))
                 ;;
         esac
+    else
+        if ! printf '%s' "$GOVERNOR" > "$p/scaling_governor" 2>/dev/null; then
+            echo "dgxgb10-cpu-cap: failed to write $p/scaling_governor" >&2
+            governor_failed=$((governor_failed + 1))
+        elif [ "$(cat "$p/scaling_governor" 2>/dev/null)" != "$GOVERNOR" ]; then
+            echo "dgxgb10-cpu-cap: $p/scaling_governor did not verify as $GOVERNOR" >&2
+            governor_failed=$((governor_failed + 1))
+        fi
     fi
     # X925 reports 3900000 kHz; A725 tops out at 2808000 kHz. Only high-max policies are P-core policies.
     if [ "$hwmax" -gt 3000000 ]; then
+        if [ ! -w "$p/scaling_max_freq" ]; then
+            echo "dgxgb10-cpu-cap: $p/scaling_max_freq is not writable" >&2
+            failed=$((failed + 1))
+            continue
+        fi
         minnow=$(cat "$p/scaling_min_freq" 2>/dev/null || echo 0)
         if [ "$minnow" -gt "$TARGET_KHZ" ]; then
             cat "$p/cpuinfo_min_freq" > "$p/scaling_min_freq" 2>/dev/null || true
@@ -4641,7 +4663,7 @@ def apply_cpu_uncapped(dry_run, state):
         remember(state, f"service.{CPU_UNIT.name}", unit_state(CPU_UNIT.name))
     remember_file_original(state, CPU_UNIT)
     remember_file_original(state, CPU_HELPER)
-    disable_unit_or_raise(CPU_UNIT.name, dry_run)
+    disable_managed_unit(CPU_UNIT.name, dry_run)
     remove_path(CPU_UNIT, dry_run)
     remove_path(CPU_HELPER, dry_run)
     failures = []
@@ -4681,6 +4703,8 @@ def apply_cpu(mhz, governor, force, dry_run, state, strict_validation=False):
     snapshot = cpufreq_snapshot()
     if snapshot:
         remember(state, "cpu_policies", snapshot)
+        if not any(row.get("hardware_max", 0) > 3000000 for row in snapshot.values()) and (not dry_run or strict_validation):
+            raise RuntimeError("no GB10 P-core cpufreq policies were found")
     elif not dry_run or strict_validation:
         raise RuntimeError("no cpufreq policies were found")
     if dry_run and not snapshot:
@@ -5086,8 +5110,10 @@ def scan_nvidia_fallback():
         if not entry.name.isdigit():
             continue
         pid = int(entry.name)
+        if not nvidia_descriptor_present(pid):
+            continue
         info = process_info(pid)
-        if info is None or not nvidia_descriptor_present(pid):
+        if info is None:
             continue
         rows.append((pid, info["vmsize"], info))
     return rows
@@ -6402,10 +6428,10 @@ def docker_config_needs_nvidia_runtime(content):
 
 
 def apply_docker(dry_run, state):
-    if not dry_run and not shutil.which("docker"):
+    docker_unit = unit_exists("docker.service")
+    if not dry_run and not (shutil.which("docker") or shutil.which("dockerd") or docker_unit):
         print("skip docker hardening: docker is not installed")
         return False
-    docker_unit = unit_exists("docker.service")
     if docker_unit:
         remember(state, "service.docker.service", unit_state("docker.service"))
     original = require_text_capture(remember_file_original(state, DOCKER_DAEMON_JSON), DOCKER_DAEMON_JSON)
@@ -9958,7 +9984,7 @@ def _apply_targets_unlocked(targets, args):
     validate_targets_for_platform(targets, args)
     validate_experiment_values(targets, args)
     print_preflight(targets, args)
-    state = load_state()
+    state = {} if args.dry_run else load_state()
     journal = []
     if not args.dry_run:
         existing_active = state.get("active_apply") or {}
@@ -11774,7 +11800,6 @@ def _undo_unlocked(args):
         print(f"\n== undo {target} ==")
         if not getattr(args, "interrupted_rollback", False) and not target_was_applied(state, target):
             print(f"skip {target}: no completed apply is recorded")
-            completed_undo_targets.append(target)
             skipped_unapplied_targets.add(target)
             continue
         failures = getattr(args, "_undo_failures", None)
@@ -11814,7 +11839,7 @@ def _undo_unlocked(args):
                     restore_services_or_raise([
                         ("systemd-timesyncd.service", originals.get("service.systemd-timesyncd.service", {})),
                     ], args.dry_run)
-                    disable_unit_or_raise(chrony_unit_name(), args.dry_run)
+                    disable_managed_unit(chrony_unit_name(), args.dry_run)
             elif target == "cpu":
                 cpu_prior = originals.get(f"service.{CPU_UNIT.name}", {})
                 cpu_recorded = "cpu_policies" in originals or file_original_key(CPU_UNIT) in originals or file_original_key(CPU_HELPER) in originals
@@ -12197,7 +12222,7 @@ def _undo_unlocked(args):
                     if prior:
                         restore_services_or_raise([("earlyoom.service", prior)], args.dry_run)
                     else:
-                        disable_unit_or_raise("earlyoom", args.dry_run)
+                        disable_managed_unit("earlyoom", args.dry_run)
             elif target == "storage":
                 rule_key = file_original_key(READAHEAD_RULE)
                 has_recorded_apply = rule_key in originals or any(key.startswith("readahead_kb.") for key in originals)
@@ -12284,6 +12309,7 @@ def _undo_unlocked(args):
                 for path in MANAGED_FILES["protect"]:
                     restore_file_original(originals, path, args.dry_run)
                 run_change(["systemctl", "daemon-reload"], args.dry_run)
+                print("note: protection rollback applies when affected units next start; no services were restarted")
             elif target == "driver":
                 if restore_file_original(originals, COHERENT_CONF, args.dry_run):
                     command = initramfs_regen_command()
