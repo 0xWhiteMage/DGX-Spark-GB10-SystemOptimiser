@@ -836,6 +836,30 @@ class UtilityTests(unittest.TestCase):
         with mock.patch.object(mod.subprocess, "Popen", return_value=StuckProcess()), mock.patch.object(mod.os, "killpg"), mock.patch.object(mod, "ACTIVE_CANCEL_EVENT", cancel), contextlib.redirect_stdout(io.StringIO()), self.assertRaises(KeyboardInterrupt):
             mod.run_change(["sleep", "999"])
 
+    def test_run_change_timeout_does_not_signal_recycled_pid_after_child_exit(self):
+        class ExitedProcess:
+            pid = 12345
+            returncode = 0
+
+            def __init__(self):
+                self.polls = 0
+                self.killed = False
+
+            def poll(self):
+                self.polls += 1
+                return None if self.polls == 1 else 0
+
+            def wait(self, timeout=None):
+                return 0
+
+            def kill(self):
+                self.killed = True
+
+        process = ExitedProcess()
+        with mock.patch.object(mod.subprocess, "Popen", return_value=process), mock.patch.object(mod.os, "killpg", side_effect=ProcessLookupError), contextlib.redirect_stdout(io.StringIO()), self.assertRaisesRegex(RuntimeError, "command timed out"):
+            mod.run_change(["sleep", "999"], timeout=0)
+        self.assertFalse(process.killed)
+
     def test_run_change_timeout_reports_timeout_when_group_refuses_to_exit(self):
         class StuckProcess:
             pid = 12345
@@ -7098,6 +7122,13 @@ class PlatformCorrectnessRegressionTests(unittest.TestCase):
         process.terminate.assert_called_once()
         process.kill.assert_not_called()
 
+    def test_stream_ssh_lines_input_write_interrupt_kills_process_group(self):
+        process = mock.Mock()
+        process.stdin.write.side_effect = KeyboardInterrupt
+        with mock.patch.object(mod.subprocess, "Popen", return_value=process), mock.patch.object(mod, "terminate_process_group") as terminate, self.assertRaises(KeyboardInterrupt):
+            mod.stream_ssh_lines("host", "true", None, lambda _line: None, input_text="secret\n")
+        terminate.assert_called_once_with(process)
+
     def test_run_ssh_isolated_keyboard_interrupt_kills_process_group(self):
         process = mock.Mock()
         process.communicate.side_effect = [KeyboardInterrupt, ("", "")]
@@ -7407,6 +7438,17 @@ class PlatformCorrectnessRegressionTests(unittest.TestCase):
         with mock.patch.object(mod.os, "geteuid", return_value=0), mock.patch.dict(mod.os.environ, {"SUDO_USER": user, "SSH_AUTH_SOCK": agent}, clear=False), mock.patch.object(mod.shutil, "which", return_value="/usr/bin/sudo"):
             command = mod.ssh_command("example-host", "true")
         self.assertEqual(command[:8], ["/usr/bin/sudo", "-n", "-H", "-u", user, "env", "SSH_AUTH_SOCK=" + agent, "ssh"])
+        self.assertNotIn("-F", command)
+        self.assertFalse(any(part.startswith("UserKnownHostsFile=") for part in command))
+
+    def test_ssh_configured_port_demoted_query_uses_default_user_config(self):
+        user = mod.pwd.getpwuid(mod.os.getuid()).pw_name
+        result = types.SimpleNamespace(returncode=0, stdout="port 2222\n", stderr="")
+        with mock.patch.object(mod.os, "geteuid", return_value=0), mock.patch.dict(mod.os.environ, {"SUDO_USER": user}, clear=False), mock.patch.object(mod.shutil, "which", return_value="/usr/bin/sudo"), mock.patch.object(mod, "probe", return_value=result) as probed:
+            self.assertEqual(mod.ssh_configured_port("example-host"), 2222)
+        argv = probed.call_args.args[0]
+        self.assertNotIn("-F", argv)
+        self.assertFalse(any(str(part).startswith("UserKnownHostsFile=") for part in argv))
 
     def test_password_ssh_does_not_drop_sudo_sshpass_environment(self):
         with mock.patch.object(mod.os, "geteuid", return_value=0), mock.patch.dict(mod.os.environ, {"SUDO_USER": "ubuntu"}, clear=False), mock.patch.object(mod.shutil, "which", return_value="/usr/bin/sudo"):

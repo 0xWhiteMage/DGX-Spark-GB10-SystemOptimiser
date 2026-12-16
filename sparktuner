@@ -198,10 +198,11 @@ def run_change(cmd, dry_run=False, check=True, passthrough=False, timeout=120, e
             try:
                 os.killpg(process.pid, signal.SIGKILL)
             except (ProcessLookupError, PermissionError, OSError):
-                try:
-                    process.kill()
-                except ProcessLookupError:
-                    pass
+                if process.poll() is None:
+                    try:
+                        process.kill()
+                    except ProcessLookupError:
+                        pass
 
         def stop_process_group():
             terminate_process_group(process)
@@ -1497,9 +1498,9 @@ def ssh_user_file_options():
     return options
 
 
-def ssh_options(connect_timeout=4, password_auth=False, strict_known=False, jump=None):
+def ssh_options(connect_timeout=4, password_auth=False, strict_known=False, jump=None, include_user_files=True):
     # strict_known is retained for call-site compatibility; every path requires existing host-key trust.
-    options = ssh_user_file_options() + [
+    options = (ssh_user_file_options() if include_user_files else []) + [
         "-o",
         f"BatchMode={'no' if password_auth else 'yes'}",
         "-o",
@@ -1549,11 +1550,13 @@ def ssh_execution_prefix(password_auth=False):
 
 def ssh_command(host, remote_command, connect_timeout=4, tty=False, password=None, strict_known=False, jump=None):
     password_auth = uses_password_auth(password)
-    cmd = ["sshpass", "-e"] if password_auth else ssh_execution_prefix()
+    prefix = ["sshpass", "-e"] if password_auth else ssh_execution_prefix()
+    cmd = list(prefix)
     cmd.append("ssh")
     if tty:
         cmd.append("-t")
-    cmd.extend(ssh_options(connect_timeout, password_auth, strict_known, jump=jump))
+    demoted = bool(prefix) and not password_auth
+    cmd.extend(ssh_options(connect_timeout, password_auth, strict_known, jump=jump, include_user_files=not demoted))
     bracketed = bracketed_ssh_target_parts(host)
     endpoint = host
     if bracketed:
@@ -1626,7 +1629,8 @@ def ssh_configured_port(hostname, password_auth=False):
         return bracketed[2]
     if shutil.which("ssh"):
         prefix = [] if password_auth else ssh_execution_prefix()
-        result = probe([*prefix, "ssh", *ssh_user_file_options(), "-G", hostname], timeout=2)
+        file_options = [] if prefix else ssh_user_file_options()
+        result = probe([*prefix, "ssh", *file_options, "-G", hostname], timeout=2)
         if result.returncode == 0:
             for line in result.stdout.splitlines():
                 parts = line.split()
@@ -2235,6 +2239,9 @@ def stream_ssh_lines(host, remote_command, password, line_callback, input_text=N
             process.stdin.close()
         except BrokenPipeError:
             pass
+        except BaseException:
+            terminate_process_group(process)
+            raise
     assert process.stdout is not None
     lines = queue.Queue(maxsize=1000)
 
