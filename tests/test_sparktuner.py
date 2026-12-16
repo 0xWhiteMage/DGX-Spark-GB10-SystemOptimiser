@@ -1295,6 +1295,18 @@ class UtilityTests(unittest.TestCase):
             self.assertEqual(mod.conflicting_module_option_configs("nvidia", "NVreg_CoherentGPUMemoryMode", root / "managed.conf", directories=(etc, vendor)), [vendor / "vendor.conf"])
             self.assertEqual(mod.conflicting_ttm_pages_limit_configs(directories=(etc, vendor)), [vendor / "ttm.conf"])
 
+    def test_modprobe_conflict_scan_understands_line_continuations(self):
+        continuation = "\\" + "\n"
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            continued_nvidia = root / "continued-nvidia.conf"
+            continued_nvidia.write_text("options nvidia " + continuation + "    NVreg_CoherentGPUMemoryMode=driver\n")
+            continued_ttm = root / "continued-ttm.conf"
+            continued_ttm.write_text("options ttm " + continuation + "    pages_limit=200\n")
+            managed = root / "managed.conf"
+            self.assertEqual(mod.conflicting_module_option_configs("nvidia", "NVreg_CoherentGPUMemoryMode", managed, directories=(root,)), [continued_nvidia])
+            self.assertEqual(mod.conflicting_ttm_pages_limit_configs(directories=(root,)), [continued_ttm])
+
     def test_cppc_feedback_falls_back_when_default_cpu_lacks_counters(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -4874,8 +4886,9 @@ yes
         command = mod.ssh_command("user@[192.0.2.10]", "uname -s")
         self.assertNotIn("-p", command)
         result = types.SimpleNamespace(returncode=0, stdout="port 2222\n", stderr="")
-        with mock.patch.object(mod.shutil, "which", return_value="/usr/bin/ssh"), mock.patch.object(mod, "probe", return_value=result):
+        with mock.patch.object(mod.shutil, "which", return_value="/usr/bin/ssh"), mock.patch.object(mod, "probe", return_value=result) as probe_call:
             self.assertEqual(mod.ssh_configured_port("user@[192.0.2.10]"), 2222)
+        self.assertEqual(probe_call.call_args[0][0][-2:], ["-G", "user@192.0.2.10"])
 
     def test_bare_bracketed_ip_normalization_preserves_user_and_port(self):
         args = types.SimpleNamespace(host="192.0.2.10]:2222", ssh_user=None)
@@ -5547,6 +5560,16 @@ yes
         with self.assertRaises(RuntimeError):
             mod.require_text_capture({"kind": "base64", "data": "AAE="}, Path("config"))
         self.assertEqual(mod.require_text_capture("text", Path("config")), "text")
+
+    def test_ssh_config_equals_syntax_hosts_are_discovered(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            ssh_dir = Path(tmp) / ".ssh"
+            ssh_dir.mkdir()
+            config = ssh_dir / "config"
+            config.write_text("Host=equals-spark\n  HostName=192.0.2.12\nHost = spaced-spark\n")
+            hosts = mod.ssh_config_hosts(config, set())
+        self.assertIn("equals-spark", hosts)
+        self.assertIn("spaced-spark", hosts)
 
     def test_ssh_include_tilde_uses_controller_home(self):
         with tempfile.TemporaryDirectory() as tmp:

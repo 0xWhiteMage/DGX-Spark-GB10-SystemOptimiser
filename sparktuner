@@ -1678,7 +1678,11 @@ def ssh_configured_port(hostname, password_auth=False):
     if shutil.which("ssh"):
         prefix = [] if password_auth else ssh_execution_prefix()
         file_options = [] if prefix else ssh_user_file_options()
-        result = probe([*prefix, "ssh", *file_options, "-G", hostname], timeout=2)
+        query_target = hostname
+        if bracketed:
+            user, bare_hostname, _port = bracketed
+            query_target = f"{user + '@' if user else ''}{bare_hostname}"
+        result = probe([*prefix, "ssh", *file_options, "-G", query_target], timeout=2)
         if result.returncode == 0:
             for line in result.stdout.splitlines():
                 parts = line.split()
@@ -2068,14 +2072,17 @@ def ssh_config_hosts(config, seen, depth=0):
     except OSError:
         return []
     for line in lines:
-        parts = line.strip().split()
-        if len(parts) <= 1:
+        match = re.match(r"^\s*([^\s=]+)\s*(?:=\s*|\s+)(.*)$", line.strip())
+        if not match:
             continue
-        directive = parts[0].lower()
+        directive = match.group(1).lower()
+        values = match.group(2).split()
+        if not values:
+            continue
         if directive == "host":
-            hosts.extend(parts[1:])
+            hosts.extend(values)
         elif directive == "include":
-            includes.extend(parts[1:])
+            includes.extend(values)
     for pattern in includes:
         if pattern.startswith("~/"):
             expanded = str(config.parent.parent / pattern[2:]) if config.parent.name == ".ssh" else str(controller_ssh_home() / pattern[2:])
@@ -4214,29 +4221,14 @@ def conflicting_module_option_configs(module, parameter, managed_path, directori
             text = path.read_text(errors="ignore")
         except OSError:
             continue
+        text = re.sub(r"\\\r?\n[ \t]*", " ", text)
         if pattern.search(text):
             conflicts.append(path)
     return conflicts
 
 
 def conflicting_ttm_pages_limit_configs(directories=None):
-    conflicts = []
-    paths = []
-    for directory in directories or (Path("/run/modprobe.d"), Path("/etc/modprobe.d"), Path("/usr/lib/modprobe.d"), Path("/lib/modprobe.d")):
-        try:
-            paths.extend(directory.glob("*.conf"))
-        except OSError:
-            continue
-    for path in sorted(set(paths)):
-        if path == AMD_TTM_CONF:
-            continue
-        try:
-            text = path.read_text(errors="ignore")
-        except OSError:
-            continue
-        if re.search(r"(?m)^[ \t]*options[ \t]+ttm[ \t]+[^\n#]*\bpages_limit[ \t]*=", text):
-            conflicts.append(path)
-    return conflicts
+    return conflicting_module_option_configs("ttm", "pages_limit", AMD_TTM_CONF, directories)
 
 
 def amd_ttm_conf_text(pages):
