@@ -399,6 +399,29 @@ class UtilityTests(unittest.TestCase):
             else:
                 self.fail("benchmark grandchild survived the timeout process-group kill")
 
+    def test_benchmark_shell_cleans_up_background_grandchildren_after_normal_exit(self):
+        if mod.platform.system() != "Linux":
+            self.skipTest("process-group check uses /proc")
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            child_script = root / "child.py"
+            parent_script = root / "parent.py"
+            pid_file = root / "child.pid"
+            child_script.write_text("import time\ntime.sleep(30)\n")
+            parent_script.write_text("import subprocess,sys,pathlib\nchild=subprocess.Popen([sys.executable, " + repr(str(child_script)) + "])\npathlib.Path(" + repr(str(pid_file)) + ").write_text(str(child.pid))\n")
+            completed = mod.run_benchmark_shell(f"python3 {parent_script}", 5)
+            self.assertEqual(completed.returncode, 0)
+            child_pid = int(pid_file.read_text())
+            deadline = mod.time.time() + 2
+            while mod.time.time() < deadline:
+                try:
+                    os.kill(child_pid, 0)
+                except ProcessLookupError:
+                    break
+                mod.time.sleep(0.05)
+            else:
+                self.fail("benchmark background grandchild survived normal command completion")
+
     def test_benchmark_shell_honours_cancellation(self):
         cancel = threading.Event()
         cancel.set()
@@ -682,11 +705,11 @@ class UtilityTests(unittest.TestCase):
         state = {}
         with tempfile.TemporaryDirectory() as tmp:
             dropin = Path(tmp) / "10-sparktuner-schedule.conf"
-            dropin.write_text("old schedule\n")
+            dropin.write_text("# Managed by sparktuner\nold schedule\n")
             with mock.patch.object(mod, "FWUPD_REFRESH_DROPIN", dropin), mock.patch.object(mod, "unit_exists", return_value=True), mock.patch.object(mod, "unit_state", return_value={"enabled": "enabled", "active": "active"}), mock.patch.object(mod, "run_change") as run, mock.patch.object(mod, "remove_path") as remove:
                 mod.apply_services("standard", False, "vendor", True, state)
         remove.assert_called_once_with(dropin, True)
-        self.assertEqual(state["originals"]["fwupd_refresh_dropin"], "old schedule\n")
+        self.assertEqual(state["originals"]["fwupd_refresh_dropin"], "# Managed by sparktuner\nold schedule\n")
         commands = [call.args[0] for call in run.call_args_list]
         self.assertIn(["systemctl", "daemon-reload"], commands)
         self.assertIn(["systemctl", "restart", mod.FWUPD_REFRESH_TIMER], commands)
@@ -4487,7 +4510,7 @@ yes
 
     def test_sudo_password_remote_undo_stream_is_time_bounded(self):
         source = Path("sparktuner").read_text()
-        self.assertIn('sudo_secret + "\\n", strict_known=strict_known, jump=jump, timeout=1800', source)
+        self.assertIn('sudo_secret + "\\n", strict_known=strict_known, jump=jump, timeout=remote_undo_timeout(targets, interrupted)', source)
 
     def test_streaming_remote_argv_uses_noninteractive_or_stdin_sudo(self):
         args = self.wizard_args(host="user@dgx", dry_run=False)
@@ -4609,7 +4632,7 @@ yes
         args.benchmark_timeout = 100
         self.assertEqual(mod.remote_apply_timeout(["cpu"], args), 900 + 2 * (2 * 115 + 30))
         args.benchmark = False
-        self.assertEqual(mod.remote_apply_timeout(["firmware"], args), 1800)
+        self.assertEqual(mod.remote_apply_timeout(["firmware"], args), 2520)
 
     def test_remote_apply_stream_cancellation_rolls_back_interrupted_target(self):
         args = self.wizard_args(host="user@spark", dry_run=False)
@@ -4858,7 +4881,7 @@ yes
                 options = mod.ssh_options()
         self.assertIn("-F", options)
         self.assertIn(str(home / ".ssh" / "config"), options)
-        self.assertIn(f"UserKnownHostsFile={home / '.ssh' / 'known_hosts'}", options)
+        self.assertIn(f"UserKnownHostsFile=\"{home / '.ssh' / 'known_hosts'}\"", options)
 
     def test_ssh_probe_parses_linux_gb10(self):
         result = types.SimpleNamespace(returncode=0, stdout="login noise\n__SPARKTUNER_UNAME__Linux\n--HARDWARE--\nnvidia-gpu:NVIDIA GB10\n--SUDO--\nyes\n--PYTHON--\nyes\n", stderr="")
@@ -5173,6 +5196,17 @@ yes
             with mock.patch.object(mod, "STATE_PATH", state_path), mock.patch.object(mod, "print_preflight"), mock.patch.object(mod, "apply_time", side_effect=failing_time), mock.patch.object(mod, "undo") as undo_mock, self.assertRaises(RuntimeError):
                 mod.apply_targets(["time"], args)
         self.assertTrue(undo_mock.call_args.args[0].interrupted_rollback)
+
+    def test_legacy_snapshot_without_xattr_metadata_does_not_remove_unknown_xattrs(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "managed"
+            path.write_text("new")
+            try:
+                os.setxattr(path, "user.sparktuner-test", b"yes")
+            except OSError as exc:
+                self.skipTest(f"xattrs unsupported here: {exc}")
+            mod.write_captured_content(path, "old", False, {"mode": 0o644})
+            self.assertEqual(os.getxattr(path, "user.sparktuner-test"), b"yes")
 
     def test_write_captured_content_reapplies_mode_after_chown(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -5834,12 +5868,21 @@ yes
             mod.undo(args)
         self.assertIn("cpu", state["applied_targets"])
 
-    def test_invalid_file_owner_and_xattr_metadata_do_not_crash_restore(self):
+    def test_invalid_file_owner_and_xattr_metadata_restore_content_but_report_incomplete_metadata(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "managed.conf"
-            mod.write_captured_content(path, "restored\n", False, {"mode": 0o644, "uid": "bad", "gid": "bad", "xattrs": "bad"})
+            with self.assertRaisesRegex(RuntimeError, "metadata restoration incomplete"):
+                mod.write_captured_content(path, "restored\n", False, {"mode": 0o644, "uid": "bad", "gid": "bad", "xattrs": "bad"})
             self.assertEqual(path.read_text(), "restored\n")
-            mod.write_captured_content(path, "restored\n", False, {"mode": 0o644, "xattrs": {"bad": "not-base64!"}})
+            with self.assertRaisesRegex(RuntimeError, "metadata restoration incomplete"):
+                mod.write_captured_content(path, "restored\n", False, {"mode": 0o644, "xattrs": {"bad": "not-base64!"}})
+            self.assertEqual(path.read_text(), "restored\n")
+
+    def test_xattr_restore_failure_is_reported_as_incomplete_rollback(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "managed.conf"
+            with mock.patch.object(mod.os, "setxattr", side_effect=OSError("denied")), self.assertRaisesRegex(RuntimeError, "metadata restoration incomplete"):
+                mod.write_captured_content(path, "restored\n", False, {"mode": 0o644, "xattrs": {"user.test": "eWVz"}})
             self.assertEqual(path.read_text(), "restored\n")
 
     def test_undo_gpu_restores_recorded_locked_clock(self):
@@ -6159,7 +6202,7 @@ yes
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "managed.conf"
             path.write_text("x")
-            with mock.patch.object(mod.os, "listxattr", return_value=["user.important"]), mock.patch.object(mod.os, "getxattr", side_effect=OSError("denied")), self.assertRaisesRegex(OSError, "denied"):
+            with mock.patch.object(mod.os, "listxattr", return_value=["user.important"]), mock.patch.object(mod.os, "getxattr", side_effect=OSError("denied")), self.assertRaisesRegex(RuntimeError, "rollback would be unsafe"):
                 mod.capture_file_original(path)
 
     def test_ssh_probe_allows_slow_multi_gpu_hosts_time_to_answer(self):
@@ -6215,8 +6258,61 @@ yes
             self.assertTrue(any(char == " " and color is None for row in art for char, color in row))
 
 
-if __name__ == "__main__":
-    unittest.main()
+    def test_ssh_known_hosts_files_are_whitespace_separated_and_quoted(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp) / "home with space"
+            ssh_dir = home / ".ssh"
+            ssh_dir.mkdir(parents=True)
+            first = ssh_dir / "known_hosts"
+            second = ssh_dir / "known_hosts2"
+            first.write_text("spark ssh-ed25519 one\n")
+            second.write_text("spark2 ssh-ed25519 two\n")
+            with mock.patch.object(mod, "controller_ssh_home", return_value=home):
+                options = mod.ssh_user_file_options()
+        expected = f'UserKnownHostsFile="{first}" "{second}"'
+        self.assertIn(expected, options)
+
+    def test_ssh_known_hosts_token_escapes_quotes_and_backslashes(self):
+        token = mod.ssh_known_hosts_token(Path('/run/user/1000/a\\b"c'))
+        expected = '"/run/user/1000/a' + "\\\\" + 'b' + '\\"' + 'c"'
+        self.assertEqual(token, expected)
+
+    def test_masked_active_service_rollback_temporarily_unmasks_before_restart(self):
+        commands = []
+        with mock.patch.object(mod, "unit_exists", return_value=True), mock.patch.object(mod, "run_change", side_effect=lambda cmd, dry_run, check=False: commands.append(cmd) or subprocess.CompletedProcess(cmd, 0)):
+            failures = mod.restore_service("example.service", {"enabled": "masked", "active": "active"}, False)
+        self.assertEqual(failures, [])
+        self.assertEqual(commands, [["systemctl", "unmask", "example.service"], ["systemctl", "restart", "example.service"], ["systemctl", "mask", "example.service"]])
+
+    def test_runtime_masked_active_service_rollback_uses_runtime_unmask_and_remask(self):
+        commands = []
+        with mock.patch.object(mod, "unit_exists", return_value=True), mock.patch.object(mod, "run_change", side_effect=lambda cmd, dry_run, check=False: commands.append(cmd) or subprocess.CompletedProcess(cmd, 0)):
+            failures = mod.restore_service("example.service", {"enabled": "masked-runtime", "active": "activating"}, False)
+        self.assertEqual(failures, [])
+        self.assertEqual(commands, [["systemctl", "unmask", "--runtime", "example.service"], ["systemctl", "restart", "example.service"], ["systemctl", "mask", "--runtime", "example.service"]])
+
+    def test_remote_apply_timeout_covers_apt_and_firmware_inner_timeouts(self):
+        args = self.wizard_args(host="user@spark", dry_run=False)
+        args.benchmark = False
+        for target in ("time", "oom", "firmware"):
+            self.assertEqual(mod.remote_apply_timeout([target], args), 2520)
+
+    def test_intel_inventory_reports_unbound_when_driver_symlink_is_absent(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            device = Path(tmp) / "0000:03:00.0"
+            device.mkdir()
+            (device / "vendor").write_text("0x8086")
+            (device / "class").write_text("0x030000")
+            rows = mod.intel_gpu_inventory(device.parent)
+            self.assertEqual(rows[0]["driver"], "unbound/unknown")
+            (device / "driver").symlink_to(Path(tmp) / "missing-driver")
+            rows = mod.intel_gpu_inventory(device.parent)
+        self.assertEqual(rows[0]["driver"], "unbound/unknown")
+
+    def test_capture_file_original_rejects_non_regular_file(self):
+        with tempfile.TemporaryDirectory() as tmp, self.assertRaisesRegex(RuntimeError, "not a regular file"):
+            mod.capture_file_original(Path(tmp))
+
 
 
 class CoreHardeningRegressionTests(unittest.TestCase):
@@ -6229,6 +6325,9 @@ class CoreHardeningRegressionTests(unittest.TestCase):
         self.assertTrue(mod.valid_nvidia_selector("0"))
         self.assertTrue(mod.valid_nvidia_selector(uuid))
         self.assertTrue(mod.valid_nvidia_selector("0000:01:00.0"))
+        self.assertTrue(mod.valid_nvidia_selector("00000000:01:00.0"))
+        self.assertTrue(mod.stable_nvidia_persistent_selector_text("00000000:01:00.0"))
+        self.assertEqual(mod.nvidia_persistent_selector({"uuid": "", "pci_bus_id": "00000000:01:00.0", "index": 0}), "0000:01:00.0")
         self.assertFalse(mod.valid_nvidia_selector("../0"))
 
     def test_gpu_locked_clocks_prefer_uuid_selectors(self):
@@ -7126,7 +7225,7 @@ class PlatformCorrectnessRegressionTests(unittest.TestCase):
 
     def test_persistent_gpu_entries_preserve_pci_selectors_and_replace_numeric_indices(self):
         selector_by_index = {0: "GPU-12345678-1234-1234-1234-123456789abc", 1: "0000:01:00.0"}
-        existing = {"0": 2200, "0000:02:00.0": 2100, "3": 2000}
+        existing = {"0": 2200, "00000000:02:00.0": 2100, "3": 2000}
         merged = mod.merge_persistent_gpu_entries(existing, selector_by_index, {"GPU-12345678-1234-1234-1234-123456789abc": 1800})
         self.assertEqual(merged["GPU-12345678-1234-1234-1234-123456789abc"], 1800)
         self.assertEqual(merged["0000:02:00.0"], 2100)
@@ -7159,7 +7258,7 @@ class PlatformCorrectnessRegressionTests(unittest.TestCase):
         agent = "/run/user/1000/agent"
         with mock.patch.object(mod.os, "geteuid", return_value=0), mock.patch.dict(mod.os.environ, {"SUDO_USER": user, "SSH_AUTH_SOCK": agent}, clear=False), mock.patch.object(mod.shutil, "which", return_value="/usr/bin/sudo"):
             command = mod.ssh_command("example-host", "true")
-        self.assertEqual(command[:7], ["/usr/bin/sudo", "-n", "-u", user, "env", "SSH_AUTH_SOCK=" + agent, "ssh"])
+        self.assertEqual(command[:8], ["/usr/bin/sudo", "-n", "-H", "-u", user, "env", "SSH_AUTH_SOCK=" + agent, "ssh"])
 
     def test_password_ssh_does_not_drop_sudo_sshpass_environment(self):
         with mock.patch.object(mod.os, "geteuid", return_value=0), mock.patch.dict(mod.os.environ, {"SUDO_USER": "ubuntu"}, clear=False), mock.patch.object(mod.shutil, "which", return_value="/usr/bin/sudo"):
@@ -7183,3 +7282,137 @@ class PlatformCorrectnessRegressionTests(unittest.TestCase):
         cancel.set()
         with self.assertRaises(KeyboardInterrupt):
             mod.memory_copy_benchmark(16, cancel=cancel)
+
+    def test_ssh_service_open_uses_supplied_port_without_requerying_ssh_config(self):
+        with mock.patch.object(mod, "ssh_configured_port", side_effect=AssertionError("requeried")) as configured, mock.patch.object(mod.socket, "create_connection", return_value=mock.MagicMock()) as connect:
+            self.assertTrue(mod.ssh_service_open("user@example-host", port=2222))
+        configured.assert_not_called()
+        self.assertEqual(connect.call_args.args[0], ("example-host", 2222))
+
+    def test_remote_apply_timeout_covers_initramfs_failure_recovery(self):
+        args = types.SimpleNamespace(benchmark=False, benchmark_command=None, benchmark_runs=1, benchmark_timeout=180)
+        self.assertEqual(mod.remote_apply_timeout(["driver"], args), 1320)
+        self.assertEqual(mod.remote_apply_timeout(["cppc"], args), 1320)
+        self.assertEqual(mod.remote_apply_timeout(["amdmem"], args), 1920)
+
+    def test_remote_undo_timeout_scales_for_boot_recovery_targets(self):
+        self.assertEqual(mod.remote_undo_timeout(["cpu"], False), 1800)
+        self.assertEqual(mod.remote_undo_timeout(["driver"], False), 2200)
+        self.assertEqual(mod.remote_undo_timeout(["driver", "cppc"], False), 3500)
+        self.assertEqual(mod.remote_undo_timeout([], True), 6100)
+
+
+    def test_ssh_user_file_options_do_not_trust_home_environment_under_sudo(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp) / "userhome"
+            ssh_dir = home / ".ssh"
+            ssh_dir.mkdir(parents=True)
+            config = ssh_dir / "config"
+            config.write_text("Host example\n  Port 2222\n")
+            user = mod.pwd.getpwuid(mod.os.getuid()).pw_name
+            with mock.patch.object(mod.os, "geteuid", return_value=0), mock.patch.object(mod.pwd, "getpwnam", return_value=types.SimpleNamespace(pw_dir=str(home))), mock.patch.object(mod.Path, "home", return_value=home), mock.patch.dict(mod.os.environ, {"SUDO_USER": user}, clear=False):
+                options = mod.ssh_user_file_options()
+        self.assertIn("-F", options)
+        self.assertIn(str(config), options)
+
+
+    def test_vendor_firmware_refresh_validation_refuses_broken_dropin_symlink(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            dropin = Path(tmp) / "10-sparktuner-schedule.conf"
+            dropin.symlink_to(Path(tmp) / "missing")
+            with mock.patch.object(mod, "FWUPD_REFRESH_DROPIN", dropin), self.assertRaisesRegex(RuntimeError, "symlink|rollback-safe"):
+                mod.validate_firmware_refresh_choice("vendor")
+
+
+    def test_unittest_entry_point_is_after_all_test_classes(self):
+        source = Path(__file__).read_text()
+        self.assertLess(source.rindex("class PlatformCorrectnessRegressionTests"), source.rindex('if __name__ == "__main__":'))
+
+
+    def test_vendor_firmware_refresh_dry_run_validation_detects_custom_dropin(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            dropin = Path(tmp) / "10-sparktuner-schedule.conf"
+            dropin.write_text("[Timer]\nOnCalendar=daily\n")
+            with mock.patch.object(mod, "FWUPD_REFRESH_DROPIN", dropin), self.assertRaisesRegex(SystemExit, "not managed"):
+                mod.validate_firmware_refresh_choice("vendor")
+
+
+    def test_legacy_state_without_applied_targets_keeps_default_undo_reach(self):
+        state = {"originals": {"default_target": "graphical.target"}}
+        args = types.SimpleNamespace(targets=[], host=None, dry_run=True, interrupted_rollback=False)
+        with mock.patch.object(mod.os, "geteuid", return_value=0), mock.patch.object(mod, "load_state", return_value=state), mock.patch.object(mod, "undo_expand_targets", return_value=["headless"]) as expand, mock.patch.object(mod, "run_change", return_value=subprocess.CompletedProcess([], 0)), contextlib.redirect_stdout(io.StringIO()):
+            mod._undo_unlocked(args)
+        expand.assert_called_once_with([], args)
+
+    def test_empty_applied_target_history_does_not_expand_legacy_undo_reach(self):
+        state = {"originals": {}, "applied_targets": []}
+        args = types.SimpleNamespace(targets=[], host=None, dry_run=True, interrupted_rollback=False)
+        with mock.patch.object(mod.os, "geteuid", return_value=0), mock.patch.object(mod, "load_state", return_value=state), mock.patch.object(mod, "undo_expand_targets", side_effect=AssertionError("expanded")) as expand, contextlib.redirect_stdout(io.StringIO()):
+            mod._undo_unlocked(args)
+        expand.assert_not_called()
+
+    def test_gpu_power_undo_verifies_canonical_pci_selector_aliases(self):
+        originals = {"gpu_power_limits": {"00000000:01:00.0": 300.0}}
+        state = {"originals": originals, "applied_targets": ["power"]}
+        args = types.SimpleNamespace(targets=["power"], host=None, dry_run=False, interrupted_rollback=False)
+        row = {"index": 0, "uuid": "GPU-12345678-1234-1234-1234-123456789abc", "pci_bus_id": "00000000:01:00.0", "power_limit": 300.0}
+        completed = lambda cmd, *a, **kw: subprocess.CompletedProcess(cmd, 0, "", "")
+        patches = [
+            mock.patch.object(mod.os, "geteuid", return_value=0),
+            mock.patch.object(mod, "load_state", return_value=state),
+            mock.patch.object(mod, "save_state"),
+            mock.patch.object(mod, "unit_exists", return_value=False),
+            mock.patch.object(mod, "restore_file_original", return_value=False),
+            mock.patch.object(mod, "run_change", side_effect=completed),
+            mock.patch.object(mod.shutil, "which", return_value="/usr/bin/nvidia-smi"),
+            mock.patch.object(mod, "nvidia_gpu_inventory", return_value=[row]),
+        ]
+        with patches[0], patches[1], patches[2], patches[3], patches[4], patches[5], patches[6], patches[7], contextlib.redirect_stdout(io.StringIO()):
+            mod._undo_unlocked(args)
+
+    def test_gpu_clock_undo_verifies_pci_selector_when_driver_query_is_numeric(self):
+        originals = {"gpu_locked_clocks": {"00000000:01:00.0": 2000}}
+        state = {"originals": originals, "applied_targets": ["gpu"]}
+        args = types.SimpleNamespace(targets=["gpu"], host=None, dry_run=False, interrupted_rollback=False)
+        row = {"index": 0, "uuid": "", "pci_bus_id": "00000000:01:00.0"}
+        completed = lambda cmd, *a, **kw: subprocess.CompletedProcess(cmd, 0, "", "")
+        patches = [
+            mock.patch.object(mod.os, "geteuid", return_value=0),
+            mock.patch.object(mod, "load_state", return_value=state),
+            mock.patch.object(mod, "save_state"),
+            mock.patch.object(mod, "unit_exists", return_value=False),
+            mock.patch.object(mod, "restore_file_original", return_value=False),
+            mock.patch.object(mod, "remove_path"),
+            mock.patch.object(mod, "run_change", side_effect=completed),
+            mock.patch.object(mod.shutil, "which", return_value="/usr/bin/nvidia-smi"),
+            mock.patch.object(mod, "gpu_locked_clocks", return_value={"0": 2000}),
+            mock.patch.object(mod, "nvidia_gpu_inventory", return_value=[row]),
+        ]
+        with patches[0], patches[1], patches[2], patches[3], patches[4], patches[5], patches[6], patches[7], patches[8], patches[9], contextlib.redirect_stdout(io.StringIO()):
+            mod._undo_unlocked(args)
+
+    def test_gpu_clock_undo_verifies_canonical_pci_selector_aliases(self):
+        uuid = "GPU-12345678-1234-1234-1234-123456789abc"
+        originals = {"gpu_locked_clocks": {"00000000:01:00.0": 2000}}
+        state = {"originals": originals, "applied_targets": ["gpu"]}
+        args = types.SimpleNamespace(targets=["gpu"], host=None, dry_run=False, interrupted_rollback=False)
+        row = {"index": 0, "uuid": uuid, "pci_bus_id": "00000000:01:00.0"}
+        completed = lambda cmd, *a, **kw: subprocess.CompletedProcess(cmd, 0, "", "")
+        patches = [
+            mock.patch.object(mod.os, "geteuid", return_value=0),
+            mock.patch.object(mod, "load_state", return_value=state),
+            mock.patch.object(mod, "save_state"),
+            mock.patch.object(mod, "unit_exists", return_value=False),
+            mock.patch.object(mod, "restore_file_original", return_value=False),
+            mock.patch.object(mod, "remove_path"),
+            mock.patch.object(mod, "run_change", side_effect=completed),
+            mock.patch.object(mod.shutil, "which", return_value="/usr/bin/nvidia-smi"),
+            mock.patch.object(mod, "gpu_locked_clocks", return_value={uuid: 2000}),
+            mock.patch.object(mod, "nvidia_gpu_inventory", return_value=[row]),
+        ]
+        with patches[0], patches[1], patches[2], patches[3], patches[4], patches[5], patches[6], patches[7], patches[8], patches[9], contextlib.redirect_stdout(io.StringIO()):
+            mod._undo_unlocked(args)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -7,6 +7,7 @@ import contextlib
 import copy
 import csv
 import ctypes
+import errno
 import fcntl
 import getpass
 import glob
@@ -23,6 +24,7 @@ import shlex
 import shutil
 import signal
 import socket
+import stat
 import subprocess
 import sys
 import tempfile
@@ -628,28 +630,48 @@ def file_meta_key(path):
 
 
 def capture_file_original(path):
+    flags = os.O_RDONLY | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NOFOLLOW", 0)
     try:
-        if path.is_symlink():
-            stat_result = path.lstat()
-            return {"kind": "symlink", "target": os.readlink(path)}, {"mode": 0o777, "uid": stat_result.st_uid, "gid": stat_result.st_gid}
-        data = path.read_bytes()
+        fd = os.open(path, flags)
     except FileNotFoundError:
         return None, None
     except OSError as exc:
-        raise RuntimeError(f"could not read managed file {path}; rollback would be unsafe: {exc}") from exc
-    stat_result = path.stat()
-    meta = {"mode": stat_result.st_mode & 0o7777, "uid": stat_result.st_uid, "gid": stat_result.st_gid}
+        if exc.errno != errno.ELOOP:
+            raise RuntimeError(f"could not read managed file {path}; rollback would be unsafe: {exc}") from exc
+        try:
+            stat_result = path.lstat()
+            target = os.readlink(path)
+        except FileNotFoundError:
+            return None, None
+        except OSError as link_exc:
+            raise RuntimeError(f"could not inspect managed symlink {path}; rollback would be unsafe: {link_exc}") from link_exc
+        return {"kind": "symlink", "target": target}, {"mode": 0o777, "uid": stat_result.st_uid, "gid": stat_result.st_gid}
     try:
-        xattr_names = os.listxattr(path, follow_symlinks=False)
-    except AttributeError:
-        xattr_names = []
-    except OSError as exc:
-        raise RuntimeError(f"could not list extended attributes on {path}; rollback would drop metadata: {exc}") from exc
-    xattrs = {}
-    for name in xattr_names:
-        xattrs[name] = base64.b64encode(os.getxattr(path, name, follow_symlinks=False)).decode("ascii")
-    if xattrs:
+        stat_result = os.fstat(fd)
+        if not stat.S_ISREG(stat_result.st_mode):
+            raise RuntimeError(f"managed file {path} is not a regular file; rollback would be unsafe")
+        chunks = []
+        while True:
+            chunk = os.read(fd, 1024 * 1024)
+            if not chunk:
+                break
+            chunks.append(chunk)
+        data = b"".join(chunks)
+        meta = {"mode": stat_result.st_mode & 0o7777, "uid": stat_result.st_uid, "gid": stat_result.st_gid}
+        try:
+            xattr_names = os.listxattr(fd)
+        except AttributeError:
+            xattr_names = []
+        except OSError as exc:
+            raise RuntimeError(f"could not list extended attributes on {path}; rollback would drop metadata: {exc}") from exc
+        xattrs = {}
+        for name in xattr_names:
+            xattrs[name] = base64.b64encode(os.getxattr(fd, name)).decode("ascii")
         meta["xattrs"] = xattrs
+    except OSError as exc:
+        raise RuntimeError(f"could not read managed file {path}; rollback would be unsafe: {exc}") from exc
+    finally:
+        os.close(fd)
     try:
         return data.decode(), meta
     except UnicodeDecodeError:
@@ -685,6 +707,13 @@ def write_captured_content(path, content, dry_run, meta=None):
         raise RuntimeError(f"recorded content for {path} is invalid")
     if not isinstance(content, (str, dict)):
         raise RuntimeError(f"recorded content for {path} is invalid")  # noqa: TRY004 - rollback state shape error
+    preexisting_xattrs = None
+    preexisting_xattr_error = None
+    if not dry_run and meta and "xattrs" not in meta:
+        try:
+            preexisting_xattrs = {name: os.getxattr(path, name, follow_symlinks=False) for name in os.listxattr(path, follow_symlinks=False)}
+        except (AttributeError, PermissionError, OSError) as exc:
+            preexisting_xattr_error = exc
     restoring_symlink = isinstance(content, dict) and content.get("kind") == "symlink"
     if restoring_symlink:
         if not isinstance(content.get("target"), str):
@@ -716,10 +745,28 @@ def write_captured_content(path, content, dry_run, meta=None):
             write_change(path, content, dry_run, mode=mode)
     if dry_run or not meta:
         return
+    metadata_errors = []
+    if preexisting_xattr_error is not None:
+        print(f"warning: could not preserve existing xattrs on {path} before replacement: {preexisting_xattr_error}", file=sys.stderr)
+        metadata_errors.append(f"could not preserve existing xattrs: {preexisting_xattr_error}")
+
     def restore_xattrs_after_owner_and_mode():
+        if "xattrs" not in meta:
+            # Legacy snapshots predate xattr capture; preserve the pre-replacement
+            # attributes because absence means unknown rather than an empty original set.
+            if preexisting_xattrs is None:
+                return
+            for name, value in preexisting_xattrs.items():
+                try:
+                    os.setxattr(path, name, value, follow_symlinks=False)
+                except (AttributeError, PermissionError, OSError) as exc:
+                    print(f"warning: could not preserve xattr {name} on {path}: {exc}", file=sys.stderr)
+                    metadata_errors.append(f"could not preserve xattr {name}: {exc}")
+            return
         wanted_xattrs = meta.get("xattrs", {})
         if not isinstance(wanted_xattrs, dict):
             print(f"warning: recorded xattr metadata for {path} is invalid; leaving extended attributes unchanged", file=sys.stderr)
+            metadata_errors.append("invalid recorded xattr metadata")
             return
         for name, encoded in wanted_xattrs.items():
             try:
@@ -728,20 +775,26 @@ def write_captured_content(path, content, dry_run, meta=None):
                 os.setxattr(path, name, base64.b64decode(encoded, validate=True), follow_symlinks=False)
             except (AttributeError, PermissionError, OSError, ValueError, TypeError) as exc:
                 print(f"warning: could not restore xattr {name} on {path}: {exc}", file=sys.stderr)
+                metadata_errors.append(f"xattr {name}: {exc}")
         try:
-            for name in os.listxattr(path, follow_symlinks=False):
-                if name not in wanted_xattrs:
-                    try:
-                        os.removexattr(path, name, follow_symlinks=False)
-                    except OSError as exc:
-                        print(f"warning: could not remove extra xattr {name} on {path}: {exc}", file=sys.stderr)
-        except (AttributeError, PermissionError, OSError):
-            pass
+            current_xattrs = os.listxattr(path, follow_symlinks=False)
+        except (AttributeError, PermissionError, OSError) as exc:
+            print(f"warning: could not inspect xattrs on {path}: {exc}", file=sys.stderr)
+            metadata_errors.append(f"could not inspect xattrs: {exc}")
+            current_xattrs = []
+        for name in current_xattrs:
+            if name not in wanted_xattrs:
+                try:
+                    os.removexattr(path, name, follow_symlinks=False)
+                except OSError as exc:
+                    print(f"warning: could not remove extra xattr {name} on {path}: {exc}", file=sys.stderr)
+                    metadata_errors.append(f"could not remove xattr {name}: {exc}")
 
     uid = meta.get("uid", -1)
     gid = meta.get("gid", -1)
     if not isinstance(uid, int) or isinstance(uid, bool) or not isinstance(gid, int) or isinstance(gid, bool):
         print(f"warning: recorded owner/group metadata for {path} is invalid; leaving ownership unchanged", file=sys.stderr)
+        metadata_errors.append("invalid recorded owner/group metadata")
     elif uid >= 0 or gid >= 0:
         try:
             os.chown(path, uid, gid, follow_symlinks=False)
@@ -750,9 +803,13 @@ def write_captured_content(path, content, dry_run, meta=None):
                     os.chmod(path, mode, follow_symlinks=False)
                 except (AttributeError, NotImplementedError, PermissionError, OSError) as exc:
                     print(f"warning: could not restore permission bits after owner/group restoration for {path}: {exc}", file=sys.stderr)
+                    metadata_errors.append(f"could not restore permission bits: {exc}")
         except (AttributeError, PermissionError, OSError) as exc:
             print(f"warning: could not restore owner/group for {path}: {exc}", file=sys.stderr)
+            metadata_errors.append(f"could not restore owner/group: {exc}")
     restore_xattrs_after_owner_and_mode()
+    if metadata_errors:
+        raise RuntimeError(f"metadata restoration incomplete for {path}: " + "; ".join(metadata_errors[:4]))
 
 
 def restore_file_original(originals, path, dry_run):
@@ -897,12 +954,15 @@ def numeric_field(value):
 
 
 NVIDIA_UUID_RE = re.compile(r"GPU-[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}")
-NVIDIA_PCI_BUS_RE = re.compile(r"[0-9a-fA-F]{4}:[0-9a-fA-F]{2}:[0-9a-fA-F]{2}\.[0-7]")
+
+
+def valid_nvidia_pci_bus_selector(value):
+    return bool(normalized_pci_bus_id(value))
 
 
 def valid_nvidia_selector(value):
     text = str(value)
-    return bool(re.fullmatch(r"\d+", text) or NVIDIA_UUID_RE.fullmatch(text) or NVIDIA_PCI_BUS_RE.fullmatch(text))
+    return bool(re.fullmatch(r"\d+", text) or NVIDIA_UUID_RE.fullmatch(text) or valid_nvidia_pci_bus_selector(text))
 
 
 def nvidia_persistent_selector(row):
@@ -910,14 +970,14 @@ def nvidia_persistent_selector(row):
     if NVIDIA_UUID_RE.fullmatch(uuid):
         return uuid
     bus = normalized_pci_bus_id(row.get("pci_bus_id"))
-    if bus and NVIDIA_PCI_BUS_RE.fullmatch(bus):
+    if bus:
         return bus
     return str(row["index"])
 
 
 def stable_nvidia_persistent_selector_text(selector):
     text = str(selector)
-    return bool(NVIDIA_UUID_RE.fullmatch(text) or NVIDIA_PCI_BUS_RE.fullmatch(text))
+    return bool(NVIDIA_UUID_RE.fullmatch(text) or valid_nvidia_pci_bus_selector(text))
 
 
 def nvidia_gpu_identity_rows(smi):
@@ -1399,17 +1459,21 @@ def uses_password_auth(password):
 def controller_ssh_home():
     if hasattr(os, "geteuid") and os.geteuid() == 0 and os.environ.get("SUDO_USER"):
         try:
-            import pwd
-
             return Path(pwd.getpwnam(os.environ["SUDO_USER"]).pw_dir)
-        except (ImportError, KeyError):
+        except KeyError:
             pass
     return Path.home()
 
 
+def ssh_known_hosts_token(path):
+    escaped = str(path).replace("\\", "\\\\").replace('"', '\\"')
+    return '"' + escaped + '"'
+
+
 def ssh_user_file_options():
     home = controller_ssh_home()
-    if home == Path.home():
+    sudo_user_home = bool(hasattr(os, "geteuid") and os.geteuid() == 0 and os.environ.get("SUDO_USER"))
+    if not sudo_user_home and home == Path.home():
         return []
     options = []
     config = home / ".ssh" / "config"
@@ -1418,7 +1482,7 @@ def ssh_user_file_options():
         options.extend(["-F", str(config)])
     known_paths = [path for path in (known_hosts, home / ".ssh" / "known_hosts2") if path.exists()]
     if known_paths:
-        options.extend(["-o", "UserKnownHostsFile=" + ":".join(str(path) for path in known_paths)])
+        options.extend(["-o", "UserKnownHostsFile=" + " ".join(ssh_known_hosts_token(path) for path in known_paths)])
     return options
 
 
@@ -1465,7 +1529,7 @@ def ssh_execution_prefix(password_auth=False):
         pwd.getpwnam(user)
     except KeyError:
         return []
-    prefix = [sudo, "-n", "-u", user]
+    prefix = [sudo, "-n", "-H", "-u", user]
     agent = os.environ.get("SSH_AUTH_SOCK", "")
     if agent:
         prefix.extend(["env", "SSH_AUTH_SOCK=" + agent])
@@ -1538,12 +1602,13 @@ def literal_ip(hostname):
         return False
 
 
-def ssh_configured_port(hostname):
+def ssh_configured_port(hostname, password_auth=False):
     bracketed = bracketed_ssh_target_parts(hostname)
     if bracketed:
         return bracketed[2]
     if shutil.which("ssh"):
-        result = probe(["ssh", *ssh_user_file_options(), "-G", hostname], timeout=2)
+        prefix = [] if password_auth else ssh_execution_prefix()
+        result = probe([*prefix, "ssh", *ssh_user_file_options(), "-G", hostname], timeout=2)
         if result.returncode == 0:
             for line in result.stdout.splitlines():
                 parts = line.split()
@@ -1552,10 +1617,11 @@ def ssh_configured_port(hostname):
     return 22
 
 
-def ssh_service_open(target, timeout=1.5):
+def ssh_service_open(target, timeout=1.5, port=None):
     _user, hostname = split_ssh_target(target)
+    port = ssh_configured_port(target) if port is None else port
     try:
-        with socket.create_connection((hostname.strip("[]"), ssh_configured_port(target)), timeout=timeout):
+        with socket.create_connection((hostname.strip("[]"), port), timeout=timeout):
             return True
     except OSError:
         return False
@@ -1857,8 +1923,8 @@ def prepare_ssh_connection(args):
     validate_password_auth(password)
     _, hostname = split_ssh_target(args.host)
     if literal_ip(hostname) and not getattr(args, "ssh_via", None):
-        port = ssh_configured_port(args.host)
-        if ssh_service_open(args.host):
+        port = ssh_configured_port(args.host, password_auth=uses_password_auth(password))
+        if ssh_service_open(args.host, port=port):
             print(f"ssh service: {hostname}:{port} reachable", flush=True)
         else:
             print(f"warning: no SSH service detected on {hostname}:{port}; trying SSH anyway", flush=True)
@@ -2310,13 +2376,24 @@ def validate_remote_plan(host, remote_path, targets, args, password, strict_know
 
 def remote_apply_timeout(target_group, args):
     timeout = 900
-    if "firmware" in target_group:
-        timeout = max(timeout, 1800)
+    long_package_or_firmware_targets = {"time", "oom", "firmware"}
+    initramfs_recovery_timeouts = {"driver": 1320, "cppc": 1320, "amdmem": 1920}
+    if long_package_or_firmware_targets.intersection(target_group):
+        timeout = max(timeout, 2520)
+    for target in target_group:
+        timeout = max(timeout, initramfs_recovery_timeouts.get(target, 0))
     if benchmark_requested(args):
         runs = int(getattr(args, "benchmark_runs", 1))
         inference_timeout = int(getattr(args, "benchmark_timeout", 180))
         timeout += 2 * (runs * (inference_timeout + 15) + 30)
     return timeout
+
+
+def remote_undo_timeout(targets, interrupted=False):
+    boot_recovery_costs = {"driver": 1300, "cppc": 1300, "amdmem": 1900, "kdump": 700}
+    if interrupted or not targets:
+        return 900 + sum(boot_recovery_costs.values())
+    return max(1800, 900 + sum(boot_recovery_costs.get(target, 0) for target in targets))
 
 
 def remote_apply(host, targets, args, line_callback=None, strict_known=None):
@@ -2434,14 +2511,14 @@ def remote_undo(host, targets, args, interrupted=False, strict_known=None):
         remote_command = remote_shell_command(argv)
         print(f"+ ssh {host} {remote_command}", flush=True)
         if sudo_password:
-            returncode = stream_ssh_lines(host, remote_command, password, lambda line: print(line, flush=True), sudo_secret + "\n", strict_known=strict_known, jump=jump, timeout=1800)
+            returncode = stream_ssh_lines(host, remote_command, password, lambda line: print(line, flush=True), sudo_secret + "\n", strict_known=strict_known, jump=jump, timeout=remote_undo_timeout(targets, interrupted))
         else:
             tty = not args.dry_run and sys.stdin.isatty()
             ssh_argv = ssh_command(host, remote_command, tty=tty, password=password, strict_known=strict_known, jump=jump)
             if tty:
-                result = subprocess.run(ssh_argv, check=False, timeout=1800, **ssh_kwargs(password))
+                result = subprocess.run(ssh_argv, check=False, timeout=remote_undo_timeout(targets, interrupted), **ssh_kwargs(password))
             else:
-                result = run_ssh_isolated(ssh_argv, timeout=1800, **ssh_kwargs(password))
+                result = run_ssh_isolated(ssh_argv, timeout=remote_undo_timeout(targets, interrupted), **ssh_kwargs(password))
             returncode = result.returncode
         if returncode:
             raise RuntimeError(f"remote undo failed on {host} ({returncode})")
@@ -3406,7 +3483,9 @@ def intel_gpu_inventory(pci_root=Path("/sys/bus/pci/devices")):
             continue
         driver = ""
         try:
-            driver = (device / "driver").resolve().name
+            driver_link = device / "driver"
+            if driver_link.is_symlink():
+                driver = driver_link.resolve(strict=True).name
         except OSError:
             pass
         hwmon = None
@@ -4490,7 +4569,15 @@ def remember_original_mapping(state, key, values):
 def merge_persistent_gpu_entries(existing_entries, selector_by_index, new_entries):
     entries = dict(existing_entries)
     legacy_selectors = {str(index): selector for index, selector in selector_by_index.items()}
-    entries = {legacy_selectors.get(selector, selector): value for selector, value in entries.items() if selector is not None} | ({None: entries[None]} if None in entries else {})
+    canonical_entries = {}
+    for selector, value in entries.items():
+        if selector is not None:
+            selector = legacy_selectors.get(selector, selector)
+            bus = normalized_pci_bus_id(selector)
+            if bus:
+                selector = bus
+        canonical_entries[selector] = value
+    entries = canonical_entries
     wildcard = entries.pop(None, None)
     stable_selectors = set(selector_by_index.values())
     if wildcard is not None:
@@ -6560,7 +6647,7 @@ def apply_firmware_refresh(refresh_time, dry_run, state):
         if not managed_text_file_matches(FWUPD_REFRESH_DROPIN, desired):
             write_change(FWUPD_REFRESH_DROPIN, desired, dry_run)
             schedule_changed = True
-    elif FWUPD_REFRESH_DROPIN.exists():
+    elif path_lexists(FWUPD_REFRESH_DROPIN):
         existing = require_text_capture(original_dropin, FWUPD_REFRESH_DROPIN) or ""
         if not managed_by_optimiser(existing) and not dry_run:
             raise SystemExit(f"error: {FWUPD_REFRESH_DROPIN} is not managed by this utility; refusing to remove a custom fwupd schedule")
@@ -6580,8 +6667,8 @@ def apply_firmware_refresh(refresh_time, dry_run, state):
     return bool(schedule_changed or enablement_changed)
 
 
-def validate_firmware_refresh_choice(refresh_time, dry_run):
-    if refresh_time != "vendor" or dry_run or not FWUPD_REFRESH_DROPIN.exists():
+def validate_firmware_refresh_choice(refresh_time):
+    if refresh_time != "vendor" or not path_lexists(FWUPD_REFRESH_DROPIN):
         return
     try:
         existing = FWUPD_REFRESH_DROPIN.read_text()
@@ -6594,7 +6681,7 @@ def validate_firmware_refresh_choice(refresh_time, dry_run):
 def apply_services(mode, keep_dashboard, refresh_time, dry_run, state):
     if mode not in {"basic", "standard", "extended"}:
         raise SystemExit("error: --services must be basic, standard, or extended")
-    validate_firmware_refresh_choice(refresh_time, dry_run)
+    validate_firmware_refresh_choice(refresh_time)
     changed = False
     for unit in selected_services(mode, keep_dashboard):
         if not unit_exists(unit):
@@ -7088,10 +7175,8 @@ def benchmark_shell_cwd():
     if not (hasattr(os, "geteuid") and os.geteuid() == 0 and user and user != "root"):
         return None
     try:
-        import pwd
-
         home = pwd.getpwnam(user).pw_dir
-    except (ImportError, KeyError):
+    except KeyError:
         return None
     return home if home and Path(home).is_dir() else None
 
@@ -7124,7 +7209,11 @@ def run_benchmark_shell(command, timeout, cancel=None):
     for reader in readers:
         reader.start()
 
+    termination_started = False
+
     def terminate():
+        nonlocal termination_started
+        termination_started = True
         terminate_process_group(process)
 
     deadline = time.monotonic() + timeout
@@ -7144,6 +7233,10 @@ def run_benchmark_shell(command, timeout, cancel=None):
             terminate()
         raise
     finally:
+        if process.poll() is not None and not timed_out and not termination_started:
+            # A benchmark command is a self-contained measurement; stop same-group
+            # background grandchildren before waiting for output readers.
+            terminate_process_group(process)
         for reader in readers:
             reader.join(timeout=1)
 
@@ -7922,7 +8015,7 @@ def configure_interactive_target(args):
     user, hostname = split_ssh_target(entered)
     if user is None and literal_ip(hostname):
         port = ssh_configured_port(entered)
-        service_note = f"SSH service detected on port {port}" if ssh_service_open(entered) else f"warning: no SSH service detected on port {port}"
+        service_note = f"SSH service detected on port {port}" if ssh_service_open(entered, port=port) else f"warning: no SSH service detected on port {port}"
         print(service_note)
         default_user = getpass.getuser()
         try:
@@ -8939,16 +9032,17 @@ def draw_status_panel(stdscr, message, spinner, attrs):
 
 def tui_probe_ssh_service(stdscr, target, attrs):
     result = {}
+    port = ssh_configured_port(target)
 
     def probe_service():
-        result["open"] = ssh_service_open(target)
+        result["open"] = ssh_service_open(target, port=port)
 
     worker = threading.Thread(target=probe_service, daemon=True)
     worker.start()
     frame = 0
     while worker.is_alive():
         _user, hostname = split_ssh_target(target)
-        draw_status_panel(stdscr, f"checking SSH on {hostname}:{ssh_configured_port(target)}", SPINNER_FRAMES[frame % len(SPINNER_FRAMES)], attrs)
+        draw_status_panel(stdscr, f"checking SSH on {hostname}:{port}", SPINNER_FRAMES[frame % len(SPINNER_FRAMES)], attrs)
         frame += 1
         time.sleep(0.08)
     worker.join()
@@ -11952,20 +12046,28 @@ def restore_service(unit, prior, dry_run):
             failures.append(f"{unit}: {' '.join(cmd)} exited {result.returncode}")
 
     enabled = prior.get("enabled")
-    if enabled == "enabled":
-        checked(["systemctl", "enable", unit])
-    elif enabled == "enabled-runtime":
-        checked(["systemctl", "disable", unit])
-        checked(["systemctl", "enable", "--runtime", unit])
-    elif enabled == "disabled":
-        checked(["systemctl", "disable", unit])
-    elif enabled == "masked":
-        checked(["systemctl", "mask", unit])
     active = prior.get("active")
-    if active in {"active", "activating"} and enabled != "masked":
+    masked = enabled in {"masked", "masked-runtime"}
+    if masked and active in {"active", "activating"}:
+        unmask = ["systemctl", "unmask"] + (["--runtime"] if enabled == "masked-runtime" else []) + [unit]
+        mask = ["systemctl", "mask"] + (["--runtime"] if enabled == "masked-runtime" else []) + [unit]
+        checked(unmask)
         checked(["systemctl", "restart", unit])
-    elif active in {"inactive", "failed", "deactivating"}:
-        checked(["systemctl", "stop", unit])
+        checked(mask)
+    else:
+        if enabled == "enabled":
+            checked(["systemctl", "enable", unit])
+        elif enabled == "enabled-runtime":
+            checked(["systemctl", "disable", unit])
+            checked(["systemctl", "enable", "--runtime", unit])
+        elif enabled == "disabled":
+            checked(["systemctl", "disable", unit])
+        elif masked:
+            checked(["systemctl", "mask"] + (["--runtime"] if enabled == "masked-runtime" else []) + [unit])
+        if active in {"active", "activating"} and not masked:
+            checked(["systemctl", "restart", unit])
+        elif active in {"inactive", "failed", "deactivating"}:
+            checked(["systemctl", "stop", unit])
     return failures
 
 
@@ -12120,7 +12222,7 @@ def _undo_unlocked(args):
         originals = active_apply.get("originals", {})
     elif args.targets:
         targets = undo_expand_targets(args.targets, args)
-    elif isinstance(state.get("applied_targets"), list):
+    elif "applied_targets" in state:
         targets = list(reversed(state.get("applied_targets", [])))
     else:
         targets = undo_expand_targets([], args)
@@ -12259,7 +12361,8 @@ def _undo_unlocked(args):
                         if not valid_nvidia_selector(index) or numeric_field(clock) is None or float(clock) < 0:
                             clock_failures.append(f"GPU {index}: invalid recorded clock {clock!r}")
                             continue
-                        command = [smi or "/usr/bin/nvidia-smi", "-i", str(index)]
+                        selector = normalized_pci_bus_id(index) or str(index)
+                        command = [smi or "/usr/bin/nvidia-smi", "-i", selector]
                         clock_value = int(float(clock))
                         if clock_value:
                             command += ["-lgc", f"0,{clock_value}"]
@@ -12273,15 +12376,20 @@ def _undo_unlocked(args):
                         except RuntimeError as exc:
                             verified_clocks = {}
                             clock_failures.append(f"could not verify restored GPU clocks: {exc}")
-                        numeric_clock_aliases = {}
+                        clock_aliases = {}
                         for row in nvidia_gpu_inventory(smi):
                             persistent = nvidia_persistent_selector(row)
-                            if persistent in verified_clocks:
-                                numeric_clock_aliases[str(row["index"])] = verified_clocks[persistent]
+                            verified_clock = verified_clocks.get(persistent, verified_clocks.get(str(row["index"])))
+                            if verified_clock is not None:
+                                clock_aliases[str(row["index"])] = verified_clock
+                                bus = normalized_pci_bus_id(row.get("pci_bus_id"))
+                                if bus:
+                                    clock_aliases[bus] = verified_clock
                         for index, clock in clock_map.items():
                             if not valid_nvidia_selector(index) or numeric_field(clock) is None or float(clock) < 0:
                                 continue
-                            actual = verified_clocks.get(str(index), numeric_clock_aliases.get(str(index)))
+                            lookup = normalized_pci_bus_id(index) or str(index)
+                            actual = verified_clocks.get(str(index), clock_aliases.get(lookup))
                             expected = int(float(clock))
                             if actual is None:
                                 clock_failures.append(f"GPU {index}: could not verify restored locked clock")
@@ -12331,17 +12439,22 @@ def _undo_unlocked(args):
                         power_failures.append(f"GPU {index}: invalid recorded power limit {watts!r}")
                         continue
                     if smi or args.dry_run:
-                        run_change([smi or "/usr/bin/nvidia-smi", "-i", str(index), "-pl", fmt_watts(float(watts))], args.dry_run)
+                        selector = normalized_pci_bus_id(index) or str(index)
+                        run_change([smi or "/usr/bin/nvidia-smi", "-i", selector, "-pl", fmt_watts(float(watts))], args.dry_run)
                 if not args.dry_run and smi and power_originals:
                     rows = nvidia_gpu_inventory(smi)
                     power_rows = {}
                     for row in rows:
                         power_rows[str(row["index"])] = row
                         power_rows[nvidia_persistent_selector(row)] = row
+                        bus = normalized_pci_bus_id(row.get("pci_bus_id"))
+                        if bus:
+                            power_rows[bus] = row
                     for index, watts in power_originals.items():
                         if watts is None or not valid_nvidia_selector(index) or numeric_field(watts) is None or float(watts) <= 0:
                             continue
-                        row = power_rows.get(str(index))
+                        lookup = normalized_pci_bus_id(index) or str(index)
+                        row = power_rows.get(lookup)
                         actual = row.get("power_limit") if row else None
                         if actual is None:
                             power_failures.append(f"GPU {index}: could not verify restored power limit")

@@ -347,7 +347,7 @@ Rollback is baseline restoration rather than generation-by-generation undo: reap
 
 `bench` is a separate lightweight measurement workflow rather than part of read-only `doctor`. It always runs a small memory-copy test and samples available telemetry such as system temperature, fan speed, memory headroom, and NVIDIA/AMD GPU power/temperature/utilisation/clock/memory use when the driver exposes them. It does not pretend that memory-copy bandwidth is LLM decode throughput.
 
-For real tokens/s, supply your own inference benchmark command. The optimiser deliberately does not choose llama.cpp, Ollama, vLLM, MLX, ROCm, or another runtime for you. The command should print one of these forms:
+For real tokens/s, supply your own inference benchmark command. The optimiser deliberately does not choose llama.cpp, Ollama, vLLM, MLX, ROCm, or another runtime for you. Treat the command as a self-contained measurement: background children started in its process group are stopped when the measurement exits so they cannot contaminate later measurements. The command should print one of these forms:
 
 ```text
 tokens_per_second=42.5
