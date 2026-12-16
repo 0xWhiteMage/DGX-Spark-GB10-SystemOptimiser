@@ -333,12 +333,22 @@ def valid_revision(text):
     return re.fullmatch(r"[0-9a-f]{40}", text or "") is not None
 
 
+def official_git_network_env():
+    env = os.environ.copy()
+    env["GIT_TERMINAL_PROMPT"] = "0"
+    env["GIT_CONFIG_NOSYSTEM"] = "1"
+    env["GIT_CONFIG_GLOBAL"] = os.devnull
+    env["GIT_CONFIG_SYSTEM"] = os.devnull
+    for key in list(env):
+        if key == "GIT_CONFIG_COUNT" or key == "GIT_CONFIG_PARAMETERS" or key.startswith(("GIT_CONFIG_KEY_", "GIT_CONFIG_VALUE_")) or key in {"GIT_SSH", "GIT_SSH_COMMAND", "GIT_ASKPASS", "SSH_ASKPASS"}:
+            env.pop(key, None)
+    return env
+
+
 def remote_main_revision():
     if shutil.which("git"):
-        command = ["git", "ls-remote", f"{REPO_URL}.git", "refs/heads/main"]
-        env = os.environ.copy()
-        env["GIT_TERMINAL_PROMPT"] = "0"
-        result = subprocess.run(command, text=True, capture_output=True, timeout=3, check=False, env=env)
+        command = ["git", "-C", "/", "ls-remote", f"{REPO_URL}.git", "refs/heads/main"]
+        result = subprocess.run(command, text=True, capture_output=True, timeout=3, check=False, env=official_git_network_env())
         if result.returncode == 0:
             revision = result.stdout.split()[0] if result.stdout.split() else ""
             if valid_revision(revision):
@@ -356,7 +366,26 @@ def fetch_remote_script(revision):
 
 
 def git_repo_command(root, *args):
-    return ["git", "-c", f"safe.directory={root}", "-C", str(root), *args]
+    command = ["git", "-C", str(root), *args]
+    if not hasattr(os, "geteuid"):
+        return command
+    try:
+        owner_uid = Path(root).stat().st_uid
+    except OSError as exc:
+        raise RuntimeError(f"could not inspect checkout ownership for {root}: {exc}") from exc
+    effective_uid = os.geteuid()
+    if owner_uid == effective_uid:
+        return command
+    if effective_uid == 0 and owner_uid != 0:
+        try:
+            owner = pwd.getpwuid(owner_uid).pw_name
+        except (KeyError, AttributeError) as exc:
+            raise RuntimeError(f"checkout {root} is owned by an account without a passwd entry; refusing to run repository-controlled Git commands across accounts") from exc
+        sudo = shutil.which("sudo")
+        if not sudo:
+            raise RuntimeError(f"checkout {root} is owned by {owner}; sudo is required to run repository-controlled Git commands as that owner rather than as root")
+        return [sudo, "-n", "-H", "-u", owner, *command]
+    raise RuntimeError(f"checkout {root} is owned by uid {owner_uid}, not the current account; refusing to run repository-controlled Git commands across accounts")
 
 
 def local_source_info():
@@ -527,7 +556,7 @@ def perform_update(result):
         raise RuntimeError(f"{target.parent} is not writable; rerun with sudo")
     payload = validated_update_payload(revision)
     try:
-        mkdir_persistently(UPDATE_METADATA.parent)
+        ensure_secure_state_directory(UPDATE_METADATA.parent)
     except OSError as exc:
         raise RuntimeError(f"could not prepare update metadata directory {UPDATE_METADATA.parent}: {exc}") from exc
     if not os.access(UPDATE_METADATA.parent, os.W_OK | os.X_OK):
@@ -592,13 +621,26 @@ def load_state():
     return state
 
 
+def ensure_secure_state_directory(path=None):
+    state_dir = Path(STATE_DIR if path is None else path)
+    mkdir_persistently(state_dir)
+    try:
+        stat_result = state_dir.lstat()
+    except OSError as exc:
+        raise RuntimeError(f"could not inspect rollback state directory {state_dir}: {exc}") from exc
+    if not stat.S_ISDIR(stat_result.st_mode):
+        raise RuntimeError(f"rollback state path {state_dir} is not a real directory; refusing unsafe rollback state access")
+    if hasattr(os, "geteuid") and os.geteuid() == 0 and (stat_result.st_uid != 0 or stat_result.st_mode & 0o022):
+        raise RuntimeError(f"rollback state directory {state_dir} has insecure ownership or permissions; repair it to root-owned non-group/world-writable before applying")
+
+
 @contextlib.contextmanager
 def state_lock(dry_run=False):
     if dry_run:
         yield
         return
     try:
-        mkdir_persistently(STATE_PATH.parent)
+        ensure_secure_state_directory(STATE_PATH.parent)
         fd = os.open(STATE_PATH.with_name("state.lock"), os.O_CREAT | os.O_RDWR, 0o600)
     except PermissionError as exc:
         raise RuntimeError(f"could not create the rollback state lock in {STATE_PATH.parent}: {exc}") from exc
@@ -7780,7 +7822,10 @@ def load_benchmark_reports(path=None):
 @contextlib.contextmanager
 def benchmark_file_lock(path):
     path = Path(path)
-    mkdir_persistently(path.parent)
+    if path.parent == STATE_DIR:
+        ensure_secure_state_directory(path.parent)
+    else:
+        mkdir_persistently(path.parent)
     lock_path = path.with_name(path.name + ".lock")
     fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
     try:
@@ -10557,6 +10602,13 @@ def _apply_targets_unlocked(targets, args):
                 if benchmark_report is not None:
                     before = benchmark_metric_values(current_measurement) if current_measurement else {}
                     entry = {"target": target, "before": before}
+                    if current_measurement:
+                        before_errors = benchmark_errors(current_measurement)
+                        if before_errors:
+                            entry["before_errors"] = before_errors
+                        before_warnings = benchmark_warnings(current_measurement)
+                        if before_warnings:
+                            entry["before_warnings"] = before_warnings
                     if result is False:
                         entry["status"] = "skipped"
                     elif target in BENCHMARK_DELAYED_TARGETS:
@@ -11835,11 +11887,19 @@ def print_benchmark_report(report):
             if not isinstance(row, dict):
                 continue
             target = str(row.get("target", "target"))
+            before_error_text = ""
+            before_errors = row.get("before_errors", [])
+            if isinstance(before_errors, list) and before_errors:
+                before_error_text = "; before errors: " + "; ".join(str(error) for error in before_errors[:2])
+            before_warning_text = ""
+            before_warnings = row.get("before_warnings", [])
+            if isinstance(before_warnings, list) and before_warnings:
+                before_warning_text = "; before warnings: " + "; ".join(str(warning) for warning in before_warnings[:2])
             if row.get("status") == "delayed":
-                print(f"  {target}: service restart or reboot required before measurement")
+                print(f"  {target}: service restart or reboot required before measurement{before_error_text}{before_warning_text}")
                 continue
             if row.get("status") == "skipped":
-                print(f"  {target}: skipped")
+                print(f"  {target}: skipped{before_error_text}{before_warning_text}")
                 continue
             before_metrics = row.get("before", {}) if isinstance(row.get("before"), dict) else {}
             after_metrics = row.get("after", {}) if isinstance(row.get("after"), dict) else {}
@@ -11849,6 +11909,7 @@ def print_benchmark_report(report):
                     detail += "; delta " + row["delta_text"]
             else:
                 detail = row.get("delta_text") if isinstance(row.get("delta_text"), str) and row.get("delta_text") else benchmark_metric_brief(after_metrics)
+            detail += before_error_text + before_warning_text
             row_errors = row.get("errors", [])
             if isinstance(row_errors, list) and row_errors:
                 detail += "; errors: " + "; ".join(str(error) for error in row_errors[:2])

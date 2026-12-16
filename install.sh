@@ -154,10 +154,47 @@ elif [ ! -d "$root/.git" ] && [ ! -f "$root/.git" ]; then
   revision=""
   branch=""
 else
-  revision="$(git -c safe.directory="$root" -C "$root" rev-parse HEAD 2>/dev/null || true)"
-  branch="$(git -c safe.directory="$root" -C "$root" branch --show-current 2>/dev/null || true)"
-  if [ -n "$(git -c safe.directory="$root" -C "$root" status --porcelain 2>/dev/null || true)" ]; then
+  owner_probe="$(python3 - "$root" <<'OWNER_EOF'
+import os
+import pwd
+import sys
+
+try:
+    stat_result = os.stat(sys.argv[1])
+    print(f"{stat_result.st_uid}:{pwd.getpwuid(stat_result.st_uid).pw_name}")
+except (OSError, KeyError):
+    print("")
+OWNER_EOF
+)"
+  owner_uid="${owner_probe%%:*}"
+  owner_user="${owner_probe#*:}"
+  current_uid="$(id -u 2>/dev/null || printf 0)"
+  use_owner_git=0
+  provenance_unsafe=0
+  if [ -n "$owner_uid" ] && [ "$owner_uid" != "$current_uid" ]; then
+    if [ "$current_uid" = 0 ] && [ "$owner_uid" != 0 ] && [ -n "$owner_user" ] && command -v sudo >/dev/null 2>&1; then
+      use_owner_git=1
+    else
+      provenance_unsafe=1
+    fi
+  fi
+  provenance_git() {
+    if [ "$use_owner_git" = 1 ]; then
+      sudo -n -H -u "$owner_user" git -C "$root" "$@"
+    else
+      git -C "$root" "$@"
+    fi
+  }
+  if [ "$provenance_unsafe" = 1 ]; then
     revision=""
+    branch=""
+    echo "warning: checkout ownership differs from the installer account; git provenance skipped rather than running repository-controlled Git commands across accounts" >&2
+  else
+    revision="$(provenance_git rev-parse HEAD 2>/dev/null || true)"
+    branch="$(provenance_git branch --show-current 2>/dev/null || true)"
+    if [ -n "$(provenance_git status --porcelain 2>/dev/null || true)" ]; then
+      revision=""
+    fi
   fi
 fi
 case "$revision" in

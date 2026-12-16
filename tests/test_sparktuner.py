@@ -81,6 +81,13 @@ class UtilityTests(unittest.TestCase):
         for alias in ("aituner", "sparktuner", "sparktweak", "dgxgb10tweak"):
             self.assertEqual(os.readlink(bindir / alias), "systemoptimiser")
 
+    def test_installer_git_provenance_respects_checkout_ownership(self):
+        script = (MODULE_PATH.parent / "install.sh").read_text()
+        self.assertIn("provenance_git()", script)
+        self.assertIn('sudo -n -H -u "$owner_user" git -C "$root" "$@"', script)
+        self.assertIn("checkout ownership differs from the installer account", script)
+        self.assertNotIn("safe.directory", script)
+
     def test_installer_does_not_inherit_provenance_from_a_parent_git_checkout(self):
         if not mod.shutil.which("git"):
             self.skipTest("git unavailable")
@@ -648,6 +655,23 @@ class UtilityTests(unittest.TestCase):
         self.assertEqual(entry["after"]["memory_copy_mib_s"], 110.0)
         self.assertIn("+10.0%", entry["delta_text"])
 
+    def test_apply_benchmark_preserves_before_measurement_errors(self):
+        args = types.SimpleNamespace(dry_run=False, benchmark=True, benchmark_command=None, benchmark_runs=1, benchmark_timeout=10, benchmark_memory_mib=16, strict_validation=True, cancel_apply=None, cpu="3000", governor="schedutil", force=False)
+        measurements = [
+            {"ok": False, "memory_copy": {"ok": False, "error": "before failed"}, "telemetry": {}},
+            {"ok": True, "memory_copy": {"ok": True, "copy_mib_s": 110.0, "telemetry": {}}, "telemetry": {}},
+        ]
+        with mock.patch.object(mod, "validate_targets_for_platform"), mock.patch.object(mod, "validate_experiment_values"), mock.patch.object(mod, "print_preflight"), mock.patch.object(mod, "load_state", return_value={}), mock.patch.object(mod, "save_state"), mock.patch.object(mod, "snapshot_managed_files"), mock.patch.object(mod, "apply_cpu", return_value=True), mock.patch.object(mod, "execute_benchmark", side_effect=measurements), mock.patch.object(mod, "save_benchmark_report") as save, contextlib.redirect_stdout(io.StringIO()):
+            mod._apply_targets_unlocked(["cpu"], args)
+        entry = save.call_args.args[0]["targets"][0]
+        self.assertEqual(entry["before_errors"], ["memory test: before failed"])
+
+    def test_print_benchmark_report_shows_before_measurement_errors(self):
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            mod.print_benchmark_report({"kind": "apply", "baseline": {}, "targets": [{"target": "cpu", "before_errors": ["memory test: before failed"], "after": {"memory_copy_mib_s": 110.0}}]})
+        self.assertIn("before errors: memory test: before failed", output.getvalue())
+
     def test_apply_benchmark_remeasures_before_target_after_delayed_target(self):
         args = types.SimpleNamespace(dry_run=False, benchmark=True, benchmark_command=None, benchmark_runs=1, benchmark_timeout=10, benchmark_memory_mib=16, strict_validation=True, cancel_apply=None, cpu="3000", governor="schedutil", force=False)
         measurements = [
@@ -1090,13 +1114,36 @@ class UtilityTests(unittest.TestCase):
             adjusted = {"comm": "worker", "cmdline": "worker", "oom_adj": 500}
             self.assertGreater(fixture.victim_score(1000, adjusted), fixture.victim_score(1000, normal))
 
+    def test_state_lock_rejects_insecure_state_directory(self):
+        if not hasattr(os, "geteuid"):
+            self.skipTest("POSIX ownership test")
+        with tempfile.TemporaryDirectory() as temp:
+            state_dir = Path(temp) / "state"
+            state_dir.mkdir()
+            state_dir.chmod(0o777)
+            state_path = state_dir / "state.json"
+            with mock.patch.object(mod, "STATE_DIR", state_dir), mock.patch.object(mod, "STATE_PATH", state_path), mock.patch.object(mod.os, "geteuid", return_value=0), self.assertRaisesRegex(RuntimeError, "insecure ownership or permissions"), mod.state_lock(False):
+                pass
+
+    def test_state_lock_rejects_symlink_state_directory(self):
+        if not hasattr(os, "geteuid"):
+            self.skipTest("POSIX ownership test")
+        with tempfile.TemporaryDirectory() as temp:
+            real = Path(temp) / "real"
+            real.mkdir()
+            link = Path(temp) / "state"
+            link.symlink_to(real, target_is_directory=True)
+            state_path = link / "state.json"
+            with mock.patch.object(mod, "STATE_DIR", link), mock.patch.object(mod, "STATE_PATH", state_path), mock.patch.object(mod.os, "geteuid", return_value=0), self.assertRaisesRegex(RuntimeError, "not a real directory"), mod.state_lock(False):
+                pass
+
     def test_state_lock_fails_fast_when_already_held(self):
         with tempfile.TemporaryDirectory() as directory:
             state_path = Path(directory) / "state.json"
             first = os.open(state_path.with_name("state.lock"), os.O_CREAT | os.O_RDWR, 0o600)
             try:
                 mod.fcntl.flock(first, mod.fcntl.LOCK_EX)
-                with mock.patch.object(mod, "STATE_PATH", state_path), self.assertRaisesRegex(RuntimeError, "already active"), mod.state_lock(False):
+                with mock.patch.object(mod, "STATE_DIR", Path(directory)), mock.patch.object(mod, "STATE_PATH", state_path), self.assertRaisesRegex(RuntimeError, "already active"), mod.state_lock(False):
                     pass
             finally:
                 os.close(first)
@@ -5482,8 +5529,43 @@ yes
         with mock.patch.object(mod.shutil, "which", return_value="/usr/bin/git"), mock.patch.object(mod.subprocess, "run", return_value=result) as run:
             self.assertEqual(mod.remote_main_revision(), "a" * 40)
         command = run.call_args.args[0]
-        self.assertEqual(command[:2], ["git", "ls-remote"])
+        self.assertEqual(command[:4], ["git", "-C", "/", "ls-remote"])
         self.assertIn("refs/heads/main", command)
+        env = run.call_args.kwargs["env"]
+        self.assertEqual(env["GIT_CONFIG_GLOBAL"], os.devnull)
+        self.assertEqual(env["GIT_CONFIG_SYSTEM"], os.devnull)
+        self.assertNotIn("GIT_CONFIG_PARAMETERS", env)
+        self.assertNotIn("GIT_SSH_COMMAND", env)
+
+    def test_checkout_git_command_refuses_cross_account_execution(self):
+        if not hasattr(os, "geteuid"):
+            self.skipTest("POSIX ownership test")
+        with tempfile.TemporaryDirectory() as tmp:
+            owner_uid = Path(tmp).stat().st_uid
+            with mock.patch.object(mod.os, "geteuid", return_value=owner_uid + 1000), self.assertRaisesRegex(RuntimeError, "refusing to run repository-controlled Git"):
+                mod.git_repo_command(tmp, "status", "--porcelain")
+
+    def test_checkout_git_command_demotes_root_to_owner(self):
+        if not hasattr(os, "geteuid"):
+            self.skipTest("POSIX ownership test")
+        with tempfile.TemporaryDirectory() as tmp:
+            owner_uid = Path(tmp).stat().st_uid
+            if owner_uid == 0:
+                self.skipTest("test temporary directory is root-owned")
+            with mock.patch.object(mod.os, "geteuid", return_value=0), mock.patch.object(mod.shutil, "which", return_value="/usr/bin/sudo"):
+                command = mod.git_repo_command(tmp, "status", "--porcelain")
+            self.assertTrue(command[0].endswith("sudo"))
+            self.assertEqual(command[1:4], ["-n", "-H", "-u"])
+            self.assertIn("git", command)
+            self.assertNotIn("safe.directory", " ".join(command))
+
+    def test_checkout_git_command_runs_directly_as_owner(self):
+        if not hasattr(os, "geteuid"):
+            self.skipTest("POSIX ownership test")
+        with tempfile.TemporaryDirectory() as tmp:
+            command = mod.git_repo_command(tmp, "status", "--porcelain")
+        self.assertEqual(command[:3], ["git", "-C", tmp])
+        self.assertNotIn("safe.directory", " ".join(command))
 
     def test_compare_with_main_uses_main_as_base(self):
         revision = "a" * 40
@@ -5616,17 +5698,18 @@ yes
 
 
     def test_checkout_update_rollback_only_runs_on_clean_checkout(self):
-        root = Path("/nonexistent-checkout")
-        clean = types.SimpleNamespace(returncode=0, stdout="", stderr="")
-        reset = types.SimpleNamespace(returncode=0, stdout="", stderr="")
-        with mock.patch.object(mod, "probe", return_value=clean), mock.patch.object(mod.subprocess, "run", return_value=reset) as run:
-            self.assertTrue(mod.rollback_checkout_update(root, "a" * 40))
-        self.assertIn("reset", run.call_args.args[0])
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            clean = types.SimpleNamespace(returncode=0, stdout="", stderr="")
+            reset = types.SimpleNamespace(returncode=0, stdout="", stderr="")
+            with mock.patch.object(mod, "probe", return_value=clean), mock.patch.object(mod.subprocess, "run", return_value=reset) as run:
+                self.assertTrue(mod.rollback_checkout_update(root, "a" * 40))
+            self.assertIn("reset", run.call_args.args[0])
 
-        dirty = types.SimpleNamespace(returncode=0, stdout=" M sparktuner\n", stderr="")
-        with mock.patch.object(mod, "probe", return_value=dirty), mock.patch.object(mod.subprocess, "run") as no_reset:
-            self.assertFalse(mod.rollback_checkout_update(root, "a" * 40))
-        no_reset.assert_not_called()
+            dirty = types.SimpleNamespace(returncode=0, stdout=" M sparktuner\n", stderr="")
+            with mock.patch.object(mod, "probe", return_value=dirty), mock.patch.object(mod.subprocess, "run") as no_reset:
+                self.assertFalse(mod.rollback_checkout_update(root, "a" * 40))
+            no_reset.assert_not_called()
 
     def test_perform_update_rejects_non_script_payload(self):
         with tempfile.TemporaryDirectory() as tmp:
