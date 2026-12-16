@@ -169,6 +169,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Fixed
 
+- **Cross-platform repeat-apply correctness**: `time`, `memory`, `oom`, `storage`, `thp`, `protect`, `wifi`, `persistence`, `headless`, `macgpu`, `macpower`, `amdpower`, `amdpowercap`, `amdmem`, `linuxpower`, and `intelpowercap` now avoid redundant writes/service restarts when the requested state already matches, while preserving necessary watchdog/service reloads when real configuration changes.
+- OOM validation now reads existing earlyoom configuration during dry-run/strict validation instead of assuming an empty file, so unsafe custom arguments are caught before mutation.
+- Storage ambiguity messages no longer call SATA/Virtio/xvd/mmc devices NVMe, relay setup preserves a separately entered sudo password, leaving cluster mode clears stale remote credentials, and obsolete single-value/discovery GPU helpers were removed.
 - **Third-pass correctness hardening**: per-host benchmark evidence IDs, aggregated remote validation failures, local Intel capability preflight, strict PCI/boot-ID/input validation, streaming remote timeout completion, positive-only token evidence, multi-GPU NVML memory accounting, secure watchdog interpreter selection, administrator OOM-score victim weighting, and durable atomic update/rollback-state writes.
 
 - Remote target menus no longer inherit the controller's hardware when a probe is absent or unsuccessful; unprobed targets are treated as unknown until validation.

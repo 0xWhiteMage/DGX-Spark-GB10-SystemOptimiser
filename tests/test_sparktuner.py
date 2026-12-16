@@ -713,7 +713,7 @@ class UtilityTests(unittest.TestCase):
         self.assertIn("gpu", targets)
 
     def test_gpu_unit_contains_clock_ceiling(self):
-        text = mod.gpu_unit_text(2200)
+        text = mod.gpu_clock_unit_text([(None, 2200)])
         self.assertIn("-lgc 0,2200", text)
         self.assertIn("WantedBy=multi-user.target", text)
 
@@ -1434,6 +1434,23 @@ class UtilityTests(unittest.TestCase):
             self.assertIn("transparent_hugepage/enabled", conf.read_text())
             self.assertEqual(state["originals"]["thp_enabled"], "madvise")
             self.assertEqual(state["originals"]["thp_defrag"], "defer+madvise")
+
+    def test_thp_exact_runtime_and_persistent_config_is_truthful_noop(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            conf = root / "thp.conf"
+            enabled = root / "enabled"
+            defrag = root / "defrag"
+            conf.write_text(mod.thp_conf_content("never"))
+            enabled.write_text("always madvise [never]\n")
+            defrag.write_text("always defer defer+madvise madvise [never]\n")
+            before_enabled = enabled.read_text()
+            before_defrag = defrag.read_text()
+            with mock.patch.object(mod, "THP_CONF", conf), mock.patch.object(mod, "THP_ENABLED_PATH", enabled), mock.patch.object(mod, "THP_DEFRAG_PATH", defrag), mock.patch.object(mod, "write_change") as write, contextlib.redirect_stdout(io.StringIO()):
+                self.assertFalse(mod.apply_thp(False, {}))
+            write.assert_not_called()
+            self.assertEqual(enabled.read_text(), before_enabled)
+            self.assertEqual(defrag.read_text(), before_defrag)
 
     def test_thp_apply_madvise_uses_defer_madvise_defrag(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -2612,6 +2629,96 @@ AC Power:
         with mock.patch.object(mod, "omarchy_detected", return_value=True), self.assertRaisesRegex(SystemExit, "Omarchy owns"):
             mod.validate_experiment_values(["linuxpower"], args)
 
+    def test_macgpu_and_macpower_exact_state_are_truthful_noops(self):
+        macgpu_args = types.SimpleNamespace(mac_gpu_limit="80%")
+        with mock.patch.object(mod, "mac_total_memory_mb", return_value=32768), mock.patch.object(mod, "mac_wired_limit_mb", return_value=26214), mock.patch.object(mod, "run_change") as run, contextlib.redirect_stdout(io.StringIO()):
+            self.assertFalse(mod.apply_macgpu(False, {"originals": {}}, macgpu_args))
+        run.assert_not_called()
+
+        macpower_args = types.SimpleNamespace(mac_power="high")
+        with mock.patch.object(mod.shutil, "which", return_value="/usr/sbin/pmset"), mock.patch.object(mod, "mac_charger_power_mode", return_value=2), mock.patch.object(mod, "run_change") as run, contextlib.redirect_stdout(io.StringIO()):
+            self.assertFalse(mod.apply_macpower(False, {"originals": {}}, macpower_args))
+        run.assert_not_called()
+
+    def test_linuxpower_exact_profile_is_truthful_noop(self):
+        args = types.SimpleNamespace(linux_power="performance")
+        with mock.patch.object(mod, "omarchy_detected", return_value=False), mock.patch.object(mod, "active_power_policy_conflicts", return_value=[]), mock.patch.object(mod.shutil, "which", return_value="/usr/bin/powerprofilesctl"), mock.patch.object(mod, "linux_power_profile", return_value="performance"), mock.patch.object(mod, "run_change") as run, contextlib.redirect_stdout(io.StringIO()):
+            self.assertFalse(mod.apply_linux_power(False, {"originals": {}}, args))
+        run.assert_not_called()
+
+    def test_amd_power_and_power_cap_exact_targets_are_truthful_noops(self):
+        power_args = types.SimpleNamespace(amd_power="high", amd_device="card0")
+        states = {"/sys/class/drm/card0/device/power_dpm_force_performance_level": "high"}
+        with mock.patch.object(mod, "active_lactd_owner_warning", return_value=None), mock.patch.object(mod, "amd_power_states", return_value=states), mock.patch.object(mod, "write_change") as write, mock.patch.object(mod, "run_change") as run, contextlib.redirect_stdout(io.StringIO()):
+            self.assertFalse(mod.apply_amd_power(False, {"originals": {}}, power_args))
+        write.assert_not_called()
+        run.assert_not_called()
+
+        row = dict(self.amd_cap_row(), power_cap_micro=272700000)
+        cap_args = types.SimpleNamespace(amd_power_cap="90%", amd_device="card0")
+        with mock.patch.object(mod, "active_lactd_owner_warning", return_value=None), mock.patch.object(mod, "amd_gpu_inventory", return_value=[row]), mock.patch.object(mod, "write_change") as write, contextlib.redirect_stdout(io.StringIO()):
+            self.assertFalse(mod.apply_amd_power_cap(False, {"originals": {}}, cap_args))
+        write.assert_not_called()
+
+    def test_intel_power_cap_exact_target_is_truthful_noop(self):
+        path = Path("/sys/bus/pci/devices/0000:03:00.0/hwmon/hwmon0/power1_max")
+        row = {"pci": "0000:03:00.0", "driver": "xe", "power_max_path": path, "power_max_micro": 180000000, "power_rated_max_micro": 225000000}
+        args = types.SimpleNamespace(intel_power_cap="80%", intel_device="03:00.0")
+        with mock.patch.object(mod, "intel_gpu_inventory", return_value=[row]), mock.patch.object(mod, "write_change") as write, contextlib.redirect_stdout(io.StringIO()):
+            self.assertFalse(mod.apply_intel_power_cap(False, {"originals": {}}, args))
+        write.assert_not_called()
+
+    def test_oom_exact_config_dropins_and_services_are_truthful_noop(self):
+        args = types.SimpleNamespace(
+            oom_policy="backstop",
+            oom_term_mib=None,
+            oom_kill_mib=None,
+            oom_prefer=None,
+            oom_avoid=None,
+            oom_prefer_explicit=False,
+            oom_avoid_explicit=False,
+            oom_kill_group=False,
+            memguard_soft_gib=8,
+            memguard_hard_gib=3,
+        )
+        mod.validate_oom_options(args)
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            earlyoom_default = root / "earlyoom"
+            guard = root / "guard.conf"
+            script = root / "watchdog.py"
+            unit_file = root / "watchdog.service"
+            dropins = {unit: root / f"{unit}.conf" for unit in mod.OOM_PROTECT_DROPINS}
+            with mock.patch.object(mod, "EARLYOOM_DEFAULT", earlyoom_default), mock.patch.object(mod, "MEMORY_WATCHDOG_GUARD_DROPIN", guard), mock.patch.object(mod, "MEMORY_WATCHDOG", script), mock.patch.object(mod, "MEMORY_WATCHDOG_UNIT", unit_file), mock.patch.object(mod, "OOM_PROTECT_DROPINS", dropins):
+                earlyoom_default.write_text(mod.earlyoom_config_text("", args))
+                guard.write_text(mod.memory_watchdog_guard_dropin_text(args))
+                script.write_text(mod.memory_watchdog_text())
+                script.chmod(0o755)
+                unit_file.write_text(mod.memory_watchdog_unit_text())
+                unit_file.chmod(0o644)
+                for unit, path in dropins.items():
+                    path.write_text(mod.oom_protection_dropin_text(unit))
+                with mock.patch.object(mod, "unit_exists", return_value=True), mock.patch.object(mod, "unit_state", return_value={"enabled": "enabled", "active": "active"}), mock.patch.object(mod.shutil, "which", return_value="/usr/sbin/earlyoom"), mock.patch.object(mod, "write_change") as write, mock.patch.object(mod, "run_change") as run, mock.patch.object(mod, "apt_install") as install, contextlib.redirect_stdout(io.StringIO()):
+                    self.assertFalse(mod.apply_oom(False, {"originals": {}}, args))
+                write.assert_not_called()
+                run.assert_not_called()
+                install.assert_not_called()
+
+    def test_memory_watchdog_exact_files_and_service_are_truthful_noop(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            script = root / "watchdog.py"
+            unit = root / "watchdog.service"
+            with mock.patch.object(mod, "MEMORY_WATCHDOG", script), mock.patch.object(mod, "MEMORY_WATCHDOG_UNIT", unit):
+                script.write_text(mod.memory_watchdog_text())
+                script.chmod(0o755)
+                unit.write_text(mod.memory_watchdog_unit_text())
+                unit.chmod(0o644)
+                with mock.patch.object(mod, "unit_exists", return_value=True), mock.patch.object(mod, "unit_state", return_value={"enabled": "enabled", "active": "active"}), mock.patch.object(mod, "write_change") as write, mock.patch.object(mod, "run_change") as run, contextlib.redirect_stdout(io.StringIO()):
+                    self.assertFalse(mod.apply_memory_watchdog(False, {"originals": {}}))
+                write.assert_not_called()
+                run.assert_not_called()
+
     def test_remote_argv_passes_linuxpower_value(self):
         args = self.wizard_args(host="user@linux", linux_power="balanced")
         argv = mod.remote_argv(REMOTE_TEST_PATH, ["linuxpower"], args)
@@ -3426,12 +3533,24 @@ yes
     def test_wifi_powersave_config_disables_powersave(self):
         self.assertIn("wifi.powersave = 2", mod.wifi_powersave_text())
 
+    def test_apply_wifi_exact_config_is_truthful_noop(self):
+        desired = mod.wifi_powersave_text()
+        with mock.patch.object(mod, "wifi_interfaces", return_value=["wlan0"]), mock.patch.object(mod, "remember_file_original", return_value=desired), mock.patch.object(mod, "write_change") as write, mock.patch.object(mod, "run_change") as run:
+            self.assertFalse(mod.apply_wifi(False, {}))
+        write.assert_not_called()
+        run.assert_not_called()
+
     def test_apply_persistence_enables_nvidia_persistenced(self):
         state = {}
         with mock.patch.object(mod, "unit_exists", return_value=True), mock.patch.object(mod, "unit_state", return_value={"enabled": "disabled", "active": "inactive"}), mock.patch.object(mod, "run_change") as run:
             mod.apply_persistence(True, state)
         run.assert_called_once_with(["systemctl", "enable", "--now", mod.PERSISTENCE_UNIT], True)
         self.assertEqual(state["originals"][f"service.{mod.PERSISTENCE_UNIT}"]["enabled"], "disabled")
+
+    def test_apply_persistence_already_enabled_is_truthful_noop(self):
+        with mock.patch.object(mod, "unit_exists", return_value=True), mock.patch.object(mod, "unit_state", return_value={"enabled": "enabled", "active": "active"}), mock.patch.object(mod, "run_change") as run:
+            self.assertFalse(mod.apply_persistence(False, {}))
+        run.assert_not_called()
 
     def test_strict_cpu_and_memory_validation_reject_missing_kernel_interfaces(self):
         with mock.patch.object(mod, "cpufreq_snapshot", return_value={"policy0": {"hardware_max": 2808000}}), self.assertRaisesRegex(RuntimeError, "cpufreq"):
@@ -3674,6 +3793,17 @@ yes
         self.assertIn(mod.PROTECT_SSHD_DROPIN, [call.args[0] for call in write.call_args_list])
         self.assertNotIn(mod.PROTECT_SSH_DROPIN, [call.args[0] for call in write.call_args_list])
 
+    def test_apply_protect_exact_dropins_are_truthful_noop(self):
+        desired = {
+            mod.PROTECT_SSHD_DROPIN: mod.protect_service_content("128M"),
+            mod.PROTECT_JOURNALD_DROPIN: mod.protect_service_content("256M"),
+            mod.PROTECT_USER_SLICE_DROPIN: mod.protect_user_slice_content(),
+        }
+        with mock.patch.object(mod, "unit_exists", side_effect=lambda unit: unit in {"sshd.service", "systemd-journald.service"}), mock.patch.object(mod, "unit_state", return_value={"active": "active", "enabled": "enabled"}), mock.patch.object(mod, "remember_file_original", side_effect=lambda _state, path: desired[path]), mock.patch.object(mod, "write_change") as write, mock.patch.object(mod, "run_change") as run:
+            self.assertFalse(mod.apply_protect(False, {"originals": {}}))
+        write.assert_not_called()
+        run.assert_not_called()
+
     def test_cluster_apply_processes_peers_sequentially_and_restores_host(self):
         args = self.wizard_args(host=None, cluster=True, yes=True, ssh_password_auth=False, ssh_user=None)
         infos = [{"host": "spark-a", "linux": True, "detected": True, "gb10": True, "description": "a", "python": True}, {"host": "spark-b", "linux": True, "detected": True, "gb10": True, "description": "b", "python": True}]
@@ -3764,6 +3894,12 @@ yes
     def test_headless_strict_validation_refuses_missing_ssh_recovery(self):
         with mock.patch.object(mod, "fan_control_state", return_value=(False, [], False)), mock.patch.object(mod, "fan_rpms", return_value=[1200]), mock.patch.object(mod, "hottest_thermal_c", return_value=45.0), mock.patch.object(mod, "ssh_recovery_available", return_value=False), self.assertRaisesRegex(RuntimeError, "enable SSH first"):
             mod.apply_headless(True, {}, force=False, strict_validation=True)
+
+    def test_headless_already_multi_user_is_a_noop_without_recovery_checks(self):
+        current = types.SimpleNamespace(returncode=0, stdout="multi-user.target\n")
+        with mock.patch.object(mod, "probe", return_value=current), mock.patch.object(mod, "headless_fan_check", side_effect=AssertionError("fan checks should not run for a no-op")), mock.patch.object(mod, "ssh_recovery_available", side_effect=AssertionError("SSH checks should not run for a no-op")), mock.patch.object(mod, "run_change") as run:
+            self.assertFalse(mod.apply_headless(False, {}, force=False))
+        run.assert_not_called()
 
     def test_remove_display_request_reports_relock_failure_after_unlink_failure(self):
         with tempfile.TemporaryDirectory() as temp:
@@ -5287,17 +5423,17 @@ yes
 
 
     def test_strict_storage_validation_rejects_ambiguous_nvme_and_missing_sysfs(self):
-        with mock.patch.object(mod, "root_block_device", return_value=None), mock.patch.object(mod, "all_nvme_devices", return_value=["nvme0n1", "nvme1n1"]), self.assertRaises(SystemExit):
+        with mock.patch.object(mod, "root_block_device", return_value=None), mock.patch.object(mod, "all_candidate_block_devices", return_value=["nvme0n1", "nvme1n1"]), self.assertRaises(SystemExit):
             mod.choose_storage_device(None, dry_run=True, strict=True)
         with mock.patch.object(mod, "choose_storage_device", return_value="missing0"), mock.patch.object(mod.Path, "exists", return_value=False), self.assertRaises(RuntimeError):
             mod.apply_storage(8192, None, True, {}, strict=True)
 
     def test_storage_fallback_refuses_ambiguous_multiple_nvme_devices(self):
-        with mock.patch.object(mod, "root_block_device", return_value=None), mock.patch.object(mod, "all_nvme_devices", return_value=["nvme0n1", "nvme1n1"]), self.assertRaisesRegex(SystemExit, "pass --disk"):
+        with mock.patch.object(mod, "root_block_device", return_value=None), mock.patch.object(mod, "all_candidate_block_devices", return_value=["nvme0n1", "nvme1n1"]), self.assertRaisesRegex(SystemExit, "pass --disk"):
             mod.choose_storage_device(None)
-        with mock.patch.object(mod, "root_block_device", return_value=None), mock.patch.object(mod, "all_nvme_devices", return_value=["nvme0n1"]):
+        with mock.patch.object(mod, "root_block_device", return_value=None), mock.patch.object(mod, "all_candidate_block_devices", return_value=["nvme0n1"]):
             self.assertEqual(mod.choose_storage_device(None), "nvme0n1")
-        with mock.patch.object(mod, "root_block_device", return_value=None), mock.patch.object(mod, "all_nvme_devices", return_value=["nvme0n1", "nvme1n1"]), contextlib.redirect_stdout(io.StringIO()):
+        with mock.patch.object(mod, "root_block_device", return_value=None), mock.patch.object(mod, "all_candidate_block_devices", return_value=["nvme0n1", "nvme1n1"]), contextlib.redirect_stdout(io.StringIO()):
             self.assertEqual(mod.choose_storage_device(None, dry_run=True), "nvme0n1")
 
     def test_root_block_device_stops_when_name_cannot_shorten(self):
@@ -5423,6 +5559,19 @@ yes
             ids = [report.get("report_id") for report in mod.load_benchmark_reports(path)]
         self.assertIn("active", ids)
         self.assertEqual(ids[-1], "active")
+
+    def test_apply_time_exact_config_and_services_are_truthful_noop(self):
+        with tempfile.TemporaryDirectory() as directory:
+            conf = Path(directory) / "chrony.conf"
+            conf.write_text(mod.disable_rtcsync_text("server pool.ntp.org\n"))
+            confd = Path(directory) / "conf.d"
+            confd.mkdir()
+            states = {"chrony.service": {"enabled": "enabled", "active": "active"}, "systemd-timesyncd.service": {"enabled": "disabled", "active": "inactive"}}
+            with mock.patch.object(mod, "CHRONY_CONF", conf), mock.patch.object(mod, "CHRONY_CONF_D", confd), mock.patch.object(mod.shutil, "which", return_value="/usr/sbin/chronyd"), mock.patch.object(mod, "unit_exists", side_effect=lambda unit: unit in states), mock.patch.object(mod, "unit_state", side_effect=lambda unit: states[unit]), mock.patch.object(mod, "write_change") as write, mock.patch.object(mod, "run_change") as run, mock.patch.object(mod, "disable_unit_now") as disable, contextlib.redirect_stdout(io.StringIO()):
+                self.assertFalse(mod.apply_time(False, {"originals": {}}))
+            write.assert_not_called()
+            run.assert_not_called()
+            disable.assert_not_called()
 
     def test_apply_time_does_not_record_newly_installed_chrony_as_original(self):
         state = {"originals": {}}
@@ -5648,11 +5797,6 @@ yes
         commands = [call.args[0] for call in run.call_args_list]
         self.assertIn(["/usr/bin/nvidia-smi", "-lgc", "0,2000"], commands)
 
-    def test_gpu_locked_clock_parser_accepts_numeric_output(self):
-        result = types.SimpleNamespace(stdout="2200\n")
-        with mock.patch.object(mod, "probe", return_value=result):
-            self.assertEqual(mod.gpu_locked_clock_mhz("/usr/bin/nvidia-smi"), 2200)
-
     def test_undo_memory_restores_recorded_sysctl_file(self):
         key = mod.file_original_key(mod.MEMORY_SYSCTL)
         originals = {key: "vm.min_free_kbytes=1\n", "memory_sysctls": {}}
@@ -5805,14 +5949,8 @@ yes
         remove.assert_not_called()
 
 
-    def test_gpu_locked_clock_parse_failure_is_not_treated_as_unlocked(self):
-        result = types.SimpleNamespace(stdout="N/A\n", returncode=0)
-        with mock.patch.object(mod, "probe", return_value=result), self.assertRaisesRegex(RuntimeError, "could not parse"):
-            mod.gpu_locked_clock_mhz("/usr/bin/nvidia-smi")
-
-
     def test_gpu_unit_does_not_start_separate_persistence_target(self):
-        self.assertNotIn("Wants=nvidia-persistenced.service", mod.gpu_unit_text(2200))
+        self.assertNotIn("Wants=nvidia-persistenced.service", mod.gpu_clock_unit_text([(None, 2200)]))
 
 
     def test_ssh_configured_port_uses_openssh_effective_configuration(self):
@@ -6607,6 +6745,24 @@ class PlatformCorrectnessRegressionTests(unittest.TestCase):
         self.assertTrue(second)
         fan_queries = [query for query in calls if "fan.speed" in query]
         self.assertEqual(len(fan_queries), 1)
+
+    def test_nvidia_load_metrics_falls_back_when_cached_query_shape_fails(self):
+        smi = "/usr/bin/nvidia-smi-cache-fallback-test"
+        fan_keys = ["index", "power.draw", "utilization.gpu", "temperature.gpu", "clocks.current.graphics", "memory.used", "fan.speed"]
+        mod._NVIDIA_LOAD_QUERY_KEYS[smi] = fan_keys
+
+        def fake_probe(cmd, timeout=5):
+            if "fan.speed" in cmd[1]:
+                return subprocess.CompletedProcess(cmd, 1, "", "unsupported")
+            return subprocess.CompletedProcess(cmd, 0, "0, 120, 80, 65, 2100, 4096\n", "")
+
+        try:
+            with mock.patch.object(mod, "probe", side_effect=fake_probe):
+                metrics = mod.nvidia_load_metrics(smi)
+        finally:
+            mod._NVIDIA_LOAD_QUERY_KEYS.clear()
+        self.assertEqual(metrics[0]["memory_used_mib"], 4096.0)
+        self.assertIsNone(metrics[0]["fan_speed"])
 
     def test_driver_numa_noops_when_runtime_and_persistent_config_already_match(self):
         with tempfile.TemporaryDirectory() as directory:
