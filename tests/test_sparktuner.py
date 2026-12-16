@@ -4765,7 +4765,7 @@ yes
 
     def test_uncapped_cpu_gpu_dry_run_removes_persistent_caps(self):
         output = io.StringIO()
-        with contextlib.redirect_stdout(output):
+        with mock.patch.object(mod, "cpufreq_snapshot", return_value={}), contextlib.redirect_stdout(output):
             mod.apply_gpu("uncapped", True)
             mod.apply_cpu("uncapped", "schedutil", False, True, {})
         text = output.getvalue()
@@ -5748,7 +5748,7 @@ yes
             mod._undo_unlocked(args)
 
     def test_undo_cpu_dry_run_shows_safe_cpufreq_restore_order(self):
-        originals = {"cpu_policies": {"policy0": {"scaling_min": 3500000, "scaling_max": 3900000, "governor": "schedutil"}}}
+        originals = {"cpu_policies": {"policy0": {"scaling_min": 1, "scaling_max": 3900000, "governor": "schedutil"}}}
         args = types.SimpleNamespace(targets=["cpu"], host=None, dry_run=True)
         output = io.StringIO()
         with mock.patch.object(mod, "load_state", return_value={"originals": originals}), contextlib.redirect_stdout(output):

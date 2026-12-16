@@ -38,9 +38,10 @@ jobs:
       - run: ./dgxgb10tweak --help >/dev/null
       - run: ./sparktuner setup --dry-run --yes --allow-non-gb10 >/dev/null
       - run: ./systemoptimiser bench --benchmark-memory-mib 16 --benchmark-timeout 10 --benchmark-command "printf 'tokens_per_second=42.5\\n'" >/dev/null
-      - run: ./sparktuner apply docker wifi kdump protect linuxpower --dry-run --yes --allow-non-gb10 >/dev/null
+      - run: ./sparktuner apply wifi kdump protect linuxpower --dry-run --yes --allow-non-gb10 >/dev/null
       - name: verify platform-specific mutation is refused on generic CI hardware
         run: |
+          if ./sparktuner apply docker --dry-run --yes --allow-non-gb10 >/dev/null 2>&1; then echo 'docker unexpectedly allowed' >&2; exit 1; fi
           if ./sparktuner apply cppc --dry-run --yes --allow-non-gb10 >/dev/null 2>&1; then echo 'cppc unexpectedly allowed' >&2; exit 1; fi
           if ./sparktuner apply persistence --dry-run --yes --allow-non-gb10 >/dev/null 2>&1; then echo 'persistence unexpectedly allowed' >&2; exit 1; fi
           if ./systemoptimiser apply power --power-limit 280 --dry-run --yes --allow-non-gb10 >/dev/null 2>&1; then echo 'power unexpectedly allowed' >&2; exit 1; fi
