@@ -4840,6 +4840,17 @@ yes
         self.assertEqual(undo.call_args_list[0], mock.call("user@spark", [], args, interrupted=True, strict_known=False))
         self.assertEqual(undo.call_args_list[1], mock.call("user@spark", ["cpu"], args, strict_known=False))
 
+    def test_remote_incomplete_rollback_prints_exact_manual_recovery_commands(self):
+        args = self.wizard_args(host="user@spark", dry_run=False)
+        undo_results = iter([RuntimeError("network down"), RuntimeError("still down")])
+        stderr = io.StringIO()
+        stream_results = iter([0, 1])
+        with mock.patch.object(mod, "copy_remote_script", return_value=str(REMOTE_TEST_INSTALL_PATH)), mock.patch.object(mod, "validate_remote_plan"), mock.patch.object(mod, "stream_ssh_lines", side_effect=lambda *args_, **kwargs: next(stream_results)), mock.patch.object(mod, "remote_undo", side_effect=lambda *args_, **kwargs: (_ for _ in ()).throw(next(undo_results))), mock.patch.object(mod, "cleanup_remote_script"), contextlib.redirect_stderr(stderr), self.assertRaisesRegex(RuntimeError, "remote apply failed"):
+            mod.remote_apply("user@spark", ["cpu", "gpu"], args, line_callback=lambda line: None)
+        output = stderr.getvalue()
+        self.assertIn("systemoptimiser reset --interrupted-rollback --host user@spark", output)
+        self.assertIn("systemoptimiser reset cpu --host user@spark", output)
+
     def test_remote_validation_uses_strict_dry_run_checks(self):
         args = self.wizard_args(host="user@spark", dry_run=True)
         args.strict_validation = True
@@ -5692,12 +5703,17 @@ yes
             "GIT_SSL_CAINFO": "/untrusted-ca",
             "GIT_SSL_CERT": "/untrusted-cert",
             "GIT_SSL_KEY": "/untrusted-key",
+            "GIT_TRACE": "/untrusted-trace",
+            "GIT_SSH_VARIANT": "simple",
+            "GIT_HTTP_USER_AGENT": "untrusted-agent",
         }
         with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(mod.os.environ, overrides, clear=False), mock.patch.object(mod.subprocess, "run", return_value=result) as run:
             mod.git_repo_probe(tmp, "status", "--porcelain")
         env = run.call_args.kwargs["env"]
         for key in overrides:
             self.assertNotIn(key, env)
+        retained = {"GIT_TERMINAL_PROMPT", "GIT_CONFIG_NOSYSTEM", "GIT_CONFIG_GLOBAL", "GIT_CONFIG_SYSTEM"}
+        self.assertFalse([key for key in env if key.startswith("GIT_") and key not in retained])
 
     def test_checkout_git_command_refuses_cross_account_execution(self):
         if not hasattr(os, "geteuid"):
@@ -6439,6 +6455,7 @@ yes
         self.assertIsNotNone(info)
         self.assertIn("bad", info["comm"])
         self.assertIsNotNone(info["start"])
+        self.assertGreater(info["vmsize"], 0)
 
     def test_undo_expansion_reverses_apply_order(self):
         self.assertEqual(mod.undo_expand_targets(["time", "cpu", "memory"]), ["memory", "cpu", "time"])

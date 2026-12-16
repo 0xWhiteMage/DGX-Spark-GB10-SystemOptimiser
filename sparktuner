@@ -339,25 +339,9 @@ def official_git_network_env():
     env["GIT_CONFIG_NOSYSTEM"] = "1"
     env["GIT_CONFIG_GLOBAL"] = os.devnull
     env["GIT_CONFIG_SYSTEM"] = os.devnull
-    git_environment_overrides = {
-        "GIT_ALTERNATE_OBJECT_DIRECTORIES",
-        "GIT_ASKPASS",
-        "GIT_COMMON_DIR",
-        "GIT_DIR",
-        "GIT_EXEC_PATH",
-        "GIT_GRAFT_FILE",
-        "GIT_INDEX_FILE",
-        "GIT_NAMESPACE",
-        "GIT_OBJECT_DIRECTORY",
-        "GIT_REPLACE_REF_BASE",
-        "GIT_SHALLOW_FILE",
-        "GIT_SSH",
-        "GIT_SSH_COMMAND",
-        "GIT_WORK_TREE",
-        "SSH_ASKPASS",
-    }
+    retained_git_environment = {"GIT_TERMINAL_PROMPT", "GIT_CONFIG_NOSYSTEM", "GIT_CONFIG_GLOBAL", "GIT_CONFIG_SYSTEM"}
     for key in list(env):
-        if key == "GIT_CONFIG_COUNT" or key == "GIT_CONFIG_PARAMETERS" or key.startswith(("GIT_CONFIG_KEY_", "GIT_CONFIG_VALUE_", "GIT_SSL_")) or key in git_environment_overrides:
+        if key == "SSH_ASKPASS" or (key.startswith("GIT_") and key not in retained_git_environment):
             env.pop(key, None)
     return env
 
@@ -2501,6 +2485,16 @@ def remote_undo_timeout(targets, interrupted=False):
     return max(1800, 900 + sum(boot_recovery_costs.get(target, 0) for target in targets))
 
 
+def print_remote_manual_recovery(host, targets=(), interrupted=False):
+    command = ["systemoptimiser", "reset"]
+    if interrupted:
+        command.append("--interrupted-rollback")
+    else:
+        command.extend(str(target) for target in targets)
+    command.extend(["--host", host])
+    print("warning: manual recovery command: " + shlex.join(command), file=sys.stderr)
+
+
 def remote_apply(host, targets, args, line_callback=None, strict_known=None):
     password = password_value(args)
     if strict_known is None:
@@ -2528,6 +2522,7 @@ def remote_apply(host, targets, args, line_callback=None, strict_known=None):
                 interrupted_recovered = True
             except (KeyboardInterrupt, RuntimeError, OSError, subprocess.CalledProcessError, SystemExit) as recovery_error:
                 print(f"warning: interrupted remote rollback on {host} is incomplete: {exception_text(recovery_error)}", file=sys.stderr)
+                print_remote_manual_recovery(host, interrupted=True)
 
         if not args.dry_run:
             validate_remote_plan(host, remote_path, targets, args, password, strict_known=strict_known, jump=jump)
@@ -2581,6 +2576,7 @@ def remote_apply(host, targets, args, line_callback=None, strict_known=None):
             except (KeyboardInterrupt, RuntimeError, OSError, subprocess.CalledProcessError, SystemExit) as rollback_error:
                 rollback_complete = False
                 print(f"warning: rollback of completed remote targets on {host} is incomplete: {exception_text(rollback_error)}", file=sys.stderr)
+                print_remote_manual_recovery(host, completed_targets)
         if rollback_complete:
             args.apply_started = False
         raise
@@ -5485,7 +5481,7 @@ def process_info(pid):
         cmdline = ""
     values = {"VmRSS": 0, "VmSize": 0}
     try:
-        for line in Path(f"/proc/{pid}/status").read_text().splitlines():
+        for line in Path(f"/proc/{pid}/status").read_bytes().decode("utf-8", "replace").splitlines():
             parts = line.split()
             if len(parts) >= 2 and parts[0][:-1] in values:
                 values[parts[0][:-1]] = int(parts[1])
