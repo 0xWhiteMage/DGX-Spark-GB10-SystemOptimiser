@@ -167,6 +167,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Fixed
 
+- **Third-pass correctness hardening**: per-host benchmark evidence IDs, aggregated remote validation failures, local Intel capability preflight, strict PCI/boot-ID/input validation, streaming remote timeout completion, positive-only token evidence, multi-GPU NVML memory accounting, secure watchdog interpreter selection, administrator OOM-score victim weighting, and durable atomic update/rollback-state writes.
+
 - Remote target menus no longer inherit the controller's hardware when a probe is absent or unsuccessful; unprobed targets are treated as unknown until validation.
 - Fallback single-host entry now probes the remote platform before showing recommendations, and returning to local/cluster mode clears stale remote detection.
 - AMD detection handles multi-digit card names, avoids connector-shaped false positives, does not treat unknown VRAM reporting as proof of integrated memory, and refuses explicit `amdmem` use on discrete-only topology.

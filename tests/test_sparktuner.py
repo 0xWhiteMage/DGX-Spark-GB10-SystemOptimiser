@@ -790,6 +790,150 @@ class UtilityTests(unittest.TestCase):
         self.assertEqual(mod.parse_mac_gpu_limit("80 %", 65536), int(65536 * 0.8))
         self.assertEqual(mod.parse_amd_memory_limit("65 %", 65536)[0], 65536 / 1024 * 0.65)
 
+    def test_pci_bus_normalisation_rejects_overwide_domains(self):
+        self.assertEqual(mod.normalized_pci_bus_id("0:03:00.0"), "0000:03:00.0")
+        self.assertEqual(mod.normalized_pci_bus_id("10000:03:00.0"), "")
+
+    def test_boot_id_rejects_malformed_hyphen_only_shapes(self):
+        self.assertIsNone(mod.normalized_boot_id("------------------------------------"))
+        self.assertIsNotNone(mod.normalized_boot_id("01234567-89ab-cdef-0123-456789abcdef"))
+
+    def test_empty_gpu_index_is_rejected(self):
+        with self.assertRaisesRegex(SystemExit, "must not be empty"):
+            mod.parse_gpu_indices("", [{"index": 0}])
+
+    def test_zero_token_rate_is_not_successful_evidence(self):
+        self.assertIsNone(mod.parse_explicit_tokens_per_second("tokens_per_second=0"))
+        self.assertIsNone(mod.parse_tokens_per_second("0"))
+        self.assertEqual(mod.parse_explicit_tokens_per_second("tokens_per_second=0.5"), 0.5)
+
+    def test_atomic_write_fsyncs_mode_metadata_before_rename(self):
+        fsyncs = []
+        real_fsync = mod.os.fsync
+        with tempfile.TemporaryDirectory() as temp, mock.patch.object(mod.os, "fsync", side_effect=lambda fd: fsyncs.append(fd) or real_fsync(fd)):
+            target = Path(temp) / "payload"
+            mod.atomic_write_bytes(target, b"data", 0o600)
+            self.assertEqual(target.read_bytes(), b"data")
+        self.assertGreaterEqual(len(fsyncs), 3)
+
+    def test_remote_validation_reports_all_host_failures(self):
+        infos = [{"host": "one"}, {"host": "two"}]
+        args = types.SimpleNamespace()
+        with mock.patch.object(mod, "copy_remote_script", return_value="/remote/payload"), mock.patch.object(mod, "cleanup_remote_script"), mock.patch.object(mod, "validate_remote_plan", side_effect=RuntimeError("bad plan")), self.assertRaisesRegex(RuntimeError, "one:.*two:"):
+            mod.validate_remote_plans(infos, ["storage"], args)
+
+    def test_local_cluster_info_includes_intel_powercap_capability(self):
+        with mock.patch.object(mod, "intel_gpu_inventory", return_value=[{"pci": "0000:03:00.0"}]), mock.patch.object(mod, "intel_power_cap_rows", return_value=[{"pci": "0000:03:00.0"}]):
+            info = mod.local_cluster_info(types.SimpleNamespace())
+        self.assertTrue(info["intel_powercap"])
+
+    def test_cluster_resets_benchmark_report_id_per_remote_host(self):
+        entries = [{"host": "one", "source": "manual"}, {"host": "two", "source": "manual"}]
+        infos = [{"host": "one", "source": "manual", "description": "one"}, {"host": "two", "source": "manual", "description": "two"}]
+        seen = []
+        args = types.SimpleNamespace(dry_run=False, include_local=False, ssh_via=None, host=None, cluster_hosts="one,two", ssh_password_auth=False, ssh_user=None, cluster=False, yes=True)
+
+        def fake_remote_apply(host, targets, apply_args, **kwargs):
+            seen.append(apply_args.benchmark_report_id)
+            apply_args.benchmark_report_id = host + "-report"
+
+        with mock.patch.object(mod, "cluster_candidates", return_value=entries), mock.patch.object(mod, "probe_cluster_candidates", return_value=infos), mock.patch.object(mod, "cluster_greenlight"), mock.patch.object(mod, "validate_remote_plans"), mock.patch.object(mod, "confirm_cluster_apply"), mock.patch.object(mod, "ensure_sudo_password"), mock.patch.object(mod, "clear_remote_passwords"), mock.patch.object(mod, "remote_apply", side_effect=fake_remote_apply), mock.patch.object(mod, "validate_cluster_request"), mock.patch.object(mod, "validate_ssh_via"):
+            mod.perform_cluster_apply(["storage"], args)
+        self.assertEqual(seen, [None, None])
+
+    def test_stream_ssh_eof_still_enforces_remote_timeout(self):
+        class EmptyStdout:
+            def __iter__(self):
+                return iter(())
+
+            def close(self):
+                pass
+
+        class HangingProcess:
+            pid = 12345
+            returncode = None
+
+            def wait(self, timeout=None):
+                if timeout is not None:
+                    raise subprocess.TimeoutExpired(["ssh"], timeout)
+                return 0
+
+            def poll(self):
+                return None
+
+            def terminate(self):
+                pass
+
+            def kill(self):
+                pass
+
+        with mock.patch.object(mod.subprocess, "Popen", return_value=HangingProcess()) as popen, mock.patch.object(mod.os, "killpg"):
+            popen.return_value.stdout = EmptyStdout()
+            with self.assertRaisesRegex(RuntimeError, "timed out"):
+                mod.stream_ssh_lines("host", "true", None, lambda line: None, timeout=1)
+
+    def test_nvml_memory_is_summed_across_devices_without_double_counting(self):
+        with tempfile.TemporaryDirectory() as temp:
+            watchdog_file = Path(temp) / "watchdog_fixture"
+            watchdog_file.write_text(mod.memory_watchdog_text())
+            loader = importlib.machinery.SourceFileLoader("watchdog_nvml_fixture", str(watchdog_file))
+            spec = importlib.util.spec_from_loader("watchdog_nvml_fixture", loader)
+            fixture = importlib.util.module_from_spec(spec)
+            loader.exec_module(fixture)
+            class FakeLib:
+                def nvmlDeviceGetCount_v2(self, ref):
+                    ref._obj.value = 2
+                    return 0
+
+                def nvmlDeviceGetHandleByIndex_v2(self, index, ref):
+                    ref._obj.value = index + 1
+                    return 0
+
+                def nvmlDeviceGetComputeRunningProcesses_v3(self, handle, count_ref, entries):
+                    entries[0].pid = 123
+                    entries[0].used_gpu_memory = 100 if handle.value == 1 else 50
+                    count_ref._obj.value = 1
+                    return 0
+
+                def nvmlDeviceGetGraphicsRunningProcesses_v3(self, handle, count_ref, entries):
+                    entries[0].pid = 123
+                    entries[0].used_gpu_memory = 100 if handle.value == 1 else 0
+                    count_ref._obj.value = 1
+                    return 0
+
+            with mock.patch.object(fixture, "nvml_library", return_value=FakeLib()):
+                self.assertEqual(fixture.query_nvml_processes()[123], 150)
+
+    def test_intel_device_empty_value_is_rejected(self):
+        self.assertIsNone(mod.normalized_intel_device_selector(""))
+        self.assertEqual(mod.normalized_intel_device_selector(None), [])
+
+    def test_benchmark_command_rejects_empty_newline_and_nul(self):
+        base = types.SimpleNamespace(benchmark_runs=1, benchmark_timeout=180, benchmark_memory_mib=64)
+        for value, pattern in (("", "must not be empty"), ("echo hi\necho bye", "single shell command"), ("echo hi\x00bye", "NUL")):
+            args = types.SimpleNamespace(**vars(base), benchmark_command=value)
+            with self.assertRaisesRegex(SystemExit, pattern):
+                mod.validate_benchmark_options(args)
+
+    def test_watchdog_interpreter_rejects_user_replaceable_symlink(self):
+        with tempfile.TemporaryDirectory() as temp:
+            user_link = Path(temp) / "python3"
+            user_link.symlink_to("/usr/bin/python3")
+            self.assertFalse(mod.root_secure_executable(str(user_link)))
+            self.assertTrue(mod.root_secure_executable("/usr/bin/python3"))
+
+    def test_memory_watchdog_positive_oom_adjustment_raises_victim_score(self):
+        with tempfile.TemporaryDirectory() as temp:
+            watchdog_file = Path(temp) / "watchdog_fixture"
+            watchdog_file.write_text(mod.memory_watchdog_text())
+            loader = importlib.machinery.SourceFileLoader("watchdog_score_fixture", str(watchdog_file))
+            spec = importlib.util.spec_from_loader("watchdog_score_fixture", loader)
+            fixture = importlib.util.module_from_spec(spec)
+            loader.exec_module(fixture)
+            normal = {"comm": "worker", "cmdline": "worker", "oom_adj": 0}
+            adjusted = {"comm": "worker", "cmdline": "worker", "oom_adj": 500}
+            self.assertGreater(fixture.victim_score(1000, adjusted), fixture.victim_score(1000, normal))
+
     def test_display_value_accepts_spaced_gb_suffix(self):
         self.assertEqual(mod.display_value("0.5 GB"), "0.5")
         self.assertEqual(mod.display_value(" 2gb "), "2")
@@ -1369,15 +1513,15 @@ class UtilityTests(unittest.TestCase):
         self.assertIn("repair or reboot", warning)
 
     def test_pci_rebar_status_uses_kernel_sysfs_resize_files(self):
-        self.assertEqual(mod.normalized_pci_bus_id("00000000:0A:00.0"), "0000:0a:00.0")
+        self.assertEqual(mod.normalized_pci_bus_id("0000:0A:00.0"), "0000:0a:00.0")
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             device = root / "0000:0a:00.0"
             device.mkdir()
             (device / "resource").write_text("0x0000000000000000 0x0000000001ffffff 0x0000000000002200\n")
-            self.assertEqual(mod.pci_rebar_status("00000000:0a:00.0", 16, pci_root=root), "resize capability not exposed by PCI sysfs (unsupported, disabled, or kernel interface unavailable)")
+            self.assertEqual(mod.pci_rebar_status("0000:0a:00.0", 16, pci_root=root), "resize capability not exposed by PCI sysfs (unsupported, disabled, or kernel interface unavailable)")
             (device / "resource1_resize").write_text("000000000000ffff\n")
-            status = mod.pci_rebar_status("00000000:0a:00.0", 16, pci_root=root)
+            status = mod.pci_rebar_status("0000:0a:00.0", 16, pci_root=root)
             self.assertIn("resize-capable", status)
             self.assertIn("32 MiB", status)
 

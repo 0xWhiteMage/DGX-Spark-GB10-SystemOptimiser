@@ -295,6 +295,11 @@ def atomic_write_bytes(path, content, mode=0o644):
             handle.flush()
             os.fsync(handle.fileno())
         temporary.chmod(mode)
+        metadata_fd = os.open(temporary, os.O_RDONLY)
+        try:
+            os.fsync(metadata_fd)
+        finally:
+            os.close(metadata_fd)
         os.replace(temporary, path)
         fsync_directory(path.parent)
     finally:
@@ -460,21 +465,8 @@ def should_check_updates(args):
 
 
 def write_update_metadata(revision):
-    mkdir_persistently(UPDATE_METADATA.parent)
-    fd, temporary_name = tempfile.mkstemp(prefix="install.", dir=UPDATE_METADATA.parent)
-    try:
-        with os.fdopen(fd, "w") as temporary:
-            temporary.write(json.dumps({"revision": revision, "branch": "main"}, indent=2) + "\n")
-            temporary.flush()
-            os.fsync(temporary.fileno())
-        os.chmod(temporary_name, 0o600)
-        os.replace(temporary_name, UPDATE_METADATA)
-        fsync_directory(UPDATE_METADATA.parent)
-    finally:
-        try:
-            os.unlink(temporary_name)
-        except FileNotFoundError:
-            pass
+    content = (json.dumps({"revision": revision, "branch": "main"}, indent=2) + "\n").encode()
+    atomic_write_bytes(UPDATE_METADATA, content, 0o600)
 
 
 def validated_update_payload(revision):
@@ -630,20 +622,8 @@ def state_lock(dry_run=False):
 
 def save_state(state, dry_run=False):
     if not dry_run:
-        mkdir_persistently(STATE_PATH.parent)
-        fd, temporary_name = tempfile.mkstemp(prefix=f".{STATE_PATH.name}.", dir=STATE_PATH.parent)
-        temporary = Path(temporary_name)
-        try:
-            with os.fdopen(fd, "w") as handle:
-                handle.write(json.dumps(state, indent=2, sort_keys=True) + "\n")
-                handle.flush()
-                os.fsync(handle.fileno())
-            temporary.chmod(0o600)
-            os.replace(temporary, STATE_PATH)
-            fsync_directory(STATE_PATH.parent)
-        except BaseException:
-            temporary.unlink(missing_ok=True)
-            raise
+        content = (json.dumps(state, indent=2, sort_keys=True) + "\n").encode()
+        atomic_write_bytes(STATE_PATH, content, 0o600)
 
 
 def remember(state, key, value):
@@ -1050,7 +1030,7 @@ def gpu_ai_capability_text(row):
 
 def normalized_pci_bus_id(value):
     text = str(value or "").strip().lower()
-    match = re.fullmatch(r"([0-9a-f]+):([0-9a-f]{2}):([0-9a-f]{2}\.[0-7])", text)
+    match = re.fullmatch(r"([0-9a-f]{1,4}):([0-9a-f]{2}):([0-9a-f]{2}\.[0-7])", text)
     if not match:
         return ""
     return f"{match.group(1)[-4:].rjust(4, '0')}:{match.group(2)}:{match.group(3)}"
@@ -1636,7 +1616,7 @@ def validate_ssh_via(args):
 
 def normalized_boot_id(value):
     text = str(value or "").strip().lower()
-    return text if re.fullmatch(r"[0-9a-f]{32}|[0-9a-f-]{35,36}", text) else None
+    return text if re.fullmatch(r"[0-9a-f]{32}|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}", text) else None
 
 
 def local_boot_id():
@@ -2166,7 +2146,14 @@ def stream_ssh_lines(host, remote_command, password, line_callback, input_text=N
             except queue.Empty:
                 continue
             if line is None:
-                return process.wait()
+                if deadline is None:
+                    return process.wait()
+                remaining = max(0.1, deadline - time.monotonic())
+                try:
+                    return process.wait(timeout=remaining)
+                except subprocess.TimeoutExpired:
+                    stop_process()
+                    raise RuntimeError(f"remote apply timed out after {timeout}s") from None
             line_callback(line.rstrip("\r\n"))
     except BaseException:
         if process.poll() is None:
@@ -2626,6 +2613,7 @@ def local_cluster_info(args):
         "omarchy": omarchy_detected(),
         "powerprofiles": bool(linux_power_profile()),
         "power_policy_conflicts": active_power_policy_conflicts(),
+        "intel_powercap": bool(intel_power_cap_rows(intel_gpu_inventory())),
         "memtotal_kib": total_memory_kib(),
         "boot_id": local_boot_id(),
         "description": description,
@@ -2706,9 +2694,8 @@ def validate_remote_plans(infos, targets, args):
             except Exception as exc:  # noqa: BLE001 - report the host before aborting the green-light phase
                 failures[info["host"]] = exc
     if failures:
-        first = next(info["host"] for info in remote_infos if info["host"] in failures)
-        detail = exception_text(failures[first])
-        raise RuntimeError(f"remote plan validation failed for {first}: {detail}")
+        detail = "; ".join(f"{host}: {exception_text(failures[host])}" for host in failures)
+        raise RuntimeError("remote plan validation failed before mutation: " + detail)
 
 
 def perform_cluster_apply(targets, args, line_callback=None):
@@ -2746,6 +2733,7 @@ def perform_cluster_apply(targets, args, line_callback=None):
             else:
                 args.host = current
                 args.remote_probe_info = info
+                args.benchmark_report_id = None
                 clear_remote_passwords(args, preserve_sudo=True)
                 remote_apply(current, targets, args, line_callback=line_callback, strict_known=info.get("source") == "discovered")
             completed.append(current)
@@ -3624,8 +3612,10 @@ def intel_power_cap_rows(rows):
 
 
 def normalized_intel_device_selector(value):
-    text = str(value or "all").strip().lower()
-    if text in {"", "all", "*"}:
+    text = str("all" if value is None else value).strip().lower()
+    if text == "":
+        return None
+    if text in {"all", "*"}:
         return []
     names = [part for part in re.split(r"[,\s]+", text) if part]
     if len(names) != len(set(names)) or not all(re.fullmatch(r"(?:[0-9a-f]+:)?[0-9a-f]{2}:[0-9a-f]{2}\.[0-7]", name) for name in names):
@@ -4231,8 +4221,10 @@ def remember_original_mapping(state, key, values):
 
 def parse_gpu_indices(value, rows):
     available = [row["index"] for row in rows]
-    if value in {None, "", "all"}:
+    if value in {None, "all"}:
         return available
+    if str(value).strip() == "":
+        raise SystemExit("error: --gpu-index must not be empty; omit it or use all")
     try:
         selected = [int(part.strip()) for part in str(value).split(",") if part.strip()]
     except ValueError:
@@ -4830,9 +4822,10 @@ def query_nvml_processes():
                     break
                 for entry in entries[: entry_count.value]:
                     if entry.pid and entry.used_gpu_memory != ctypes.c_uint64(-1).value:
-                        result[entry.pid] = max(result.get(entry.pid, 0), entry.used_gpu_memory)
+                        per_device = result.setdefault(entry.pid, {})
+                        per_device[index] = max(per_device.get(index, 0), entry.used_gpu_memory)
                 break
-    return result
+    return {pid: sum(device_memory.values()) for pid, device_memory in result.items()}
 
 
 class Reclaimer:
@@ -4919,6 +4912,12 @@ def process_match_text(info):
     return info.get("comm", "") + " " + info.get("cmdline", "")
 
 
+def victim_score(footprint, info):
+    score = footprint * 2 if PREFER is not None and PREFER.search(process_match_text(info)) else footprint
+    adjustment = max(0, min(1000, int(info.get("oom_adj", 0) or 0)))
+    return score * (1000 + adjustment) // 1000
+
+
 def protected_process(info):
     if info is None or info["pid"] in (0, 1, os.getpid()):
         return True
@@ -4968,7 +4967,7 @@ def select_victim(gpu_processes, gpu_age):
             footprint = gpu_bytes + info["rss"] // 4
             if footprint < MIN_VICTIM_BYTES:
                 continue
-            score = footprint * 2 if PREFER is not None and PREFER.search(process_match_text(info)) else footprint
+            score = victim_score(footprint, info)
             candidates.append((score, pid, gpu_bytes, info, "nvml"))
     if not candidates:
         for pid, vmsize, info in scan_nvidia_fallback():
@@ -4977,7 +4976,7 @@ def select_victim(gpu_processes, gpu_age):
             footprint = max(vmsize // 4, info["rss"])
             if footprint < MIN_VICTIM_BYTES:
                 continue
-            score = footprint * 2 if PREFER is not None and PREFER.search(process_match_text(info)) else footprint
+            score = victim_score(footprint, info)
             candidates.append((score, pid, 0, info, "nvidia-fd/VmSize"))
     if not candidates:
         return None
@@ -5134,6 +5133,33 @@ if __name__ == "__main__":
         pass
 """
 
+def root_secure_path_components(path):
+    if not path.is_absolute():
+        return False
+    current = Path(path.anchor)
+    for part in path.parts[1:-1]:
+        current /= part
+        try:
+            stat_result = current.lstat()
+        except OSError:
+            return False
+        if stat_result.st_uid != 0 or stat_result.st_mode & 0o022:
+            return False
+    return True
+
+
+def root_secure_executable(candidate):
+    try:
+        original = Path(candidate)
+        resolved = original.resolve(strict=True)
+        if not root_secure_path_components(original) or not root_secure_path_components(resolved):
+            return False
+        stat_result = resolved.stat()
+        return resolved.is_file() and os.access(resolved, os.X_OK) and stat_result.st_uid == 0 and not stat_result.st_mode & 0o022
+    except OSError:
+        return False
+
+
 def root_owned_python3():
     candidates = ["/usr/bin/python3", "/usr/local/bin/python3", sys.executable or "", shutil.which("python3") or ""]
     seen = set()
@@ -5141,13 +5167,8 @@ def root_owned_python3():
         if not candidate or candidate in seen:
             continue
         seen.add(candidate)
-        try:
-            path = Path(candidate)
-            stat_result = path.stat()
-            if path.is_file() and os.access(path, os.X_OK) and stat_result.st_uid == 0 and not stat_result.st_mode & 0o022:
-                return candidate
-        except OSError:
-            continue
+        if root_secure_executable(candidate):
+            return candidate
     raise RuntimeError("no root-owned executable python3 was found for the memory watchdog service")
 
 
@@ -6468,7 +6489,9 @@ def parse_explicit_tokens_per_second(text):
         for pattern in (TOKEN_RATE_JSON_RE, TOKEN_RATE_LABEL_RE, TOKEN_RATE_NUMBER_RE):
             match = pattern.search(line)
             if match:
-                return float(match.group(1))
+                value = float(match.group(1))
+                if value > 0:
+                    return value
     return None
 
 
@@ -6479,7 +6502,9 @@ def parse_tokens_per_second(text):
     lines = [line.strip() for line in str(text or "").splitlines() if line.strip()]
     for line in reversed(lines):
         if re.fullmatch(r"[0-9]+(?:\.[0-9]+)?", line):
-            return float(line)
+            value = float(line)
+            if value > 0:
+                return value
     return None
 
 
@@ -6842,7 +6867,7 @@ def run_inference_once(command, timeout, cancel=None):
     if completed.returncode:
         row["error"] = f"benchmark command exited {completed.returncode}"
     elif tokens is None:
-        row["error"] = "could not parse tokens/s; print tokens_per_second=NUMBER, JSON, or a bare number"
+        row["error"] = "could not parse tokens/s; print tokens_per_second=NUMBER, NUMBER tokens/sec, JSON, or a bare positive number"
     row["ok"] = not row.get("error")
     return row
 
@@ -6920,8 +6945,12 @@ def validate_benchmark_options(args):
     if not (16 <= int(getattr(args, "benchmark_memory_mib", 64)) <= 512):
         raise SystemExit("error: --benchmark-memory-mib must be between 16 and 512")
     command = getattr(args, "benchmark_command", None)
+    if command is not None and not str(command).strip():
+        raise SystemExit("error: --benchmark-command must not be empty")
     if command and ("\n" in command or "\r" in command):
         raise SystemExit("error: --benchmark-command must be a single shell command line")
+    if command and "\x00" in command:
+        raise SystemExit("error: --benchmark-command must not contain NUL bytes")
 
 
 def benchmark_metric_values(measurement):
@@ -12167,7 +12196,7 @@ def install_remote_termination_handlers():
 def add_benchmark_options(parser, include_enable=False):
     if include_enable:
         parser.add_argument("--benchmark", action="store_true", help="measure each applied target with the lightweight built-in memory/telemetry benchmark")
-    parser.add_argument("--benchmark-command", help="optional inference benchmark shell command; it must print tokens_per_second=NUMBER, JSON, or a bare number")
+    parser.add_argument("--benchmark-command", help="optional inference benchmark shell command; it must print tokens_per_second=NUMBER, NUMBER tokens/sec, JSON, or a bare number")
     parser.add_argument("--benchmark-runs", type=int, default=1, help="inference benchmark repetitions per measurement, 1-5 (default: 1)")
     parser.add_argument("--benchmark-timeout", type=int, default=180, help="inference benchmark timeout in seconds, 10-900 (default: 180)")
     parser.add_argument("--benchmark-memory-mib", type=int, default=64, help="built-in memory-copy benchmark size in MiB, 16-512 (default: 64)")
