@@ -4821,11 +4821,14 @@ yes
         rows = mod.parse_ansi_art("\x1b[38;5;254;48;5;236m▄\x1b[0m")
         self.assertEqual(rows[0][0], ("▄", (254, 236)))
 
-    def test_kearuga_labs_textmark_is_compact_coloured_update_art(self):
+    def test_kearuga_labs_textmark_is_compact_grayscale_update_art(self):
         width = max(len(row) for row in mod.KEARUGA_LABS_ART)
-        self.assertEqual(len(mod.KEARUGA_LABS_ART), 13)
-        self.assertLessEqual(width, 58)
-        self.assertTrue(any(color is not None and color[0] == 81 for row in mod.KEARUGA_LABS_ART for _char, color in row))
+        self.assertEqual(len(mod.KEARUGA_LABS_ART), 14)
+        self.assertLessEqual(width, 72)
+        colors = {color for row in mod.KEARUGA_LABS_ART for _char, color in row if color is not None}
+        self.assertTrue(any(foreground == 255 for foreground, _background in colors))
+        self.assertTrue({foreground for foreground, _background in colors if foreground is not None}.issubset({235, 241, 245, 250, 255}))
+        self.assertTrue({background for _foreground, background in colors if background is not None}.issubset({235, 241, 245, 250, 255}))
         self.assertIn("KEARUGA_LABS_ART", mod.draw_update_screen.__code__.co_names)
         self.assertNotIn("WHITEMAGE_ART_MINI", mod.draw_update_screen.__code__.co_names)
 
