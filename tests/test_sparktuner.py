@@ -1627,7 +1627,8 @@ class UtilityTests(unittest.TestCase):
 
     def test_watchdog_fallback_protect_list_matches_managed_default(self):
         script = mod.memory_watchdog_text()
-        self.assertIn(mod.DEFAULT_GUARD_PROTECT, script)
+        compile_lines = [line.strip() for line in script.splitlines() if line.strip().startswith("PROTECT = re.compile(")]
+        self.assertEqual(compile_lines[-1], 'PROTECT = re.compile("' + mod.DEFAULT_GUARD_PROTECT + '")')
         self.assertNotIn("dgxgb10-memory|java", script)
 
     def test_apply_oom_enables_memory_guard_kill_mode(self):

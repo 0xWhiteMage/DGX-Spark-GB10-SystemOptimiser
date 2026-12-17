@@ -5270,7 +5270,7 @@ except re.error:
 try:
     PROTECT = re.compile(posix_ere_python_pattern(PROTECT_TEXT), re.DOTALL)
 except re.error:
-    PROTECT = re.compile("systemd|sshd|dockerd|containerd|dgxgb10-memory")
+    PROTECT = re.compile("systemd|sshd|dockerd|containerd|dbus|NetworkManager|pipewire|wireplumber|Xorg|Xwayland|gnome-shell|dgxgb10-memory")
 
 
 def log(message):
