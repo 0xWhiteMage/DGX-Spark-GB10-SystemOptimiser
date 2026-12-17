@@ -1446,7 +1446,10 @@ def planned_hardware_kind(args=None):
 def default_setup_targets(args=None):
     kind = planned_hardware_kind(args)
     if kind == "nvidia-pcie":
-        return list(PCIE_SETUP)
+        targets = list(PCIE_SETUP)
+        if args is not None and not nvidia_persistence_available(args) and "persistence" in targets:
+            targets.remove("persistence")
+        return targets
     if kind == "linux-generic":
         return list(LINUX_GENERIC_SETUP)
     if kind in {"apple-silicon", "mac-intel", "unknown"}:
@@ -1495,6 +1498,46 @@ def baseline_choice_keys(args=None):
     if kind in {"apple-silicon", "mac-intel", "unknown"}:
         return set()
     return {"time", "storage"}
+
+
+def recommendation_profile(args=None):
+    """Short platform-specific guidance shared by the TUI, wizard, review, and CLI."""
+    kind = planned_hardware_kind(args)
+    if kind == "gb10":
+        return {
+            "label": "GB10 / DGX Spark",
+            "compact": "Auto time+storage · display next boot\nRec CPU 3000 · GPU 2200 · mem 512/100",
+            "detail": "Established reversible GB10 baseline; access-saving headless/service choices stay optional. Measure important workloads with Bench because physical systems differ.",
+        }
+    if kind == "nvidia-pcie":
+        persistence_available = args is not None and nvidia_persistence_available(args)
+        persistence_line = "Rec NVIDIA persistence" if persistence_available else "No persistence daemon detected"
+        return {
+            "label": "PCIe NVIDIA",
+            "compact": "Auto storage · " + persistence_line + "\nClocks/power are experiments",
+            "detail": "Vendor-documented persistence and generic storage are the low-risk baseline when the driver daemon exists. Power and clock ceilings are explicit experiments because board/workload evidence conflicts.",
+        }
+    if kind == "linux-generic":
+        return {
+            "label": "Generic Linux",
+            "compact": "Auto storage only · no universal preset\nKernel/power evidence is system-specific",
+            "detail": "Only the generic reversible storage baseline is automatic. AMD, Intel, THP, and power-profile choices appear separately as hardware-gated experiments.",
+        }
+    if kind == "apple-silicon":
+        return {
+            "label": "Apple Silicon",
+            "compact": "No automatic tuning\nmacpower/macgpu are explicit experiments",
+            "detail": "macOS power and memory interfaces are validation-limited, so nothing mutates unless explicitly selected.",
+        }
+    return {
+        "label": "Unrecognised / unsupported",
+        "compact": "No mutation recommended until the hardware is identified",
+        "detail": "Unsupported or unknown systems receive no automatic tuning plan.",
+    }
+
+
+def recommendation_profile_text(args=None):
+    return " · ".join(recommendation_profile(args)["compact"].splitlines())
 
 
 def check_platform(args):
@@ -1857,7 +1900,7 @@ SSH_PROBE_SCRIPT = (
     "for d in /sys/class/drm/card[0-9]*/device; do if [ -r \"$d/vendor\" ] && [ \"$(cat \"$d/vendor\" 2>/dev/null)\" = 0x1002 ]; then echo amd-gpu:yes; pci=$(sed -n \"s/^PCI_ID=.*://p\" \"$d/uevent\" 2>/dev/null | head -n 1); vram=$(cat \"$d/mem_info_vram_total\" 2>/dev/null); gtt=$(cat \"$d/mem_info_gtt_total\" 2>/dev/null); apu=no; for label in \"$d\"/hwmon/hwmon*/in*_label; do if [ -r \"$label\" ] && [ \"$(cat \"$label\" 2>/dev/null)\" = vddnb ]; then apu=yes; fi; done; echo \"amd-device:${pci:-unknown}:${vram}:${gtt}:${apu}\"; fi; done; "
     "for d in /sys/bus/pci/devices/*; do if [ -r \"$d/vendor\" ] && [ \"$(cat \"$d/vendor\" 2>/dev/null)\" = 0x8086 ]; then for f in \"$d\"/hwmon/hwmon*/power1_max; do if [ -r \"$f\" ] && [ -r \"${f%power1_max}power1_rated_max\" ]; then echo intel-powercap:yes; fi; done; fi; done; "
     'for d in /sys/class/drm/card[0-9]*/device; do if [ -r "$d/vendor" ] && [ "$(cat "$d/vendor" 2>/dev/null)" = 0x1002 ]; then for f in "$d"/hwmon/hwmon*/power1_cap; do if [ -r "$f" ] && [ -r "${f}_default" ] && [ -r "${f}_min" ] && [ -r "${f}_max" ]; then cap=$(cat "$f" 2>/dev/null); def=$(cat "${f}_default" 2>/dev/null); min=$(cat "${f}_min" 2>/dev/null); max=$(cat "${f}_max" 2>/dev/null); case "$cap" in ""|*[!0-9]*) continue;; esac; case "$def" in ""|*[!0-9]*) continue;; esac; case "$min" in ""|*[!0-9]*) continue;; esac; case "$max" in ""|*[!0-9]*) continue;; esac; if [ "$def" -gt 0 ] && [ "$max" -gt 0 ]; then echo "amd-cap:$f"; fi; fi; done; fi; done; if [ -e /sys/module/ttm/parameters/pages_limit ]; then echo ttm-pages:yes; fi; '
-    "if command -v omarchy >/dev/null 2>&1 || [ -x \"$HOME/.local/share/omarchy/bin/omarchy\" ] || [ -x \"$HOME/.local/share/omarchy/omarchy\" ]; then echo omarchy:yes; fi; if command -v powerprofilesctl >/dev/null 2>&1; then pp=$(powerprofilesctl get 2>/dev/null); case \"$pp\" in performance|balanced|power-saver) echo powerprofiles:yes;; esac; fi; if command -v systemctl >/dev/null 2>&1; then for unit in tuned.service auto-cpufreq.service tlp.service; do if systemctl is-active --quiet \"$unit\" 2>/dev/null; then echo \"power-policy-conflict:$unit\"; fi; done; fi; "
+    "if command -v omarchy >/dev/null 2>&1 || [ -x \"$HOME/.local/share/omarchy/bin/omarchy\" ] || [ -x \"$HOME/.local/share/omarchy/omarchy\" ]; then echo omarchy:yes; fi; if command -v powerprofilesctl >/dev/null 2>&1; then pp=$(powerprofilesctl get 2>/dev/null); case \"$pp\" in performance|balanced|power-saver) echo powerprofiles:yes;; esac; fi; if command -v systemctl >/dev/null 2>&1; then for unit in tuned.service auto-cpufreq.service tlp.service; do if systemctl is-active --quiet \"$unit\" 2>/dev/null; then echo \"power-policy-conflict:$unit\"; fi; done; nvunit=$(systemctl list-unit-files nvidia-persistenced.service --no-legend 2>/dev/null); case \"$nvunit\" in *nvidia-persistenced.service*) echo nvidia-persistence:yes;; esac; fi; "
     "if [ \"$(uname -s)\" = Darwin ]; then if sysctl -n iogpu.wired_limit_mb >/dev/null 2>&1; then echo iogpu-wired:yes; fi; if command -v pmset >/dev/null 2>&1; then echo pmset:yes; fi; fi; "
     "printf \"\\n--SUDO--\\n\"; if sudo -n true 2>/dev/null; then echo yes; else echo no; fi; "
     "printf \"\\n--PYTHON--\\n\"; if python3 -c \"import sys; raise SystemExit(sys.version_info < (3, 9))\" >/dev/null 2>&1; then echo yes; else echo no; fi; printf \"\\n--UID--\\n\"; id -u 2>/dev/null || echo unknown'"
@@ -1916,7 +1959,7 @@ def ssh_probe_host(host, connect_timeout=4, password=None, strict_known=False, j
     raw_hardware = " ".join(line.strip() for line in hardware_lines if line.strip())
     raw_lower = raw_hardware.lower()
     hardware_parts = []
-    capability_prefixes = ("memtotal-kib:", "boot-id:", "amd-dpm:", "amd-cap:", "amd-gpu:", "amd-device:", "ttm-pages:", "nv-powercap:", "nv-powercap-row:", "nv-clock:", "nv-clock-row:", "iogpu-wired:", "pmset:", "omarchy:", "powerprofiles:", "power-policy-conflict:", "intel-powercap:")
+    capability_prefixes = ("memtotal-kib:", "boot-id:", "amd-dpm:", "amd-cap:", "amd-gpu:", "amd-device:", "ttm-pages:", "nv-powercap:", "nv-powercap-row:", "nv-clock:", "nv-clock-row:", "iogpu-wired:", "pmset:", "omarchy:", "powerprofiles:", "power-policy-conflict:", "nvidia-persistence:", "intel-powercap:")
     for line in hardware_lines:
         stripped = line.strip()
         if not stripped or stripped == "--HARDWARE--" or stripped.startswith(capability_prefixes):
@@ -1961,6 +2004,7 @@ def ssh_probe_host(host, connect_timeout=4, password=None, strict_known=False, j
     omarchy = "omarchy:yes" in raw_lower
     powerprofiles = "powerprofiles:yes" in raw_lower
     power_policy_conflicts = [line.strip().split(":", 1)[1] for line in hardware_lines if line.strip().startswith("power-policy-conflict:")]
+    nv_persistence = "nvidia-persistence:yes" in raw_lower
     intel_powercap = "intel-powercap:yes" in raw_lower
     powercap_rows = [line.strip().split(":", 1)[1] for line in hardware_lines if line.strip().lower().startswith("nv-powercap-row:")]
     clock_rows = [line.strip().split(":", 1)[1] for line in hardware_lines if line.strip().lower().startswith("nv-clock-row:")]
@@ -1977,6 +2021,7 @@ def ssh_probe_host(host, connect_timeout=4, password=None, strict_known=False, j
         "detected": nvidia or apple_silicon or system == "Linux",
         "gb10": gb10,
         "nvidia": nvidia,
+        "nv_persistence": nv_persistence,
         "nv_powercap": nv_powercap,
         "nv_clock": nv_clock,
         "description": hardware or "unknown",
@@ -8301,7 +8346,8 @@ def review_messages(targets, args, cluster_mode=False):
 
 def confirm_plan(targets, args):
     if not targets:
-        raise SystemExit("error: nothing selected")
+        raise SystemExit("error: nothing selected; the detected platform has no automatic tuning plan or all choices were skipped")
+    print("recommendation profile: " + recommendation_profile_text(args))
     print("planned tweaks:")
     for detail in review_step_details(targets, args):
         print("  " + detail)
@@ -8355,15 +8401,6 @@ def wizard_intro(args):
         byline = f"{BRAND_BYLINE} · x.com/0xWhiteMage · kearugalabs.com"
     print(byline)
     wizard_rule()
-    print("Low-impact baseline:")
-    baseline = baseline_choice_keys(args)
-    if "time" in baseline:
-        print("  • time     stop EFI RTC writes; keep NTP time")
-    if "storage" in baseline:
-        print("  • storage  8192 KiB read-ahead for faster model loads")
-    if not baseline:
-        print("  • none automatic on this platform")
-    print()
     print_wrapped("Enter accepts the capitalized answer. Flags can skip or override every choice.")
     if args.skip:
         print("Already skipped: " + ", ".join(split_names(args.skip)))
@@ -8480,9 +8517,21 @@ def wizard_target_line(args):
     else:
         description, _, _ = detect_hardware()
         print(f"Platform: {description}")
+    print("Low-impact baseline:")
+    baseline = baseline_choice_keys(args)
+    if "time" in baseline:
+        print("  • time     stop EFI RTC writes; keep NTP time")
+    if "storage" in baseline:
+        print("  • storage  8192 KiB read-ahead for faster model loads")
+    if not baseline:
+        print("  • none automatic on this platform")
+    print()
     note = platform_capability_note(args)
     if note:
         print_wrapped("Capability: " + note)
+    profile = recommendation_profile(args)
+    print_wrapped("Recommendation: " + recommendation_profile_text(args))
+    print_wrapped("Evidence: " + profile["detail"])
 
 
 def ask_yes_no(question, default=True):
@@ -8506,15 +8555,34 @@ def ask_yes_no(question, default=True):
         print("Please answer y or n.")
 
 
-def wizard_choice(key, title, benefit, tradeoff, question, skipped, default=True):
+def wizard_choice(key, title, benefit, tradeoff, question, skipped, default=True, tier=None, why=None):
     if key in skipped:
         return False
     print()
     wizard_rule()
     print(styled(title, "1"))
+    if tier:
+        class_text = str(tier) + (" — " + str(why) if why else "")
+        print_wrapped(f"Class:     {class_text}", "  ")
     print_wrapped(f"Benefit:   {benefit}", "  ")
     print_wrapped(f"Trade-off: {tradeoff}", "  ")
     return ask_yes_no(question, default)
+
+
+def nvidia_persistence_available(args):
+    remote_info = getattr(args, "remote_probe_info", {}) if getattr(args, "host", None) else {}
+    cache_key = (getattr(args, "host", None) or "", getattr(args, "remote_hardware_kind", None) or "", bool(remote_info), bool(remote_info.get("nv_persistence")))
+    cached = getattr(args, "_persistence_capability", None)
+    if cached and cached[0] == cache_key:
+        return cached[1]
+    if getattr(args, "host", None):
+        available = bool(remote_info.get("nv_persistence", True))
+    elif getattr(args, "remote_hardware_kind", None):
+        available = True
+    else:
+        available = unit_exists(PERSISTENCE_UNIT)
+    args._persistence_capability = (cache_key, available)
+    return available
 
 
 def choice_specs(args):
@@ -8522,6 +8590,9 @@ def choice_specs(args):
         {
             "key": "cpu",
             "title": "CPU P-Core Cap",
+            "tier": "Recommended",
+            "tier_icon": "●",
+            "why": "reversible GB10 baseline",
             "benefit": "Maximum speed; more heat" if str(args.cpu).lower() == "uncapped" else f"{args.cpu} MHz selected; less heat",
             "tradeoff": "Higher power and thermals" if str(args.cpu).lower() == "uncapped" else "Below 2808 MHz, threads use E-cores",
             "question": "Remove the CPU P-core cap?" if str(args.cpu).lower() == "uncapped" else f"Cap Cortex-X925 P-cores at {args.cpu} MHz with {args.governor}?",
@@ -8530,6 +8601,9 @@ def choice_specs(args):
         {
             "key": "gpu",
             "title": "GPU Clock Cap",
+            "tier": "Recommended",
+            "tier_icon": "●",
+            "why": "GB10 balance point",
             "benefit": "Maximum speed; more heat" if str(args.gpu).lower() == "uncapped" else f"{args.gpu} MHz selected; less heat",
             "tradeoff": "Higher power and thermals" if str(args.gpu).lower() == "uncapped" else "Small prefill cost; decode similar",
             "question": "Remove the GPU clock cap?" if str(args.gpu).lower() == "uncapped" else f"Cap the GPU at {args.gpu} MHz?",
@@ -8538,6 +8612,9 @@ def choice_specs(args):
         {
             "key": "memory",
             "title": "Memory Watermarks",
+            "tier": "Recommended",
+            "tier_icon": "●",
+            "why": "pressure mitigation; reversible",
             "benefit": "GPU-spike reserve plus fragmentation watchdog",
             "tradeoff": "Apps get less free memory; compaction can briefly stall",
             "question": f"Reserve {args.min_free_mb} MiB with watermark scale {args.watermark}?",
@@ -8546,6 +8623,9 @@ def choice_specs(args):
         {
             "key": "headless",
             "title": "Headless Boot",
+            "tier": "Optional access",
+            "tier_icon": "○",
+            "why": "server/SSH only",
             "benefit": "Frees memory and idle power",
             "tradeoff": "No graphical desktop; local terminal/SSH remain available",
             "question": "Run headless?",
@@ -8555,6 +8635,9 @@ def choice_specs(args):
         {
             "key": "display",
             "title": "Display Memory",
+            "tier": "Recommended boot",
+            "tier_icon": "●",
+            "why": "boot-time firmware capacity",
             "benefit": ("Auto adapts; best with monitor" if display_value(args.display) == "auto" else f"{args.display} GB selected; frees unified memory"),
             "tradeoff": "Next boot; old firmware may ignore" + ("; text console only" if display_value(args.display) == "0.5" else ""),
             "question": f"Set display memory to {args.display}?",
@@ -8563,6 +8646,9 @@ def choice_specs(args):
         {
             "key": "services",
             "title": "Idle Service Reduction",
+            "tier": "Optional convenience",
+            "tier_icon": "○",
+            "why": "saves memory/idle power",
             "benefit": {"basic": "Lowest risk; least savings", "standard": "Balanced debloat; firmware checks stay", "extended": "Maximum debloat; more breakage"}.get(args.services, "Balanced debloat; firmware checks stay"),
             "tradeoff": "Bluetooth, printing, snaps stop; firmware metadata refresh stays enabled",
             "question": "Disable idle services?",
@@ -8576,14 +8662,21 @@ def choice_specs(args):
             {
                 "key": "persistence",
                 "title": "NVIDIA Persistence",
+                "tier": "Recommended",
+                "tier_icon": "●",
+                "why": "NVIDIA-documented baseline",
                 "benefit": "Keeps driver state resident between inference jobs",
                 "tradeoff": "Small idle cost; requires the driver daemon",
                 "question": "Enable the NVIDIA persistence daemon?",
                 "value": "Daemon on",
             },
         ]
+        if not nvidia_persistence_available(args):
+            pcie_specs = []
         pcie_specs.extend(spec for spec in specs if spec["key"] in {"headless", "services"})
         return pcie_specs
+    if kind == "linux-generic":
+        return [spec for spec in specs if spec["key"] in {"headless", "services"}]
     if kind != "gb10":
         return []
     return specs
@@ -8984,6 +9077,11 @@ def interactive_setup(args):
     wizard_intro(args)
     configure_interactive_target(args)
     wizard_target_line(args)
+    baseline_available = bool(baseline_choice_keys(args) - skipped)
+    normal_available = any(spec["key"] not in skipped for spec in choice_specs(args))
+    experimental_available = any(spec["key"] not in skipped for spec in experimental_choice_specs(args))
+    if not baseline_available and not normal_available and not experimental_available:
+        raise SystemExit("aborted: no supported tuning actions are available on the detected platform")
     root_error = local_root_error(args)
     if root_error:
         raise SystemExit(root_error)
@@ -8992,7 +9090,7 @@ def interactive_setup(args):
     for spec in choice_specs(args):
         if spec["key"] == "display":
             spec = next(item for item in choice_specs(args) if item["key"] == "display")
-        accepted = wizard_choice(spec["key"], spec["title"], spec["benefit"], spec["tradeoff"], spec["question"], skipped, spec.get("default", True))
+        accepted = wizard_choice(spec["key"], spec["title"], spec["benefit"], spec["tradeoff"], spec["question"], skipped, spec.get("default", True), tier=spec.get("tier"), why=spec.get("why"))
         if spec["key"] == "headless" and not getattr(args, "display_explicit", False) and not getattr(args, "display_touched", False):
             args.display = "0.5" if accepted else "auto"
         if accepted:
@@ -9007,6 +9105,8 @@ def interactive_setup(args):
                     "Disable DGX Dashboard too?",
                     set(),
                     False,
+                    tier="Optional updates",
+                    why="memory saving vs updates",
                 )
                 args.keep_dashboard = not disable_dashboard
 
@@ -9023,11 +9123,13 @@ def interactive_setup(args):
         "Review experimental optimisations?",
         set(),
         False,
+        tier="Experimental",
+        why="evidence emerging; nothing is enabled unless individually confirmed",
     )
     if review_experiments:
         for spec in experimental_choice_specs(args):
             detail = spec["tradeoff"] + "; " + spec["risk"] + "; evidence: " + spec.get("evidence", "limited")
-            if wizard_choice(spec["key"], spec["title"], spec["benefit"], detail, spec["question"], skipped, False):
+            if wizard_choice(spec["key"], spec["title"], spec["benefit"], detail, spec["question"], skipped, False, tier="Experimental", why=spec.get("short_evidence", "evidence emerging")):
                 chosen.add(spec["key"])
                 wizard_customise_value(args, spec["key"])
 
@@ -9045,10 +9147,11 @@ def interactive_setup(args):
     wizard_rule()
     print(styled("Selected Setup", "1"))
     print("  Target: " + target_review_text(args))
+    print_wrapped("Recommendation: " + recommendation_profile_text(args), "  ")
     if benchmark_requested(args):
         print("  Benchmark: memory/telemetry before and after each immediate target")
         if getattr(args, "benchmark_command", None):
-            print_wrapped("  Inference command: " + args.benchmark_command)
+            print_wrapped("Inference command: " + args.benchmark_command, "  ")
     print("  Steps:")
     for detail in review_step_details(targets, args):
         print("    " + detail)
@@ -9073,6 +9176,9 @@ def tui_choice_specs(args, skipped):
             {
                 "key": "dashboard",
                 "title": "Disable DGX Dashboard",
+                "tier": "Optional updates",
+                "tier_icon": "○",
+                "why": "memory saving vs updates",
                 "benefit": "Frees memory; update checks stop",
                 "tradeoff": "NVIDIA update path becomes manual",
                 "question": "Disable DGX Dashboard?",
@@ -9086,6 +9192,9 @@ def tui_choice_specs(args, skipped):
             {
                 "key": "experimental",
                 "title": "Experimental…",
+                "tier": "Experimental",
+                "tier_icon": "…",
+                "why": "off until confirmed",
                 "benefit": "Open a separate evidence-labelled experimental menu",
                 "tradeoff": "Off by default; techniques are not commonly proven",
                 "question": "Open experimental optimisations?",
@@ -9172,8 +9281,36 @@ def parse_ansi_art(text):
     return rows
 
 
+def ansi_art_lines(lines, colors):
+    return "".join(f"\x1b[38;5;{color}m{line.rstrip()}\x1b[0m\n" if line.strip() else "\n" for line, color in zip(lines, colors))
+
+
+KEARUGA_WORDMARK_LINES = [
+    "██╗  ██╗███████╗ █████╗ ██████╗ ██╗   ██╗ ██████╗  █████╗ ",
+    "██║ ██╔╝██╔════╝██╔══██╗██╔══██╗██║   ██║██╔════╝ ██╔══██╗",
+    "█████╔╝ █████╗  ███████║██████╔╝██║   ██║██║  ███╗███████║",
+    "██╔═██╗ ██╔══╝  ██╔══██║██╔══██║██║   ██║██║   ██║██╔══██║",
+    "██║  ██╗███████╗██║  ██║██║  ██║╚██████╔╝╚██████╔╝██║  ██║",
+    "╚═╝  ╚═╝╚══════╝╚═╝  ╚═╝╚═╝  ╚═╝ ╚═════╝  ╚═════╝ ╚═╝  ╚═╝",
+]
+KEARUGA_LABS_LINES = [
+    "             ██╗      █████╗ ██████╗ ███████╗",
+    "             ██║     ██╔══██╗██╔══██╗██╔════╝",
+    "             ██║     ███████║██████╔╝███████╗",
+    "             ██║     ██╔══██║██╔══██╗╚════██║",
+    "             ███████╗██║  ██║██████╔╝███████║",
+    "             ╚══════╝╚═╝  ╚═╝╚═════╝ ╚══════╝",
+]
+KEARUGA_LABS_ART_ANSI = (
+    ansi_art_lines(KEARUGA_WORDMARK_LINES, [81, 81, 45, 45, 39, 39])
+    + "\n"
+    + ansi_art_lines(KEARUGA_LABS_LINES, [45, 45, 39, 39, 81, 81])
+)
+
+
 WHITEMAGE_ART_MINI = parse_ansi_art(WHITEMAGE_ART_MINI_ANSI)
 WHITEMAGE_ART_MEDIUM = parse_ansi_art(WHITEMAGE_ART_MEDIUM_ANSI)
+KEARUGA_LABS_ART = parse_ansi_art(KEARUGA_LABS_ART_ANSI)
 
 
 def tui_write(stdscr, y, x, text, attr=0):
@@ -9339,8 +9476,8 @@ def init_tui_colors(curses):
     return attrs
 
 
-def write_labeled(stdscr, y, x, label, text, width, label_attr):
-    lines = clipped_wrap(text, width - 10, 2)
+def write_labeled(stdscr, y, x, label, text, width, label_attr, limit=2):
+    lines = clipped_wrap(text, width - 10, limit)
     tui_write(stdscr, y, x, label, label_attr)
     for index, line in enumerate(lines):
         tui_write(stdscr, y + index, x + 10, line)
@@ -9510,7 +9647,7 @@ def dynamic_spec_copy(spec, args):
 def draw_update_screen(stdscr, attrs, art_colors, frame, title, details=(), footer="", spinning=True):
     stdscr.erase()
     height, width = stdscr.getmaxyx()
-    art = WHITEMAGE_ART_MINI
+    art = KEARUGA_LABS_ART
     art_width = max(len(row) for row in art)
     top = max(1, (height - len(art) - 8) // 2)
     draw_ansi_art(stdscr, top, max(1, (width - art_width) // 2), art, art_colors)
@@ -9528,7 +9665,7 @@ def draw_update_screen(stdscr, attrs, art_colors, frame, title, details=(), foot
 def tui_update_gate(stdscr, args, attrs):
     import curses
 
-    art_colors = ansi_color_attrs(curses, (WHITEMAGE_ART_MINI,))
+    art_colors = ansi_color_attrs(curses, (KEARUGA_LABS_ART,))
     if not should_check_updates(args) or getattr(args, "update_check_done", False):
         return None
     args.update_check_done = True
@@ -9819,6 +9956,11 @@ def tui_confirm_apply(stdscr, args, targets, ssh_targets, scan_status=None):
                 for line in review_wrap(platform_note, content_width - 4):
                     add(line, attrs["muted"], 2)
 
+        add("", attrs["muted"])
+        add("Recommendation", attrs["accent"] | attrs["bold"])
+        for line in review_wrap(recommendation_profile_text(args), content_width - 4):
+            add(line, attrs["primary"], 2)
+
         if benchmark_requested(args) and not args.dry_run:
             add("", attrs["muted"])
             add("Benchmark", attrs["accent"] | attrs["bold"])
@@ -9889,6 +10031,7 @@ def tui_help_screen(stdscr):
         ("↑ / ↓", "move through recommendations"),
         ("← / →", "adjust values where the highlighted target offers them"),
         ("Space", "toggle the highlighted recommendation or open Experimental"),
+        ("● / ○", "filled rows are default-on recommendations; hollow rows are optional access/convenience trade-offs"),
         ("X", "open evidence-labelled experimental optimisations"),
         ("B", "toggle per-step memory/telemetry benchmarks and optionally add your inference command"),
         ("I", "enter one host, a comma-separated host list, or local"),
@@ -9932,7 +10075,7 @@ def tui_confirm_experimental(stdscr, spec, attrs, value=None):
         row = y + 3
         tui_write(stdscr, row, x, spec["title"], attrs["primary"] | attrs["bold"])
         row += 2
-        row += write_labeled(stdscr, row, x, "Value", str(value if value is not None else spec.get("value", "")), content_width, attrs["primary"] | attrs["bold"])
+        row += write_labeled(stdscr, row, x, "Start", str(value if value is not None else spec.get("value", "")), content_width, attrs["primary"] | attrs["bold"])
         row += write_labeled(stdscr, row, x, "Effect", target_effect_tag(spec["key"]), content_width, attrs["accent"] | attrs["bold"])
         if spec["key"] == "thp" and str(value if value is not None else spec.get("value", "")) == "always":
             row += write_labeled(stdscr, row, x, "Warning", "THP always is high risk: it can increase latency, fragmentation, and memory pressure", content_width, attrs["warn"] | attrs["bold"])
@@ -9971,10 +10114,10 @@ def tui_experimental_menu(stdscr, args, enabled, confirmed):
         y = 2
         tui_center(stdscr, y, "Experimental optimisations", attrs["warn"] | attrs["bold"])
         tui_center(stdscr, y + 1, "promising techniques, not commonly proven", attrs["warn"])
-        tui_center(stdscr, y + 2, "off by default · review required · rollback is not a snapshot", attrs["muted"])
+        tui_center(stdscr, y + 2, "off by default · values are starting points · rollback is not a snapshot", attrs["muted"])
         row = y + 4
         tui_write(stdscr, row, x, "Use  Experiment", attrs["muted"])
-        tui_write(stdscr, row, x + content_width - 27, "Value", attrs["muted"])
+        tui_write(stdscr, row, x + content_width - 27, "Start", attrs["muted"])
         tui_write(stdscr, row, x + content_width - 15, "Evidence", attrs["muted"])
         row += 1
         for index, spec in enumerate(specs):
@@ -9989,7 +10132,7 @@ def tui_experimental_menu(stdscr, args, enabled, confirmed):
             row += 1
         row += 1
         spec = dynamic_spec_copy(specs[selected], args)
-        row += write_labeled(stdscr, row, x, "Value", short_value(spec, args), content_width, attrs["primary"] | attrs["bold"])
+        row += write_labeled(stdscr, row, x, "Start", short_value(spec, args), content_width, attrs["primary"] | attrs["bold"])
         row += write_labeled(stdscr, row, x, "Benefit", spec["benefit"], content_width, attrs["good"] | attrs["bold"])
         row += write_labeled(stdscr, row, x, "Evidence", spec.get("evidence", "Limited evidence"), content_width, attrs["accent"] | attrs["bold"])
         row += write_labeled(stdscr, row, x, "Risk", spec.get("risk", spec["tradeoff"]), content_width, attrs["warn"] | attrs["bold"])
@@ -10052,6 +10195,8 @@ def tui_loop(stdscr, args, specs, ssh_targets, scan_status=None):
     def rebuild_platform_choices():
         nonlocal specs, enabled, selected
         previous = dict(enabled)
+        if not previous.get("headless", False):
+            align_guided_display_default(args)
         skipped_names = set(split_names(args.skip))
         specs = tui_choice_specs(args, skipped_names)
         enabled = {spec["key"]: previous.get(spec["key"], spec["enabled"]) if spec["key"] in previous else spec["enabled"] for spec in specs}
@@ -10089,7 +10234,7 @@ def tui_loop(stdscr, args, specs, ssh_targets, scan_status=None):
         right_x = content_x + art_width + gap
         compact_body = height < 30
         body_height = max(15 if compact_body else 17, art_height)
-        header_height = 4
+        header_height = 3
         block_height = header_height + body_height
         top = max(0, (height - block_height - 1) // 2)
         body_y = top + header_height
@@ -10163,8 +10308,8 @@ def tui_loop(stdscr, args, specs, ssh_targets, scan_status=None):
 
         natural_title_width = max(len(spec["title"]) for spec in specs)
         title_width = min(natural_title_width, max(16, int(right_width * 0.52)))
-        value_width = right_width - title_width - 9
-        tui_write(stdscr, body_y + 1, right_x, "Use  Setting", muted)
+        value_width = right_width - title_width - 11
+        tui_write(stdscr, body_y + 1, right_x, "Use  Recommendation", muted)
         tui_write(stdscr, body_y + 1, right_x + right_width - 5, "Value", muted)
         for index, spec in enumerate(specs):
             row = body_y + index + 2
@@ -10188,20 +10333,43 @@ def tui_loop(stdscr, args, specs, ssh_targets, scan_status=None):
                 state = "›› "
             else:
                 value = ellipsize(short_value(spec, args, value_width), value_width)
-            line = f"{marker} [{state}] {title:<{title_width}} {value:>{value_width}}"
+            tier_icon = spec.get("tier_icon", " ")
+            line = f"{marker} [{state}] {tier_icon} {title:<{title_width}} {value:>{value_width}}"
             tui_write(stdscr, row, right_x, line, attr)
 
-        baseline_text = "Baseline: " + " · ".join(baseline) if baseline else "Baseline: none automatic"
-        tui_write(stdscr, body_y + 10, right_x, baseline_text, muted)
-        tui_write(stdscr, body_y + 11, right_x, "─" * min(right_width, 46), muted)
+        profile = recommendation_profile(args)
+        profile_y = body_y + len(specs) + 2
+        profile_lines = []
+        for profile_part in profile["compact"].splitlines():
+            profile_lines.extend(clipped_wrap(profile_part, right_width, 1))
+        profile_lines = profile_lines[:2]
+        for profile_index, line in enumerate(profile_lines):
+            profile_attr = accent | curses.A_BOLD if profile_index == 0 else muted
+            tui_write(stdscr, profile_y + profile_index, right_x, line, profile_attr)
 
         spec = dynamic_spec_copy(specs[selected], args)
-        benefit_y = body_y + 12
-        benefit_lines = write_labeled(stdscr, benefit_y, right_x, "Benefit", spec["benefit"], right_width, curses.A_BOLD | good)
-        effect_lines = 0
-        if spec["key"] in TARGET_EFFECT_TAGS:
-            effect_lines = write_labeled(stdscr, benefit_y + benefit_lines, right_x, "Effect", target_effect_tag(spec["key"]), right_width, curses.A_BOLD | accent)
-        write_labeled(stdscr, benefit_y + benefit_lines + effect_lines, right_x, "Trade-off", spec["tradeoff"], right_width, curses.A_BOLD | warn)
+        class_y = profile_y + len(profile_lines)
+        benefit_estimate = class_y + 1
+        detail_limit = 2 if height - 2 - benefit_estimate >= 6 else 1
+        tier_text = spec.get("tier", "Optional")
+        class_lines = write_labeled(stdscr, class_y, right_x, "Class", tier_text, right_width, curses.A_BOLD | accent, limit=1)
+        detail_y = class_y + class_lines
+        if detail_limit == 2:
+            detail_y += write_labeled(stdscr, detail_y, right_x, "Why", spec.get("why", "choose deliberately"), right_width, curses.A_BOLD | accent, limit=1)
+        benefit_y = detail_y
+        benefit_lines = write_labeled(stdscr, benefit_y, right_x, "Benefit", spec["benefit"], right_width, curses.A_BOLD | good, limit=detail_limit)
+        compact_full_width = detail_limit == 1
+        full_y = max(art_y + art_height + 1, benefit_y + benefit_lines)
+        if compact_full_width and full_y + 2 < height - 1:
+            effect_lines = 0
+            if spec["key"] in TARGET_EFFECT_TAGS:
+                effect_lines = write_labeled(stdscr, full_y, content_x, "Effect", target_effect_tag(spec["key"]), content_width, curses.A_BOLD | accent, limit=2)
+            write_labeled(stdscr, full_y + effect_lines, content_x, "Trade-off", spec["tradeoff"], content_width, curses.A_BOLD | warn, limit=1)
+        else:
+            effect_lines = 0
+            if spec["key"] in TARGET_EFFECT_TAGS:
+                effect_lines = write_labeled(stdscr, benefit_y + benefit_lines, right_x, "Effect", target_effect_tag(spec["key"]), right_width, curses.A_BOLD | accent, limit=detail_limit)
+            write_labeled(stdscr, benefit_y + benefit_lines + effect_lines, right_x, "Trade-off", spec["tradeoff"], right_width, curses.A_BOLD | warn, limit=detail_limit)
 
         footer = "↑↓ Move · ←→ Tune · Space · X Exp · I Host · C Cluster · B Bench · P Sudo · Enter Review · ? Help"
         if width < 100:
@@ -10630,6 +10798,11 @@ def fallback_interactive_setup(args):
     return interactive_setup(args), False
 
 
+def align_guided_display_default(args):
+    if planned_hardware_kind(args) == "gb10" and not getattr(args, "display_explicit", False) and not getattr(args, "display_touched", False) and display_value(args.display) == "0.5":
+        args.display = "auto"
+
+
 def tui_setup(args):
     try:
         import curses
@@ -10638,6 +10811,7 @@ def tui_setup(args):
     size = shutil.get_terminal_size((80, 24))
     if size.columns < 76 or size.lines < 24:
         return fallback_interactive_setup(args)
+    align_guided_display_default(args)
     skipped = set(split_names(args.skip))
     if args.keep_desktop:
         skipped.add("headless")

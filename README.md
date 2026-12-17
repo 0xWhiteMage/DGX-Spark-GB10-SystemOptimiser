@@ -56,7 +56,7 @@
 | You want | This utility gives you |
 | --- | --- |
 | 🚀 A faster path to a tuned local-AI machine | Hardware detection plus one guided setup instead of copying commands from scattered posts. |
-| 🎛️ Hardware-aware recommendations | GB10/DGX Spark keeps its UMA-specific memory, display, thermal, and firmware logic; PCIe NVIDIA systems get RTX-safe persistence, storage, headless/service, clock, and power choices; Apple Silicon, AMD Radeon/Ryzen, and Intel graphics receive only their own explicit experimental controls plus read-only diagnostics. |
+| 🎛️ Hardware-aware recommendations | GB10/DGX Spark keeps its UMA-specific memory, display, thermal, and firmware logic; PCIe NVIDIA systems get RTX-safe persistence, storage, headless/service, clock, and power choices; generic Linux receives a storage-only automatic baseline plus clearly optional headless/service choices; Apple Silicon, AMD Radeon/Ryzen, and Intel graphics receive only their own explicit experimental controls plus read-only diagnostics. |
 | 🧠 More memory headroom on GB10 | Headless boot and a 0.5 GB display reservation; a production eight-Spark baseline measured about +2.0 GiB versus the stock desktop setup, with steadier memory watermarks on top. |
 | 🌡️ Lower heat and wasted power | Balanced GB10 GPU/CPU caps plus explicit, reversible RTX power-limit and clock experiments — never a claim that one wattage fits every card. |
 | 📦 Easier large-model loading | Persistent storage read-ahead, NVIDIA persistence mode where available, PCIe link diagnostics, and application-level datatype/NUMA guidance. |
@@ -215,7 +215,7 @@ This utility is designed to tune, not damage. The guardrails are:
 | Guardrail | What it means |
 | --- | --- |
 | ✅ Dry run first | `--dry-run` prints the plan without writing changes. |
-| ✅ Hardware-adaptive choices | GB10 exposes UMA memory/display/firmware choices; PCIe RTX systems expose persistence, storage, headless/services, clock, and power choices; generic Linux receives only safe generic choices; Apple Silicon exposes only explicit Mac experiments. Only low-impact baseline items are automatic. |
+| ✅ Hardware-adaptive choices | GB10 exposes UMA memory/display/firmware choices; PCIe RTX systems expose persistence, storage, headless/services, clock, and power choices; generic Linux receives safe storage baseline plus clearly optional headless/service choices; Apple Silicon exposes only explicit Mac experiments. Only low-impact baseline items are automatic. |
 | ✅ Bounded values | CPU, GPU, memory, watermark, read-ahead, display, service modes, GPU indices, power limits/caps, shared-memory ceilings, and PCIe clock ceilings are validated before any mutation; NVIDIA power is checked against each VBIOS-reported range, AMD power caps against driver/vBIOS limits, and clock ceilings against driver-reported maxima where available. |
 | ✅ No package purges | Services are disabled, not masked; desktop packages are never removed. |
 | ✅ Access-loss choices explicit | Guided setup leaves `headless` and service reduction off until you enable them; `headless` refuses machines without detected SSH recovery unless `--force` is explicit. |
@@ -243,6 +243,7 @@ On a normal terminal, `setup` opens the TUI:
 | ↑ / ↓ | Move through recommendations |
 | ← / → | Tune CPU, GPU, memory, OOM policy, display, service, or power values |
 | Space | Toggle a recommendation |
+| ● / ○ symbols | Filled rows are default-on recommendations; hollow rows are optional trade-offs |
 | `b` | Toggle per-step memory/telemetry benchmarks and optionally enter your inference command |
 | `t` | Cycle detected SSH GB10 targets |
 | `c` | Toggle cluster mode using trusted discovered peers and/or typed hosts |
@@ -255,6 +256,20 @@ On a normal terminal, `setup` opens the TUI:
 | `q` | Quit before mutation |
 
 Trusted SSH peer discovery runs in the background, so the menu opens immediately and updates when discovery finishes. Typed single-host targets are probed before the menu is used; the recommendations and experimental choices adapt to GB10, PCIe RTX, generic Linux/AMD, or Apple Silicon capability rather than the controller's hardware. Bare IPs are checked for SSH before prompting for a username/password. Enter never mutates immediately: it opens a final review of the exact target list, tuned values, warnings, and steps. During apply, an indeterminate spinner, per-step status, current cluster host, and bounded live output replace the raw shell drop; Ctrl+C is explained as stop-after-current-step plus rollback. Colour is used sparingly for hierarchy and state. Small terminals use compact branding/rules or fall back to plain yes/no prompts with the same choices, inline value customisation, and final review.
+
+## 🎯 Recommendation profiles
+
+The guided interface uses a heavy visual hierarchy rather than one undifferentiated list: `●` marks the platform's default-on recommendation, `○` marks an optional high-impact or convenience trade-off, and `Experimental…` stays separate. `Recommended` means the best-supported bounded, reversible starting point for that detected platform; it is not a promise that one preset wins on every workload. Use `B`/Bench for before-and-after evidence before deciding whether optional or experimental tuning earned its place.
+
+| Detected setup | Automatic low-impact baseline | Default-on recommendation | Optional high-impact choices | Measurement-gated experiments |
+| --- | --- | --- | --- | --- |
+| GB10 / DGX Spark | `time` + 8192 KiB storage read-ahead | CPU 3000 MHz, GPU 2200 MHz, memory reserve 512 MiB/watermark 100, display Auto for desktop or 0.5 GiB when headless is chosen | Headless boot, idle-service reduction, DGX Dashboard removal | THP, UMA memory guard, coherent NUMA driver mode, CPPC, Linux power profile |
+| PCIe NVIDIA / RTX Linux | 8192 KiB storage read-ahead | NVIDIA persistence daemon when that driver unit is detected | Headless boot, idle-service reduction | Power limit, clock ceiling, THP, Linux power profile |
+| Generic Linux, including AMD/Intel systems | 8192 KiB storage read-ahead | No additional universal recommendation | Headless boot, idle-service reduction | THP, Linux power profile, AMD power/cap/shared memory, Intel xe power cap only when the hardware interface is detected |
+| Apple Silicon macOS | None | No automatic recommendation | None | `macpower` charger mode and `macgpu` wired-memory ceiling only when supported |
+| Unknown or unsupported | None | No mutation recommended until identified | None | None |
+
+The same profile appears in the TUI, fallback wizard, final review, and noninteractive dry-run/apply plan. Experimental values are labelled as starting points rather than universal presets.
 
 <a id="linux-and-ssh-targets"></a>
 

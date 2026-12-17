@@ -130,10 +130,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   - Enter opens a final review of exact target(s), tuned values, device selectors, selected steps, and safety warnings instead of applying immediately;
   - the apply screen identifies the current cluster host and explains Ctrl+C stop/rollback behaviour;
   - platform-specific baselines are honest when only automatic storage or no stable step exists, and narrow-terminal branding/rules adapt instead of wrapping awkwardly;
+  - recommendation profiles are now explicit for every detected setup: filled markers identify default-on recommendations, hollow markers identify optional access/convenience trade-offs, stable rows explain their class and evidence boundary, generic Linux exposes headless/service reduction only as default-off optional choices, PCIe persistence is recommended only when the daemon unit is detected, and the final review/CLI plan repeats the platform profile;
+  - compact terminals now use the empty/full-width detail area instead of truncating every effect and trade-off into the narrow recommendation column, fallback prompts show the correct post-target baseline/profile rather than the controller's pre-target guess, guided display memory starts at desktop Auto until headless is chosen, and experimental values are labelled as starting points;
   - `?` opens in-TUI key help;
   - fallback prompts and the final plain-text review show exact manual cluster hosts;
   - local root requirements are detected before users spend time answering the full fallback questionnaire.
 - **sudo-aware SSH trust**: when launched through sudo, cluster discovery and SSH use the invoking user's SSH config/known_hosts where available; `sudo -E` is still recommended so the user's SSH agent socket is preserved.
+- **Experimental Kearuga Labs update textmark**: interactive update screens now use a compact colour Kearuga Labs ASCII/Unicode textmark instead of reusing the White Mage portrait, while the main guided setup retains the established White Mage branding.
 - **GB10-aware memory-pressure watchdog**:
   - composite pressure signals using `MemAvailable`, `MemFree`, conservative GB10 accounting, PSI, allocation-drain rate, swap-drain rate, and order-10 fragmentation;
   - non-lethal file-cache reclaim and conditional memory compaction by default;

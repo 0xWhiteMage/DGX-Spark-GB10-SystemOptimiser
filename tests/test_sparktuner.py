@@ -3122,9 +3122,44 @@ AC Power:
             with self.assertRaises(SystemExit, msg=target):
                 mod.validate_targets_for_platform([target], args)
         mod.validate_targets_for_platform(["storage", "thp", "amdpower"], args)
-        self.assertEqual(mod.choice_specs(args), [])
+        optional_keys = [spec["key"] for spec in mod.choice_specs(args)]
+        self.assertEqual(optional_keys, ["headless", "services"])
+        self.assertTrue(all(not spec.get("default", True) for spec in mod.choice_specs(args)))
+        self.assertTrue(all(spec.get("tier", "").startswith("Optional") for spec in mod.choice_specs(args)))
         self.assertEqual([spec["key"] for spec in mod.experimental_choice_specs(args)], ["thp"])
         self.assertNotIn("dashboard", [spec["key"] for spec in mod.tui_choice_specs(args, set())])
+
+    def test_recommendation_profiles_are_platform_specific_and_honest(self):
+        gb10 = mod.recommendation_profile(self.wizard_args(remote_hardware_kind="gb10"))
+        pcie = mod.recommendation_profile(self.wizard_args(remote_hardware_kind="nvidia-pcie"))
+        generic = mod.recommendation_profile(self.wizard_args(remote_hardware_kind="linux-generic"))
+        apple = mod.recommendation_profile(self.wizard_args(remote_hardware_kind="apple-silicon"))
+        self.assertIn("CPU 3000", gb10["compact"])
+        self.assertIn("NVIDIA persistence", pcie["compact"])
+        self.assertIn("no universal", generic["compact"])
+        self.assertIn("No automatic tuning", apple["compact"])
+        self.assertIn("experiments", apple["compact"])
+        self.assertNotIn("proven across", gb10["compact"])
+        self.assertNotIn("\n", mod.recommendation_profile_text(self.wizard_args(remote_hardware_kind="gb10")))
+
+    def test_recommended_and_optional_rows_carry_explicit_classes(self):
+        args = self.wizard_args(remote_hardware_kind="gb10")
+        specs = {spec["key"]: spec for spec in mod.tui_choice_specs(args, set())}
+        self.assertEqual(specs["cpu"]["tier"], "Recommended")
+        self.assertEqual(specs["gpu"]["tier_icon"], "●")
+        self.assertEqual(specs["headless"]["tier"], "Optional access")
+        self.assertEqual(specs["services"]["tier_icon"], "○")
+        self.assertEqual(specs["experimental"]["tier"], "Experimental")
+        self.assertIn("reversible", specs["cpu"]["why"])
+
+    def test_remote_nvidia_persistence_recommendation_requires_detected_unit(self):
+        args = self.wizard_args(host="user@rtx", remote_hardware_kind="nvidia-pcie", remote_probe_info={"nv_persistence": False})
+        self.assertNotIn("persistence", [spec["key"] for spec in mod.choice_specs(args)])
+        self.assertNotIn("persistence", mod.default_setup_targets(args))
+        self.assertIn("No persistence daemon detected", mod.recommendation_profile(args)["compact"])
+        args = self.wizard_args(host="user@rtx", remote_hardware_kind="nvidia-pcie", remote_probe_info={"nv_persistence": True})
+        self.assertIn("persistence", [spec["key"] for spec in mod.choice_specs(args)])
+        self.assertIn("persistence", mod.default_setup_targets(args))
 
     def test_tui_adjust_cycles_thp_and_intel_power_values(self):
         args = self.wizard_args(thp_mode="never", intel_power_cap="90%")
@@ -3299,6 +3334,7 @@ AC Power:
         self.assertIn("nv-clock-row", mod.SSH_PROBE_SCRIPT)
         self.assertIn("${f}_min", mod.SSH_PROBE_SCRIPT)
         self.assertIn("${f}_max", mod.SSH_PROBE_SCRIPT)
+        self.assertIn("nvidia-persistenced.service", mod.SSH_PROBE_SCRIPT)
 
     def test_remote_copy_tolerates_shell_startup_noise_before_tmp_marker(self):
         result = subprocess.CompletedProcess(["ssh"], 0, b"profile-noise__SPARKTUNER_TMP__/test/systemoptimiser.test\n", b"")
@@ -3329,6 +3365,7 @@ yes
 --HARDWARE--
 Workstation
 nvidia-gpu:NVIDIA GeForce RTX 4090
+nvidia-persistence:yes
 nv-powercap-row:0, 150.0, 600.0
 nv-clock-row:0, 2625
 --SUDO--
@@ -3340,9 +3377,11 @@ yes
         with mock.patch.object(mod, "run_ssh_isolated", return_value=result):
             info = mod.ssh_probe_host("rtx.example")
         self.assertTrue(info["nvidia"])
+        self.assertTrue(info["nv_persistence"])
         self.assertTrue(info["nv_powercap"])
         self.assertTrue(info["nv_clock"])
         self.assertNotIn("nv-powercap:", info["description"])
+        self.assertNotIn("nvidia-persistence:", info["description"])
 
     def test_stream_ssh_lines_cancellation_kills_process_group(self):
         process = mock.Mock()
@@ -4664,8 +4703,22 @@ yes
             targets = mod.interactive_setup(args)
         self.assertEqual(targets, ["time", "cpu", "gpu", "memory", "storage", "display"])
         self.assertIn("Low-impact baseline", output.getvalue())
+        self.assertIn("Recommendation: Auto time+storage", output.getvalue())
+        self.assertIn("Evidence: Established reversible GB10 baseline", output.getvalue())
+        self.assertIn("Class:", output.getvalue())
         self.assertIn("Trade-off:", output.getvalue())
         self.assertIn("Selected Setup", output.getvalue())
+
+    def test_interactive_unknown_platform_exits_before_useless_questions(self):
+        args = self.wizard_args(remote_hardware_kind="unknown")
+        prompts = []
+        def answer(prompt=""):
+            prompts.append(prompt)
+            return ""
+        with mock.patch("builtins.input", side_effect=answer), contextlib.redirect_stdout(io.StringIO()) as output, self.assertRaisesRegex(SystemExit, "no supported tuning actions"):
+            mod.interactive_setup(args)
+        self.assertIn("No mutation recommended", output.getvalue())
+        self.assertFalse(any("Measure before/after" in prompt for prompt in prompts))
 
     def test_interactive_can_enable_benchmark_command(self):
         args = self.wizard_args()
@@ -4767,6 +4820,18 @@ yes
     def test_ansi_art_preserves_halfblock_background_colors(self):
         rows = mod.parse_ansi_art("\x1b[38;5;254;48;5;236m▄\x1b[0m")
         self.assertEqual(rows[0][0], ("▄", (254, 236)))
+
+    def test_kearuga_labs_textmark_is_compact_coloured_update_art(self):
+        width = max(len(row) for row in mod.KEARUGA_LABS_ART)
+        self.assertEqual(len(mod.KEARUGA_LABS_ART), 13)
+        self.assertLessEqual(width, 58)
+        self.assertTrue(any(color is not None and color[0] == 81 for row in mod.KEARUGA_LABS_ART for _char, color in row))
+        self.assertIn("KEARUGA_LABS_ART", mod.draw_update_screen.__code__.co_names)
+        self.assertNotIn("WHITEMAGE_ART_MINI", mod.draw_update_screen.__code__.co_names)
+
+    def test_help_explains_recommendation_markers(self):
+        flattened = " ".join(str(item) for constant in mod.tui_help_screen.__code__.co_consts for item in (constant if isinstance(constant, tuple) else (constant,)))
+        self.assertIn("filled rows are default-on recommendations", flattened)
 
     def test_left_right_adjusts_recommended_setting_steps(self):
         args = types.SimpleNamespace(cpu=3000, gpu=2200, min_free_mb=512, display="auto", services="standard")
@@ -5323,6 +5388,14 @@ yes
             mod.ensure_sudo_password(args, shared=True)
         self.assertEqual(args.sudo_password_text, "secret")
         self.assertIn("every cluster host", prompt.call_args.args[0])
+
+    def test_guided_display_default_starts_at_desktop_auto_until_headless_is_chosen(self):
+        args = self.wizard_args(remote_hardware_kind="gb10", display="0.5", display_explicit=False, display_touched=False)
+        mod.align_guided_display_default(args)
+        self.assertEqual(args.display, "auto")
+        args = self.wizard_args(remote_hardware_kind="gb10", display="0.5", display_explicit=True, display_touched=False)
+        mod.align_guided_display_default(args)
+        self.assertEqual(args.display, "0.5")
 
     def test_tui_display_spec_refreshes_after_headless_changes_default(self):
         args = self.wizard_args(display="0.5", display_explicit=False, display_touched=False)
