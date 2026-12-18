@@ -15,6 +15,7 @@ import threading
 import time
 import types
 import unittest
+import warnings
 from pathlib import Path
 from unittest import mock
 
@@ -566,7 +567,7 @@ class UtilityTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             marker = Path(td) / "terminated"
             ready = Path(td) / "ready"
-            code = "import signal,time,sys;signal.signal(signal.SIGTERM,lambda s,f:(open(sys.argv[1],'w').write('term'),sys.exit(0)));open(sys.argv[2],'w').write('ready');time.sleep(30)"
+            code = "import signal,time,sys;signal.signal(signal.SIGTERM,lambda s,f:(time.sleep(0.1),open(sys.argv[1],'w').write('term'),sys.exit(0)));open(sys.argv[2],'w').write('ready');time.sleep(30)"
             command = "python3 -c " + shlex.quote(code) + " " + shlex.quote(str(marker)) + " " + shlex.quote(str(ready))
 
             def cancel_when_ready():
@@ -3695,10 +3696,18 @@ yes
         cancel = threading.Event()
         def seen(_line):
             cancel.set()
-        with mock.patch.object(mod.subprocess, "Popen", return_value=process) as popen, mock.patch.object(mod.os, "killpg") as killpg, self.assertRaises(KeyboardInterrupt):
+        probes = []
+
+        def killpg_side_effect(_pid, sig):
+            if sig == 0:
+                probes.append(sig)
+                if len(probes) > 1:
+                    raise ProcessLookupError
+
+        with mock.patch.object(mod.subprocess, "Popen", return_value=process) as popen, mock.patch.object(mod.os, "killpg", side_effect=killpg_side_effect) as killpg, mock.patch.object(mod.time, "sleep"), self.assertRaises(KeyboardInterrupt):
             mod.stream_ssh_lines("user@spark", "true", None, seen, cancel=cancel)
         self.assertTrue(popen.call_args.kwargs.get("start_new_session"))
-        self.assertEqual(killpg.call_args_list[:3], [mock.call(424242, mod.signal.SIGTERM), mock.call(424242, 0), mock.call(424242, mod.signal.SIGKILL)])
+        self.assertEqual(killpg.call_args_list, [mock.call(424242, mod.signal.SIGTERM), mock.call(424242, 0), mock.call(424242, 0)])
 
     def test_ssh_probe_rejects_malformed_nvidia_capability_rows(self):
         output = """__SPARKTUNER_UNAME__Linux
@@ -7819,6 +7828,21 @@ class PlatformCorrectnessRegressionTests(unittest.TestCase):
         for pattern in (r"\<python\>", r"\>python", r"\`python"):
             with self.subTest(pattern=pattern), self.assertRaisesRegex(SystemExit, "GNU word/buffer anchors"):
                 mod.validate_oom_regex(pattern, "--oom-prefer")
+
+    def test_oom_regex_rejects_gnu_nonword_boundary_empty_string_mismatch(self):
+        with self.assertRaisesRegex(SystemExit, "differ at an empty process string"):
+            mod.validate_oom_regex(r"python|\B", "--oom-prefer")
+
+    def test_oom_regex_allows_escaped_literal_backslash_before_anchor_letters(self):
+        for pattern in (r"python\\B", r"python\\<", r"python\\>", r"python\\s", r"python\\1"):
+            with self.subTest(pattern=pattern):
+                self.assertEqual(mod.validate_oom_regex(pattern, "--oom-prefer"), pattern)
+
+    def test_oom_regex_validation_suppresses_python_nested_set_future_warning(self):
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            self.assertEqual(mod.validate_oom_regex("python[[]", "--oom-prefer"), "python[[]")
+        self.assertFalse([warning for warning in caught if issubclass(warning.category, FutureWarning)])
 
     def test_oom_regex_accepts_posix_empty_upper_interval(self):
         self.assertEqual(mod.validate_oom_regex("python{,}", "--oom-prefer"), "python{,}")

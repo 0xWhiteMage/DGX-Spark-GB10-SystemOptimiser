@@ -33,6 +33,7 @@ import threading
 import time
 import types
 import urllib.request
+import warnings
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 
@@ -2480,11 +2481,18 @@ def terminate_process_group(process):
                 process.terminate()
             except ProcessLookupError:
                 pass
-    try:
-        process.wait(timeout=1)
-    except subprocess.TimeoutExpired:
-        pass
-    if not process_group_alive(process):
+    deadline = time.monotonic() + 1
+    group_alive = process_group_alive(process)
+    while time.monotonic() < deadline and group_alive:
+        if process.poll() is None:
+            try:
+                process.wait(timeout=min(0.05, max(0, deadline - time.monotonic())))
+            except subprocess.TimeoutExpired:
+                pass
+        else:
+            time.sleep(0.05)
+        group_alive = process_group_alive(process)
+    if not group_alive:
         return
     try:
         os.killpg(process.pid, signal.SIGKILL)
@@ -6376,6 +6384,26 @@ def regex_interval_problem(pattern):
     return ""
 
 
+def regex_unescaped_escape_chars(text):
+    escaped = []
+    index = 0
+    while index < len(text):
+        if text[index] != "\\":
+            index += 1
+            continue
+        end = index
+        while end < len(text) and text[end] == "\\":
+            end += 1
+        if (end - index) % 2 and end < len(text):
+            escaped.append(text[end])
+        index = end
+    return escaped
+
+
+def regex_has_unescaped_escape(text, escaped_char):
+    return escaped_char in regex_unescaped_escape_chars(text)
+
+
 def validate_oom_regex(value, option):
     if value is None:
         return ""
@@ -6386,10 +6414,12 @@ def validate_oom_regex(value, option):
         raise SystemExit(f"error: {option} must be a single-line printable regex without whitespace, quotes, or percent signs")
     if re.search(r"\(\?", text):
         raise SystemExit(f"error: {option} must use POSIX ERE; Python/Perl-style constructs such as (?=...) are unsupported")
-    if re.search(r"\\(?:[0-9]|(?![bB])[A-Za-z])", text):
+    if any(char.isdigit() or (char.isalpha() and char not in {"b", "B"}) for char in regex_unescaped_escape_chars(text)):
         raise SystemExit(f"error: {option} must use POSIX ERE; backreferences and Python-only alphabetic escapes are unsupported")
-    if re.search(r"\\[<>`]", text):
+    if any(regex_has_unescaped_escape(text, char) for char in "<>`"):
         raise SystemExit(f"error: {option} GNU word/buffer anchors such as \\<, \\>, and \\` are unsupported because earlyoom and the memory guard interpret them differently; use \\b where appropriate")
+    if regex_has_unescaped_escape(text, "B"):
+        raise SystemExit(f"error: {option} \\B is unsupported because GNU regex and Python regex differ at an empty process string; use a more explicit pattern")
     if re.search(r"\[\[:|\[\[\.|\[\[=", text):
         raise SystemExit(f"error: {option} POSIX character classes such as [[:alpha:]] are unsupported because Python regex does not implement them")
     if re.search(r"(?:[*+?]|\{\d+(?:,\d*)?\})[?+]", text):
@@ -6400,7 +6430,9 @@ def validate_oom_regex(value, option):
     if interval_problem:
         raise SystemExit(f"error: {option} has a {interval_problem}; use an escaped literal brace or a POSIX-valid interval")
     try:
-        re.compile(posix_ere_python_pattern(text), re.DOTALL)
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", FutureWarning)
+            re.compile(posix_ere_python_pattern(text), re.DOTALL)
     except re.error as exc:
         raise SystemExit(f"error: invalid {option} regex: {exc}") from exc
     return text
