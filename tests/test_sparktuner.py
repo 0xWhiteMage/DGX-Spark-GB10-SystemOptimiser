@@ -6450,11 +6450,16 @@ yes
         self.assertIn("--linux-power {performance,balanced,power-saver}", help_text)
 
     def test_fixed_value_cli_choices_preserve_documented_case_and_gb_aliases(self):
-        args = mod.parse_cli_args(["setup", "--display", "0.5GB", "--mac-power", "AUTO", "--amd-power", "High", "--linux-power", "Power-Saver", "--dry-run"])
+        args = mod.parse_cli_args(["setup", "--display", "0.5GB", "--mac-power", "AUTO", "--amd-power", "High", "--linux-power", "Power-Saver", "--governor", "Schedutil", "--oom-policy", "RAM-Only", "--thp-mode", "MADVISE", "--services", "Extended", "--wifi-power", "ON", "--dry-run"])
         self.assertEqual(args.display, "0.5")
         self.assertEqual(args.mac_power, "auto")
         self.assertEqual(args.amd_power, "high")
         self.assertEqual(args.linux_power, "power-saver")
+        self.assertEqual(args.governor, "schedutil")
+        self.assertEqual(args.oom_policy, "ram-only")
+        self.assertEqual(args.thp_mode, "madvise")
+        self.assertEqual(args.services, "extended")
+        self.assertEqual(args.wifi_power, "on")
 
     def test_tui_single_host_entry_clears_prior_credentials_before_password_prompt(self):
         source = Path("sparktuner").read_text()
@@ -6864,6 +6869,13 @@ yes
         with self.assertRaises(RuntimeError):
             mod.require_text_capture({"kind": "base64", "data": "AAE="}, Path("config"))
         self.assertEqual(mod.require_text_capture("text", Path("config")), "text")
+
+    def test_ssh_config_inline_comments_do_not_become_hosts(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            config = Path(tmp) / "config"
+            config.write_text("Host spark-a # trusted host\n  HostName 192.0.2.13\n")
+            hosts = mod.ssh_config_hosts(config, set())
+        self.assertEqual(hosts, ["spark-a"])
 
     def test_ssh_config_equals_syntax_hosts_are_discovered(self):
         with tempfile.TemporaryDirectory() as tmp:

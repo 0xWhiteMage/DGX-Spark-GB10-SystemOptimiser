@@ -2177,7 +2177,11 @@ def ssh_config_hosts(config, seen, depth=0):
         if not match:
             continue
         directive = match.group(1).lower()
-        values = match.group(2).split()
+        values = []
+        for token in match.group(2).split():
+            if token.startswith("#"):
+                break
+            values.append(token)
         if not values:
             continue
         if directive == "host":
@@ -14565,13 +14569,13 @@ def add_tune_options(parser):
     parser.add_argument("--force", action="store_true", help="allow unusually low CPU caps, above-default NVIDIA power limits, headless without detected SSH recovery, or explicitly forced AMD topology/kernel experiments")
     parser.add_argument("--gpu", "--gpu-max-mhz", default="2200", help="GPU ceiling in MHz, or uncapped (default: 2200)")
     parser.add_argument("--cpu", "--cpu-mhz", default="3000", help="P-core ceiling in MHz, or uncapped (default: 3000)")
-    parser.add_argument("--governor", choices=["schedutil", "performance", "powersave", "conservative", "ondemand", "userspace"], default="schedutil", help="CPU governor (default: schedutil)")
+    parser.add_argument("--governor", type=lowercase_choice, choices=["schedutil", "performance", "powersave", "conservative", "ondemand", "userspace"], default="schedutil", help="CPU governor (default: schedutil)")
     parser.add_argument("--disk", "--readahead-device", help="disk for readahead, such as nvme0n1")
     parser.add_argument("--readahead", "--readahead-kb", type=int, default=8192, help="disk readahead in KiB, 128-32768 (default: 8192)")
     parser.add_argument("--min-free-mb", type=int, default=512, help="kernel free-memory floor in MiB (default: 512)")
     parser.add_argument("--watermark", type=int, default=100, help="vm.watermark_scale_factor (default: 100)")
-    parser.add_argument("--oom-policy", choices=["backstop", "ram-only"], default="backstop", help="OOM policy when applying oom (default: backstop)")
-    parser.add_argument("--thp-mode", choices=["never", "madvise", "always"], default="never", help="transparent hugepage mode for apply thp (default: never)")
+    parser.add_argument("--oom-policy", type=lowercase_choice, choices=["backstop", "ram-only"], default="backstop", help="OOM policy when applying oom (default: backstop)")
+    parser.add_argument("--thp-mode", type=lowercase_choice, choices=["never", "madvise", "always"], default="never", help="transparent hugepage mode for apply thp (default: never)")
     parser.add_argument("--oom-term-mib", type=int, default=None, help="memory available SIGTERM threshold in MiB (default: policy-dependent)")
     parser.add_argument("--oom-kill-mib", type=int, default=None, help="memory available SIGKILL threshold in MiB (default: half of TERM)")
     parser.add_argument("--oom-prefer", default=None, help="POSIX-ERE-style workload regex preferred by earlyoom/memguard")
@@ -14582,7 +14586,7 @@ def add_tune_options(parser):
     parser.add_argument("--memguard-soft-gib", type=int, default=8, help="watchdog soft memory floor in GiB (default: 8)")
     parser.add_argument("--memguard-hard-gib", type=int, default=3, help="watchdog hard memory floor in GiB (default: 3)")
     parser.add_argument("--display", type=display_value, choices=["auto", "0.5", "1", "2", "4"], default=None, help="display reservation: auto, 0.5, 1, 2, or 4 GB (default: 0.5 headless, auto desktop)")
-    parser.add_argument("--services", choices=["basic", "standard", "extended"], default="standard", help="service reduction level (default: standard)")
+    parser.add_argument("--services", type=lowercase_choice, choices=["basic", "standard", "extended"], default="standard", help="service reduction level (default: standard)")
     parser.add_argument("--firmware-refresh-time", default="06:00", help="fwupd metadata refresh time: HH:MM or vendor (default: 06:00)")
     parser.add_argument("--coherent-mode", choices=["numa", "driver"], default=None, help="coherent-memory mode for apply driver: numa, or driver to return to the stock driver default")
     parser.add_argument("--power-limit", default="90%", help="GPU power limit for apply power: watts or percent of the board default (default: 90%%)")
@@ -14594,7 +14598,7 @@ def add_tune_options(parser):
     parser.add_argument("--amd-device", default="all", help="comma-separated AMD DRM card names such as card0,card1 for apply amdpower/amdpowercap (default: all)")
     parser.add_argument("--amd-memory-limit", default="65%", help="AMD TTM/GTT shared-memory ceiling for apply amdmem: percent of RAM or GiB (default: 65%%)")
     parser.add_argument("--linux-power", type=lowercase_choice, choices=["performance", "balanced", "power-saver"], default="performance", help="Linux power profile for apply linuxpower: performance, balanced, or power-saver (default: performance)")
-    parser.add_argument("--wifi-power", choices=["off", "on", "disable", "disabled", "enable", "enabled"], default="off", help="NetworkManager Wi-Fi power saving for apply wifi: off preserves the latency-oriented legacy behaviour, on saves idle power with possible latency/throughput cost (default: off)")
+    parser.add_argument("--wifi-power", type=lowercase_choice, choices=["off", "on", "disable", "disabled", "enable", "enabled"], default="off", help="NetworkManager Wi-Fi power saving for apply wifi: off preserves the latency-oriented legacy behaviour, on saves idle power with possible latency/throughput cost (default: off)")
     parser.add_argument("--intel-power-cap", default="90%", help="Intel xe sustained power limit for apply intelpowercap: watts, percent of rated limit, or default (default: 90%%)")
     parser.add_argument("--intel-device", default="all", help="comma-separated Intel PCI addresses such as 0000:03:00.0 or 03:00.0 for apply intelpowercap (default: all)")
     parser.add_argument("--gpu-index", default=None, help="comma-separated NVIDIA GPU indices for power/clock operations (default: all detected)")
