@@ -7,6 +7,7 @@ import contextlib
 import copy
 import csv
 import ctypes
+import difflib
 import errno
 import fcntl
 import getpass
@@ -8084,7 +8085,9 @@ def expand_targets(targets, args=None):
                 expanded.append(name)
             else:
                 choices = sorted(SIMPLE_TWEAKS | {"setup", "core", "recommended"})
-                raise SystemExit(f"error: unknown tweak {part!r}; choices: {', '.join(choices)}")
+                close = difflib.get_close_matches(name.lower(), choices, n=1, cutoff=0.6)
+                hint = f"; did you mean {close[0]!r}?" if close else ""
+                raise SystemExit(f"error: unknown tweak {part!r}{hint}; choices: {', '.join(choices)}")
     return list(dict.fromkeys(expanded))
 
 

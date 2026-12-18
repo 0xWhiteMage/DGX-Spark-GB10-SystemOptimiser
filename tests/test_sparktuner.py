@@ -186,6 +186,13 @@ class UtilityTests(unittest.TestCase):
         self.assertEqual(mod.expand_targets(["CPU,Gpu-Clock-Cap"], args), ["cpu", "gpu"])
         with self.assertRaisesRegex(SystemExit, "empty entries"):
             mod.expand_targets(["cpu,"], args)
+        with self.assertRaisesRegex(SystemExit, "did you mean 'gpu'"):
+            mod.expand_targets(["gup"], args)
+        with self.assertRaisesRegex(SystemExit, "did you mean 'memory'"):
+            mod.expand_targets(["mem"], args)
+        with self.assertRaisesRegex(SystemExit, "unknown tweak 'zzz'") as missing:
+            mod.expand_targets(["zzz"], args)
+        self.assertNotIn("did you mean", str(missing.exception))
         driver_args = mod.build_parser().parse_args(["apply", "driver,cppc"])
         with self.assertRaisesRegex(SystemExit, "requires --coherent-mode"):
             mod.validate_tune_options(driver_args)
