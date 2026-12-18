@@ -14791,7 +14791,8 @@ def build_parser():
     cluster_p.set_defaults(func=cluster)
 
     for name in ("clean", "maintain"):
-        clean_p = sub.add_parser(name, help="drop caches and compact memory once")
+        clean_help = "drop caches and compact memory once" if name == "clean" else "drop caches and compact memory once (alias of clean)"
+        clean_p = sub.add_parser(name, help=clean_help)
         clean_p.add_argument("--dry-run", action="store_true", help="preview the planned actions without writing changes")
         clean_p.set_defaults(func=clean)
 
@@ -14802,7 +14803,8 @@ def build_parser():
     firmware_p.set_defaults(func=firmware_command)
 
     for name in ("undo", "revert", "reset"):
-        undo_p = sub.add_parser(name, help="best-effort rollback of managed changes")
+        undo_help = "best-effort rollback of managed changes" if name == "reset" else "best-effort rollback of managed changes (alias of reset)"
+        undo_p = sub.add_parser(name, help=undo_help)
         undo_p.add_argument("targets", nargs="*", help="tweak names; comma-separated lists accepted; default is the recorded applied-target history")
         undo_p.add_argument("--dry-run", action="store_true", help="preview the planned actions without writing changes")
         undo_p.add_argument("--host", help="SSH target, user@host or a bare IP")
