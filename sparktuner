@@ -914,10 +914,11 @@ def write_captured_content(path, content, dry_run, meta=None):
         raise RuntimeError(f"metadata restoration incomplete for {path}: " + "; ".join(metadata_errors[:4]))
 
 
-def restore_file_original(originals, path, dry_run):
+def restore_file_original(originals, path, dry_run, quiet=False):
     key = file_original_key(path)
     if key not in originals:
-        print(f"no recorded original for {path}; leaving current file unchanged")
+        if not quiet:
+            print(f"no recorded original for {path}; leaving current file unchanged")
         return False
     original = originals[key]
     if original is None:
@@ -13959,7 +13960,7 @@ def _undo_unlocked(args):
                 if not cpu_prior:
                     disable_managed_unit(CPU_UNIT.name, args.dry_run)
                 for path in (CPU_UNIT, CPU_HELPER):
-                    if not restore_file_original(originals, path, args.dry_run):
+                    if not restore_file_original(originals, path, args.dry_run, quiet=True):
                         if cpu_recorded:
                             remove_path(path, args.dry_run)
                         else:
@@ -14017,7 +14018,7 @@ def _undo_unlocked(args):
                     if not gpu_priors[unit.name]:
                         disable_managed_unit(unit.name, args.dry_run)
                 for unit in (GPU_UNIT, LEGACY_GPU_UNIT):
-                    if not restore_file_original(originals, unit, args.dry_run):
+                    if not restore_file_original(originals, unit, args.dry_run, quiet=True):
                         if gpu_recorded:
                             remove_path(unit, args.dry_run)
                         else:
@@ -14097,7 +14098,7 @@ def _undo_unlocked(args):
                 power_prior = originals.get(f"service.{GPU_POWER_UNIT.name}", {})
                 if not power_prior:
                     disable_managed_unit(GPU_POWER_UNIT.name, args.dry_run)
-                if not restore_file_original(originals, GPU_POWER_UNIT, args.dry_run):
+                if not restore_file_original(originals, GPU_POWER_UNIT, args.dry_run, quiet=True):
                     print(f"no recorded power apply for {GPU_POWER_UNIT}; leaving current file unchanged")
                 run_change(["systemctl", "daemon-reload"], args.dry_run)
                 if power_prior:
