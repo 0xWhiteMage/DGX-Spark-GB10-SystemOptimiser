@@ -3377,6 +3377,33 @@ def mac_swap_usage_mb():
     return float(match.group(1))
 
 
+def mac_vm_stat_memory_mb(text=None):
+    if text is None:
+        result = probe(["vm_stat"], timeout=4)
+        if getattr(result, "returncode", 1):
+            return {}
+        text = result.stdout
+    match = re.search(r"page size of\s+(\d+)\s+bytes", str(text or ""), re.IGNORECASE)
+    if not match:
+        return {}
+    page_size = int(match.group(1))
+    pages = {}
+    for raw in str(text).splitlines():
+        key, separator, value = raw.partition(":")
+        if not separator:
+            continue
+        try:
+            pages[key.strip().lower()] = int(value.strip().rstrip(".")) * page_size / (1024 * 1024)
+        except ValueError:
+            continue
+    return {
+        "wired": pages.get("pages wired down"),
+        "compressed": pages.get("pages occupied by compressor"),
+        "purgeable": pages.get("pages purgeable"),
+        "file_backed": pages.get("file-backed pages"),
+    }
+
+
 def pmset_power_modes(text):
     modes = {}
     section = None
@@ -12375,6 +12402,96 @@ def linux_memory_policy_summary():
     return "; ".join(pieces)
 
 
+def format_memory_bytes(value):
+    if value is None:
+        return "unknown"
+    gib = value / (1024 ** 3)
+    if gib >= 1:
+        return f"{gib:.1f} GiB"
+    return f"{value / (1024 ** 2):.0f} MiB"
+
+
+def systemctl_memory_rows(units):
+    units = list(dict.fromkeys(units or []))
+    if not units or not shutil.which("systemctl"):
+        return []
+    result = probe(["systemctl", "show", *units, "-p", "Id,ActiveState,MemoryCurrent", "--no-pager"], timeout=8)
+    if getattr(result, "returncode", 1) and not getattr(result, "stdout", ""):
+        return []
+    rows = []
+    row = {}
+
+    def finish_row():
+        if not row:
+            return
+        memory_text = row.get("MemoryCurrent", "")
+        try:
+            memory = int(memory_text)
+        except (TypeError, ValueError):
+            memory = None
+        if memory is not None and not (0 <= memory < 2**64 - 1):
+            memory = None
+        rows.append({
+            "unit": row.get("Id", ""),
+            "active": row.get("ActiveState", ""),
+            "memory_bytes": memory,
+        })
+
+    for line in (result.stdout or "").splitlines() + [""]:
+        if not line.strip():
+            finish_row()
+            row = {}
+            continue
+        key, separator, value = line.partition("=")
+        if separator:
+            row[key] = value
+    return rows
+
+
+def optional_service_memory_rows():
+    units = list(dict.fromkeys(BASE_SERVICES + DASHBOARD_SERVICES + EXTRA_SERVICES))
+    rows = {row["unit"]: row for row in systemctl_memory_rows(units)}
+    return [rows[unit] for unit in units if unit in rows]
+
+
+def crashkernel_reserved_bytes(paths=None):
+    paths = paths or (Path("/sys/kernel/kexec/crash_size"), Path("/sys/kernel/kexec_crash_size"))
+    for path in paths:
+        value = sysfs_int(path)
+        if value is not None and value >= 0:
+            return value
+    return None
+
+
+def linux_memory_opportunity_lines():
+    lines = []
+    service_rows = optional_service_memory_rows()
+    active_rows = [row for row in service_rows if row.get("active") == "active" and row.get("memory_bytes")]
+    if active_rows:
+        active_rows.sort(key=lambda row: row.get("memory_bytes") or 0, reverse=True)
+        total = sum(row.get("memory_bytes") or 0 for row in active_rows)
+        top = ", ".join(f"{row['unit']} {format_memory_bytes(row['memory_bytes'])}" for row in active_rows[:4])
+        lines.append(f"optional managed services currently use about {format_memory_bytes(total)} ({top}); the explicit services choice can disable detected nonessential units with rollback")
+    elif any(row.get("active") == "active" for row in service_rows):
+        lines.append("optional managed services are active, but systemd did not expose per-unit memory accounting for them")
+    if shutil.which("systemctl"):
+        default_target = probe(["systemctl", "get-default"], timeout=3).stdout.strip()
+        if default_target and default_target != "multi-user.target":
+            lines.append("graphical-startup memory is avoidable only after reboot through the explicit headless choice; keep SSH or console recovery available first")
+    crash_bytes = crashkernel_reserved_bytes()
+    if crash_bytes:
+        lines.append(f"crashkernel currently reserves {format_memory_bytes(crash_bytes)}; the explicit kdump choice can reclaim it after reboot but removes kernel crash diagnostics")
+    display_mode, display_size = display_status()
+    if display_size and display_size > 512:
+        mode_text = DISPLAY_NAMES.get(display_mode, "unknown")
+        recoverable = display_size - 512
+        lines.append(f"the GB10 display reservation is {display_size} MiB ({mode_text}); a headless server can choose 0.5 GB at next boot to return up to {format_memory_bytes(recoverable * 1024 * 1024)}, while desktop use may need more")
+    if not lines:
+        lines.append("no measurable optional-service, graphical-startup, crashkernel, or GB10 display-reservation saving was detected")
+    lines.append("free RAM is not the target by itself: Linux uses spare memory for cache, while zram/zswap compress only memory under pressure and trade CPU/behaviour workload-specifically")
+    return lines
+
+
 def pci_display_numa_rows(pci_root=Path("/sys/bus/pci/devices")):
     rows = []
     vendors = {"0x10de": "NVIDIA", "0x1002": "AMD", "0x8086": "Intel"}
@@ -12434,6 +12551,9 @@ def print_linux_ai_guidance():
     memory_policy = linux_memory_policy_summary()
     if memory_policy:
         print("  memory policy: " + memory_policy)
+    print("  memory opportunities:")
+    for line in linux_memory_opportunity_lines():
+        print("    - " + line)
     dmem = dmem_status()
     if dmem.get("controller"):
         print("  cgroup dmem: " + dmem_status_text(dmem))
@@ -12530,12 +12650,16 @@ def print_apple_ai_guidance():
         print(f"  swap used: {swap_mb:.0f} MiB")
         if swap_mb > 0:
             print("  warning: active swap use means raising the GPU wired-memory ceiling can worsen memory pressure; reduce model/context or close applications first")
+    vm_memory = mac_vm_stat_memory_mb()
+    compressed = vm_memory.get("compressed")
+    if compressed is not None:
+        print(f"  compressed memory: {compressed:.0f} MiB (macOS automatically compresses inactive memory when useful; it is not a tunable overhead switch)")
     if total:
         reserve = 8192 if total <= 65536 else 16384
         print(f"  memory headroom guidance: leave roughly {reserve // 1024} GiB or more for macOS/applications; measured default GPU ceilings vary from about 74% of 24 GB systems to about 90% of 512 GB systems")
     print("  power: independent local-LLM measurements show large throughput losses in Low Power mode and major gains in High Power mode on supported Macs; measure plugged-in sustained runs")
     print("  memory: raising iogpu.wired_limit_mb is a capacity unlock, not a speed tweak. It can keep larger models GPU-resident, but it takes memory from macOS/applications and resets at reboot; leave headroom and reload the inference server")
-    print("  headless: macOS has no supported true headless mode; explicit macheadless only configures vendor pmset sleep/network-wake/power-return behaviour, while FileVault/login and SSH access remain user-owned")
+    print("  headless: macOS has no supported true headless mode and macheadless saves no memory because the graphical stack remains installed; explicit macheadless only configures vendor pmset sleep/network-wake/power-return behaviour, while FileVault/login and SSH access remain user-owned")
     print("  runtimes: Metal/MLX, llama.cpp, Ollama, LM Studio, and model-specific engines have different kernel/quantisation/speculative-decoding behaviour; engine choice is application-owned")
     print("  not automated: SIP weakening, kernel patches, undocumented persistence hacks, runtime model/quantisation selection, or forcing memory limits that leave unsafe headroom")
 
