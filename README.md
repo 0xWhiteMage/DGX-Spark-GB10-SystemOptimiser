@@ -27,6 +27,7 @@
     <a href="#guided-tui">TUI</a> ·
     <a href="#linux-and-ssh-targets">SSH</a> ·
     <a href="#verify-with-an-agent-first">Agent audit</a> ·
+    <a href="#benchmark-evidence">Benchmarks</a> ·
     <a href="#tuning-reference">Reference</a> ·
     <a href="#restore-or-uncap">Restore</a> ·
     <a href="#release-notes">Release notes</a>
@@ -55,13 +56,14 @@
 | You want | This utility gives you |
 | --- | --- |
 | 🚀 A faster path to a tuned local-AI machine | Hardware detection plus one guided setup instead of copying commands from scattered posts. |
-| 🎛️ Hardware-aware recommendations | GB10/DGX Spark keeps its UMA-specific memory, display, thermal, and firmware logic; PCIe NVIDIA systems get RTX-safe persistence, storage, headless/service, clock, and power choices; Apple Silicon, AMD Radeon/Ryzen, and Intel graphics receive only their own explicit experimental controls plus read-only diagnostics. |
+| 🎛️ Hardware-aware recommendations | GB10/DGX Spark keeps its UMA-specific memory, display, thermal, and firmware logic; PCIe NVIDIA systems get RTX-safe persistence, storage, headless/service, clock, and power choices; generic Linux receives a storage-only automatic baseline plus clearly optional headless/service choices; Apple Silicon, AMD Radeon/Ryzen, and Intel graphics receive only their own explicit experimental controls plus read-only diagnostics. |
 | 🧠 More memory headroom on GB10 | Headless boot and a 0.5 GB display reservation; a production eight-Spark baseline measured about +2.0 GiB versus the stock desktop setup, with steadier memory watermarks on top. |
 | 🌡️ Lower heat and wasted power | Balanced GB10 GPU/CPU caps plus explicit, reversible RTX power-limit and clock experiments — never a claim that one wattage fits every card. |
 | 📦 Easier large-model loading | Persistent storage read-ahead, NVIDIA persistence mode where available, PCIe link diagnostics, and application-level datatype/NUMA guidance. |
 | 🧹 Fewer background interruptions | Safe reduction of idle desktop and background services without purging packages. |
 | 🌐 Control across your network | Run locally or target machines by name/IP over SSH with keys, agent, or optional password authentication; existing SSH host-key trust is required for safety. |
 | 🛟 Confidence to experiment | Dry-run mode, evidence labels, visible trade-offs, live in-TUI progress, safe value bounds, `uncapped`, and best-effort `reset`. |
+| 📈 Evidence instead of guesswork | Optional per-target memory/telemetry and user-supplied tokens/s measurements, saved for read-only review in `doctor`. |
 
 Evidence, measurements, exclusions, and source links live in [docs/research.md](docs/research.md) and the [v0.4 evidence matrix](docs/v0.4-local-ai-evidence.md).
 
@@ -69,11 +71,12 @@ Evidence, measurements, exclusions, and source links live in [docs/research.md](
 
 ## 🆕 What is new in v0.4
 
-> **Status:** v0.4 is the development branch and is not yet the stable release. Current `main` remains v0.2; v0.3 is still the GB10-focused validation branch. The full, versioned notes are in [CHANGELOG.md](CHANGELOG.md).
+> **Status:** v0.4 is the development branch and is not yet the stable release. Current `main` is v0.3.0; v0.4 generalises that GB10 work across local-AI hardware. The full, versioned notes are in [CHANGELOG.md](CHANGELOG.md).
 
 | Area | What changes in v0.4 | Why it helps |
 | --- | --- | --- |
 | 🧭 Generic local-AI positioning | The project becomes **Local AI System Optimiser**, with `systemoptimiser` as the primary installed command and `aituner`/`sparktuner` retained as compatibility aliases. | The utility is no longer conceptually limited to DGX Spark while remaining backwards-compatible for existing users. |
+| 📈 Benchmark evidence | New `bench` workflow combines a lightweight memory-copy test, thermal/power/utilisation/memory telemetry, and an optional user-supplied inference command; `apply --benchmark` records per-target before/after evidence for `doctor`. | Users can see whether a change earned its place instead of trusting universal tuning claims, without the optimiser choosing a model runtime for them. |
 | 🔍 NVIDIA hardware inventory | `status`, `doctor`, and preflight report GPU name, RTX/GB10 family, compute capability, driver/CUDA capability, VRAM use, power constraints, clocks, memory clocks/temperature, kernel PCI Resizable BAR state, driver/kernel-module consistency, and PCIe generation/width where exposed. | Recommendations are based on the installed GPU instead of a one-size-fits-all preset. |
 | 🎮 RTX 20/30/40/50 awareness | Turing, Ampere, Ada, and consumer Blackwell receive datatype-capability guidance: FP16/INT8 on Turing, BF16 plus runtime-dependent W8A8 INT8 prefill paths on Ampere, FP8 software dependencies on Ada/Blackwell, and R570+/CUDA 12.8 Blackwell baselines and CUDA 12.9+ caveats for FP8 block scaling. | Users see which AI runtime paths are plausible without the tool pretending model-format choice is a system tweak. |
 | ⚡ PCIe power experiments | New explicit `power` target validates user-selected watts or percentage against each GPU's reported VBIOS power range and refuses cards that do not report that range, applies per-GPU limits, persists them through systemd using stable GPU UUID/PCI selectors where available, and restores first-observed limits on rollback. | Performance-per-watt, thermal, acoustic, and sustained-throughput experiments become reversible without hard-coding a universal wattage. |
@@ -124,7 +127,7 @@ sudo systemoptimiser apply macgpu macpower --dry-run --yes
 sudo systemoptimiser apply macgpu macpower --yes
 
 # Restore the first-recorded wired-limit and charger power mode.
-sudo systemoptimiser reset macgpu macpower --yes
+sudo systemoptimiser reset macgpu macpower
 ```
 
 `macgpu` accepts MiB, a percentage such as `--mac-gpu-limit 80%`, or `default`. It must leave at least 2 GiB for macOS/applications, warns below 4 GiB, and now also warns below the independent-guidance 8–16 GiB headroom band. `doctor` explains that it is a capacity unlock rather than a speed tweak and reports Low Power Mode plus active swap use. It resets at reboot. `macpower` changes only the charger power mode (`automatic`, `low`, or `high`); battery policy is unchanged, and unsupported Macs are refused when the power mode cannot be read.
@@ -138,7 +141,7 @@ systemoptimiser doctor
 # Test the measured Strix Point-style fabric-clock workaround on an affected AMD system.
 sudo systemoptimiser apply amdpower --amd-power high --dry-run --yes
 sudo systemoptimiser apply amdpower --amd-power high --yes
-sudo systemoptimiser reset amdpower --yes
+sudo systemoptimiser reset amdpower
 ```
 
 `amdpower` writes only the AMD sysfs performance level, records the original value, supports the same `--amd-device card0,card1` selection as `amdpowercap`, and normally resets at reboot. It can substantially increase power, heat, fan noise, and battery drain; benchmark tokens/sec, temperature, power, and memory-bandwidth behaviour before keeping it.
@@ -149,12 +152,12 @@ Broader AMD RDNA/RDNA3.5 experiments are explicit and reversible:
 # Inspect the power cap first; percentages are of the factory default cap.
 sudo systemoptimiser apply amdpowercap --amd-power-cap 90% --dry-run --yes
 sudo systemoptimiser apply amdpowercap --amd-power-cap 272 --yes
-sudo systemoptimiser reset amdpowercap --yes
+sudo systemoptimiser reset amdpowercap
 
 # On unified-memory Ryzen/RDNA3.5 systems, inspect the boot-time TTM/GTT plan.
 sudo systemoptimiser apply amdmem --amd-memory-limit 65% --dry-run --yes
 sudo systemoptimiser apply amdmem --amd-memory-limit 96 --yes
-sudo systemoptimiser reset amdmem --yes
+sudo systemoptimiser reset amdmem
 ```
 
 `amdpowercap` writes `power1_cap` within the driver/vBIOS-reported range, refuses cards that do not expose the factory-default and current cap needed for safety/rollback, refuses to raise a card above its factory default, accepts watts, percent, `minimum`, or `default`, and can target cards with `--amd-device card0,card1`. `minimum` means the positive driver-reported `power1_cap_min`, never a guessed hard-coded wattage. It is immediate and normally resets at reboot. The 90% starting point is only an experiment: one RX 7900 XTX measurement log found about 2.2% less decode throughput for 9.9% less board power at 272 W versus 303 W, but another card, cooler, model, engine, or prompt/decode mix can behave differently.
@@ -166,7 +169,7 @@ On non-Omarchy Linux with power-profiles-daemon, `linuxpower` is an explicit exp
 ```bash
 sudo systemoptimiser apply linuxpower --linux-power performance --dry-run --yes
 sudo systemoptimiser apply linuxpower --linux-power performance --yes
-sudo systemoptimiser reset linuxpower --yes
+sudo systemoptimiser reset linuxpower
 ```
 
 It changes the current daemon profile and records the original profile for rollback, but the desktop/OS may later retake power policy. It is refused when an active TuneD, auto-cpufreq, or TLP service already owns power policy. On Omarchy it is deliberately refused; use `omarchy powerprofiles set ac performance` so Omarchy remembers the per-source choice correctly.
@@ -212,7 +215,7 @@ This utility is designed to tune, not damage. The guardrails are:
 | Guardrail | What it means |
 | --- | --- |
 | ✅ Dry run first | `--dry-run` prints the plan without writing changes. |
-| ✅ Hardware-adaptive choices | GB10 exposes UMA memory/display/firmware choices; PCIe RTX systems expose persistence, storage, headless/services, clock, and power choices; generic Linux receives only safe generic choices; Apple Silicon exposes only explicit Mac experiments. Only low-impact baseline items are automatic. |
+| ✅ Hardware-adaptive choices | GB10 exposes UMA memory/display/firmware choices; PCIe RTX systems expose persistence, storage, headless/services, clock, and power choices; generic Linux receives safe storage baseline plus clearly optional headless/service choices; Apple Silicon exposes only explicit Mac experiments. Only low-impact baseline items are automatic. |
 | ✅ Bounded values | CPU, GPU, memory, watermark, read-ahead, display, service modes, GPU indices, power limits/caps, shared-memory ceilings, and PCIe clock ceilings are validated before any mutation; NVIDIA power is checked against each VBIOS-reported range, AMD power caps against driver/vBIOS limits, and clock ceilings against driver-reported maxima where available. |
 | ✅ No package purges | Services are disabled, not masked; desktop packages are never removed. |
 | ✅ Access-loss choices explicit | Guided setup leaves `headless` and service reduction off until you enable them; `headless` refuses machines without detected SSH recovery unless `--force` is explicit. |
@@ -240,6 +243,8 @@ On a normal terminal, `setup` opens the TUI:
 | ↑ / ↓ | Move through recommendations |
 | ← / → | Tune CPU, GPU, memory, OOM policy, display, service, or power values |
 | Space | Toggle a recommendation |
+| ● / ○ symbols | Filled rows are default-on recommendations; hollow rows are optional trade-offs |
+| `b` | Toggle per-step memory/telemetry benchmarks and optionally enter your inference command |
 | `t` | Cycle detected SSH GB10 targets |
 | `c` | Toggle cluster mode using trusted discovered peers and/or typed hosts |
 | `i` | Type one host, a comma-separated host/IP list, or `local` |
@@ -251,6 +256,20 @@ On a normal terminal, `setup` opens the TUI:
 | `q` | Quit before mutation |
 
 Trusted SSH peer discovery runs in the background, so the menu opens immediately and updates when discovery finishes. Typed single-host targets are probed before the menu is used; the recommendations and experimental choices adapt to GB10, PCIe RTX, generic Linux/AMD, or Apple Silicon capability rather than the controller's hardware. Bare IPs are checked for SSH before prompting for a username/password. Enter never mutates immediately: it opens a final review of the exact target list, tuned values, warnings, and steps. During apply, an indeterminate spinner, per-step status, current cluster host, and bounded live output replace the raw shell drop; Ctrl+C is explained as stop-after-current-step plus rollback. Colour is used sparingly for hierarchy and state. Small terminals use compact branding/rules or fall back to plain yes/no prompts with the same choices, inline value customisation, and final review.
+
+## 🎯 Recommendation profiles
+
+The guided interface uses a heavy visual hierarchy rather than one undifferentiated list: `●` marks the platform's default-on recommendation, `○` marks an optional high-impact or convenience trade-off, and `Experimental…` stays separate. `Recommended` means the best-supported bounded, reversible starting point for that detected platform; it is not a promise that one preset wins on every workload. Use `B`/Bench for before-and-after evidence before deciding whether optional or experimental tuning earned its place.
+
+| Detected setup | Automatic low-impact baseline | Default-on recommendation | Optional high-impact choices | Measurement-gated experiments |
+| --- | --- | --- | --- | --- |
+| GB10 / DGX Spark | `time` + 8192 KiB storage read-ahead | CPU 3000 MHz, GPU 2200 MHz, memory reserve 512 MiB/watermark 100, display Auto for desktop or 0.5 GiB when headless is chosen | Headless boot, idle-service reduction, DGX Dashboard removal | THP, UMA memory guard, coherent NUMA driver mode, CPPC, Linux power profile |
+| PCIe NVIDIA / RTX Linux | 8192 KiB storage read-ahead | NVIDIA persistence daemon when that driver unit is detected | Headless boot, idle-service reduction | Power limit, clock ceiling, THP, Linux power profile |
+| Generic Linux, including AMD/Intel systems | 8192 KiB storage read-ahead | No additional universal recommendation | Headless boot, idle-service reduction | THP, Linux power profile, AMD power/cap/shared memory, Intel xe power cap only when the hardware interface is detected |
+| Apple Silicon macOS | None | No automatic recommendation | None | `macpower` charger mode and `macgpu` wired-memory ceiling only when supported |
+| Unknown or unsupported | None | No mutation recommended until identified | None | None |
+
+The same profile appears in the TUI, fallback wizard, final review, and noninteractive dry-run/apply plan. Experimental values are labelled as starting points rather than universal presets.
 
 <a id="linux-and-ssh-targets"></a>
 
@@ -273,7 +292,7 @@ Password mode requires `sshpass` on the controller only (`sudo apt install sshpa
 
 Remote targets may be supported GB10 or PCIe NVIDIA/RTX Linux machines, generic Linux machines for compatible generic targets, or Apple Silicon Macs for explicit `macgpu`/`macpower`. The remote probe detects the platform and capabilities before mutation; the copied payload then applies the same hardware gating as a local run. Automatic SSH discovery includes only positively identified local-AI platforms (GB10/NVIDIA, Apple Silicon, AMD GPU, or Intel xe power-capability hosts) and never plain unknown/generic Linux machines; typed `--hosts` entries can additionally be generic Linux machines for compatible generic targets.
 
-Remote mode copies `systemoptimiser` to a temporary file, runs the selected command there with `sudo`, then deletes the copy. In the TUI it uses non-interactive sudo for key auth, or the entered SSH password as the sudo password. If those differ, press `p` in the TUI or pass `--sudo-password` to enter a separate remote sudo password; otherwise run a normal non-TUI apply so sudo can prompt.
+Remote mode copies `systemoptimiser` to a temporary file, runs the selected command there with root privileges (`sudo` for ordinary users, directly for a root SSH login), then deletes the copy. In the TUI it uses non-interactive sudo for key auth, or the entered SSH password as the sudo password. If those differ, press `p` in the TUI or pass `--sudo-password` to enter a separate remote sudo password; otherwise run a normal non-TUI apply so sudo can prompt.
 
 ### Cross-Spark detection and sync
 
@@ -296,7 +315,7 @@ sudo -E systemoptimiser apply cpu gpu memory storage --include-local --hosts spa
 systemoptimiser apply cpu gpu memory storage --hosts 192.168.100.11,192.168.100.12 --ssh-user nvidia --yes
 ```
 
-Hosts are processed one at a time. The first failure stops the sync and previously completed hosts are rolled back best-effort in reverse order; any incomplete rollback prints the exact manual recovery command. Mixed GB10/RTX batches are refused for platform-specific plans because one clock, memory, display, power, or firmware plan cannot safely describe both architectures; run those platforms separately. Mixed Apple/Linux batches are even more constrained because almost no mutation is meaningfully shared. Only clearly generic targets may be shared across mixed hosts, and target/capability compatibility is green-lit per host before any machine is changed. Cluster/multi-host mode uses existing key/agent trust only; use `--host` for password or one-off custom targets. Peer-only runs do not need controller root because the remote payload invokes sudo on each Spark. Noninteractive/TUI runs require passwordless sudo on each target or a verified shared remote sudo password entered with `p`/`--sudo-password`; interactive CLI runs warn when sudo may prompt. `--include-local` does need controller root; if `sudo -E` does not preserve your agent or host trust in your environment, use peer-only mode and apply locally separately.
+Hosts are processed one at a time. The first failure stops the sync and previously completed hosts are rolled back best-effort in reverse order; any incomplete rollback prints the exact manual recovery command. Mixed GB10/RTX batches are refused for platform-specific plans because one clock, memory, display, power, or firmware plan cannot safely describe both architectures; run those platforms separately. Mixed Apple/Linux batches are even more constrained because almost no mutation is meaningfully shared. Only clearly generic targets may be shared across mixed hosts, and target/capability compatibility is green-lit per host before any machine is changed. Cluster/multi-host mode uses existing key/agent trust only; use `--host` for password or one-off custom targets. Peer-only runs do not need controller root because the remote payload elevates on each target. Noninteractive/TUI runs require passwordless sudo on each non-root target or a verified shared remote sudo password entered with `p`/`--sudo-password`; root SSH targets run directly, and interactive CLI runs warn when sudo may prompt. `--include-local` does need controller root; if `sudo -E` does not preserve your agent or host trust in your environment, use peer-only mode and apply locally separately.
 
 If peers are reachable only through one bastion Spark, use OpenSSH ProxyJump relay mode:
 
@@ -323,7 +342,8 @@ The agent should stop after verification unless you explicitly approve an apply 
 | Command | Meaning |
 | --- | --- |
 | `systemoptimiser status` | Read-only hardware/platform status, GPU inventory/capability, firmware/fan/CPPC on GB10, and ConnectX-7 topology diagnostics; add `--host user@spark` for SSH. |
-| `systemoptimiser doctor` | Read-only GPU, PCIe-link, AI-capability, firmware, memory, fan, OOM, display-support, and network issue checks. |
+| `systemoptimiser doctor` | Read-only GPU, PCIe-link, AI-capability, firmware, memory, fan, OOM, display-support, network issue checks, and saved benchmark evidence. |
+| `systemoptimiser bench` | Run the lightweight memory-copy/telemetry benchmark, optionally wrapping your own inference benchmark command. |
 | `systemoptimiser cluster` | Detect local fabric topology and trusted GB10 SSH peers. |
 | `sudo systemoptimiser` / `sudo systemoptimiser setup` | Open the guided TUI and apply the chosen setup after review. |
 | `sudo systemoptimiser apply cpu gpu` | Apply only selected tweaks. |
@@ -335,6 +355,39 @@ The agent should stop after verification unless you explicitly approve an apply 
 `reset`, `undo`, and `revert` are aliases. Remote rollback is available with `--host`, for example `systemoptimiser reset cpu --host user@spark`.
 
 Rollback is baseline restoration rather than generation-by-generation undo: reapplying a target does not stack intermediate states, and resetting it restores the earliest recorded pre-systemoptimiser values. This conservative behaviour is intentional because later overlapping memory/OOM ownership cannot always be attributed safely.
+
+<a id="benchmark-evidence"></a>
+
+## 📈 Benchmark evidence
+
+`bench` is a separate lightweight measurement workflow rather than part of read-only `doctor`. It always runs a small memory-copy test and samples available telemetry such as system temperature, fan speed, memory headroom, and NVIDIA/AMD GPU power/temperature/utilisation/clock/memory use when the driver exposes them. It does not pretend that memory-copy bandwidth is LLM decode throughput.
+
+For real tokens/s, supply your own inference benchmark command. The optimiser deliberately does not choose llama.cpp, Ollama, vLLM, MLX, ROCm, or another runtime for you. Treat the command as a self-contained measurement: background children started in its process group are stopped when the measurement exits so they cannot contaminate later measurements. The command should print one of these forms:
+
+```text
+tokens_per_second=42.5
+42.5 tokens/sec
+{"tokens_per_second": 42.5}
+42.5
+```
+
+Examples:
+
+```bash
+# Lightweight built-in memory/telemetry measurement only; unsaved without sudo.
+systemoptimiser bench
+
+# Built-in telemetry plus one user-supplied inference run, saved for doctor.
+sudo systemoptimiser bench --benchmark-command 'your-inference-benchmark-command'
+
+# Measure immediately before and after each applied target.
+sudo systemoptimiser apply power --benchmark --benchmark-command 'your-inference-benchmark-command'
+
+# Review the latest saved evidence without changing anything.
+systemoptimiser doctor
+```
+
+Use `--benchmark-runs 3` when the inference command is short enough; noisy single runs should not decide rollback. Benchmarking adds load. A command supplied to `bench` or `apply` runs as the sudo-invoking user when available and otherwise inherits the optimiser's privileges, so use a trusted command and do not embed secrets; the command may be visible in process lists while running. sudo may use a restricted `PATH`; if your benchmark tool lives in a user-local directory, use its absolute path or prefix the command with `PATH="$HOME/.local/bin:$PATH"`. Only the command hash and measurements are saved. Completed target measurements are saved incrementally so an interrupted apply still leaves usable evidence; evidence is historical and is not automatically invalidated by later rollback or manual changes. Boot-, power-cycle-, or service-restart-dependent targets such as RTC/time-latch prevention, display memory, headless boot, coherent-memory mode, CPPC, AMD memory, kdump, service protection, and firmware are marked honestly rather than given a misleading immediate after-measurement. Sequential before/after numbers are evidence, not proof: thermals, memory pressure, runtime state, and previous targets can confound attribution. On SSH/multi-host applies, evidence is stored on each target rather than aggregated on the controller; remote targets are applied in separate safety invocations, but stable report identifiers combine those invocations into one per-host before/after report.
 
 ## 🧪 Experimental optimisations
 
@@ -408,7 +461,7 @@ Platform gating is deliberate: `time`, `cpu`, `memory`, `oom`, `display`, `drive
 | `intelpowercap` | experimental on Intel xe GPUs exposing `power1_max`/`power1_rated_max`, off by default | `90%` of rated sustained limit | Writes the xe PL1 sustained power cap without exceeding the rated limit, supports PCI targeting, refuses `0` because that disables protection, and records/restores exact microWatt values. Immediate and normally reset at reboot/driver reload. | `sudo systemoptimiser apply intelpowercap --intel-power-cap 80%`; `--intel-device 03:00.0`; `reset intelpowercap` |
 | `memory` | asked | 512 MiB floor, watermark 100, boost off | Gives kswapd a larger, steadier free-memory reserve for sudden unified-memory GPU allocations and runs a non-lethal pressure/fragmentation watchdog that reclaims file cache, compacts memory, and logs what it would kill. | `--min-free-mb 512 --watermark 100`; `reset memory` |
 | `thp` | experimental, off by default | transparent hugepages `never` | Supports explicit `never`, application-opt-in `madvise`, or high-risk `always` test modes. Uses `defer+madvise` defrag outside `never`; applies immediately, persists through tmpfiles, and can regress bandwidth/latency/fragmentation depending on workload. | `sudo systemoptimiser apply thp --thp-mode madvise`; `reset thp` |
-| `oom` | optional, off by default | swap-aware 3 GiB TERM / 1.5 GiB KILL backstop | Enables the watchdog's UMA-aware kill mode and installs earlyoom only as a conventional-memory backstop with workload `--prefer` and critical-service `--avoid` patterns. NetworkManager, systemd-resolved, journald, logind, dbus, and earlyoom receive OOM protection. SSH is deliberately not OOM-protected because child inference processes would inherit that protection. | `sudo systemoptimiser apply oom`; `--oom-policy ram-only`; `reset oom` |
+| `oom` | optional, off by default | swap-aware 3 GiB TERM / 1.5 GiB KILL backstop | Enables the watchdog's UMA-aware kill mode and installs earlyoom only as a conventional-memory backstop with critical-service `--avoid` protection; workload `--prefer` patterns stay explicit user policy rather than a harness-specific default. NetworkManager, systemd-resolved, journald, logind, dbus, and earlyoom receive OOM protection. SSH is deliberately not OOM-protected because child inference processes would inherit that protection. | `sudo systemoptimiser apply oom`; `--oom-policy ram-only`; `reset oom` |
 | `display` | asked | `0.5` GB headless / `auto` desktop | Requests the UEFI display reservation. Headless servers use 0.5 GB by default; desktop/keep-desktop setups use Auto. Applies at next boot. | `--display auto` or `--display 0.5`; `reset display` + reboot |
 | `headless` | asked | `multi-user.target` | Boots without starting the desktop; packages remain installed. | `--keep-desktop`; `reset headless` + reboot |
 | `services` | asked | `standard` | Disables unused desktop/background services and schedules firmware metadata refresh. | `--services basic\|standard\|extended`; `reset services` |
@@ -499,7 +552,7 @@ systemoptimiser reset cpu gpu --host user@spark
 | `amdpowercap` | `sudo systemoptimiser reset amdpowercap` | Restores exact per-card AMD microWatt power caps. |
 | `amdmem` | `sudo systemoptimiser reset amdmem` | Restores the prior managed TTM configuration and regenerates initramfs where required; reboot required. |
 | `linuxpower` | `sudo systemoptimiser reset linuxpower` | Restores the recorded power-profiles-daemon profile. |
-| `intelpowercap` | `sudo systemoptimiser reset intelpowercap` | Restores exact per-device Intel xe microWatt power limits, including a recorded disabled (`0`) state. |
+| `intelpowercap` | `sudo systemoptimiser reset intelpowercap` | Restores exact positive per-device Intel xe microWatt power limits; disabled (`0`) protection limits are deliberately unsupported. |
 | `memory` | `sudo systemoptimiser reset memory` | Restores or removes the recorded sysctl and watchdog files, then restores recorded values. |
 | `thp` | `sudo systemoptimiser reset thp` | Restores recorded transparent-hugepage modes and removes or restores the tmpfiles rule. |
 | `oom` | `sudo systemoptimiser reset oom` | Restores the prior earlyoom config/service state, watchdog kill-mode drop-in, and OOM-score drop-ins; package remains installed. |
@@ -554,7 +607,7 @@ sudo systemoptimiser apply oom --oom-term-mib 4096 --oom-kill-mib 2048 \
 
 # Expert RAM-only mode for GPU allocations that cannot swap. Read the caveats first.
 sudo systemoptimiser apply oom --oom-policy ram-only \
-  --oom-prefer 'vllm|VLLM|llama-server|ollama|tensorfold' \
+  --oom-prefer 'my-inference-server|my-model-runner' \
   --oom-avoid 'systemd|sshd|dockerd|containerd|dbus|NetworkManager|pipewire|wireplumber'
 
 # Inspect readiness without changing anything.
@@ -693,11 +746,11 @@ This utility packages community research; it does not claim those discoveries as
 | Release | Status | Notes |
 | --- | --- | --- |
 | v0.4 | Development branch | Generic local-AI positioning, `systemoptimiser` naming, RTX 20/30/40/50 capability detection, PCIe power/clock experiments, multi-GPU rollback, hardware-adaptive plans, and evidence-matrix documentation. See [CHANGELOG.md](CHANGELOG.md#unreleased). |
-| v0.3 | GB10 validation branch | Adaptive preflight detection, UMA-aware memory guarding, cross-Spark sync, friction-reduced TUI review/apply flow, `doctor`, hardware guards, and opt-in driver/CPPC/protect targets. See [CHANGELOG.md](CHANGELOG.md#unreleased). |
-| v0.2 | Current `main` | Guided TUI, reversible tuning, SSH targets, update checks, rollback hardening, firmware scheduling, and polished documentation. See [CHANGELOG.md](CHANGELOG.md#020---2026-12-10). |
+| v0.3 | Stable release on `main` | Adaptive preflight detection, UMA-aware memory guarding, cross-Spark sync, friction-reduced TUI review/apply flow, `doctor`, hardware guards, and opt-in driver/CPPC/protect targets. See the [v0.3.0 release](https://github.com/0xWhiteMage/DGX-Spark-GB10-SystemOptimiser/releases/tag/v0.3.0). |
+| v0.2 | Previous stable release | Guided TUI, reversible tuning, SSH targets, update checks, rollback hardening, firmware scheduling, and polished documentation. See [CHANGELOG.md](CHANGELOG.md#020---2026-12-10). |
 | v0.1 | Initial release | Dependency-free CLI baseline for clock, memory, display, storage, service, and firmware tuning. See [CHANGELOG.md](CHANGELOG.md#010---2026-12-09). |
 
-The changelog follows the [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) structure. v0.3/v0.4 entries remain under **Unreleased** until the branches are validated on physical systems and promoted.
+The changelog follows the [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) structure. v0.4 entries remain under **Unreleased** until the branch is validated on physical systems and promoted; v0.3.0 is the current stable release on `main`.
 
 ## 🧪 Development
 
