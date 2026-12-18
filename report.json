@@ -17,18 +17,18 @@
     "mode": "docker (--network none, read-only)",
     "profile": "balanced",
     "files": 20,
-    "seconds": 13.6,
-    "scanned_at": "2026-12-18T13:45:14Z",
+    "seconds": 13.4,
+    "scanned_at": "2026-12-18T13:47:25Z",
     "tools": {
       "gitleaks": {
         "findings": 0,
-        "seconds": 0.6,
+        "seconds": 0.8,
         "ok": true,
         "version": "8.30.1"
       },
       "semgrep": {
         "findings": 0,
-        "seconds": 2.1,
+        "seconds": 2.9,
         "ok": true,
         "version": "1.188.0"
       },
@@ -40,13 +40,13 @@
       },
       "bandit": {
         "findings": 34,
-        "seconds": 1.7,
+        "seconds": 2.6,
         "ok": true,
         "version": "1.9.4"
       },
       "agent-checks": {
         "findings": 16,
-        "seconds": 4.6,
+        "seconds": 6.6,
         "ok": true,
         "files": 20
       },
@@ -775,8 +775,8 @@
     "coverage": {
       "files_total": 20,
       "files_scanned": 11,
-      "bytes_total": 2319249,
-      "bytes_scanned": 962569,
+      "bytes_total": 2320593,
+      "bytes_scanned": 963764,
       "bytes_scanned_pct": 41.5,
       "skipped": {
         "archive": 0,
@@ -941,9 +941,9 @@
     "image_ref": "ghcr.io/javierbits/repobeagle:v1.205.0",
     "image_digest": "ghcr.io/javierbits/repobeagle@sha256:3c8d2d88be8508a71d4c941e9fcf4b911150b5bd13423e9f95b361ec6f0528f2",
     "toolchain_ref": "04f272460f6c36b5debb90ce8a03b927800a9bae",
-    "run_url": "https://github.com/0xWhiteMage/DGX-Spark-GB10-SystemOptimiser/actions/runs/50307831495",
+    "run_url": "https://github.com/0xWhiteMage/DGX-Spark-GB10-SystemOptimiser/actions/runs/50308206303",
     "scanned_repo": "0xWhiteMage/DGX-Spark-GB10-SystemOptimiser",
-    "scanned_sha": "7e0e6797c77c9c02b8a810125f17af6f4ca7ef3c"
+    "scanned_sha": "0fcb325a1bd9b5681dbf603f92f3fa90ff673343"
   },
   "privacy_summary": {
     "pii": [
@@ -1385,9 +1385,9 @@
       "severity": "low",
       "rule": "Bandit B106",
       "file": "tests/test_sparktuner.py",
-      "line": 9576,
+      "line": 9597,
       "title": "Bandit B106: hardcoded_password_funcarg",
-      "snippet": "9575 with mock.patch.object(mod.os, \"geteuid\", return_value=0), mock.patch.dict(mod.os.environ, {\"SUDO_USER\": user}, clear=False), mock.patch.object(mod.shutil,",
+      "snippet": "9596 with mock.patch.object(mod.os, \"geteuid\", return_value=0), mock.patch.dict(mod.os.environ, {\"SUDO_USER\": user}, clear=False), mock.patch.object(mod.shutil,",
       "meaning": "Possible hardcoded password: 'secret'",
       "evidence": "static",
       "remediation": "read the bandit rule documentation for the flagged call and fix the call site",
