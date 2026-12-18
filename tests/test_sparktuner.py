@@ -5029,6 +5029,19 @@ yes
             mod.perform_cluster_apply(["cpu"], args)
         self.assertEqual(args.sudo_password_text, TEST_ONLY_CREDENTIAL)
 
+    def test_second_interrupt_abandons_cluster_peer_rollback(self):
+        args = self.wizard_args(dry_run=False)
+        infos = [
+            {"host": "user@spark-a", "source": "manual"},
+            {"host": "user@spark-b", "source": "manual"},
+        ]
+        with mock.patch.object(mod, "remote_undo", side_effect=KeyboardInterrupt) as remote, self.assertRaises(KeyboardInterrupt):
+            mod.rollback_completed_cluster_peers(["user@spark-a", "user@spark-b"], ["cpu"], args, infos)
+        remote.assert_called_once()
+        self.assertEqual(remote.call_args.args[0], "user@spark-b")
+        self.assertEqual(remote.call_args.args[1], ["cpu"])
+        self.assertEqual(remote.call_args.kwargs["strict_known"], False)
+
     def test_noninteractive_cluster_apply_requires_passwordless_sudo_before_mutation(self):
         args = self.wizard_args(hosts="user@spark-b", host=None, yes=True, ssh_password_auth=False, dry_run=False)
         infos = [{"host": "user@spark-b", "linux": True, "detected": True, "description": "DGX Spark", "sudo_nopasswd": False, "python": True, "error": "", "source": "manual"}]
@@ -7160,6 +7173,13 @@ yes
             with mock.patch.object(mod, "MEMORY_WATCHDOG_GUARD_DROPIN", dropin):
                 self.assertEqual(mod.memory_watchdog_mode_text(), "kill soft=7 GiB hard=2 GiB")
 
+    def test_memory_watchdog_mode_is_truthful_when_guard_dropin_is_unreadable(self):
+        with tempfile.TemporaryDirectory() as temp:
+            dropin = Path(temp) / "guard.conf"
+            dropin.write_text('[Service]\n')
+            with mock.patch.object(mod, "MEMORY_WATCHDOG_GUARD_DROPIN", dropin), mock.patch.object(Path, "read_text", side_effect=OSError("denied")):
+                self.assertEqual(mod.memory_watchdog_mode_text(), "unknown; guard drop-in is unreadable")
+
     def test_watchdog_victim_matching_uses_cmdline_for_python_launchers(self):
         namespace = {}
         with mock.patch.dict(mod.os.environ, {"SPARKTUNER_MEMGUARD_PREFER": "vllm"}):
@@ -7185,6 +7205,9 @@ yes
         self.assertTrue(dotall.search("py\nthon"))
         self.assertFalse(mod.re.search(mod.posix_ere_python_pattern("python$"), "python\n"))
         self.assertTrue(mod.re.search(mod.posix_ere_python_pattern("python$"), "python"))
+        ascii_boundary = namespace["re"].compile(namespace["posix_ere_python_pattern"](r"x\b"), namespace["re"].DOTALL | namespace["re"].ASCII)
+        self.assertTrue(ascii_boundary.search("xé"))
+        self.assertFalse(ascii_boundary.search("xy"))
         with mock.patch.dict(mod.os.environ, {"SPARKTUNER_MEMGUARD_PREFER": "python$"}):
             anchored = {}
             exec(mod.memory_watchdog_text(), anchored)  # nosec B102 - intentionally executes the generated watchdog for regression coverage  # noqa: S102
@@ -8519,6 +8542,26 @@ class PlatformCorrectnessRegressionTests(unittest.TestCase):
             self.assertFalse(mod.managed_text_file_matches(link, "exact\n"))
             with mock.patch.object(mod.os, "geteuid", return_value=path.stat().st_uid + 1):
                 self.assertFalse(mod.managed_text_file_matches(path, "exact\n"))
+
+    def test_managed_executable_mode_requires_an_execute_bit(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "helper"
+            path.write_text("#!/bin/sh\n")
+            path.chmod(0o644)
+            self.assertFalse(mod.managed_text_file_matches(path, "#!/bin/sh\n", 0o755))
+            path.chmod(0o700)
+            self.assertTrue(mod.managed_text_file_matches(path, "#!/bin/sh\n", 0o755))
+
+    def test_write_change_restores_owner_execute_bit_for_managed_executables(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "helper"
+            path.write_text("old\n")
+            path.chmod(0o644)
+            mod.write_change(path, "#!/bin/sh\n", False, mode=0o755)
+            self.assertEqual(path.stat().st_mode & 0o777, 0o744)
+            path.chmod(0o600)
+            mod.write_change(path, "#!/bin/sh\necho ok\n", False, mode=0o755)
+            self.assertEqual(path.stat().st_mode & 0o777, 0o700)
 
     def test_managed_text_file_matches_accepts_root_owned_files_for_unprivileged_dry_runs(self):
         with tempfile.TemporaryDirectory() as directory:

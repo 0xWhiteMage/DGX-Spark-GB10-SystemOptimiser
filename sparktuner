@@ -340,6 +340,8 @@ def write_change(path, content, dry_run=False, mode=0o644):
         existing_mode = path.lstat().st_mode
         if stat.S_ISREG(existing_mode):
             write_mode &= existing_mode & 0o7777
+            if mode & 0o111 and not write_mode & 0o111:
+                write_mode |= 0o100
             xattrs = existing_file_xattrs(path)
     except OSError:
         pass
@@ -3120,6 +3122,8 @@ def rollback_completed_cluster_peers(completed, targets, args, infos):
                 print(f"warning: manual recovery command: sudo systemoptimiser reset {' '.join(targets)}", file=sys.stderr)
             else:
                 print(f"warning: manual recovery command: systemoptimiser reset {' '.join(targets)} --host {completed_host}", file=sys.stderr)
+            if isinstance(rollback_error, KeyboardInterrupt):
+                raise
 
 
 def validate_remote_plans(infos, targets, args):
@@ -5603,11 +5607,11 @@ def posix_ere_python_pattern(pattern):
 
 
 try:
-    PREFER = re.compile(posix_ere_python_pattern(PREFER_TEXT), re.DOTALL) if PREFER_TEXT else None
+    PREFER = re.compile(posix_ere_python_pattern(PREFER_TEXT), re.DOTALL | re.ASCII) if PREFER_TEXT else None
 except re.error:
     PREFER = None
 try:
-    PROTECT = re.compile(posix_ere_python_pattern(PROTECT_TEXT), re.DOTALL)
+    PROTECT = re.compile(posix_ere_python_pattern(PROTECT_TEXT), re.DOTALL | re.ASCII)
 except re.error:
     PROTECT = re.compile("systemd|sshd|dockerd|containerd|dbus|NetworkManager|pipewire|wireplumber|Xorg|Xwayland|gnome-shell|dgxgb10-memory")
 
@@ -6188,6 +6192,8 @@ def managed_text_file_matches(path, content, mode=0o644):
         if hasattr(os, "geteuid") and stat_result.st_uid not in {0, os.geteuid()}:
             return False
         actual_mode = stat_result.st_mode & 0o7777
+        if mode & 0o111 and not actual_mode & 0o111:
+            return False
         return actual_mode & ~mode == 0
     except OSError:
         return False
@@ -6483,7 +6489,7 @@ def validate_oom_regex(value, option):
     try:
         with warnings.catch_warnings():
             warnings.simplefilter("ignore", FutureWarning)
-            re.compile(posix_ere_python_pattern(text), re.DOTALL)
+            re.compile(posix_ere_python_pattern(text), re.DOTALL | re.ASCII)
     except re.error as exc:
         raise SystemExit(f"error: invalid {option} regex: {exc}") from exc
     return text
@@ -12474,7 +12480,7 @@ def memory_watchdog_mode_text():
             if match:
                 values[match.group(1).removeprefix("SPARKTUNER_MEMGUARD_")] = match.group(2)
     except OSError:
-        return "kill"
+        return "unknown; guard drop-in is unreadable"
     soft = values.get("SOFT_GIB", "8")
     hard = values.get("HARD_GIB", "3")
     return f"kill soft={soft} GiB hard={hard} GiB"
