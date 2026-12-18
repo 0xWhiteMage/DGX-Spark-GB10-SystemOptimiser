@@ -8800,6 +8800,13 @@ class PlatformCorrectnessRegressionTests(unittest.TestCase):
             text = mod.applied_targets_status_text()
         self.assertIn("unreadable rollback state", text)
 
+    def test_unknown_skip_names_suggest_closest_valid_target(self):
+        with self.assertRaisesRegex(SystemExit, "did you mean 'gpu'"):
+            mod.apply_skips(["cpu"], ["gup"])
+        with self.assertRaisesRegex(SystemExit, "unknown --skip") as plain:
+            mod.apply_skips(["cpu"], ["zzz"])
+        self.assertNotIn("did you mean", str(plain.exception))
+
     def test_dry_run_write_change_shows_exact_content_preview(self):
         with contextlib.redirect_stdout(io.StringIO()) as output:
             mod.write_change(Path("/etc/example.conf"), "alpha=1\nbeta=2\n", dry_run=True)

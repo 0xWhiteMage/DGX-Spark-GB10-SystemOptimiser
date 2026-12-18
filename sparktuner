@@ -8116,7 +8116,11 @@ def apply_skips(targets, skips, keep_desktop=False):
         skipped.add("headless")
     unknown = skipped - SIMPLE_TWEAKS
     if unknown:
-        raise SystemExit("error: unknown --skip name(s): " + ", ".join(sorted(unknown)))
+        hints = []
+        for name in sorted(unknown):
+            close = difflib.get_close_matches(name, sorted(SIMPLE_TWEAKS), n=1, cutoff=0.6)
+            hints.append(f"{name} (did you mean {close[0]!r}?)" if close else name)
+        raise SystemExit("error: unknown --skip name(s): " + ", ".join(hints))
     return [target for target in targets if target not in skipped]
 
 
