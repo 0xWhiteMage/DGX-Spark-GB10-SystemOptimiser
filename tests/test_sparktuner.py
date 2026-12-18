@@ -6187,6 +6187,14 @@ yes
             mod.prepare_ssh_connection(args)
         self.assertIn("no SSH service detected", output.getvalue())
 
+    def test_interactive_cluster_entry_clears_manual_cli_hosts(self):
+        args = self.wizard_args(hosts="user@spark-a", cluster=False, cluster_hosts=None, host=None)
+        with mock.patch("builtins.input", return_value="cluster"), mock.patch.object(mod, "ask_yes_no", return_value=False), contextlib.redirect_stdout(io.StringIO()):
+            mod.configure_interactive_target(args)
+        self.assertTrue(args.cluster)
+        self.assertEqual(mod.manual_cluster_hosts(args), [])
+        self.assertIsNone(args.cluster_hosts)
+
     def test_interactive_bare_ip_prompts_for_user_and_password_choice(self):
         args = self.wizard_args()
         answers = iter(["192.0.2.10", "nvidia", "n"])
@@ -7303,6 +7311,21 @@ yes
             args = types.SimpleNamespace(thp_mode="never")
             with mock.patch.object(mod, "THP_ENABLED_PATH", enabled), mock.patch.object(mod, "THP_DEFRAG_PATH", defrag), mock.patch.object(mod, "THP_CONF", Path(tmp) / "thp.conf"), mock.patch.object(mod, "write_change"), contextlib.redirect_stdout(io.StringIO()), self.assertRaisesRegex(RuntimeError, "incomplete"):
                 mod.apply_thp(False, {}, args)
+
+    def test_thp_strict_validation_refuses_incomplete_sysfs_controls(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            enabled = Path(tmp) / "enabled"
+            defrag = Path(tmp) / "defrag"
+            enabled.write_text("always [madvise] never\n")
+            args = types.SimpleNamespace(thp_mode="never", strict_validation=True)
+            with mock.patch.object(mod, "THP_ENABLED_PATH", enabled), mock.patch.object(mod, "THP_DEFRAG_PATH", defrag), mock.patch.object(mod, "THP_CONF", Path(tmp) / "thp.conf"), contextlib.redirect_stdout(io.StringIO()), self.assertRaisesRegex(RuntimeError, "incomplete"):
+                mod.apply_thp(True, {}, args)
+
+    def test_thp_nonstrict_dry_run_still_illustrates_missing_sysfs_controls(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            args = types.SimpleNamespace(thp_mode="never", strict_validation=False)
+            with mock.patch.object(mod, "THP_ENABLED_PATH", Path(tmp) / "enabled"), mock.patch.object(mod, "THP_DEFRAG_PATH", Path(tmp) / "defrag"), mock.patch.object(mod, "THP_CONF", Path(tmp) / "thp.conf"), contextlib.redirect_stdout(io.StringIO()):
+                self.assertTrue(mod.apply_thp(True, {}, args))
 
     def test_thp_undo_reports_missing_knob_as_incomplete(self):
         state = {"originals": {"thp_enabled": "madvise"}, "applied_targets": ["thp"]}

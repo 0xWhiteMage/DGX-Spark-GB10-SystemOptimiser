@@ -7374,19 +7374,20 @@ def thp_conf_content(mode="never"):
 
 def apply_thp(dry_run, state, args=None):
     mode = parse_thp_mode(getattr(args, "thp_mode", "never") if args is not None else "never")
+    strict = bool(getattr(args, "strict_validation", False)) if args is not None else False
     defrag = thp_defrag_for_mode(mode)
     paths = (("thp_enabled", THP_ENABLED_PATH, mode), ("thp_defrag", THP_DEFRAG_PATH, defrag))
     available = []
     for key, path, desired in paths:
-        if path.exists() or dry_run:
+        if path.exists() or (dry_run and not strict):
             available.append((key, path, desired))
     if not available:
         print("skip THP experiment: transparent hugepage sysfs controls are unavailable")
         return False
-    if len(available) != len(paths) and not dry_run:
+    if len(available) != len(paths) and (not dry_run or strict):
         missing = [str(path) for _key, path, _desired in paths if not path.exists()]
         raise RuntimeError("transparent hugepage sysfs controls are incomplete; refusing a partial THP experiment (missing: " + ", ".join(missing) + ")")
-    if not dry_run:
+    if not dry_run or strict:
         unreadable = []
         unknown = []
         for _key, path, _desired in available:
@@ -9051,6 +9052,8 @@ def configure_interactive_target(args):
     if entered.lower() == "cluster":
         args.host = None
         args.cluster = True
+        args.cluster_hosts = None
+        args.hosts = None
         clear_remote_passwords(args)
         clear_remote_probe(args)
         args.target_prepared = False
