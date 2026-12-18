@@ -13564,9 +13564,15 @@ def remove_path(path, dry_run):
             pass
 
 
-def cpufreq_restore_order(row, current_max=None):
+def cpufreq_restore_order(row, current_max=None, current_min=None):
     target_min = numeric_field(row.get("scaling_min")) if isinstance(row, dict) else None
-    order = ["scaling_max", "scaling_min"] if target_min is not None and current_max is not None and target_min > current_max else ["scaling_min", "scaling_max"]
+    target_max = numeric_field(row.get("scaling_max")) if isinstance(row, dict) else None
+    if target_min is not None and current_max is not None:
+        order = ["scaling_max", "scaling_min"] if target_min > current_max else ["scaling_min", "scaling_max"]
+    elif target_max is not None and current_min is not None:
+        order = ["scaling_max", "scaling_min"] if target_max >= current_min else ["scaling_min", "scaling_max"]
+    else:
+        order = ["scaling_min", "scaling_max"]
     order.append("governor")
     return order
 
@@ -13858,8 +13864,12 @@ def _undo_unlocked(args):
                         current_max = int((policy / "scaling_max_freq").read_text().strip())
                     except (OSError, ValueError):
                         current_max = None
+                    try:
+                        current_min = int((policy / "scaling_min_freq").read_text().strip())
+                    except (OSError, ValueError):
+                        current_min = None
                     filenames = {"scaling_min": "scaling_min_freq", "scaling_max": "scaling_max_freq", "governor": "scaling_governor"}
-                    for field in cpufreq_restore_order(row, current_max):
+                    for field in cpufreq_restore_order(row, current_max, current_min):
                         if field not in row:
                             continue
                         filename = filenames[field]
@@ -14692,7 +14702,7 @@ def main():
                     args.host,
                     password_value(args),
                     jump=effective_ssh_jump(args, args.host),
-                    sudo_password=getattr(args, "sudo_password_text", None),
+                    sudo_password=sudo_password_value(args),
                     sudo_nopasswd=bool(getattr(args, "remote_probe_info", {}).get("sudo_nopasswd", False)),
                     remote_root=remote_probe_is_root(getattr(args, "remote_probe_info", {})),
                 )

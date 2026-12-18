@@ -6383,6 +6383,13 @@ yes
                 kwargs["cluster"] = True
                 mod.validate_host_option_use(types.SimpleNamespace(**kwargs))
 
+    def test_remote_status_reuses_ssh_password_as_sudo_fallback_like_apply(self):
+        args = types.SimpleNamespace(ssh_password_text="same-test-only", sudo_password_text=None)
+        self.assertEqual(mod.sudo_password_value(args), "same-test-only")
+        source = Path("sparktuner").read_text()
+        status_call = source.index("                remote_status(")
+        self.assertIn("sudo_password=sudo_password_value(args),", source[status_call:status_call + 700])
+
     def test_remote_status_uses_sudo_only_when_available_or_explicit(self):
         normal = mod.remote_status_argv("/tmp/systemoptimiser")
         self.assertEqual(normal, ["python3", "/tmp/systemoptimiser", "status"])
@@ -7325,6 +7332,9 @@ yes
         self.assertEqual(mod.cpufreq_restore_order(row, 3000000), ["scaling_max", "scaling_min", "governor"])
         row = {"scaling_min": 400000, "scaling_max": 3000000}
         self.assertEqual(mod.cpufreq_restore_order(row, 3900000), ["scaling_min", "scaling_max", "governor"])
+        self.assertEqual(mod.cpufreq_restore_order(row, None, 400000), ["scaling_max", "scaling_min", "governor"])
+        row = {"scaling_min": 400000, "scaling_max": 3000000}
+        self.assertEqual(mod.cpufreq_restore_order(row, None, 3500000), ["scaling_min", "scaling_max", "governor"])
 
 
 
