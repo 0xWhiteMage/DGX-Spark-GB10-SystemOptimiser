@@ -1602,7 +1602,7 @@ def check_platform(args):
         return
     if not args.allow_non_gb10:
         raise SystemExit("error: no supported local-AI platform was detected; rerun with --allow-non-gb10 if you are certain")
-    print("warning: proceeding on unrecognized hardware because --allow-non-gb10 was supplied")
+    print("warning: proceeding on unrecognised hardware because --allow-non-gb10 was supplied")
 
 
 def uses_password_auth(password):
@@ -9033,7 +9033,7 @@ def wizard_intro(args):
         byline = f"{BRAND_BYLINE} · x.com/0xWhiteMage · kearugalabs.com"
     print(byline)
     wizard_rule()
-    print_wrapped("Enter accepts the capitalized answer. Flags can skip or override every choice.")
+    print_wrapped("Enter accepts the capitalised answer. Flags can skip or override every choice.")
     if args.skip:
         print("Already skipped: " + ", ".join(split_names(args.skip)))
 
