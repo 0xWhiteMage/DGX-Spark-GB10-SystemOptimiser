@@ -13673,6 +13673,7 @@ def clean(args):
     if platform.system() != "Linux":
         raise SystemExit("error: clean/maintain requires Linux /proc memory controls")
     require_root(args.dry_run)
+    before = meminfo_value("MemAvailable") if not args.dry_run else None
     run_change(["sync"], args.dry_run)
     failures = []
     for path, value in ((Path("/proc/sys/vm/drop_caches"), "3"), (Path("/proc/sys/vm/compact_memory"), "1")):
@@ -13686,6 +13687,10 @@ def clean(args):
     if failures:
         raise RuntimeError("clean incomplete: " + "; ".join(failures))
     print("Dry run: would request cache drop and memory compaction" if args.dry_run else "cache drop and memory compaction requested")
+    after = meminfo_value("MemAvailable") if before else None
+    if before and after:
+        delta = (after - before) // 1024
+        print(f"memory available: {before // 1024} MiB before, {after // 1024} MiB after ({delta:+d} MiB)")
 
 
 def remove_path(path, dry_run):

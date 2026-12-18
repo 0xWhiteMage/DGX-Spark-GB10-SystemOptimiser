@@ -8800,6 +8800,17 @@ class PlatformCorrectnessRegressionTests(unittest.TestCase):
             text = mod.applied_targets_status_text()
         self.assertIn("unreadable rollback state", text)
 
+    def test_clean_reports_memory_delta_only_for_real_runs(self):
+        args = types.SimpleNamespace(dry_run=False)
+        values = iter([100 * 1024, 232 * 1024])
+        with mock.patch.object(mod, "meminfo_value", side_effect=lambda key: next(values) if key == "MemAvailable" else 0), mock.patch.object(mod, "run_change"), mock.patch.object(mod.os, "geteuid", return_value=0, create=True), mock.patch.object(mod.Path, "write_text"), contextlib.redirect_stdout(io.StringIO()) as output:
+            mod.clean(args)
+        self.assertIn("+132 MiB", output.getvalue())
+        dry_args = types.SimpleNamespace(dry_run=True)
+        with mock.patch.object(mod, "run_change"), contextlib.redirect_stdout(io.StringIO()) as dry_output:
+            mod.clean(dry_args)
+        self.assertNotIn("memory available:", dry_output.getvalue())
+
     def test_unknown_skip_names_suggest_closest_valid_target(self):
         with self.assertRaisesRegex(SystemExit, "did you mean 'gpu'"):
             mod.apply_skips(["cpu"], ["gup"])
