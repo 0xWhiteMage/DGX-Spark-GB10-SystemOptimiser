@@ -638,7 +638,8 @@ def load_state():
     except FileNotFoundError:
         return {}
     except OSError as exc:
-        raise RuntimeError(f"could not read rollback state {STATE_PATH}: {exc}") from exc
+        hint = "; rerun with sudo to view or roll back managed state" if isinstance(exc, PermissionError) else ""
+        raise RuntimeError(f"could not read rollback state {STATE_PATH}: {exc}{hint}") from exc
     try:
         state = json.loads(text)
     except json.JSONDecodeError as exc:
