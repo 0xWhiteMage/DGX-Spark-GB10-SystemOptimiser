@@ -575,7 +575,7 @@ def perform_update(result):
     revision = result["remote"]
     local = result["local"]
     if local["source"] == "checkout":
-        validated_update_payload(revision)
+        payload = validated_update_payload(revision)
         previous = git_repo_probe(local["root"], "rev-parse", "HEAD")
         previous_revision = previous.stdout.strip()
         if previous.returncode or not valid_revision(previous_revision):
@@ -593,7 +593,10 @@ def perform_update(result):
             if head != revision:
                 raise RuntimeError("main advanced during the update check; no unapproved newer revision was installed")
             script = local["root"] / "sparktuner"
-            compile(script.read_bytes(), "sparktuner", "exec")
+            script_bytes = script.read_bytes()
+            compile(script_bytes, "sparktuner", "exec")
+            if script_bytes != payload:
+                raise RuntimeError("checkout content did not byte-match the validated GitHub-main payload")
         except Exception as exc:
             if merged and rollback_checkout_update(local["root"], previous_revision):
                 raise RuntimeError(f"{exc}; checkout was restored to its prior revision") from exc
@@ -4656,7 +4659,7 @@ def apply_amd_memory(dry_run, state, args):
         print("warning: no integrated/unified-memory AMD GPU was positively identified; TTM/GTT tuning is mainly useful on Ryzen APU unified-memory systems")
     remember_file_original(state, AMD_TTM_CONF)
     desired = amd_ttm_conf_text(pages)
-    if not dry_run and managed_text_file_matches(AMD_TTM_CONF, desired):
+    if managed_text_file_matches(AMD_TTM_CONF, desired):
         print("skip amdmem: persistent TTM pages_limit already matches the requested ceiling")
         return False
     included = ttm_in_initramfs()
@@ -7354,7 +7357,7 @@ def apply_driver(mode, dry_run, state):
         print("note: verify after reboot with: grep CoherentGPUMemoryMode /proc/driver/nvidia/params")
         return True
     refuse_unmanaged_modprobe_config(COHERENT_CONF, dry_run)
-    if not dry_run and managed_text_file_matches(COHERENT_CONF, coherent_conf_content()):
+    if managed_text_file_matches(COHERENT_CONF, coherent_conf_content()):
         state_text = "already numa" if coherent_mode() == "numa" else "persistent and waiting for reboot"
         print(f"coherent memory mode is {state_text}; no initramfs regeneration needed")
         return False
@@ -7384,7 +7387,7 @@ def apply_cppc(dry_run, state):
         raise SystemExit("error: conflicting cppc_cpufreq auto_sel_mode configuration exists in " + ", ".join(str(path) for path in conflicts))
     refuse_unmanaged_modprobe_config(CPPC_CONF, dry_run)
     content = cppc_conf_content()
-    if not dry_run and managed_text_file_matches(CPPC_CONF, content):
+    if managed_text_file_matches(CPPC_CONF, content):
         state_text = "already enabled" if runtime_enabled else "persistent and waiting for reboot"
         print(f"cppc auto_sel_mode is {state_text}; no initramfs regeneration needed")
         return False
@@ -9997,7 +10000,7 @@ def short_value(spec, args, width=None):
         "display": "Auto" if display_value(args.display) == "auto" else f"{display_value(args.display)} GB",
         "headless": "Multi-user",
         "services": args.services.capitalize() if getattr(args, "firmware_refresh_time", "06:00") == "vendor" else f"{args.services.capitalize()} · {args.firmware_refresh_time}",
-        "driver": str(getattr(args, "coherent_mode", "numa")),
+        "driver": str(getattr(args, "coherent_mode", None) or "numa"),
         "cppc": "auto_sel=1",
         "cppcepp": str(getattr(args, "cppc_epp", "1")),
         "dashboard": "Off",
@@ -10760,7 +10763,7 @@ def tui_experimental_menu(stdscr, args, enabled, confirmed):
     while True:
         stdscr.erase()
         height, width = stdscr.getmaxyx()
-        if height < 24 or width < 76:
+        if height < 30 or width < 76:
             return "fallback"
         attrs = init_tui_colors(curses)
         content_width = min(width - 8, 78)
@@ -11047,7 +11050,8 @@ def tui_loop(stdscr, args, specs, ssh_targets, scan_status=None):
             current = specs[selected]["key"]
             disabled = tui_spec_disabled(specs[selected], enabled, args)
             if current == "experimental":
-                tui_experimental_menu(stdscr, args, enabled, confirmed_experimental)
+                if tui_experimental_menu(stdscr, args, enabled, confirmed_experimental) == "fallback":
+                    return "fallback"
             elif not disabled:
                 enabled[current] = not enabled[current]
                 if current == "headless" and not getattr(args, "display_explicit", False) and not getattr(args, "display_touched", False):
@@ -11230,7 +11234,8 @@ def tui_loop(stdscr, args, specs, ssh_targets, scan_status=None):
                     set_notice("benchmarks on with inference command" if command else "benchmarks on: memory/telemetry only")
         elif key in (ord("x"), ord("X")):
             if experimental_choice_specs(args):
-                tui_experimental_menu(stdscr, args, enabled, confirmed_experimental)
+                if tui_experimental_menu(stdscr, args, enabled, confirmed_experimental) == "fallback":
+                    return "fallback"
             else:
                 set_notice("no experimental options on the detected platform", error=True)
         elif key in (ord("?"), curses.KEY_F1):

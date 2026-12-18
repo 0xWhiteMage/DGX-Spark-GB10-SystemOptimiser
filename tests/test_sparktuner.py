@@ -5337,6 +5337,46 @@ yes
         self.assertTrue(by_key["cpu"]["tradeoff"])
         self.assertIn("dashboard", by_key)
 
+    def test_driver_short_value_defaults_to_numa_before_selection(self):
+        args = self.wizard_args()
+        args.coherent_mode = None
+        self.assertEqual(mod.short_value({"key": "driver", "value": "unused"}, args), "numa")
+
+    def test_experimental_menu_falls_back_before_evidence_is_clipped(self):
+        class Screen:
+            def erase(self):
+                pass
+            def getmaxyx(self):
+                return (24, 100)
+        args = self.wizard_args()
+        self.assertEqual(mod.tui_experimental_menu(Screen(), args, {}, set()), "fallback")
+
+    def test_main_tui_propagates_experimental_small_screen_fallback(self):
+        class Screen:
+            def erase(self):
+                pass
+            def keypad(self, _value):
+                pass
+            def timeout(self, _value):
+                pass
+            def getmaxyx(self):
+                return (24, 100)
+            def addnstr(self, *args):
+                pass
+            def refresh(self):
+                pass
+            def getch(self):
+                return getattr(self, "key", ord(" "))
+        args = self.wizard_args()
+        spec = {"key": "experimental", "title": "Experimental…", "enabled": False, "disabled": False, "menu": True, "benefit": "", "tradeoff": "", "tier": "Experimental", "tier_icon": "…", "why": ""}
+        attrs = {name: 0 for name in ("primary", "secondary", "muted", "inverse", "accent", "good", "warn", "error", "bold")}
+        with mock.patch.object(mod, "set_tui_cursor"), mock.patch.object(mod, "init_tui_colors", return_value=attrs), mock.patch.object(mod, "ansi_color_attrs", return_value={}):
+            screen = Screen()
+            self.assertEqual(mod.tui_loop(screen, args, [spec], []), "fallback")
+            screen = Screen()
+            screen.key = ord("x")
+            self.assertEqual(mod.tui_loop(screen, args, [spec], []), "fallback")
+
     def test_recommendation_rows_fit_their_column_width(self):
         for right_width in (38, 44, 54):
             title_width, value_width = mod.recommendation_row_widths(right_width, 80)
@@ -6643,6 +6683,18 @@ yes
             self.assertNotIn("FETCH_HEAD", merge_command)
 
 
+    def test_perform_update_checkout_rejects_content_differing_from_validated_payload(self):
+        revision = "c" * 40
+        payload = b"#!/usr/bin/env python3\nprint('approved')\n"
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "sparktuner").write_bytes(b"#!/usr/bin/env python3\nprint('different')\n")
+            git_result = types.SimpleNamespace(returncode=0, stderr="")
+            result = {"remote": revision, "local": {"source": "checkout", "root": root}}
+            revision_probe = types.SimpleNamespace(stdout=revision + "\n", returncode=0)
+            with mock.patch.object(mod, "fetch_remote_script", return_value=payload), mock.patch.object(mod.subprocess, "run", return_value=git_result), mock.patch.object(mod, "git_repo_probe", return_value=revision_probe), self.assertRaisesRegex(RuntimeError, "byte-match"):
+                mod.perform_update(result)
+
     def test_checkout_update_rollback_only_runs_on_clean_checkout(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -7669,6 +7721,44 @@ class CoreHardeningRegressionTests(unittest.TestCase):
             mod.apply_cppc(True, None)
         self.assertTrue(write.called)
         self.assertTrue(regen.called)
+
+
+    def test_persistent_module_dry_runs_skip_exact_existing_configuration(self):
+        with tempfile.TemporaryDirectory() as directory:
+            coherent = Path(directory) / "nvidia.conf"
+            cppc = Path(directory) / "cppc.conf"
+            coherent.write_text(mod.coherent_conf_content())
+            cppc.write_text(mod.cppc_conf_content())
+            with mock.patch.object(mod, "COHERENT_CONF", coherent), mock.patch.object(mod, "write_change") as write, mock.patch.object(mod, "regenerate_initramfs") as regen:
+                self.assertFalse(mod.apply_driver("numa", True, {}))
+            write.assert_not_called()
+            regen.assert_not_called()
+            with mock.patch.object(mod, "CPPC_CONF", cppc), mock.patch.object(mod, "cppc_mode", return_value="Y"), mock.patch.object(mod, "write_change") as write, mock.patch.object(mod, "regenerate_initramfs") as regen:
+                self.assertFalse(mod.apply_cppc(True, {}))
+            write.assert_not_called()
+            regen.assert_not_called()
+
+    def test_amd_memory_dry_run_skips_exact_existing_configuration(self):
+        args = types.SimpleNamespace(amd_memory_limit="65%")
+        with tempfile.TemporaryDirectory() as directory:
+            conf = Path(directory) / "ttm.conf"
+            page_size = mod.system_page_size()
+            total_mb = mod.meminfo_value("MemTotal") // 1024
+            _gib, pages = mod.parse_amd_memory_limit("65%", total_mb, page_size)
+            conf.write_text(mod.amd_ttm_conf_text(pages))
+            (Path(directory) / "pages_limit").write_text("1")
+            with contextlib.ExitStack() as stack:
+                stack.enter_context(mock.patch.object(mod, "AMD_TTM_CONF", conf))
+                stack.enter_context(mock.patch.object(mod, "amd_gpu_inventory", return_value=[{"integrated_hint": True}]))
+                stack.enter_context(mock.patch.object(mod, "raise_for_amd_ttm_shared_topology"))
+                stack.enter_context(mock.patch.object(mod, "AMD_TTM_PARAM_PATH", Path(directory) / "pages_limit"))
+                stack.enter_context(mock.patch.object(mod, "ttm_builtin_in_kernel", return_value=False))
+                stack.enter_context(mock.patch.object(mod, "conflicting_ttm_pages_limit_configs", return_value=[]))
+                write = stack.enter_context(mock.patch.object(mod, "write_change"))
+                regen = stack.enter_context(mock.patch.object(mod, "regenerate_initramfs_portable"))
+                self.assertFalse(mod.apply_amd_memory(True, {}, args))
+            write.assert_not_called()
+            regen.assert_not_called()
 
 
 class RemotePlanValidationTests(unittest.TestCase):
