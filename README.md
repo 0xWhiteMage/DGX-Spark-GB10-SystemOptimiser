@@ -351,7 +351,7 @@ The agent should stop after verification unless you explicitly approve an apply 
 | `systemoptimiser bench` | Run the lightweight memory-copy/telemetry benchmark, optionally wrapping your own inference benchmark command. |
 | `systemoptimiser cluster` | Detect local fabric topology and trusted GB10 SSH peers. |
 | `sudo systemoptimiser` / `sudo systemoptimiser setup` | Open the guided TUI and apply the chosen setup after review. |
-| `sudo systemoptimiser apply cpu gpu` | Apply only selected tweaks. |
+| `sudo systemoptimiser apply cpu gpu` | Apply only selected tweaks; comma-separated target lists such as `cpu,gpu` are also accepted. |
 | `sudo systemoptimiser reset cpu` | Restore the recorded original CPU values. |
 | `sudo systemoptimiser clean` | Drop caches and compact memory once. |
 | `sudo systemoptimiser undo` | Best-effort rollback of the setup. |

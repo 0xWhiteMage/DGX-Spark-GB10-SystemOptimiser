@@ -1672,7 +1672,7 @@ def ssh_kwargs(password):
     return {"env": env}
 
 
-BRACKETED_SSH_TARGET_RE = re.compile(r"^(?:([^@\s]+)@)?\[([^\]\s]+)\](?::(\d{1,5}))?$")
+BRACKETED_SSH_TARGET_RE = re.compile(r"^(?:([^\s]+)@)?\[([^\]\s]+)\](?::(\d{1,5}))?$")
 
 
 def bracketed_ssh_target_parts(target):
@@ -3154,7 +3154,10 @@ def perform_cluster_apply(targets, args, line_callback=None):
         args.remote_probe_info = {}
         args.remote_hardware_kind = None
         clear_remote_passwords(args, preserve_sudo=True)
-    print("\nCluster sync complete for: " + ", ".join(completed))
+    if args.dry_run:
+        print("\nCluster dry run complete for: " + ", ".join(completed) + "; no system changes were written")
+    else:
+        print("\nCluster sync complete for: " + ", ".join(completed))
     print("Run `systemoptimiser cluster` to inspect the topology again, or verify each peer with `systemoptimiser status --host <peer>`.")
 
 
@@ -3244,7 +3247,8 @@ def validate_tune_options(args):
     parse_cppc_epp_value(getattr(args, "cppc_epp", "1"))
     if getattr(args, "coherent_mode", None) not in {None, "numa", "driver"}:
         raise SystemExit("error: --coherent-mode must be numa or driver")
-    if "driver" in getattr(args, "targets", []) and not getattr(args, "coherent_mode", None):
+    requested_names = {canonical_name(part.strip()) for raw in getattr(args, "targets", []) or [] for part in str(raw).split(",")}
+    if "driver" in requested_names and not getattr(args, "coherent_mode", None):
         raise SystemExit("error: apply driver requires --coherent-mode numa or driver")
     args.firmware_refresh_time = parse_firmware_refresh_time(args.firmware_refresh_time)
     validate_cluster_request(args)
@@ -4875,7 +4879,7 @@ def apply_gpu_uncapped(dry_run, state=None, gpu_index=None):
         disable_managed_unit(unit.name, dry_run)
         remove_path(unit, dry_run)
     run_change(["systemctl", "daemon-reload"], dry_run)
-    print("GPU clock cap removed; firmware, power, and thermal limits still apply")
+    print(("Dry run: would remove the GPU clock cap" if dry_run else "GPU clock cap removed") + "; firmware, power, and thermal limits still apply")
     return True
 
 
@@ -5396,7 +5400,7 @@ def apply_cpu_uncapped(dry_run, state, strict_validation=False):
     if failures:
         raise RuntimeError("CPU uncapped restore incomplete: " + "; ".join(failures))
     run_change(["systemctl", "daemon-reload"], dry_run)
-    print("CPU clock cap removed; governor is left unchanged")
+    print(("Dry run: would remove the CPU clock cap" if dry_run else "CPU clock cap removed") + "; governor is left unchanged")
     return True
 
 
@@ -7819,18 +7823,22 @@ def expand_targets(targets, args=None):
         return list(setup_targets)
     expanded = []
     for raw in targets:
-        name = canonical_name(raw)
-        if name == "all":
-            raise SystemExit("error: `all` is ambiguous because optional targets have incompatible safety/parameter requirements; use `setup` or list targets explicitly")
-        if name in {"setup", "recommended"}:
-            expanded.extend(setup_targets)
-        elif name == "core":
-            expanded.extend(core_targets(args))
-        elif name in SIMPLE_TWEAKS:
-            expanded.append(name)
-        else:
-            choices = sorted(SIMPLE_TWEAKS | {"setup", "core", "recommended"})
-            raise SystemExit(f"error: unknown tweak {raw!r}; choices: {', '.join(choices)}")
+        parts = [part.strip() for part in str(raw).split(",")]
+        if any(not part for part in parts):
+            raise SystemExit("error: target lists must not contain empty entries")
+        for part in parts:
+            name = canonical_name(part)
+            if name == "all":
+                raise SystemExit("error: `all` is ambiguous because optional targets have incompatible safety/parameter requirements; use `setup` or list targets explicitly")
+            if name in {"setup", "recommended"}:
+                expanded.extend(setup_targets)
+            elif name == "core":
+                expanded.extend(core_targets(args))
+            elif name in SIMPLE_TWEAKS:
+                expanded.append(name)
+            else:
+                choices = sorted(SIMPLE_TWEAKS | {"setup", "core", "recommended"})
+                raise SystemExit(f"error: unknown tweak {part!r}; choices: {', '.join(choices)}")
     return list(dict.fromkeys(expanded))
 
 
@@ -13260,7 +13268,7 @@ def clean(args):
                 print(f"warning: could not write {path}: {exc}", file=sys.stderr)
     if failures:
         raise RuntimeError("clean incomplete: " + "; ".join(failures))
-    print("cache drop and memory compaction requested")
+    print("Dry run: would request cache drop and memory compaction" if args.dry_run else "cache drop and memory compaction requested")
 
 
 def remove_path(path, dry_run):
@@ -14168,7 +14176,10 @@ def _undo_unlocked(args):
         print("note: reboot required to complete rollback for: " + ", ".join(boot_undo))
     if "firmware" in state.get("applied_targets", []):
         print("note: firmware updates are permanent and are not covered by rollback")
-    print("\nundo complete; apt packages are intentionally left installed")
+    if args.dry_run:
+        print("\nDry run complete; no rollback changes were written. Apt packages would intentionally be left installed")
+    else:
+        print("\nundo complete; apt packages are intentionally left installed")
 
 
 def undo(args):
@@ -14318,7 +14329,7 @@ def build_parser():
     setup_p.set_defaults(func=setup)
 
     apply_p = sub.add_parser("apply", help="apply selected tweaks (default: same as setup)")
-    apply_p.add_argument("targets", nargs="*", help="tweak names: time cpu gpu memory thp oom storage display headless services firmware docker wifi persistence power kdump protect driver cppc cppcepp macgpu macpower macheadless amdpower amdpowercap amdmem linuxpower intelpowercap; aliases: setup recommended core")
+    apply_p.add_argument("targets", nargs="*", help="tweak names: time cpu gpu memory thp oom storage display headless services firmware docker wifi persistence power kdump protect driver cppc cppcepp macgpu macpower macheadless amdpower amdpowercap amdmem linuxpower intelpowercap; aliases: setup recommended core; comma-separated lists accepted")
     add_tune_options(apply_p)
     apply_p.add_argument("--remote-payload", action="store_true", help=argparse.SUPPRESS)
     apply_p.add_argument("--strict-validation", action="store_true", help=argparse.SUPPRESS)
@@ -14348,7 +14359,7 @@ def build_parser():
 
     for name in ("undo", "revert", "reset"):
         undo_p = sub.add_parser(name, help="best-effort rollback of managed changes")
-        undo_p.add_argument("targets", nargs="*", help="tweak names; default is the recorded applied-target history")
+        undo_p.add_argument("targets", nargs="*", help="tweak names; comma-separated lists accepted; default is the recorded applied-target history")
         undo_p.add_argument("--dry-run", action="store_true")
         undo_p.add_argument("--host", help="SSH target, user@host or a bare IP")
         undo_p.add_argument("--ssh-user", help="SSH username when --host is a bare IP address")

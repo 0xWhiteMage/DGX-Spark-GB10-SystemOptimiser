@@ -176,6 +176,55 @@ class UtilityTests(unittest.TestCase):
         with self.assertRaises(SystemExit):
             mod.expand_targets(["all"], types.SimpleNamespace(remote_hardware_kind="gb10"))
 
+    def test_apply_targets_accept_comma_separated_lists(self):
+        args = types.SimpleNamespace(remote_hardware_kind="gb10")
+        self.assertEqual(mod.expand_targets(["cpu,gpu", "memory"], args), ["cpu", "gpu", "memory"])
+        self.assertEqual(mod.expand_targets(["cpu, gpu"], args), ["cpu", "gpu"])
+        with self.assertRaisesRegex(SystemExit, "empty entries"):
+            mod.expand_targets(["cpu,"], args)
+        driver_args = mod.build_parser().parse_args(["apply", "driver,cppc"])
+        with self.assertRaisesRegex(SystemExit, "requires --coherent-mode"):
+            mod.validate_tune_options(driver_args)
+
+    def test_clean_dry_run_does_not_claim_memory_was_reclaimed(self):
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            mod.clean(types.SimpleNamespace(dry_run=True))
+        self.assertIn("Dry run: would request cache drop", output.getvalue())
+        self.assertNotIn("cache drop and memory compaction requested\n", output.getvalue())
+
+    def test_uncapped_cpu_gpu_dry_runs_do_not_claim_caps_were_removed(self):
+        output = io.StringIO()
+        with mock.patch.object(mod.shutil, "which", return_value=None), contextlib.redirect_stdout(output):
+            mod.apply_gpu_uncapped(True, {})
+        self.assertIn("Dry run: would remove the GPU clock cap", output.getvalue())
+        output = io.StringIO()
+        with mock.patch.object(mod, "cpufreq_snapshot", return_value={}), contextlib.redirect_stdout(output):
+            mod.apply_cpu_uncapped(True, {})
+        self.assertIn("Dry run: would remove the CPU clock cap", output.getvalue())
+
+    def test_cluster_dry_run_completion_does_not_claim_hosts_were_synced(self):
+        args = types.SimpleNamespace(
+            dry_run=True, include_local=False, ssh_via=None, host=None, ssh_password_text=None,
+            ssh_password_auth=False, sudo_password_text=None, remote_probe_info={}, remote_hardware_kind=None,
+            benchmark_report_id=None,
+        )
+        info = {"host": "peer", "description": "GB10", "source": "manual"}
+        output = io.StringIO()
+        with mock.patch.object(mod, "validate_cluster_request"), mock.patch.object(mod, "validate_ssh_via"), mock.patch.object(mod, "ensure_sudo_password"), mock.patch.object(mod, "cluster_candidates", return_value=[{"host": "peer", "source": "manual"}]), mock.patch.object(mod, "probe_cluster_candidates", return_value=[info]), mock.patch.object(mod, "cluster_greenlight"), mock.patch.object(mod, "confirm_cluster_apply"), mock.patch.object(mod, "remote_apply"), contextlib.redirect_stdout(output):
+            mod.perform_cluster_apply(["storage"], args)
+        self.assertIn("Cluster dry run complete", output.getvalue())
+        self.assertIn("no system changes were written", output.getvalue())
+        self.assertNotIn("Cluster sync complete", output.getvalue())
+
+    def test_undo_dry_run_does_not_claim_rollback_completed(self):
+        args = types.SimpleNamespace(host=None, dry_run=True, targets=[], interrupted_rollback=False)
+        output = io.StringIO()
+        with mock.patch.object(mod, "load_state", return_value={"applied_targets": []}), contextlib.redirect_stdout(output):
+            mod._undo_unlocked(args)
+        self.assertIn("Dry run complete; no rollback changes were written", output.getvalue())
+        self.assertNotIn("undo complete", output.getvalue())
+
     def test_wizard_rule_adapts_to_narrow_terminals(self):
         output = io.StringIO()
         with mock.patch.object(mod.shutil, "get_terminal_size", return_value=os.terminal_size((40, 24))), contextlib.redirect_stdout(output):
@@ -5422,6 +5471,13 @@ yes
         self.assertEqual(command[-3:], ["--", "user@192.0.2.10", "uname -s"])
         self.assertEqual(mod.split_ssh_target("user@[192.0.2.10]:2222"), ("user", "192.0.2.10"))
         self.assertEqual(mod.ssh_configured_port("user@[192.0.2.10]:2222"), 2222)
+
+    def test_bracketed_ssh_target_accepts_at_signs_in_username(self):
+        command = mod.ssh_command("user@domain@[2001:db8::10]:2222", "uname -s")
+        self.assertIn("-p", command)
+        self.assertEqual(command[command.index("-p") + 1], "2222")
+        self.assertEqual(command[-3:], ["--", "user@domain@2001:db8::10", "uname -s"])
+        self.assertEqual(mod.split_ssh_target("user@domain@[2001:db8::10]:2222"), ("user@domain", "2001:db8::10"))
 
     def test_bracketed_ssh_target_without_port_preserves_ssh_config_port(self):
         command = mod.ssh_command("user@[192.0.2.10]", "uname -s")
