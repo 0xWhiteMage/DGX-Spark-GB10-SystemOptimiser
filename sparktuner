@@ -7,6 +7,7 @@ import contextlib
 import copy
 import csv
 import ctypes
+import difflib
 import errno
 import fcntl
 import getpass
@@ -33,6 +34,7 @@ import threading
 import time
 import types
 import urllib.request
+import warnings
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 
@@ -129,7 +131,7 @@ MANAGED_UNITS = {
 SETUP = ["time", "cpu", "gpu", "memory", "storage", "display", "headless", "services"]
 INTERACTIVE_SETUP = ["time", "cpu", "gpu", "memory", "oom", "storage", "display", "headless", "services"]
 EXPERIMENTAL_TARGETS = ["thp", "driver", "cppc", "cppcepp", "power", "macgpu", "macpower", "amdpower", "amdpowercap", "amdmem", "linuxpower", "intelpowercap"]
-TUI_TARGET_ORDER = ["time", "cpu", "gpu", "memory", "thp", "oom", "storage", "display", "headless", "services", "persistence", "driver", "cppc", "cppcepp", "power", "macgpu", "macpower", "macheadless", "amdpower", "amdpowercap", "amdmem", "linuxpower", "intelpowercap"]
+TUI_TARGET_ORDER = ["time", "cpu", "gpu", "memory", "thp", "oom", "storage", "display", "headless", "services", "wifi", "persistence", "driver", "cppc", "cppcepp", "power", "macgpu", "macpower", "macheadless", "amdpower", "amdpowercap", "amdmem", "linuxpower", "intelpowercap"]
 CORE = ["time", "cpu", "gpu", "memory", "storage", "display"]
 SIMPLE_TWEAKS = {"time", "cpu", "gpu", "memory", "thp", "oom", "storage", "display", "headless", "services", "firmware", "docker", "wifi", "persistence", "kdump", "protect", "driver", "cppc", "cppcepp", "power", "macgpu", "macpower", "macheadless", "amdpower", "amdpowercap", "amdmem", "linuxpower", "intelpowercap"}
 ALIASES = {
@@ -179,7 +181,7 @@ def probe(cmd, timeout=20):
 
 
 def q(cmd):
-    return " ".join(str(part) for part in cmd)
+    return shlex.join(str(part) for part in cmd)
 
 
 def run_change(cmd, dry_run=False, check=True, passthrough=False, timeout=120, env=None):
@@ -194,16 +196,6 @@ def run_change(cmd, dry_run=False, check=True, passthrough=False, timeout=120, e
         except OSError as exc:
             raise RuntimeError(f"could not start command: {q(cmd)}: {exc}") from exc
 
-        def kill_process_group():
-            try:
-                os.killpg(process.pid, signal.SIGKILL)
-            except (ProcessLookupError, PermissionError, OSError):
-                if process.poll() is None:
-                    try:
-                        process.kill()
-                    except ProcessLookupError:
-                        pass
-
         def stop_process_group():
             terminate_process_group(process)
 
@@ -215,7 +207,7 @@ def run_change(cmd, dry_run=False, check=True, passthrough=False, timeout=120, e
                     stop_process_group()
                     raise KeyboardInterrupt
                 if time.monotonic() >= deadline:
-                    kill_process_group()
+                    stop_process_group()
                     try:
                         process.wait(timeout=2)
                     except subprocess.TimeoutExpired:
@@ -292,15 +284,65 @@ def atomic_write_bytes(path, content, mode=0o644):
         temporary.unlink(missing_ok=True)
 
 
+def existing_file_xattrs(path):
+    try:
+        names = os.listxattr(path, follow_symlinks=False)
+    except FileNotFoundError:
+        return {}
+    except AttributeError:
+        return {}
+    except OSError as exc:
+        if exc.errno in {errno.ENOSYS, getattr(errno, "ENOTSUP", errno.ENOSYS)}:
+            return {}
+        raise RuntimeError(f"could not list extended attributes on {path}; refusing to replace it and drop metadata: {exc}") from exc
+    xattrs = {}
+    for name in names:
+        try:
+            xattrs[name] = os.getxattr(path, name, follow_symlinks=False)
+        except OSError as exc:
+            if exc.errno == getattr(errno, "ENODATA", None):
+                continue
+            raise RuntimeError(f"could not read extended attribute {name} on {path}; refusing to replace it and drop metadata: {exc}") from exc
+    return xattrs
+
+
+def restore_existing_file_xattrs(path, xattrs):
+    errors = []
+    for name, value in xattrs.items():
+        try:
+            os.setxattr(path, name, value, follow_symlinks=False)
+        except OSError as exc:
+            errors.append(f"{name}: {exc}")
+    if errors:
+        raise RuntimeError(f"could not preserve extended attributes on {path}: " + "; ".join(errors[:4]))
+
+
 def write_change(path, content, dry_run=False, mode=0o644):
     print(f"+ write {path}")
     if dry_run:
-        print(f"  ({len(content.splitlines())} lines)")
+        lines = content.splitlines()
+        preview = lines[:40]
+        for line in preview:
+            print("  | " + line)
+        if len(lines) > len(preview):
+            print(f"  | ... ({len(lines) - len(preview)} more lines)")
         return
     if str(path).startswith("/sys/"):
         Path(path).write_text(content)
         return
-    atomic_write_bytes(path, content.encode(), mode)
+    write_mode = mode
+    xattrs = {}
+    try:
+        existing_mode = path.lstat().st_mode
+        if stat.S_ISREG(existing_mode):
+            write_mode &= existing_mode & 0o7777
+            if mode & 0o111 and not write_mode & 0o111:
+                write_mode |= 0o100
+            xattrs = existing_file_xattrs(path)
+    except OSError:
+        pass
+    atomic_write_bytes(path, content.encode(), write_mode)
+    restore_existing_file_xattrs(path, xattrs)
 
 
 def write_bytes_change(path, content, dry_run=False):
@@ -529,7 +571,7 @@ def perform_update(result):
     revision = result["remote"]
     local = result["local"]
     if local["source"] == "checkout":
-        validated_update_payload(revision)
+        payload = validated_update_payload(revision)
         previous = git_repo_probe(local["root"], "rev-parse", "HEAD")
         previous_revision = previous.stdout.strip()
         if previous.returncode or not valid_revision(previous_revision):
@@ -547,7 +589,10 @@ def perform_update(result):
             if head != revision:
                 raise RuntimeError("main advanced during the update check; no unapproved newer revision was installed")
             script = local["root"] / "sparktuner"
-            compile(script.read_bytes(), "sparktuner", "exec")
+            script_bytes = script.read_bytes()
+            compile(script_bytes, "sparktuner", "exec")
+            if script_bytes != payload:
+                raise RuntimeError("checkout content did not byte-match the validated GitHub-main payload")
         except Exception as exc:
             if merged and rollback_checkout_update(local["root"], previous_revision):
                 raise RuntimeError(f"{exc}; checkout was restored to its prior revision") from exc
@@ -689,6 +734,9 @@ def file_meta_key(path):
     return f"filemeta.{path}"
 
 
+MANAGED_FILE_CAPTURE_LIMIT = 16 * 1024 * 1024
+
+
 def capture_file_original(path):
     flags = os.O_RDONLY | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NOFOLLOW", 0)
     try:
@@ -713,11 +761,16 @@ def capture_file_original(path):
         if stat_result.st_nlink > 1:
             raise RuntimeError(f"managed file {path} is hard-linked; rollback cannot preserve the shared link identity")
         chunks = []
+        captured = 0
         while True:
-            chunk = os.read(fd, 1024 * 1024)
+            remaining = MANAGED_FILE_CAPTURE_LIMIT + 1 - captured
+            chunk = os.read(fd, min(1024 * 1024, remaining))
             if not chunk:
                 break
             chunks.append(chunk)
+            captured += len(chunk)
+            if captured > MANAGED_FILE_CAPTURE_LIMIT:
+                raise RuntimeError(f"managed file {path} exceeds the {MANAGED_FILE_CAPTURE_LIMIT // (1024 * 1024)} MiB rollback capture limit; refusing unsafe in-memory capture")
         data = b"".join(chunks)
         meta = {"mode": stat_result.st_mode & 0o7777, "uid": stat_result.st_uid, "gid": stat_result.st_gid}
         try:
@@ -771,14 +824,8 @@ def write_captured_content(path, content, dry_run, meta=None):
         raise RuntimeError(f"recorded content for {path} is invalid")  # noqa: TRY004 - rollback state shape error
     restoring_symlink = isinstance(content, dict) and content.get("kind") == "symlink"
     preexisting_xattrs = None
-    preexisting_xattr_error = None
     if not dry_run and "xattrs" not in meta and not restoring_symlink:
-        try:
-            preexisting_xattrs = {name: os.getxattr(path, name, follow_symlinks=False) for name in os.listxattr(path, follow_symlinks=False)}
-        except FileNotFoundError:
-            preexisting_xattrs = {}
-        except (AttributeError, PermissionError, OSError) as exc:
-            preexisting_xattr_error = exc
+        preexisting_xattrs = existing_file_xattrs(path)
     if restoring_symlink:
         if not isinstance(content.get("target"), str):
             raise RuntimeError(f"recorded symlink target for {path} is invalid")
@@ -810,10 +857,6 @@ def write_captured_content(path, content, dry_run, meta=None):
     if dry_run:
         return
     metadata_errors = []
-    if preexisting_xattr_error is not None:
-        print(f"warning: could not preserve existing xattrs on {path} before replacement: {preexisting_xattr_error}", file=sys.stderr)
-        metadata_errors.append(f"could not preserve existing xattrs: {preexisting_xattr_error}")
-
     def restore_xattrs_after_owner_and_mode():
         if "xattrs" not in meta:
             # Legacy snapshots predate xattr capture; preserve the pre-replacement
@@ -877,10 +920,11 @@ def write_captured_content(path, content, dry_run, meta=None):
         raise RuntimeError(f"metadata restoration incomplete for {path}: " + "; ".join(metadata_errors[:4]))
 
 
-def restore_file_original(originals, path, dry_run):
+def restore_file_original(originals, path, dry_run, quiet=False):
     key = file_original_key(path)
     if key not in originals:
-        print(f"no recorded original for {path}; leaving current file unchanged")
+        if not quiet:
+            print(f"no recorded original for {path}; leaving current file unchanged")
         return False
     original = originals[key]
     if original is None:
@@ -1058,7 +1102,7 @@ def nvidia_gpu_identity_rows(smi):
         return {}
     rows = {}
     for parts in csv.reader(output.splitlines()):
-        if len(parts) < 2:
+        if len(parts) != len(keys):
             continue
         index = numeric_field(parts[0])
         if index is None:
@@ -1113,7 +1157,7 @@ def nvidia_gpu_inventory(smi=None):
         "pci.bus_id": "pci_bus_id",
     }
     for parts in csv.reader(output.splitlines()):
-        if len(parts) < len(keys):
+        if len(parts) != len(keys):
             continue
         row = {}
         for key, part in zip(keys, parts):
@@ -1232,7 +1276,7 @@ def nvidia_resizable_bar_states(smi):
     bus_result = probe([smi, "--query-gpu=index,pci.bus_id,memory.total", "--format=csv,noheader,nounits"], timeout=5)
     if getattr(bus_result, "returncode", 1) == 0 and bus_result.stdout.strip():
         for parts in csv.reader(bus_result.stdout.strip().splitlines()):
-            if len(parts) < 3:
+            if len(parts) != 3:
                 continue
             index = numeric_field(parts[0])
             if index is None:
@@ -1244,7 +1288,7 @@ def nvidia_resizable_bar_states(smi):
     if getattr(result, "returncode", 0) or not result.stdout.strip():
         return states
     for parts in csv.reader(result.stdout.strip().splitlines()):
-        if len(parts) < 2:
+        if len(parts) != 2:
             continue
         index = numeric_field(parts[0])
         if index is not None:
@@ -1268,7 +1312,7 @@ def nvidia_memory_metrics(smi):
             break
     metrics = {}
     for parts in csv.reader(output.splitlines()):
-        if len(parts) < width:
+        if len(parts) != width:
             continue
         index = numeric_field(parts[0])
         if index is not None:
@@ -1293,7 +1337,7 @@ def nvidia_power_fan_metrics(smi):
             continue
         metrics = {}
         for parts in csv.reader(result.stdout.strip().splitlines()):
-            if len(parts) < len(keys):
+            if len(parts) != len(keys):
                 continue
             index = numeric_field(parts[0])
             if index is None:
@@ -1317,7 +1361,7 @@ def nvidia_throttle_states(smi):
     states = {}
     keys = ["active", "sw_power_cap", "sw_thermal", "hw_slowdown", "hw_thermal", "hw_power_brake"]
     for parts in csv.reader(result.stdout.strip().splitlines()):
-        if len(parts) < 7:
+        if len(parts) != 7:
             continue
         index = numeric_field(parts[0])
         if index is not None:
@@ -1672,7 +1716,7 @@ def ssh_kwargs(password):
     return {"env": env}
 
 
-BRACKETED_SSH_TARGET_RE = re.compile(r"^(?:([^@\s]+)@)?\[([^\]\s]+)\](?::(\d{1,5}))?$")
+BRACKETED_SSH_TARGET_RE = re.compile(r"^(?:([^\s]+)@)?\[([^\]\s]+)\](?::(\d{1,5}))?$")
 
 
 def bracketed_ssh_target_parts(target):
@@ -1785,6 +1829,8 @@ def clear_remote_passwords(args, preserve_sudo=False):
     args.ssh_password_text = None
     args.ssh_password_auth = False
     args.sudo_password_text = sudo_password
+    if not preserve_sudo:
+        args.sudo_password_auth = False
 
 
 def ensure_ssh_password(args):
@@ -1836,12 +1882,14 @@ def ssh_endpoint_port(target):
 def ssh_hostname_key(value):
     user, hostname = split_ssh_target(value or "")
     port = ssh_endpoint_port(value or "")
-    hostkey = hostname.strip("[]").lower() if port == 22 else f"{hostname.strip('[]').lower()}:{port}"
+    stripped = hostname.strip("[]").lower()
+    hostpart = f"[{stripped}]" if ":" in stripped else stripped
+    hostkey = hostpart if port == 22 else f"{hostpart}:{port}"
     return f"{user or ''}@{hostkey}"
 
 
 def ssh_machine_key(value):
-    return ssh_hostname_key(value).split("@", 1)[1]
+    return ssh_hostname_key(value).rsplit("@", 1)[-1]
 
 
 def effective_ssh_jump(args, host):
@@ -1899,10 +1947,10 @@ SSH_PROBE_SCRIPT = (
     "for f in /sys/class/drm/card[0-9]*/device/power_dpm_force_performance_level; do if [ -r \"$f\" ]; then echo \"amd-dpm:$f\"; fi; done; "
     "for d in /sys/class/drm/card[0-9]*/device; do if [ -r \"$d/vendor\" ] && [ \"$(cat \"$d/vendor\" 2>/dev/null)\" = 0x1002 ]; then echo amd-gpu:yes; pci=$(sed -n \"s/^PCI_ID=.*://p\" \"$d/uevent\" 2>/dev/null | head -n 1); vram=$(cat \"$d/mem_info_vram_total\" 2>/dev/null); gtt=$(cat \"$d/mem_info_gtt_total\" 2>/dev/null); apu=no; for label in \"$d\"/hwmon/hwmon*/in*_label; do if [ -r \"$label\" ] && [ \"$(cat \"$label\" 2>/dev/null)\" = vddnb ]; then apu=yes; fi; done; echo \"amd-device:${pci:-unknown}:${vram}:${gtt}:${apu}\"; fi; done; "
     "for d in /sys/bus/pci/devices/*; do if [ -r \"$d/vendor\" ] && [ \"$(cat \"$d/vendor\" 2>/dev/null)\" = 0x8086 ]; then for f in \"$d\"/hwmon/hwmon*/power1_max; do if [ -r \"$f\" ] && [ -r \"${f%power1_max}power1_rated_max\" ]; then echo intel-powercap:yes; fi; done; fi; done; "
-    "cppcauto=$(cat /sys/module/cppc_cpufreq/parameters/auto_sel_mode 2>/dev/null); case \"$cppcauto\" in Y|y|1|true|enabled|performance|balance_performance|balance-performance|default_epp) eppok=no; eppbad=no; for f in /sys/devices/system/cpu/cpu[0-9]*/acpi_cppc/energy_perf; do if [ -e \"$f\" ]; then eppok=yes; if [ ! -r \"$f\" ]; then eppbad=yes; fi; fi; done; if [ \"$eppok\" = yes ] && [ \"$eppbad\" = no ]; then echo cppc-epp:yes; fi;; esac; "
+    "cppcauto=$(cat /sys/module/cppc_cpufreq/parameters/auto_sel_mode 2>/dev/null); case \"$cppcauto\" in Y|y|1|2|3|true|enabled|performance|balance_performance|balance-performance|default_epp) eppok=no; eppbad=no; for f in /sys/devices/system/cpu/cpu[0-9]*/acpi_cppc/energy_perf; do if [ -e \"$f\" ]; then eppok=yes; if [ ! -r \"$f\" ]; then eppbad=yes; fi; fi; done; if [ \"$eppok\" = yes ] && [ \"$eppbad\" = no ]; then echo cppc-epp:yes; fi;; esac; "
     'for d in /sys/class/drm/card[0-9]*/device; do if [ -r "$d/vendor" ] && [ "$(cat "$d/vendor" 2>/dev/null)" = 0x1002 ]; then for f in "$d"/hwmon/hwmon*/power1_cap; do if [ -r "$f" ] && [ -r "${f}_default" ] && [ -r "${f}_min" ] && [ -r "${f}_max" ]; then cap=$(cat "$f" 2>/dev/null); def=$(cat "${f}_default" 2>/dev/null); min=$(cat "${f}_min" 2>/dev/null); max=$(cat "${f}_max" 2>/dev/null); case "$cap" in ""|*[!0-9]*) continue;; esac; case "$def" in ""|*[!0-9]*) continue;; esac; case "$min" in ""|*[!0-9]*) continue;; esac; case "$max" in ""|*[!0-9]*) continue;; esac; if [ "$def" -gt 0 ] && [ "$max" -gt 0 ]; then echo "amd-cap:$f"; fi; fi; done; fi; done; if [ -e /sys/module/ttm/parameters/pages_limit ]; then echo ttm-pages:yes; fi; '
-    "if command -v omarchy >/dev/null 2>&1 || [ -x \"$HOME/.local/share/omarchy/bin/omarchy\" ] || [ -x \"$HOME/.local/share/omarchy/omarchy\" ]; then echo omarchy:yes; fi; if command -v powerprofilesctl >/dev/null 2>&1; then pp=$(powerprofilesctl get 2>/dev/null); case \"$pp\" in performance|balanced|power-saver) echo powerprofiles:yes;; esac; fi; if command -v systemctl >/dev/null 2>&1; then for unit in tuned.service auto-cpufreq.service tlp.service; do if systemctl is-active --quiet \"$unit\" 2>/dev/null; then echo \"power-policy-conflict:$unit\"; fi; done; nvunit=$(systemctl list-unit-files nvidia-persistenced.service --no-legend 2>/dev/null); case \"$nvunit\" in *nvidia-persistenced.service*) echo nvidia-persistence:yes;; esac; fi; "
-    "if [ \"$(uname -s)\" = Darwin ]; then if sysctl -n iogpu.wired_limit_mb >/dev/null 2>&1; then echo iogpu-wired:yes; fi; if command -v pmset >/dev/null 2>&1; then echo pmset:yes; pmset -g cap 2>/dev/null | while read -r cap rest; do case \"$cap\" in sleep) echo \"mac-cap-$cap:yes\";; esac; done; fi; fi; "
+    "if command -v omarchy >/dev/null 2>&1 || [ -x \"$HOME/.local/share/omarchy/bin/omarchy\" ] || [ -x \"$HOME/.local/share/omarchy/omarchy\" ]; then echo omarchy:yes; fi; if command -v powerprofilesctl >/dev/null 2>&1; then pp=$(powerprofilesctl get 2>/dev/null); case \"$pp\" in performance|balanced|power-saver) echo powerprofiles:yes;; esac; fi; if command -v nmcli >/dev/null 2>&1; then nmcli -t -f TYPE device 2>/dev/null | while read -r type; do if [ \"$type\" = wifi ]; then echo wifi:yes; break; fi; done; fi; if command -v systemctl >/dev/null 2>&1; then for unit in tuned.service auto-cpufreq.service tlp.service; do if systemctl is-active --quiet \"$unit\" 2>/dev/null; then echo \"power-policy-conflict:$unit\"; fi; done; nvunit=$(systemctl list-unit-files nvidia-persistenced.service --no-legend 2>/dev/null); case \"$nvunit\" in *nvidia-persistenced.service*) echo nvidia-persistence:yes;; esac; fi; "
+    "if [ \"$(uname -s)\" = Darwin ]; then if sysctl -n iogpu.wired_limit_mb >/dev/null 2>&1; then echo iogpu-wired:yes; fi; if command -v pmset >/dev/null 2>&1; then echo pmset:yes; pmset -g cap 2>/dev/null | while read -r cap rest; do case \"$cap $rest\" in \"Capabilities for AC Power:\") echo mac-cap-source:ac;; \"Capabilities for Battery Power:\") echo mac-cap-source:battery;; \"Capabilities for \"*) echo mac-cap-source:other;; esac; case \"$cap\" in sleep|lowpowermode|highpowermode) echo \"mac-cap-$cap:yes\";; esac; done; fi; fi; "
     "printf \"\\n--SUDO--\\n\"; if sudo -n true 2>/dev/null; then echo yes; else echo no; fi; "
     "printf \"\\n--PYTHON--\\n\"; if python3 -c \"import sys; raise SystemExit(sys.version_info < (3, 9))\" >/dev/null 2>&1; then echo yes; else echo no; fi; printf \"\\n--UID--\\n\"; id -u 2>/dev/null || echo unknown'"
 )
@@ -1960,7 +2008,7 @@ def ssh_probe_host(host, connect_timeout=4, password=None, strict_known=False, j
     raw_hardware = " ".join(line.strip() for line in hardware_lines if line.strip())
     raw_lower = raw_hardware.lower()
     hardware_parts = []
-    capability_prefixes = ("memtotal-kib:", "boot-id:", "amd-dpm:", "amd-cap:", "amd-gpu:", "amd-device:", "ttm-pages:", "nv-powercap:", "nv-powercap-row:", "nv-clock:", "nv-clock-row:", "iogpu-wired:", "pmset:", "omarchy:", "powerprofiles:", "power-policy-conflict:", "nvidia-persistence:", "intel-powercap:", "cppc-epp:", "mac-cap-sleep:")
+    capability_prefixes = ("memtotal-kib:", "boot-id:", "amd-dpm:", "amd-cap:", "amd-gpu:", "amd-device:", "ttm-pages:", "nv-powercap:", "nv-powercap-row:", "nv-clock:", "nv-clock-row:", "iogpu-wired:", "pmset:", "omarchy:", "powerprofiles:", "power-policy-conflict:", "nvidia-persistence:", "intel-powercap:", "cppc-epp:", "wifi:", "mac-cap-")
     for line in hardware_lines:
         stripped = line.strip()
         if not stripped or stripped == "--HARDWARE--" or stripped.startswith(capability_prefixes):
@@ -2003,12 +2051,16 @@ def ssh_probe_host(host, connect_timeout=4, password=None, strict_known=False, j
     mac_wired = "iogpu-wired:yes" in raw_lower
     mac_pmset = "pmset:yes" in raw_lower
     mac_headless = "mac-cap-sleep:yes" in raw_lower
+    mac_low_power = "mac-cap-lowpowermode:yes" in raw_lower
+    mac_high_power = "mac-cap-highpowermode:yes" in raw_lower
+    mac_capability_source = "battery" if "mac-cap-source:battery" in raw_lower else "ac" if "mac-cap-source:ac" in raw_lower else "other" if "mac-cap-source:other" in raw_lower else ""
     omarchy = "omarchy:yes" in raw_lower
     powerprofiles = "powerprofiles:yes" in raw_lower
     power_policy_conflicts = [line.strip().split(":", 1)[1] for line in hardware_lines if line.strip().startswith("power-policy-conflict:")]
     nv_persistence = "nvidia-persistence:yes" in raw_lower
     intel_powercap = "intel-powercap:yes" in raw_lower
     cppc_epp = "cppc-epp:yes" in raw_lower
+    wifi = "wifi:yes" in raw_lower
     powercap_rows = [line.strip().split(":", 1)[1] for line in hardware_lines if line.strip().lower().startswith("nv-powercap-row:")]
     clock_rows = [line.strip().split(":", 1)[1] for line in hardware_lines if line.strip().lower().startswith("nv-clock-row:")]
     nvidia_gpu_count = sum(1 for line in hardware_lines if line.strip().lower().startswith("nvidia-gpu:"))
@@ -2040,11 +2092,15 @@ def ssh_probe_host(host, connect_timeout=4, password=None, strict_known=False, j
         "mac_wired": mac_wired,
         "mac_pmset": mac_pmset,
         "mac_headless": mac_headless,
+        "mac_low_power": mac_low_power,
+        "mac_high_power": mac_high_power,
+        "mac_capability_source": mac_capability_source,
         "omarchy": omarchy,
         "powerprofiles": powerprofiles,
         "power_policy_conflicts": power_policy_conflicts,
         "intel_powercap": intel_powercap,
         "cppc_epp": cppc_epp,
+        "wifi": wifi,
         "memtotal_kib": memtotal_kib,
         "error": "",
     }
@@ -2100,7 +2156,7 @@ def validate_remote_target(args):
     ):
         raise SystemExit(f"error: remote target {host} requires a sudo password but this session is noninteractive; configure passwordless sudo or use --sudo-password")
     if (
-        getattr(args, "command", None) != "status"
+        (getattr(args, "command", None) != "status" or getattr(args, "sudo_password_auth", False))
         and not getattr(args, "dry_run", False)
         and sudo_secret
         and not remote_probe_is_root(info)
@@ -2140,7 +2196,11 @@ def ssh_config_hosts(config, seen, depth=0):
         if not match:
             continue
         directive = match.group(1).lower()
-        values = match.group(2).split()
+        values = []
+        for token in match.group(2).split():
+            if token.startswith("#"):
+                break
+            values.append(token)
         if not values:
             continue
         if directive == "host":
@@ -2441,11 +2501,18 @@ def terminate_process_group(process):
                 process.terminate()
             except ProcessLookupError:
                 pass
-    try:
-        process.wait(timeout=1)
-    except subprocess.TimeoutExpired:
-        pass
-    if not process_group_alive(process):
+    deadline = time.monotonic() + 1
+    group_alive = process_group_alive(process)
+    while time.monotonic() < deadline and group_alive:
+        if process.poll() is None:
+            try:
+                process.wait(timeout=min(0.05, max(0, deadline - time.monotonic())))
+            except subprocess.TimeoutExpired:
+                pass
+        else:
+            time.sleep(0.05)
+        group_alive = process_group_alive(process)
+    if not group_alive:
         return
     try:
         os.killpg(process.pid, signal.SIGKILL)
@@ -2654,9 +2721,12 @@ def remote_undo_argv(remote_path, targets, args, interrupted=False, sudo_passwor
         argv.append("--dry-run")
     if getattr(args, "allow_non_gb10", False):
         argv.append("--allow-non-gb10")
-    if not args.dry_run and not remote_probe_is_root(getattr(args, "remote_probe_info", {})):
+    probe_info = getattr(args, "remote_probe_info", {})
+    if not args.dry_run and not remote_probe_is_root(probe_info):
         if sudo_password:
             argv = ["sudo", "-S", "-p", ""] + argv
+        elif probe_info.get("sudo_nopasswd", False):
+            argv = ["sudo", "-n"] + argv
         else:
             argv.insert(0, "sudo")
     return argv
@@ -2689,10 +2759,23 @@ def remote_undo(host, targets, args, interrupted=False, strict_known=None):
     finally:
         cleanup_remote_script(host, remote_path, password, strict_known=strict_known, jump=jump)
 
-def remote_status(host, password=None, jump=None):
+def remote_status_argv(remote_path, sudo_password=False, sudo_nopasswd=False, remote_root=False):
+    argv = ["python3", remote_path, "status"]
+    if remote_root:
+        return argv
+    if sudo_password:
+        return ["sudo", "-S", "-p", ""] + argv
+    if sudo_nopasswd:
+        return ["sudo", "-n"] + argv
+    return argv
+
+
+def remote_status(host, password=None, jump=None, sudo_password=None, sudo_nopasswd=False, remote_root=False):
     remote_path = copy_remote_script(host, password, jump=jump)
     try:
-        result = run_ssh_isolated(ssh_command(host, remote_shell_command(["python3", remote_path, "status"]), password=password, jump=jump), timeout=90, **ssh_kwargs(password))
+        argv = remote_status_argv(remote_path, sudo_password=bool(sudo_password), sudo_nopasswd=sudo_nopasswd, remote_root=remote_root)
+        input_data = (sudo_password + "\n").encode() if sudo_password and not remote_root else None
+        result = run_ssh_isolated(ssh_command(host, remote_shell_command(argv), password=password, jump=jump), input_data=input_data, timeout=90, **ssh_kwargs(password))
         if result.returncode:
             raise RuntimeError(f"remote status failed on {host} ({result.returncode})")
     finally:
@@ -2766,6 +2849,8 @@ def validate_cluster_request(args):
         raise SystemExit("error: --ssh-user is only valid with --host or manual --hosts targets")
     if getattr(args, "ssh_via", None) and not getattr(args, "host", None) and not cluster_batch_requested(args):
         raise SystemExit("error: --ssh-via is only valid for SSH remote or multi-host targets")
+    if getattr(args, "include_local", False) and not cluster_batch_requested(args):
+        raise SystemExit("error: --include-local is only valid with --cluster or --hosts")
     if not cluster_batch_requested(args):
         return
     if getattr(args, "host", None):
@@ -2923,12 +3008,23 @@ def cluster_greenlight(infos, args, require_sudo_nopasswd=False, targets=None):
             reasons.append("Intel xe power1_max/power1_rated_max interface not detected")
         if "cppcepp" in (targets or []) and not info.get("cppc_epp"):
             reasons.append("active CPPC autonomous energy_perf interface not detected")
+        if "wifi" in (targets or []) and not info.get("wifi"):
+            reasons.append("NetworkManager Wi-Fi interface not detected")
         if "macgpu" in (targets or []) and not info.get("mac_wired"):
             reasons.append("macOS GPU wired-memory sysctl not detected")
         if "macpower" in (targets or []) and not info.get("mac_pmset"):
             reasons.append("macOS pmset not detected")
+        elif "macpower" in (targets or []):
+            mac_power_mode = parse_mac_power(getattr(args, "mac_power", "high"))
+            if mac_power_mode == 1 and not info.get("mac_low_power"):
+                reasons.append("macOS lowpowermode pmset capability not detected")
+            if mac_power_mode == 2 and not info.get("mac_high_power"):
+                reasons.append("macOS highpowermode pmset capability not detected")
         if "macheadless" in (targets or []) and not info.get("mac_headless"):
             reasons.append("macOS sleep pmset capability not detected")
+        mac_power_requested = "macpower" in (targets or []) and parse_mac_power(getattr(args, "mac_power", "high")) in {1, 2}
+        if (mac_power_requested or "macheadless" in (targets or [])) and info.get("mac_capability_source") in {"battery", "other"}:
+            reasons.append("pmset capabilities were not probed on AC charger power; connect the charger before verifying charger-only support")
         if not info.get("python", False):
             reasons.append("python3 unavailable")
         if reasons:
@@ -2941,8 +3037,9 @@ def cluster_greenlight(infos, args, require_sudo_nopasswd=False, targets=None):
                 jump = effective_ssh_jump(args, host)
                 sudo_verified[host] = ssh_probe_sudo_with_password(host, sudo_secret, strict_known=info.get("source") == "discovered", jump=jump)
             if not sudo_verified.get(host, False):
-                failures.append(f"{host}: passwordless sudo unavailable")
-                print(f"  ✗ {host} ({source}): passwordless sudo unavailable for noninteractive apply")
+                reason = "remote sudo password rejected or sudo unavailable" if sudo_secret else "passwordless sudo unavailable"
+                failures.append(f"{host}: {reason}")
+                print(f"  ✗ {host} ({source}): {reason} for noninteractive apply")
                 continue
             note = (info.get("description") or "unknown hardware") + f" [{ssh_info_kind(info)}]"
             if not info.get("detected"):
@@ -2976,7 +3073,7 @@ def cluster_greenlight(infos, args, require_sudo_nopasswd=False, targets=None):
     if mixed:
         linux_kinds = {"gb10", "nvidia-pcie", "linux-generic"}
         linux_pair = kinds == {"gb10", "nvidia-pcie"}
-        generic_safe = {"storage", "headless", "services"} if kinds <= linux_kinds else {"storage"}
+        generic_safe = {"storage", "headless", "services", "wifi"} if kinds <= linux_kinds else {"storage"}
         if linux_pair:
             generic_safe.add("persistence")
         incompatible = [target for target in (targets or []) if target not in generic_safe]
@@ -2994,6 +3091,7 @@ def local_cluster_info(args):
     kind = hardware_kind()
     nvidia_rows = nvidia_gpu_inventory() if kind in {"gb10", "nvidia-pcie"} else []
     amd_rows = amd_gpu_inventory()
+    mac_capabilities = mac_pmset_capabilities() if platform.system() == "Darwin" else set()
     return {
         "host": "local",
         "linux": platform.system() == "Linux",
@@ -3010,11 +3108,16 @@ def local_cluster_info(args):
         "amd_integrated": any(row.get("integrated_hint") for row in amd_rows),
         "mac_wired": mac_wired_limit_mb() is not None,
         "mac_pmset": bool(shutil.which("pmset")),
-        "mac_headless": mac_headless_supported() if platform.system() == "Darwin" else False,
+        "mac_headless": "sleep" in mac_capabilities,
+        "mac_low_power": "lowpowermode" in mac_capabilities,
+        "mac_high_power": "highpowermode" in mac_capabilities,
+        "mac_capability_source": mac_pmset_capability_source() if platform.system() == "Darwin" else "",
         "omarchy": omarchy_detected(),
         "powerprofiles": bool(linux_power_profile()),
         "power_policy_conflicts": active_power_policy_conflicts(),
         "intel_powercap": bool(intel_power_cap_rows(intel_gpu_inventory())),
+        "cppc_epp": cppc_epp_available() if platform.system() == "Linux" else False,
+        "wifi": bool(wifi_interfaces()),
         "memtotal_kib": total_memory_kib(),
         "boot_id": local_boot_id(),
         "description": description,
@@ -3063,6 +3166,8 @@ def rollback_completed_cluster_peers(completed, targets, args, infos):
                 print(f"warning: manual recovery command: sudo systemoptimiser reset {' '.join(targets)}", file=sys.stderr)
             else:
                 print(f"warning: manual recovery command: systemoptimiser reset {' '.join(targets)} --host {completed_host}", file=sys.stderr)
+            if isinstance(rollback_error, KeyboardInterrupt):
+                raise
 
 
 def validate_remote_plans(infos, targets, args):
@@ -3133,6 +3238,12 @@ def perform_cluster_apply(targets, args, line_callback=None):
                 apply_targets(targets, args)
             else:
                 args.host = current
+                if not args.dry_run:
+                    # Cluster preflight and remote-plan validation can finish long
+                    # before a later peer is reached; refresh capability/sudo state
+                    # immediately before that peer mutates.
+                    validate_remote_target(args)
+                    info = getattr(args, "remote_probe_info", None) or info
                 args.remote_probe_info = info
                 args.benchmark_report_id = None
                 clear_remote_passwords(args, preserve_sudo=True)
@@ -3151,7 +3262,10 @@ def perform_cluster_apply(targets, args, line_callback=None):
         args.remote_probe_info = {}
         args.remote_hardware_kind = None
         clear_remote_passwords(args, preserve_sudo=True)
-    print("\nCluster sync complete for: " + ", ".join(completed))
+    if args.dry_run:
+        print("\nCluster dry run complete for: " + ", ".join(completed) + "; no system changes were written")
+    else:
+        print("\nCluster sync complete for: " + ", ".join(completed))
     print("Run `systemoptimiser cluster` to inspect the topology again, or verify each peer with `systemoptimiser status --host <peer>`.")
 
 
@@ -3241,7 +3355,8 @@ def validate_tune_options(args):
     parse_cppc_epp_value(getattr(args, "cppc_epp", "1"))
     if getattr(args, "coherent_mode", None) not in {None, "numa", "driver"}:
         raise SystemExit("error: --coherent-mode must be numa or driver")
-    if "driver" in getattr(args, "targets", []) and not getattr(args, "coherent_mode", None):
+    requested_names = {canonical_name(part.strip()) for raw in getattr(args, "targets", []) or [] for part in str(raw).split(",")}
+    if "driver" in requested_names and not getattr(args, "coherent_mode", None):
         raise SystemExit("error: apply driver requires --coherent-mode numa or driver")
     args.firmware_refresh_time = parse_firmware_refresh_time(args.firmware_refresh_time)
     validate_cluster_request(args)
@@ -3465,6 +3580,9 @@ def apply_macpower(dry_run, state, args):
         return False
     required_capability = {1: "lowpowermode", 2: "highpowermode"}.get(mode)
     capabilities = mac_pmset_capabilities(pmset) if pmset else set()
+    capability_source = mac_pmset_capability_source(pmset) if pmset else None
+    if required_capability and capability_source and capability_source != "ac power":
+        raise SystemExit(f"error: pmset capabilities were read while on {capability_source}; connect the charger and retry so charger support can be verified")
     if required_capability and capabilities and required_capability not in capabilities:
         raise SystemExit(f"error: this Mac does not report {required_capability} support in pmset capabilities")
     remember(state, "mac_power_mode_charger", 0 if current is None else current)
@@ -3530,7 +3648,24 @@ def mac_pmset_capabilities(pmset=None):
     return capabilities
 
 
+def mac_pmset_capability_source(pmset=None):
+    pmset = pmset or shutil.which("pmset")
+    if not pmset:
+        return None
+    result = probe([pmset, "-g", "cap"], timeout=4)
+    if getattr(result, "returncode", 1):
+        return None
+    for raw in result.stdout.splitlines():
+        match = re.fullmatch(r"capabilities for (.+):", raw.strip().lower())
+        if match:
+            return match.group(1)
+    return None
+
+
 def mac_headless_supported(pmset=None):
+    source = mac_pmset_capability_source(pmset)
+    if source and source != "ac power":
+        return False
     return "sleep" in mac_pmset_capabilities(pmset)
 
 
@@ -3565,6 +3700,9 @@ def validate_macheadless_available(dry_run=False):
     if not pmset:
         raise SystemExit("error: pmset is unavailable; macheadless requires macOS power management support")
     capabilities = mac_pmset_capabilities(pmset)
+    capability_source = mac_pmset_capability_source(pmset)
+    if capability_source and capability_source != "ac power":
+        raise SystemExit(f"error: pmset capabilities were read while on {capability_source}; connect the charger and retry so charger support can be verified")
     missing = sorted({"sleep"} - capabilities)
     if missing:
         raise SystemExit("error: this Mac does not report the required pmset capabilities for macheadless: " + ", ".join(missing))
@@ -4230,6 +4368,10 @@ def apply_amd_power_cap(dry_run, state, args):
     selected = select_amd_rows(rows, getattr(args, "amd_device", "all"))
     if not selected and not dry_run:
         raise SystemExit("error: no verifiable AMD power1_cap sysfs interface was detected")
+    if not selected:
+        illustrative_path = Path("/sys/class/drm/card0/device/hwmon/hwmon0/power1_cap")
+        selected = [{"card": "card0", "pci": "dry-run AMD GPU", "power_cap_path": illustrative_path, "power_cap": 300.0, "power_cap_micro": 300000000, "power_cap_min": 50.0, "power_cap_max": 300.0, "power_cap_default": 300.0, "integrated_hint": False}]
+        print("note: no AMD power-cap interface was detected; illustrating with placeholder constraints because this is a dry run")
     plan = amd_power_cap_plan(getattr(args, "amd_power_cap", "90%"), selected or [])
     originals = {}
     for row in selected:
@@ -4293,7 +4435,7 @@ def normalized_intel_device_selector(value):
     short_names = [name for name in canonical if name.count(":") == 1]
     if any(full.endswith(short) for full in full_names for short in short_names):
         return None
-    return names
+    return canonical
 
 
 def select_intel_rows(rows, selector="all"):
@@ -4380,6 +4522,10 @@ def apply_intel_power_cap(dry_run, state, args):
     selected = select_intel_rows(rows, getattr(args, "intel_device", "all"))
     if not selected and not dry_run:
         raise SystemExit("error: no verifiable Intel xe power1_max/power1_rated_max sysfs interface was detected")
+    if not selected:
+        illustrative_path = Path("/sys/bus/pci/devices/0000:00:02.0/hwmon/hwmon0/power1_max")
+        selected = [{"pci": "0000:00:02.0", "power_max_path": illustrative_path, "power_max_micro": 100000000, "power_rated_max_micro": 100000000}]
+        print("note: no Intel xe power interface was detected; illustrating with placeholder constraints because this is a dry run")
     plan = intel_power_cap_plan(getattr(args, "intel_power_cap", "90%"), selected or [])
     originals = {}
     for row in selected:
@@ -4423,11 +4569,6 @@ def initramfs_image_paths(boot_root=None, release=None):
         if path not in images and path.exists():
             images.append(path)
     return images
-
-
-def initramfs_image_path():
-    images = initramfs_image_paths()
-    return images[0] if images else None
 
 
 def ttm_in_initramfs(images=None):
@@ -4596,7 +4737,7 @@ def apply_amd_memory(dry_run, state, args):
         print("warning: no integrated/unified-memory AMD GPU was positively identified; TTM/GTT tuning is mainly useful on Ryzen APU unified-memory systems")
     remember_file_original(state, AMD_TTM_CONF)
     desired = amd_ttm_conf_text(pages)
-    if not dry_run and managed_text_file_matches(AMD_TTM_CONF, desired):
+    if managed_text_file_matches(AMD_TTM_CONF, desired):
         print("skip amdmem: persistent TTM pages_limit already matches the requested ceiling")
         return False
     included = ttm_in_initramfs()
@@ -4633,7 +4774,20 @@ def apply_time(dry_run, state):
         raise RuntimeError(f"{chrony_unit} is unavailable after installing chrony; refusing to change time configuration without service management")
     config_changed = False
     if dry_run:
-        print(f"+ disable rtcsync in {CHRONY_CONF}")
+        try:
+            dry_original = capture_file_original(CHRONY_CONF)[0]
+            dry_original = require_text_capture(dry_original, CHRONY_CONF) if dry_original is not None else None
+        except RuntimeError as exc:
+            print(f"note: could not inspect {CHRONY_CONF} in dry run: {exc}")
+            dry_original = None
+        if dry_original is None:
+            print(f"+ disable rtcsync in {CHRONY_CONF} after chrony is installed")
+        else:
+            dry_replacement = disable_rtcsync_text(dry_original)
+            if dry_replacement != dry_original:
+                write_change(CHRONY_CONF, dry_replacement, dry_run)
+            else:
+                print(f"skip {CHRONY_CONF}: rtcsync is already disabled")
         planned_snippets = []
         for snippet in chrony_rtcsync_snippets():
             try:
@@ -4764,18 +4918,14 @@ def gpu_locked_clocks(smi):
         return {}
     values = {}
     for parts in csv.reader(result.stdout.strip().splitlines()):
-        if len(parts) < 2:
+        if len(parts) != 3:
             continue
         index = numeric_field(parts[0])
         if index is None:
             continue
-        if len(parts) >= 3:
-            uuid = parts[1].strip()
-            clock_text = parts[2]
-            selector = uuid if NVIDIA_UUID_RE.fullmatch(uuid) else str(int(index))
-        else:
-            clock_text = parts[1]
-            selector = str(int(index))
+        uuid = parts[1].strip()
+        clock_text = parts[2]
+        selector = uuid if NVIDIA_UUID_RE.fullmatch(uuid) else str(int(index))
         clock_text = str(clock_text).strip()
         if clock_text.upper() in {"N/A", "[N/A]", "NA"}:
             clock = 0
@@ -4872,7 +5022,7 @@ def apply_gpu_uncapped(dry_run, state=None, gpu_index=None):
         disable_managed_unit(unit.name, dry_run)
         remove_path(unit, dry_run)
     run_change(["systemctl", "daemon-reload"], dry_run)
-    print("GPU clock cap removed; firmware, power, and thermal limits still apply")
+    print(("Dry run: would remove the GPU clock cap" if dry_run else "GPU clock cap removed") + "; firmware, power, and thermal limits still apply")
     return True
 
 
@@ -5393,7 +5543,7 @@ def apply_cpu_uncapped(dry_run, state, strict_validation=False):
     if failures:
         raise RuntimeError("CPU uncapped restore incomplete: " + "; ".join(failures))
     run_change(["systemctl", "daemon-reload"], dry_run)
-    print("CPU clock cap removed; governor is left unchanged")
+    print(("Dry run: would remove the CPU clock cap" if dry_run else "CPU clock cap removed") + "; governor is left unchanged")
     return True
 
 
@@ -5546,14 +5696,18 @@ def posix_ere_python_pattern(pattern):
     return "".join(output)
 
 
+def posix_ere_python_bytes(pattern):
+    return os.fsencode(posix_ere_python_pattern(pattern))
+
+
 try:
-    PREFER = re.compile(posix_ere_python_pattern(PREFER_TEXT), re.DOTALL) if PREFER_TEXT else None
+    PREFER = re.compile(posix_ere_python_bytes(PREFER_TEXT), re.DOTALL | re.ASCII) if PREFER_TEXT else None
 except re.error:
     PREFER = None
 try:
-    PROTECT = re.compile(posix_ere_python_pattern(PROTECT_TEXT), re.DOTALL)
+    PROTECT = re.compile(posix_ere_python_bytes(PROTECT_TEXT), re.DOTALL | re.ASCII)
 except re.error:
-    PROTECT = re.compile("systemd|sshd|dockerd|containerd|dbus|NetworkManager|pipewire|wireplumber|Xorg|Xwayland|gnome-shell|dgxgb10-memory")
+    PROTECT = re.compile(b"systemd|sshd|dockerd|containerd|dbus|NetworkManager|pipewire|wireplumber|Xorg|Xwayland|gnome-shell|dgxgb10-memory")
 
 
 def log(message):
@@ -5596,10 +5750,6 @@ def meminfo_values():
     except OSError:
         pass
     return values
-
-
-def meminfo_kb(name):
-    return meminfo_values().get(name, 0)
 
 
 def conservative_available(values):
@@ -5797,13 +5947,15 @@ class Reclaimer:
 
 def process_info(pid):
     try:
-        comm = Path(f"/proc/{pid}/comm").read_bytes().decode("utf-8", "replace").strip()
+        comm_bytes = Path(f"/proc/{pid}/comm").read_bytes().strip()
     except OSError:
         return None
+    comm = comm_bytes.decode("utf-8", "replace")
     try:
-        cmdline = Path(f"/proc/{pid}/cmdline").read_bytes()[:4096].replace(b"\\0", b" ").decode("utf-8", "replace").strip()
+        cmdline_bytes = Path(f"/proc/{pid}/cmdline").read_bytes()[:4096].replace(b"\\0", b" ").strip()
     except OSError:
-        cmdline = ""
+        cmdline_bytes = b""
+    cmdline = cmdline_bytes.decode("utf-8", "replace")
     values = {"VmRSS": 0, "VmSize": 0}
     try:
         for line in Path(f"/proc/{pid}/status").read_bytes().decode("utf-8", "replace").splitlines():
@@ -5816,7 +5968,7 @@ def process_info(pid):
         oom_adj = int(Path(f"/proc/{pid}/oom_score_adj").read_text().strip())
     except (OSError, ValueError):
         oom_adj = 0
-    return {"pid": pid, "comm": comm, "cmdline": cmdline, "rss": values["VmRSS"] * 1024, "vmsize": values["VmSize"] * 1024, "oom_adj": oom_adj, "start": process_start_time(pid)}
+    return {"pid": pid, "comm": comm, "cmdline": cmdline, "comm_bytes": comm_bytes, "cmdline_bytes": cmdline_bytes, "rss": values["VmRSS"] * 1024, "vmsize": values["VmSize"] * 1024, "oom_adj": oom_adj, "start": process_start_time(pid)}
 
 
 def process_start_time(pid):
@@ -5827,7 +5979,14 @@ def process_start_time(pid):
 
 
 def process_match_texts(info):
-    return tuple(text for text in (info.get("comm", ""), info.get("cmdline", "")) if text)
+    texts = []
+    for bytes_key, text_key in (("comm_bytes", "comm"), ("cmdline_bytes", "cmdline")):
+        value = info.get(bytes_key)
+        if value is None:
+            value = os.fsencode(info.get(text_key, ""))
+        if value:
+            texts.append(value)
+    return tuple(texts)
 
 
 def process_regex_matches(pattern, info):
@@ -6100,8 +6259,7 @@ def memory_watchdog_unit_text():
     python_path = root_owned_python3()
     if any(char.isspace() for char in python_path):
         raise RuntimeError(f"python3 path {python_path!r} contains whitespace and cannot be used safely in the watchdog service")
-    if any(not char.isprintable() for char in python_path) or "%" in python_path:
-        raise RuntimeError(f"python3 path {python_path!r} cannot be represented safely in the watchdog service")
+    python_path = validate_systemd_executable_path(python_path, "python3")
     return f"""[Unit]
 Description=DGX Spark/GB10 memory fragmentation and pressure watchdog
 Documentation=https://github.com/{REPO_SLUG}
@@ -6131,7 +6289,10 @@ def managed_text_file_matches(path, content, mode=0o644):
         stat_result = path.stat()
         if hasattr(os, "geteuid") and stat_result.st_uid not in {0, os.geteuid()}:
             return False
-        return stat_result.st_mode & 0o7777 == mode
+        actual_mode = stat_result.st_mode & 0o7777
+        if mode & 0o111 and not actual_mode & 0o111:
+            return False
+        return actual_mode & ~mode == 0
     except OSError:
         return False
 
@@ -6294,6 +6455,10 @@ def posix_ere_python_pattern(pattern):
     return "".join(output)
 
 
+def posix_ere_python_bytes(pattern):
+    return os.fsencode(posix_ere_python_pattern(pattern))
+
+
 def regex_interval_problem(pattern):
     in_class = False
     first = False
@@ -6327,6 +6492,77 @@ def regex_interval_problem(pattern):
     return ""
 
 
+def regex_has_repeated_quantifier(pattern):
+    in_class = False
+    first = False
+    escaped = False
+    previous_quantifier = False
+    index = 0
+    while index < len(pattern):
+        char = pattern[index]
+        if escaped:
+            escaped = False
+            previous_quantifier = False
+            index += 1
+            continue
+        if char == "\\":
+            if not in_class:
+                escaped = True
+            index += 1
+            continue
+        if in_class:
+            if first and char == "^":
+                index += 1
+                continue
+            if char == "]" and not first:
+                in_class = False
+            first = False
+            previous_quantifier = False
+            index += 1
+            continue
+        if char == "[":
+            in_class = True
+            first = True
+            previous_quantifier = False
+        elif char in "*+?":
+            if previous_quantifier:
+                return True
+            previous_quantifier = True
+        elif char == "{":
+            match = re.match(r"\{(\d+(?:,\d*)?|,\d*)\}", pattern[index:])
+            if match:
+                if previous_quantifier:
+                    return True
+                previous_quantifier = True
+                index += len(match.group(0))
+                continue
+            previous_quantifier = False
+        else:
+            previous_quantifier = False
+        index += 1
+    return False
+
+
+def regex_unescaped_escape_chars(text):
+    escaped = []
+    index = 0
+    while index < len(text):
+        if text[index] != "\\":
+            index += 1
+            continue
+        end = index
+        while end < len(text) and text[end] == "\\":
+            end += 1
+        if (end - index) % 2 and end < len(text):
+            escaped.append(text[end])
+        index = end
+    return escaped
+
+
+def regex_has_unescaped_escape(text, escaped_char):
+    return escaped_char in regex_unescaped_escape_chars(text)
+
+
 def validate_oom_regex(value, option):
     if value is None:
         return ""
@@ -6337,19 +6573,25 @@ def validate_oom_regex(value, option):
         raise SystemExit(f"error: {option} must be a single-line printable regex without whitespace, quotes, or percent signs")
     if re.search(r"\(\?", text):
         raise SystemExit(f"error: {option} must use POSIX ERE; Python/Perl-style constructs such as (?=...) are unsupported")
-    if re.search(r"\\(?:[0-9]|(?![bB])[A-Za-z])", text):
+    if any(char.isdigit() or (char.isalpha() and char not in {"b", "B"}) for char in regex_unescaped_escape_chars(text)):
         raise SystemExit(f"error: {option} must use POSIX ERE; backreferences and Python-only alphabetic escapes are unsupported")
+    if any(regex_has_unescaped_escape(text, char) for char in "<>`"):
+        raise SystemExit(f"error: {option} GNU word/buffer anchors such as \\<, \\>, and \\` are unsupported because earlyoom and the memory guard interpret them differently; use \\b where appropriate")
+    if regex_has_unescaped_escape(text, "B"):
+        raise SystemExit(f"error: {option} \\B is unsupported because GNU regex and Python regex differ at an empty process string; use a more explicit pattern")
     if re.search(r"\[\[:|\[\[\.|\[\[=", text):
         raise SystemExit(f"error: {option} POSIX character classes such as [[:alpha:]] are unsupported because Python regex does not implement them")
-    if re.search(r"(?:[*+?]|\{\d+(?:,\d*)?\})[?+]", text):
-        raise SystemExit(f"error: {option} lazy or possessive quantifiers are unsupported because earlyoom and the memory guard use different regex engines")
+    if regex_has_repeated_quantifier(text):
+        raise SystemExit(f"error: {option} repeated, lazy, or possessive quantifiers are unsupported because earlyoom and the memory guard use different regex engines")
     if regex_backslash_in_character_class(text):
         raise SystemExit(f"error: {option} backslashes inside bracket expressions are unsupported because earlyoom and the memory guard interpret them differently")
     interval_problem = regex_interval_problem(text)
     if interval_problem:
         raise SystemExit(f"error: {option} has a {interval_problem}; use an escaped literal brace or a POSIX-valid interval")
     try:
-        re.compile(posix_ere_python_pattern(text), re.DOTALL)
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", FutureWarning)
+            re.compile(posix_ere_python_bytes(text), re.DOTALL | re.ASCII)
     except re.error as exc:
         raise SystemExit(f"error: invalid {option} regex: {exc}") from exc
     return text
@@ -6562,7 +6804,7 @@ def oom_protection_dropin_text(unit):
 
 
 def systemd_environment_line(name, value):
-    escaped = str(value).replace("\\", "\\\\").replace('"', '\\"')
+    escaped = str(value).replace("%", "%%").replace("\\", "\\\\").replace('"', '\\"')
     return f'Environment="{name}={escaped}"'
 
 
@@ -6734,7 +6976,8 @@ def apply_storage(kb, device, dry_run, state, strict=False):
     if not conf_changed and not runtime_changed:
         print(f"skip storage: {name} readahead is already {kb} KiB and persistent")
         return False
-    print(f"+ set {sysfs} to {kb} KiB")
+    if runtime_changed:
+        print(f"+ set {sysfs} to {kb} KiB")
     if runtime_changed and not dry_run:
         if not sysfs.exists():
             raise RuntimeError(f"{sysfs} does not exist")
@@ -6789,8 +7032,8 @@ def write_display_request(payload, dry_run):
     immutable = display_request_immutable()
     if not dry_run and existed and immutable is None:
         raise RuntimeError(f"could not inspect immutable flag on {DISPLAY_REQUEST}; refusing an unsafe EFI write")
-    unlock = not dry_run and existed and bool(immutable)
-    if dry_run or unlock:
+    unlock = existed and bool(immutable)
+    if unlock:
         result = run_change(["chattr", "-i", str(DISPLAY_REQUEST)], dry_run, check=False)
         if not dry_run and result.returncode:
             raise RuntimeError(f"could not clear immutable flag on {DISPLAY_REQUEST}")
@@ -6806,13 +7049,13 @@ def write_display_request(payload, dry_run):
         except (OSError, RuntimeError) as exc:
             write_error = exc
     finally:
-        if dry_run or unlock:
+        if unlock:
             result = run_change(["chattr", "+i", str(DISPLAY_REQUEST)], dry_run, check=False)
             if not dry_run and result.returncode:
                 relock_error = RuntimeError(f"EFI display request was written but could not be relocked; run: sudo chattr +i {DISPLAY_REQUEST}")
-    if not dry_run and not existed and DISPLAY_REQUEST.exists():
+    if not existed and (dry_run or DISPLAY_REQUEST.exists()):
         result = run_change(["chattr", "+i", str(DISPLAY_REQUEST)], dry_run, check=False)
-        if result.returncode:
+        if not dry_run and result.returncode:
             relock_error = RuntimeError(f"EFI display request was written but could not be relocked; run: sudo chattr +i {DISPLAY_REQUEST}")
     if write_error is not None:
         if relock_error is not None:
@@ -6823,26 +7066,27 @@ def write_display_request(payload, dry_run):
 
 def remove_display_request(dry_run):
     print(f"+ remove {DISPLAY_REQUEST}")
-    if dry_run or not DISPLAY_REQUEST.exists():
+    if not DISPLAY_REQUEST.exists():
         return
     immutable = display_request_immutable()
-    if immutable is None:
+    if not dry_run and immutable is None:
         raise RuntimeError(f"could not inspect immutable flag on {DISPLAY_REQUEST}; refusing an unsafe EFI delete")
     unlock = bool(immutable)
     if unlock:
         result = run_change(["chattr", "-i", str(DISPLAY_REQUEST)], dry_run, check=False)
-        if result.returncode:
+        if not dry_run and result.returncode:
             raise RuntimeError(f"could not clear immutable flag on {DISPLAY_REQUEST}")
     unlink_error = None
     relock_error = None
     try:
-        DISPLAY_REQUEST.unlink()
+        if not dry_run:
+            DISPLAY_REQUEST.unlink()
     except OSError as exc:
         unlink_error = RuntimeError(f"could not remove {DISPLAY_REQUEST}: {exc}")
     finally:
-        if unlock and DISPLAY_REQUEST.exists():
+        if unlock and (dry_run or DISPLAY_REQUEST.exists()):
             result = run_change(["chattr", "+i", str(DISPLAY_REQUEST)], dry_run, check=False)
-            if result.returncode:
+            if not dry_run and result.returncode:
                 relock_error = RuntimeError(f"EFI display request could not be relocked; run: sudo chattr +i {DISPLAY_REQUEST}")
     if unlink_error is not None:
         if relock_error is not None:
@@ -6898,7 +7142,7 @@ def headless_fan_check(dry_run, force, strict_validation=False):
 def apply_headless(dry_run, state, force=False, strict_validation=False):
     current_result = probe(["systemctl", "get-default"])
     current = current_result.stdout.strip()
-    if not dry_run and (current_result.returncode or not current):
+    if (not dry_run or strict_validation) and (current_result.returncode or not current):
         raise RuntimeError("could not read the current systemd default target; rollback would be incomplete")
     if current == "multi-user.target":
         print("skip headless: systemd already boots to multi-user.target")
@@ -7031,9 +7275,21 @@ def cppc_epp_rows(cpu_root=Path("/sys/devices/system/cpu")):
     return [{"path": path, "value": sysfs_int(path)} for path in cppc_epp_paths(cpu_root)]
 
 
-def cppc_auto_selection_enabled(mode=None):
+CPPC_AUTO_SEL_ENABLED_VALUES = frozenset({"y", "yes", "1", "2", "3", "true", "on", "enabled", "performance", "balance_performance", "balance-performance", "default_epp"})
+CPPC_AUTO_SEL_DISABLED_VALUES = frozenset({"n", "no", "0", "false", "off", "disabled"})
+
+
+def cppc_auto_sel_mode_state(mode=None):
     text = str(cppc_mode() if mode is None else mode or "").strip().lower()
-    return text in {"y", "yes", "1", "true", "on", "enabled", "performance", "balance_performance", "balance-performance", "default_epp"}
+    if text in CPPC_AUTO_SEL_ENABLED_VALUES:
+        return True
+    if text in CPPC_AUTO_SEL_DISABLED_VALUES:
+        return False
+    return None
+
+
+def cppc_auto_selection_enabled(mode=None):
+    return cppc_auto_sel_mode_state(mode) is True
 
 
 def cppc_epp_available():
@@ -7121,19 +7377,20 @@ def thp_conf_content(mode="never"):
 
 def apply_thp(dry_run, state, args=None):
     mode = parse_thp_mode(getattr(args, "thp_mode", "never") if args is not None else "never")
+    strict = bool(getattr(args, "strict_validation", False)) if args is not None else False
     defrag = thp_defrag_for_mode(mode)
     paths = (("thp_enabled", THP_ENABLED_PATH, mode), ("thp_defrag", THP_DEFRAG_PATH, defrag))
     available = []
     for key, path, desired in paths:
-        if path.exists() or dry_run:
+        if path.exists() or (dry_run and not strict):
             available.append((key, path, desired))
     if not available:
         print("skip THP experiment: transparent hugepage sysfs controls are unavailable")
         return False
-    if len(available) != len(paths) and not dry_run:
+    if len(available) != len(paths) and (not dry_run or strict):
         missing = [str(path) for _key, path, _desired in paths if not path.exists()]
         raise RuntimeError("transparent hugepage sysfs controls are incomplete; refusing a partial THP experiment (missing: " + ", ".join(missing) + ")")
-    if not dry_run:
+    if not dry_run or strict:
         unreadable = []
         unknown = []
         for _key, path, _desired in available:
@@ -7200,7 +7457,7 @@ def apply_driver(mode, dry_run, state):
     if conflicts and not dry_run:
         raise SystemExit("error: conflicting NVIDIA coherent-memory configuration exists in " + ", ".join(str(path) for path in conflicts))
     if mode == "driver":
-        if not path_lexists(COHERENT_CONF) and not dry_run and file_original_key(COHERENT_CONF) not in (state or {}).get("originals", {}):
+        if not path_lexists(COHERENT_CONF) and file_original_key(COHERENT_CONF) not in (state or {}).get("originals", {}):
             print("coherent memory mode is already the driver default; no managed file to remove")
             return False
         if not initramfs_regen_command() and not dry_run:
@@ -7213,7 +7470,7 @@ def apply_driver(mode, dry_run, state):
         print("note: verify after reboot with: grep CoherentGPUMemoryMode /proc/driver/nvidia/params")
         return True
     refuse_unmanaged_modprobe_config(COHERENT_CONF, dry_run)
-    if not dry_run and managed_text_file_matches(COHERENT_CONF, coherent_conf_content()):
+    if managed_text_file_matches(COHERENT_CONF, coherent_conf_content()):
         state_text = "already numa" if coherent_mode() == "numa" else "persistent and waiting for reboot"
         print(f"coherent memory mode is {state_text}; no initramfs regeneration needed")
         return False
@@ -7229,11 +7486,12 @@ def apply_driver(mode, dry_run, state):
 
 def apply_cppc(dry_run, state):
     mode = cppc_mode()
-    runtime_enabled = mode in {"Y", "1"}
+    runtime_state = cppc_auto_sel_mode_state(mode)
+    runtime_enabled = runtime_state is True
     if mode is None:
         print("skip cppc: this kernel does not expose auto_sel_mode; update to DGX OS 7.6 or newer")
         return False
-    if mode not in {"N", "0", "Y", "1"}:
+    if runtime_state is None:
         print(f"skip cppc: unexpected auto_sel_mode value {mode!r}")
         return False
     if module_builtin_in_kernel("cppc_cpufreq") and not dry_run:
@@ -7243,7 +7501,7 @@ def apply_cppc(dry_run, state):
         raise SystemExit("error: conflicting cppc_cpufreq auto_sel_mode configuration exists in " + ", ".join(str(path) for path in conflicts))
     refuse_unmanaged_modprobe_config(CPPC_CONF, dry_run)
     content = cppc_conf_content()
-    if not dry_run and managed_text_file_matches(CPPC_CONF, content):
+    if managed_text_file_matches(CPPC_CONF, content):
         state_text = "already enabled" if runtime_enabled else "persistent and waiting for reboot"
         print(f"cppc auto_sel_mode is {state_text}; no initramfs regeneration needed")
         return False
@@ -7519,7 +7777,7 @@ def apply_docker(dry_run, state):
 def wifi_interfaces():
     if not shutil.which("nmcli"):
         return []
-    result = probe(["nmcli", "-t", "-f", "DEVICE,TYPE", "device"])
+    result = probe(["nmcli", "-t", "-f", "DEVICE,TYPE", "device"], timeout=3)
     interfaces = []
     for line in result.stdout.splitlines():
         parts = line.split(":")
@@ -7564,7 +7822,7 @@ def reapply_wifi_interfaces(dry_run):
 def apply_wifi(dry_run, state, args=None):
     mode = parse_wifi_power(getattr(args, "wifi_power", "off"))
     interfaces = wifi_interfaces()
-    if not interfaces and not dry_run:
+    if not interfaces:
         print("skip Wi-Fi power-save tuning: no NetworkManager Wi-Fi interface detected")
         return False
     desired = wifi_powersave_text(mode)
@@ -7796,7 +8054,8 @@ def apply_kdump(dry_run, state):
 
 
 def canonical_name(name):
-    return ALIASES.get(name, name)
+    text = str(name).strip().lower()
+    return ALIASES.get(text, text)
 
 
 def core_targets(args=None):
@@ -7816,18 +8075,24 @@ def expand_targets(targets, args=None):
         return list(setup_targets)
     expanded = []
     for raw in targets:
-        name = canonical_name(raw)
-        if name == "all":
-            raise SystemExit("error: `all` is ambiguous because optional targets have incompatible safety/parameter requirements; use `setup` or list targets explicitly")
-        if name in {"setup", "recommended"}:
-            expanded.extend(setup_targets)
-        elif name == "core":
-            expanded.extend(core_targets(args))
-        elif name in SIMPLE_TWEAKS:
-            expanded.append(name)
-        else:
-            choices = sorted(SIMPLE_TWEAKS | {"setup", "core", "recommended"})
-            raise SystemExit(f"error: unknown tweak {raw!r}; choices: {', '.join(choices)}")
+        parts = [part.strip() for part in str(raw).split(",")]
+        if any(not part for part in parts):
+            raise SystemExit("error: target lists must not contain empty entries")
+        for part in parts:
+            name = canonical_name(part)
+            if name == "all":
+                raise SystemExit("error: `all` is ambiguous because optional targets have incompatible safety/parameter requirements; use `setup` or list targets explicitly")
+            if name in {"setup", "recommended"}:
+                expanded.extend(setup_targets)
+            elif name == "core":
+                expanded.extend(core_targets(args))
+            elif name in SIMPLE_TWEAKS:
+                expanded.append(name)
+            else:
+                choices = sorted(SIMPLE_TWEAKS | {"setup", "core", "recommended"})
+                close = difflib.get_close_matches(name.lower(), choices, n=1, cutoff=0.6)
+                hint = f"; did you mean {close[0]!r}?" if close else ""
+                raise SystemExit(f"error: unknown tweak {part!r}{hint}; choices: {', '.join(choices)}")
     return list(dict.fromkeys(expanded))
 
 
@@ -7851,7 +8116,11 @@ def apply_skips(targets, skips, keep_desktop=False):
         skipped.add("headless")
     unknown = skipped - SIMPLE_TWEAKS
     if unknown:
-        raise SystemExit("error: unknown --skip name(s): " + ", ".join(sorted(unknown)))
+        hints = []
+        for name in sorted(unknown):
+            close = difflib.get_close_matches(name, sorted(SIMPLE_TWEAKS), n=1, cutoff=0.6)
+            hints.append(f"{name} (did you mean {close[0]!r}?)" if close else name)
+        raise SystemExit("error: unknown --skip name(s): " + ", ".join(hints))
     return [target for target in targets if target not in skipped]
 
 
@@ -7901,10 +8170,16 @@ def services_affected_text(args):
     return ", ".join(groups)
 
 
-TOKEN_RATE_LABEL_RE = re.compile(r"(?:tokens?[_ -]*(?:per[_ -]*sec(?:ond)?|/s(?:ec)?)|tok/s(?:ec)?)(?!\w)\s*[:=]?\s*([0-9]+(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?)", re.IGNORECASE)
-TOKEN_RATE_JSON_RE = re.compile(r'"(?:tokens_per_second|tokens_per_sec|decode_tokens_per_second|tps)"\s*:\s*([0-9]+(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?)', re.IGNORECASE)
-TOKEN_RATE_NUMBER_RE = re.compile(r"([0-9]+(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?)\s*(?:tokens?/s(?:ec)?|tok/s(?:ec)?|tokens?\s+per\s+sec(?:ond)?)(?!\w)", re.IGNORECASE)
+TOKEN_RATE_VALUE_PATTERN = r"[0-9]{1,3}(?:,[0-9]{3})+(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?|[0-9]+(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?"
+TOKEN_RATE_VALUE_RE = r"(?<![\w.,])(" + TOKEN_RATE_VALUE_PATTERN + r")(?![\w.]|,\d)"
+TOKEN_RATE_LABEL_RE = re.compile(r"(?:tokens?[_ -]*(?:per[_ -]*sec(?:ond)?|/s(?:ec)?)|tok/s(?:ec)?)(?!\w)\s*[:=]?\s*" + TOKEN_RATE_VALUE_RE, re.IGNORECASE)
+TOKEN_RATE_JSON_RE = re.compile(r'"(?:tokens_per_second|tokens_per_sec|decode_tokens_per_second|tps)"\s*:\s*' + TOKEN_RATE_VALUE_RE, re.IGNORECASE)
+TOKEN_RATE_NUMBER_RE = re.compile(TOKEN_RATE_VALUE_RE + r"\s*(?:tokens?/s(?:ec)?|tok/s(?:ec)?|tokens?\s+per\s+sec(?:ond)?)(?!\w)", re.IGNORECASE)
 BENCHMARK_DELAYED_TARGETS = {"time", "display", "headless", "driver", "cppc", "amdmem", "kdump", "protect", "firmware"}
+
+
+def token_rate_numeric_field(value):
+    return numeric_field(str(value).replace(",", ""))
 
 
 def parse_explicit_tokens_per_second(text):
@@ -7923,7 +8198,7 @@ def parse_explicit_tokens_per_second(text):
         for pattern in (TOKEN_RATE_JSON_RE, TOKEN_RATE_LABEL_RE, TOKEN_RATE_NUMBER_RE):
             match = pattern.search(line)
             if match:
-                value = numeric_field(match.group(1))
+                value = token_rate_numeric_field(match.group(1))
                 if value is not None and value > 0:
                     return value
     return None
@@ -7935,8 +8210,8 @@ def parse_tokens_per_second(text):
         return explicit
     lines = [line.strip() for line in str(text or "").splitlines() if line.strip()]
     for line in reversed(lines):
-        if re.fullmatch(r"[0-9]+(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?", line):
-            value = numeric_field(line)
+        if re.fullmatch(TOKEN_RATE_VALUE_PATTERN, line):
+            value = token_rate_numeric_field(line)
             if value is not None and value > 0:
                 return value
     return None
@@ -8055,7 +8330,7 @@ def nvidia_load_metrics(smi):
             continue
         rows = {}
         for parts in csv.reader(result.stdout.strip().splitlines()):
-            if len(parts) < len(keys):
+            if len(parts) != len(keys):
                 continue
             index = numeric_field(parts[0])
             if index is None:
@@ -8611,15 +8886,34 @@ def review_messages(targets, args, cluster_mode=False):
         if mode == "always":
             warning("THP always is the highest-risk mode: it can increase latency, fragmentation, and memory pressure")
     if "power" in targets:
-        warning("GPU power limits persist across reboots through systemd until reset; they are board/workload-specific and the 90% starting point is not evidence-backed")
+        warning("GPU power limits persist across reboots through systemd until reset; they are board/workload-specific and no single value is evidence-backed as universal")
     if "macgpu" in targets:
-        warning("macgpu can starve macOS/applications of memory if set too high; it resets at reboot")
+        mac_gpu_value = str(getattr(args, "mac_gpu_limit", "80%")).strip().lower()
+        if mac_gpu_value in {"default", "automatic", "0"}:
+            warning("macgpu default returns the GPU wired-memory limit to automatic macOS management until reboot")
+        else:
+            warning("macgpu can starve macOS/applications of memory if set too high; it resets at reboot")
     if "macpower" in targets:
-        warning("macpower can increase heat, fan noise, and charger power use")
+        mac_mode = parse_mac_power(getattr(args, "mac_power", "high"))
+        if mac_mode == 2:
+            warning("macpower High Power mode can increase heat, fan noise, and charger power use")
+        elif mac_mode == 1:
+            warning("macpower Low Power mode can substantially reduce sustained LLM throughput")
     if "macheadless" in targets:
         warning("macheadless disables automatic system sleep on charger and can increase idle energy use; newer supported Macs may start whenever power is connected, and FileVault/login plus SSH access remain user-owned")
     if "amdpower" in targets:
-        warning("amdpower forces higher AMD GPU power/clocks and normally resets at reboot")
+        amd_mode = parse_amd_power(getattr(args, "amd_power", "high"))
+        if amd_mode == "high":
+            warning("amdpower high forces higher AMD GPU power/clocks and normally resets at reboot")
+        elif amd_mode == "low":
+            warning("amdpower low forces lower AMD GPU clocks/power, can sharply reduce inference speed, and normally resets at reboot")
+        else:
+            warning("amdpower auto restores driver-managed clocks/power and may reproduce the low fabric-clock slowdown on affected systems")
+    if "wifi" in targets:
+        if parse_wifi_power(getattr(args, "wifi_power", "off")) == "on":
+            warning("Wi-Fi power saving can increase latency or reduce throughput; interface/driver support varies")
+        else:
+            warning("Disabling Wi-Fi power saving favours latency/throughput but can increase idle power use")
     if "amdpowercap" in targets:
         warning("amdpowercap can sharply reduce prompt-processing speed if set too low; it normally resets at reboot")
     if "amdmem" in targets:
@@ -8631,7 +8925,10 @@ def review_messages(targets, args, cluster_mode=False):
     if "cppcepp" in targets:
         warning("cppcepp can reduce CPU frequency/inference responsiveness at higher values; it normally resets at reboot")
     if "gpu" in targets and planned_hardware_kind(args) == "nvidia-pcie":
-        warning("PCIe GPU clock ceilings persist across reboots through systemd until reset and remove burst boost")
+        if str(getattr(args, "gpu", "")).strip().lower() == "uncapped":
+            warning("Removing PCIe GPU clock ceilings restores burst boost but can increase heat, power use, and fan noise")
+        else:
+            warning("PCIe GPU clock ceilings persist across reboots through systemd until reset and remove burst boost")
     if "driver" in targets or "cppc" in targets:
         warning("Driver/CPPC experiments regenerate initramfs and need reboot")
     if "firmware" in targets:
@@ -8764,6 +9061,8 @@ def configure_interactive_target(args):
     if entered.lower() == "cluster":
         args.host = None
         args.cluster = True
+        args.cluster_hosts = None
+        args.hosts = None
         clear_remote_passwords(args)
         clear_remote_probe(args)
         args.target_prepared = False
@@ -8919,6 +9218,26 @@ def nvidia_persistence_available(args):
     return available
 
 
+def wifi_power_copy(mode):
+    if mode == "on":
+        return "Saves Wi-Fi idle energy", "Can increase latency or reduce throughput; driver support varies", "Enable Wi-Fi power saving?"
+    return "Favours Wi-Fi latency and throughput", "Can increase idle power use", "Keep Wi-Fi power saving disabled?"
+
+
+def wifi_tuning_available(args):
+    remote_info = getattr(args, "remote_probe_info", {}) if getattr(args, "host", None) else {}
+    cache_key = (getattr(args, "host", None) or "", bool(remote_info), bool(remote_info.get("wifi")))
+    cached = getattr(args, "_wifi_capability", None)
+    if cached and cached[0] == cache_key:
+        return cached[1]
+    if getattr(args, "host", None):
+        available = bool(remote_info.get("wifi", True))
+    else:
+        available = platform.system() == "Linux" and bool(wifi_interfaces())
+    args._wifi_capability = (cache_key, available)
+    return available
+
+
 def choice_specs(args):
     specs = [
         {
@@ -8960,7 +9279,7 @@ def choice_specs(args):
             "tier": "Optional access",
             "tier_icon": "○",
             "why": "server/SSH only",
-            "benefit": "Frees memory and idle power",
+            "benefit": "Frees memory and reduces idle power",
             "tradeoff": "No graphical desktop; local terminal/SSH remain available",
             "question": "Run headless?",
             "value": "multi-user.target",
@@ -8984,12 +9303,25 @@ def choice_specs(args):
             "tier_icon": "○",
             "why": "saves memory/idle power",
             "benefit": {"basic": "Lowest risk; least savings", "standard": "Balanced debloat; firmware checks stay", "extended": "Maximum debloat; more breakage"}.get(args.services, "Balanced debloat; firmware checks stay"),
-            "tradeoff": "Bluetooth, printing, snaps stop; firmware metadata refresh stays enabled",
+            "tradeoff": services_affected_text(args) + " stop; firmware metadata refresh stays enabled",
             "question": "Disable idle services?",
             "value": args.services,
             "default": False,
         },
+        {
+            "key": "wifi",
+            "title": "Wi-Fi Power Policy",
+            "tier": "Optional efficiency",
+            "tier_icon": "○",
+            "why": "latency versus idle energy",
+            "benefit": wifi_power_copy(parse_wifi_power(getattr(args, "wifi_power", "off")))[0],
+            "tradeoff": wifi_power_copy(parse_wifi_power(getattr(args, "wifi_power", "off")))[1],
+            "question": wifi_power_copy(parse_wifi_power(getattr(args, "wifi_power", "off")))[2],
+            "value": "Power-save on" if parse_wifi_power(getattr(args, "wifi_power", "off")) == "on" else "Power-save off",
+            "default": False,
+        },
     ]
+    specs = [spec for spec in specs if spec["key"] != "wifi" or wifi_tuning_available(args)]
     kind = planned_hardware_kind(args)
     if kind == "nvidia-pcie":
         pcie_specs = [
@@ -9007,10 +9339,10 @@ def choice_specs(args):
         ]
         if not nvidia_persistence_available(args):
             pcie_specs = []
-        pcie_specs.extend(spec for spec in specs if spec["key"] in {"headless", "services"})
+        pcie_specs.extend(spec for spec in specs if spec["key"] in {"headless", "services", "wifi"})
         return pcie_specs
     if kind == "linux-generic":
-        return [spec for spec in specs if spec["key"] in {"headless", "services"}]
+        return [spec for spec in specs if spec["key"] in {"headless", "services", "wifi"}]
     if kind == "apple-silicon":
         remote_info = getattr(args, "remote_probe_info", {}) if getattr(args, "host", None) else {}
         available = bool(remote_info.get("mac_headless")) if getattr(args, "host", None) else mac_headless_supported()
@@ -9035,16 +9367,73 @@ def choice_specs(args):
     return specs
 
 
+def thp_mode_copy(mode):
+    benefit = {
+        "never": "May reduce transparent-hugepage fragmentation and allocation stalls",
+        "madvise": "Lets applications opt into hugepages without globally forcing them",
+        "always": "Can improve selected large-allocation workloads when hugepages help",
+    }[mode]
+    tradeoff = {
+        "never": "Can reduce large-copy bandwidth or increase page-table overhead in workloads that benefit from hugepages",
+        "madvise": "Applications that do not opt in see little benefit; results remain workload-dependent",
+        "always": "High risk: can increase allocation latency, fragmentation, and memory pressure",
+    }[mode]
+    return benefit, tradeoff
+
+
+def mac_power_mode_copy(mode):
+    benefit = {
+        0: "Lets macOS balance sustained performance and energy use automatically",
+        1: "Reduces charger energy use, heat, and fan noise when idle or under load",
+        2: "High Power mode can dramatically improve sustained LLM throughput on supported Macs",
+    }[mode]
+    tradeoff = {
+        0: "No guaranteed maximum sustained performance; unsupported models may reject explicit modes",
+        1: "Can substantially reduce sustained LLM throughput; unsupported models may reject it",
+        2: "More heat, fan noise, and power use; unsupported models may reject it",
+    }[mode]
+    return benefit, tradeoff
+
+
+def amd_power_mode_copy(mode):
+    benefit = {
+        "auto": "Restores driver-managed dynamic clocks/power for idle energy savings",
+        "low": "Forces lower GPU clocks/power to reduce energy, heat, and fan noise",
+        "high": "Can roughly double generation throughput on affected Strix Point iGPU systems",
+    }[mode]
+    tradeoff = {
+        "auto": "May reproduce the low fabric-clock slowdown seen on affected Strix Point systems",
+        "low": "Can sharply reduce inference speed even when the workload needs more performance",
+        "high": "Forces clocks/power high; more heat, fan noise, idle power, and battery drain",
+    }[mode]
+    return benefit, tradeoff
+
+
+def linux_power_mode_copy(mode):
+    benefit = {
+        "power-saver": "Reduces CPU/platform energy use, heat, and fan noise when idle or under load",
+        "balanced": "Keeps distribution-managed dynamic performance/energy balance",
+        "performance": "Can avoid severe prompt/generation slowdowns caused by power-saver CPU/platform policy",
+    }[mode]
+    tradeoff = {
+        "power-saver": "Can severely reduce prompt/generation speed; desktop/OS policy may retake ownership",
+        "balanced": "Does not guarantee maximum inference performance; desktop/OS policy may retake ownership",
+        "performance": "More power, heat, fan noise, and battery drain; desktop/OS policy may retake ownership",
+    }[mode]
+    return benefit, tradeoff
+
+
 def experimental_choice_specs(args):
     if cluster_batch_requested(args):
         # Cluster hosts can differ; explicit CLI targets still get per-host green-light validation.
         return []
+    initial_thp_benefit, initial_thp_tradeoff = thp_mode_copy(parse_thp_mode(getattr(args, "thp_mode", "never")))
     specs = [
         {
             "key": "thp",
             "title": "Transparent Hugepage Mode",
-            "benefit": "May reduce memory fragmentation and allocation-pressure stalls",
-            "tradeoff": "Can reduce large-copy bandwidth and regress some AI workloads",
+            "benefit": initial_thp_benefit,
+            "tradeoff": initial_thp_tradeoff,
             "question": f"Enable experimental transparent hugepage {getattr(args, 'thp_mode', 'never')} mode?",
             "value": str(getattr(args, "thp_mode", "never")),
             "default": False,
@@ -9153,33 +9542,26 @@ def experimental_choice_specs(args):
     if kind == "apple-silicon":
         apple_specs = []
         if macgpu_available:
+            mac_gpu_value = str(getattr(args, "mac_gpu_limit", "80%"))
+            mac_gpu_default = mac_gpu_value.strip().lower() in {"default", "automatic", "0"}
             apple_specs.append(
                 {
                     "key": "macgpu",
                     "title": "Apple GPU Memory Limit",
-                    "benefit": "Can let larger models stay GPU-resident instead of splitting to slower CPU memory",
-                    "tradeoff": "Takes memory from macOS/applications; too high can cause pressure, swap, slow loads, or instability",
-                    "question": f"Raise the Apple GPU wired-memory limit to {getattr(args, 'mac_gpu_limit', '80%')} until reboot?",
-                    "value": str(getattr(args, "mac_gpu_limit", "80%")),
+                    "benefit": "Restores automatic macOS GPU memory management" if mac_gpu_default else "Can let larger models stay GPU-resident instead of splitting to slower CPU memory",
+                    "tradeoff": "May reduce maximum model residency compared with a raised limit" if mac_gpu_default else "Takes memory from macOS/applications; too high can cause pressure, swap, slow loads, or instability",
+                    "question": "Return the Apple GPU wired-memory limit to the automatic default until reboot?" if mac_gpu_default else f"Raise the Apple GPU wired-memory limit to {mac_gpu_value} until reboot?",
+                    "value": mac_gpu_value,
                     "default": False,
                     "experimental": True,
                     "evidence": "Apple MLX documents the sysctl; Ollama/llama.cpp measurements show model residency improves, but it is undocumented macOS behaviour",
                     "short_evidence": "measured, undocumented",
-                    "risk": "Immediate memory-pressure change; resets at reboot",
+                    "risk": "Immediate memory-pressure change; resets at reboot" if not mac_gpu_default else "Immediate restoration of automatic memory management; reboot also resets it",
                 }
             )
         if macpower_available:
             mac_mode = parse_mac_power(getattr(args, "mac_power", "high"))
-            mac_benefit = {
-                0: "Lets macOS balance sustained performance and energy use automatically",
-                1: "Reduces charger energy use, heat, and fan noise when idle or under load",
-                2: "High Power mode can dramatically improve sustained LLM throughput on supported Macs",
-            }[mac_mode]
-            mac_tradeoff = {
-                0: "No guaranteed maximum sustained performance; unsupported models may reject explicit modes",
-                1: "Can substantially reduce sustained LLM throughput; unsupported models may reject it",
-                2: "More heat, fan noise, and power use; unsupported models may reject it",
-            }[mac_mode]
+            mac_benefit, mac_tradeoff = mac_power_mode_copy(mac_mode)
             apple_specs.append(
                 {
                     "key": "macpower",
@@ -9197,13 +9579,14 @@ def experimental_choice_specs(args):
             )
         return apple_specs
     if kind == "nvidia-pcie":
+        gpu_uncapped = str(args.gpu).lower() == "uncapped"
         gpu_clock = {
             "key": "gpu",
             "title": "GPU Clock Ceiling",
-            "benefit": "May improve efficiency or benchmark consistency on memory-bandwidth-bound inference",
-            "tradeoff": "Can reduce peak speed or increase idle power; optimum is board/workload-specific",
-            "question": "Remove the GPU clock ceiling experimentally?" if str(args.gpu).lower() == "uncapped" else f"Enable an experimental GPU clock ceiling at {args.gpu} MHz?",
-            "value": "Uncapped" if str(args.gpu).lower() == "uncapped" else str(args.gpu),
+            "benefit": "Restores the full boost-clock range and peak burst speed" if gpu_uncapped else "May improve efficiency or benchmark consistency on memory-bandwidth-bound inference",
+            "tradeoff": "Can increase heat, power use, and fan noise; sustained throughput may remain memory-bound" if gpu_uncapped else "Can reduce peak speed or increase idle power; optimum is board/workload-specific",
+            "question": "Remove the GPU clock ceiling experimentally?" if gpu_uncapped else f"Enable an experimental GPU clock ceiling at {args.gpu} MHz?",
+            "value": "Uncapped" if gpu_uncapped else str(args.gpu),
             "default": False,
             "experimental": True,
             "evidence": "Vendor-supported mechanism; local-LLM benefit evidence is measured but conflicting",
@@ -9243,16 +9626,7 @@ def experimental_choice_specs(args):
         )
     if linux_kind and linuxpower_available:
         linux_mode = parse_linux_power(getattr(args, "linux_power", "performance"))
-        linux_benefit = {
-            "power-saver": "Reduces CPU/platform energy use, heat, and fan noise when idle or under load",
-            "balanced": "Keeps distribution-managed dynamic performance/energy balance",
-            "performance": "Can avoid severe prompt/generation slowdowns caused by power-saver CPU/platform policy",
-        }[linux_mode]
-        linux_tradeoff = {
-            "power-saver": "Can severely reduce prompt/generation speed; desktop/OS policy may retake ownership",
-            "balanced": "Does not guarantee maximum inference performance; desktop/OS policy may retake ownership",
-            "performance": "More power, heat, fan noise, and battery drain; desktop/OS policy may retake ownership",
-        }[linux_mode]
+        linux_benefit, linux_tradeoff = linux_power_mode_copy(linux_mode)
         chosen.append(
             {
                 "key": "linuxpower",
@@ -9286,16 +9660,7 @@ def experimental_choice_specs(args):
         )
     if linux_kind and amd_power_available:
         amd_mode = parse_amd_power(getattr(args, "amd_power", "high"))
-        amd_benefit = {
-            "auto": "Restores driver-managed dynamic clocks/power for idle energy savings",
-            "low": "Forces lower GPU clocks/power to reduce energy, heat, and fan noise",
-            "high": "Can roughly double generation throughput on affected Strix Point iGPU systems",
-        }[amd_mode]
-        amd_tradeoff = {
-            "auto": "May reproduce the low fabric-clock slowdown seen on affected Strix Point systems",
-            "low": "Can sharply reduce inference speed even when the workload needs more performance",
-            "high": "Forces clocks/power high; more heat, fan noise, idle power, and battery drain",
-        }[amd_mode]
+        amd_benefit, amd_tradeoff = amd_power_mode_copy(amd_mode)
         chosen.append(
             {
                 "key": "amdpower",
@@ -9370,8 +9735,10 @@ def wizard_customise_value(args, key):
         "oom": (f"OOM policy[,term MiB,kill MiB] [{getattr(args, 'oom_policy', 'backstop')}]", getattr(args, "oom_policy", "backstop")),
         "display": (f"display memory auto/0.5/1/2/4 [{args.display}]", str(args.display)),
         "services": (f"service level basic/standard/extended [{args.services}]", args.services),
+        "wifi": (f"Wi-Fi power saving on/off [{getattr(args, 'wifi_power', 'off')}]", str(getattr(args, "wifi_power", "off"))),
         "power": (f"GPU power watts or percent [{getattr(args, 'power_limit', '90%')}]", str(getattr(args, "power_limit", "90%"))),
         "thp": (f"THP mode never/madvise/always [{getattr(args, 'thp_mode', 'never')}]", str(getattr(args, "thp_mode", "never"))),
+        "storage": (f"disk readahead KiB [{getattr(args, 'readahead', 8192)}]", str(getattr(args, "readahead", 8192))),
         "macgpu": (f"Apple GPU memory MiB/percent/default [{getattr(args, 'mac_gpu_limit', '80%')}]", str(getattr(args, "mac_gpu_limit", "80%"))),
         "macpower": (f"Mac charger power automatic/low/high [{getattr(args, 'mac_power', 'high')}]", str(getattr(args, "mac_power", "high"))),
         "amdpower": (f"AMD GPU power auto/low/high [{getattr(args, 'amd_power', 'high')}]", str(getattr(args, "amd_power", "high"))),
@@ -9379,6 +9746,7 @@ def wizard_customise_value(args, key):
         "amdmem": (f"AMD shared memory percent/GiB [{getattr(args, 'amd_memory_limit', '65%')}]", str(getattr(args, "amd_memory_limit", "65%"))),
         "linuxpower": (f"Linux power performance/balanced/power-saver [{getattr(args, 'linux_power', 'performance')}]", str(getattr(args, "linux_power", "performance"))),
         "intelpowercap": (f"Intel power cap watts/percent/default [{getattr(args, 'intel_power_cap', '90%')}]", str(getattr(args, "intel_power_cap", "90%"))),
+        "cppcepp": (f"GB10 CPPC energy preference 0-255/performance/balanced/efficiency [{getattr(args, 'cppc_epp', '1')}]", str(getattr(args, "cppc_epp", "1"))),
     }
     if key not in prompts:
         return
@@ -9389,15 +9757,15 @@ def wizard_customise_value(args, key):
         raise SystemExit("aborted") from None
     if not entered or entered == current:
         return
-    old = (args.cpu, args.gpu, args.min_free_mb, args.watermark, getattr(args, "oom_policy", "backstop"), getattr(args, "oom_term_mib", None), getattr(args, "oom_kill_mib", None), args.display, args.services, getattr(args, "power_limit", "90%"), getattr(args, "thp_mode", "never"), getattr(args, "mac_gpu_limit", "80%"), getattr(args, "mac_power", "high"), getattr(args, "amd_power", "high"), getattr(args, "amd_power_cap", "90%"), getattr(args, "amd_memory_limit", "65%"), getattr(args, "linux_power", "performance"), getattr(args, "intel_power_cap", "90%"), getattr(args, "cppc_epp", "1"))
+    old = (args.cpu, args.gpu, args.min_free_mb, args.watermark, getattr(args, "oom_policy", "backstop"), getattr(args, "oom_term_mib", None), getattr(args, "oom_kill_mib", None), args.display, args.services, getattr(args, "power_limit", "90%"), getattr(args, "thp_mode", "never"), getattr(args, "readahead", 8192), getattr(args, "mac_gpu_limit", "80%"), getattr(args, "mac_power", "high"), getattr(args, "amd_power", "high"), getattr(args, "amd_power_cap", "90%"), getattr(args, "amd_memory_limit", "65%"), getattr(args, "linux_power", "performance"), getattr(args, "intel_power_cap", "90%"), getattr(args, "cppc_epp", "1"))
     try:
         if key in {"cpu", "gpu"}:
             value = entered.lower()
             parsed = parse_cpu_value(value, getattr(args, "force", False)) if key == "cpu" else parse_gpu_value(value, planned_hardware_kind(args) == "nvidia-pcie" or cluster_batch_requested(args))
             setattr(args, key, parsed)
         elif key == "memory":
-            parts = [part.strip() for part in re.split(r"[,\s]+", entered) if part.strip()]
-            if len(parts) != 2:
+            parts = [part.strip() for part in entered.split(",")] if "," in entered else entered.split()
+            if len(parts) != 2 or any(not part for part in parts):
                 raise ValueError("expected memory MiB and watermark")
             min_free_mb = int(parts[0])
             watermark = int(parts[1])
@@ -9406,10 +9774,11 @@ def wizard_customise_value(args, key):
             args.min_free_mb = min_free_mb
             args.watermark = watermark
         elif key == "oom":
-            parts = [part.strip() for part in entered.split(",") if part.strip()]
-            if not parts or parts[0] not in {"backstop", "ram-only"} or len(parts) not in {1, 3}:
+            parts = [part.strip() for part in entered.split(",")]
+            policy = parts[0].lower() if parts else ""
+            if any(not part for part in parts) or policy not in {"backstop", "ram-only"} or len(parts) not in {1, 3}:
                 raise ValueError("expected backstop or ram-only, optionally with term/kill MiB")
-            args.oom_policy = parts[0]
+            args.oom_policy = policy
             if len(parts) == 3:
                 args.oom_term_mib = int(parts[1])
                 args.oom_kill_mib = int(parts[2])
@@ -9424,15 +9793,22 @@ def wizard_customise_value(args, key):
             args.display = value
             args.display_touched = True
         elif key == "services":
-            if entered not in {"basic", "standard", "extended"}:
+            service_level = entered.lower()
+            if service_level not in {"basic", "standard", "extended"}:
                 raise ValueError("unsupported service level")
-            args.services = entered
+            args.services = service_level
+        elif key == "wifi":
+            args.wifi_power = parse_wifi_power(entered)
         elif key == "thp":
-            parse_thp_mode(entered)
-            args.thp_mode = entered
+            args.thp_mode = parse_thp_mode(entered)
         elif key == "power":
             parse_power_limit(entered)
             args.power_limit = entered
+        elif key == "storage":
+            readahead = int(entered)
+            if not 128 <= readahead <= 32768:
+                raise ValueError("readahead must be 128-32768 KiB")
+            args.readahead = readahead
         elif key == "macgpu":
             total_mb = mac_total_memory_mb()
             remote_memtotal = (getattr(args, "remote_probe_info", {}) or {}).get("memtotal_kib")
@@ -9473,7 +9849,7 @@ def wizard_customise_value(args, key):
             parse_cppc_epp_value(entered)
             args.cppc_epp = entered
     except (ValueError, SystemExit) as exc:
-        args.cpu, args.gpu, args.min_free_mb, args.watermark, args.oom_policy, args.oom_term_mib, args.oom_kill_mib, args.display, args.services, args.power_limit, args.thp_mode, args.mac_gpu_limit, args.mac_power, args.amd_power, args.amd_power_cap, args.amd_memory_limit, args.linux_power, args.intel_power_cap, args.cppc_epp = old
+        args.cpu, args.gpu, args.min_free_mb, args.watermark, args.oom_policy, args.oom_term_mib, args.oom_kill_mib, args.display, args.services, args.power_limit, args.thp_mode, args.readahead, args.mac_gpu_limit, args.mac_power, args.amd_power, args.amd_power_cap, args.amd_memory_limit, args.linux_power, args.intel_power_cap, args.cppc_epp = old
         detail = str(exc).strip() or "invalid value"
         print(f"invalid value; keeping {current} ({detail})")
 
@@ -9543,13 +9919,23 @@ def interactive_setup(args):
 
     if "driver" in chosen and not getattr(args, "coherent_mode", None):
         args.coherent_mode = "numa"
-    if ask_yes_no("Measure before/after each target with the lightweight benchmark?", False):
+    existing_benchmark_command = getattr(args, "benchmark_command", None)
+    if ask_yes_no("Measure before/after each target with the lightweight benchmark?", benchmark_requested(args)):
         args.benchmark = True
+        prompt = "Inference benchmark command; no secrets (blank = memory/telemetry only): "
+        if existing_benchmark_command:
+            prompt = "Inference benchmark command; no secrets (blank keeps current; memory = memory/telemetry only): "
         try:
-            command = input("Inference benchmark command; no secrets (blank = memory/telemetry only): ").strip()
+            command = input(prompt).strip()
         except EOFError:
             raise SystemExit("aborted") from None
-        args.benchmark_command = command or None
+        if command:
+            args.benchmark_command = None if command.lower() in {"memory", "none"} else command
+        elif not existing_benchmark_command:
+            args.benchmark_command = None
+    else:
+        args.benchmark = False
+        args.benchmark_command = None
     targets = [target for target in TUI_TARGET_ORDER if target in chosen]
     print()
     wizard_rule()
@@ -9689,10 +10075,6 @@ def parse_ansi_art(text):
     return rows
 
 
-def ansi_art_lines(lines, colors):
-    return "".join(f"\x1b[38;5;{color}m{line.rstrip()}\x1b[0m\n" if line.strip() else "\n" for line, color in zip(lines, colors))
-
-
 KEARUGA_LABS_ART_ANSI = (
     '\x1b[0m   \x1b[0m\x1b[38;5;235;48;5;241m▀\x1b[0m\x1b[38;5;250;48;5;255m▀▀▀▀\x1b[0m\x1b[38;5;241;48;5;250m▀\x1b[0m\x1b[38;5;245;48;5;250m▀\x1b[0m\x1b[38;5;250;48;5;255m▀▀\x1b[0m\x1b[38;5;245;48;5;250m▀\x1b[0m\x1b[38;5;235m▄\x1b[0m\x1b[38;5;250;48;5;255m▀▀▀▀▀▀▀\x1b[0m\x1b[38;5;245;48;5;250m▀\x1b[0m\x1b[38;5;235m▄\x1b[0m   \x1b[0m\x1b[38;5;241;48;5;250m▀\x1b[0m\x1b[38;5;250;48;5;255m▀\x1b[0m\x1b[38;5;245;48;5;250m▀\x1b[0m\x1b[38;5;235m▄\x1b[0m  \x1b[0m\x1b[38;5;235m▄\x1b[0m\x1b[38;5;250;48;5;255m▀▀▀▀▀\x1b[0m\x1b[38;5;241;48;5;255m▀\x1b[0m\x1b[38;5;245m▄\x1b[0m \x1b[0m\x1b[38;5;241;48;5;250m▀\x1b[0m\x1b[38;5;250;48;5;255m▀▀▀▀\x1b[0m\x1b[38;5;235m█\x1b[0m\x1b[38;5;241;48;5;245m▀\x1b[0m\x1b[38;5;250;48;5;255m▀▀▀\x1b[0m\x1b[38;5;235;48;5;241m▀\x1b[0m \x1b[0m\x1b[38;5;241m▄\x1b[0m\x1b[38;5;241;48;5;255m▀\x1b[0m\x1b[38;5;250;48;5;255m▀\x1b[0m\x1b[38;5;255m██\x1b[0m\x1b[38;5;250;48;5;255m▀\x1b[0m\x1b[38;5;245;48;5;255m▀\x1b[0m\x1b[38;5;241m▄\x1b[0m   \x1b[0m\x1b[38;5;235m▄\x1b[0m\x1b[38;5;250;48;5;255m▀▀\x1b[0m\x1b[38;5;241;48;5;245m▀\x1b[0m\n'
     '\x1b[0m   \x1b[0m\x1b[38;5;241m▀\x1b[0m\x1b[38;5;255;48;5;245m▀\x1b[0m\x1b[38;5;255m██\x1b[0m\x1b[38;5;255;48;5;241m▀\x1b[0m\x1b[38;5;241;48;5;235m▀\x1b[0m\x1b[38;5;250;48;5;255m▀\x1b[0m\x1b[38;5;255m█\x1b[0m\x1b[38;5;255;48;5;241m▀\x1b[0m\x1b[38;5;245;48;5;235m▀\x1b[0m\x1b[38;5;235m█\x1b[0m\x1b[38;5;250;48;5;235m▀\x1b[0m\x1b[38;5;255m██\x1b[0m\x1b[38;5;255;48;5;250m▀\x1b[0m\x1b[38;5;255;48;5;235m▀\x1b[0m\x1b[38;5;255;48;5;241m▀\x1b[0m\x1b[38;5;255m█\x1b[0m\x1b[38;5;245;48;5;241m▀\x1b[0m\x1b[38;5;235m█\x1b[0m  \x1b[0m\x1b[38;5;235;48;5;241m▀\x1b[0m\x1b[38;5;255m███\x1b[0m\x1b[38;5;235m█\x1b[0m  \x1b[0m\x1b[38;5;235m▀\x1b[0m\x1b[38;5;250;48;5;241m▀\x1b[0m\x1b[38;5;255m██\x1b[0m\x1b[38;5;255;48;5;241m▀▀\x1b[0m\x1b[38;5;255m██\x1b[0m\x1b[38;5;235;48;5;241m▀\x1b[0m\x1b[38;5;245m▀\x1b[0m\x1b[38;5;255;48;5;250m▀\x1b[0m\x1b[38;5;255m█\x1b[0m\x1b[38;5;255;48;5;250m▀\x1b[0m\x1b[38;5;250;48;5;235m▀\x1b[0m\x1b[38;5;235m█\x1b[0m\x1b[38;5;241m▀\x1b[0m\x1b[38;5;255;48;5;245m▀\x1b[0m\x1b[38;5;255m█\x1b[0m\x1b[38;5;250;48;5;235m▀\x1b[0m\x1b[38;5;235m█\x1b[0m\x1b[38;5;235;48;5;250m▀\x1b[0m\x1b[38;5;255m██\x1b[0m\x1b[38;5;255;48;5;245m▀\x1b[0m\x1b[38;5;255;48;5;235m▀▀\x1b[0m\x1b[38;5;255;48;5;245m▀\x1b[0m\x1b[38;5;255m█\x1b[0m\x1b[38;5;241;48;5;235m▀\x1b[0m   \x1b[0m\x1b[38;5;241;48;5;250m▀\x1b[0m\x1b[38;5;255m██\x1b[0m\x1b[38;5;250m█\x1b[0m\x1b[38;5;235m█\x1b[0m\n'
@@ -9731,6 +10113,17 @@ def tui_center(stdscr, y, text, attr=0):
     tui_write(stdscr, y, max(0, (width - len(text)) // 2), text, attr)
 
 
+def recommendation_row_widths(right_width, natural_title_width):
+    title_width = min(natural_title_width, max(16, int(right_width * 0.52)))
+    return title_width, max(4, right_width - title_width - 12)
+
+
+def tui_footer(width):
+    if width >= 100:
+        return "↑↓ Move · ←→ Tune · Space · X Exp · I Host · C Cluster · B Bench · P Sudo · Enter Review · ? Help"
+    return "↑↓←→ Space · X Exp · I Host · C Cluster · B Bench · P Sudo · Enter · ? Help"
+
+
 def ansi_color_attrs(curses, art_sets):
     if not curses.has_colors() or curses.COLORS < 256:
         return {}
@@ -9767,7 +10160,7 @@ def short_value(spec, args, width=None):
         "display": "Auto" if display_value(args.display) == "auto" else f"{display_value(args.display)} GB",
         "headless": "Multi-user",
         "services": args.services.capitalize() if getattr(args, "firmware_refresh_time", "06:00") == "vendor" else f"{args.services.capitalize()} · {args.firmware_refresh_time}",
-        "driver": str(getattr(args, "coherent_mode", "numa")),
+        "driver": str(getattr(args, "coherent_mode", None) or "numa"),
         "cppc": "auto_sel=1",
         "cppcepp": str(getattr(args, "cppc_epp", "1")),
         "dashboard": "Off",
@@ -9775,6 +10168,7 @@ def short_value(spec, args, width=None):
         "macgpu": str(getattr(args, "mac_gpu_limit", "80%")),
         "macpower": str(getattr(args, "mac_power", "high")).capitalize(),
         "macheadless": "Awake on charger",
+        "wifi": "Power-save on" if parse_wifi_power(getattr(args, "wifi_power", "off")) == "on" else "Power-save off",
         "amdpower": str(getattr(args, "amd_power", "high")),
         "amdpowercap": str(getattr(args, "amd_power_cap", "90%")),
         "amdmem": str(getattr(args, "amd_memory_limit", "65%")),
@@ -9796,8 +10190,10 @@ TUI_ADJUST_STEPS = {
     "memory": ("min_free_mb", [256, 512, 1024, 2048, 4096]),
     "oom": ("oom_policy", ["backstop", "ram-only"]),
     "thp": ("thp_mode", ["never", "madvise", "always"]),
+    "storage": ("readahead", [1024, 2048, 4096, 8192, 16384, 32768]),
     "display": ("display", ["auto", "0.5", "1", "2", "4"]),
     "services": ("services", ["basic", "standard", "extended"]),
+    "wifi": ("wifi_power", ["off", "on"]),
     "power": ("power_limit", ["60%", "65%", "70%", "75%", "80%", "85%", "90%", "95%"]),
     "macgpu": ("mac_gpu_limit", ["70%", "75%", "80%", "85%", "90%", "default"]),
     "macpower": ("mac_power", ["automatic", "low", "high"]),
@@ -9822,11 +10218,18 @@ def adjust_setting(args, key, direction):
     try:
         index = values.index(current)
     except ValueError:
-        numeric = [value for value in values if isinstance(value, int)]
         try:
-            index = values.index(min(numeric, key=lambda value: abs(float(value) - float(current))))
+            current_numeric = float(str(current).removesuffix("%"))
         except (TypeError, ValueError):
             index = 0
+        else:
+            numeric = []
+            for value in values:
+                try:
+                    numeric.append((value, float(str(value).removesuffix("%"))))
+                except (TypeError, ValueError):
+                    pass
+            index = values.index(min(numeric, key=lambda pair: abs(pair[1] - current_numeric))[0]) if numeric else 0
     setattr(args, attr, values[(index + direction) % len(values)])
     return True
 
@@ -9906,14 +10309,15 @@ def draw_input_panel(stdscr, prompt, attrs):
     height, width = stdscr.getmaxyx()
     box_width = min(68, width - 8)
     x = max(2, (width - box_width) // 2)
-    y = max(1, height - 6)
+    y = max(1, height - 7)
     inner = box_width - 4
     border = attrs["muted"]
     tui_write(stdscr, y, x, "╭" + "─" * (box_width - 2) + "╮", border)
-    tui_write(stdscr, y + 1, x, "│" + " " * (box_width - 2) + "│", border)
-    tui_write(stdscr, y + 2, x, "│" + " " * (box_width - 2) + "│", border)
-    tui_write(stdscr, y + 3, x, "╰" + "─" * (box_width - 2) + "╯", border)
+    for offset in (1, 2, 3):
+        tui_write(stdscr, y + offset, x, "│" + " " * (box_width - 2) + "│", border)
+    tui_write(stdscr, y + 4, x, "╰" + "─" * (box_width - 2) + "╯", border)
     tui_write(stdscr, y + 1, x + 2, prompt[:inner], attrs["accent"] | attrs["bold"])
+    tui_write(stdscr, y + 3, x + 2, "Enter accept · Esc cancel", attrs["muted"])
     return y + 2, x + 2, inner
 
 
@@ -10045,7 +10449,15 @@ def dynamic_spec_copy(spec, args):
             copy["benefit"] = "Maximum debloat; more breakage"
         else:
             copy["benefit"] = "Balanced debloat; firmware checks stay"
-        copy["tradeoff"] = "Bluetooth, printing, snaps stop; firmware metadata refresh stays enabled"
+        copy["tradeoff"] = services_affected_text(args) + " stop; firmware metadata refresh stays enabled"
+    elif key == "thp":
+        copy["benefit"], copy["tradeoff"] = thp_mode_copy(parse_thp_mode(getattr(args, "thp_mode", "never")))
+    elif key == "linuxpower":
+        copy["benefit"], copy["tradeoff"] = linux_power_mode_copy(parse_linux_power(getattr(args, "linux_power", "performance")))
+    elif key == "macpower":
+        copy["benefit"], copy["tradeoff"] = mac_power_mode_copy(parse_mac_power(getattr(args, "mac_power", "high")))
+    elif key == "amdpower":
+        copy["benefit"], copy["tradeoff"] = amd_power_mode_copy(parse_amd_power(getattr(args, "amd_power", "high")))
     return copy if copy != spec else spec
 
 
@@ -10245,33 +10657,33 @@ def cluster_review_hosts(args, ssh_targets):
 
 
 TARGET_EFFECT_TAGS = {
-    "time": "persistent /etc/chrony/chrony.conf + service state",
+    "time": "applies now + persists /etc/chrony/chrony.conf + service state",
     "cpu": "applies now + persists /etc/systemd/system/dgxgb10-cpu.service at boot",
     "gpu": "applies now + persists /etc/systemd/system/dgxgb10-gpu.service at boot",
-    "memory": "persists /etc/sysctl.d/99-dgxgb10-memory.conf + memory watchdog service",
+    "memory": "applies now + persists /etc/sysctl.d/99-dgxgb10-memory.conf + memory watchdog service",
     "storage": "applies now + persists /etc/udev/rules.d/99-dgxgb10-readahead.rules",
     "display": "persistent UEFI request; next boot + reboot to undo",
     "headless": "persistent systemd default target; next boot + reboot/reset to undo",
-    "services": "persists systemd service states + fwupd refresh schedule drop-in",
+    "services": "applies now + persists systemd service states + fwupd refresh schedule drop-in",
     "firmware": "irreversible firmware update; reboot possible",
-    "docker": "persists /etc/docker/daemon.json; may restart Docker",
-    "wifi": "persists /etc/NetworkManager/conf.d/99-sparktuner-wifi-powersave.conf",
-    "persistence": "persists nvidia-persistenced service state",
-    "kdump": "persistent GRUB/service state + reboot to undo",
+    "docker": "applies now + persists /etc/docker/daemon.json; may restart Docker",
+    "wifi": "persists /etc/NetworkManager/conf.d/99-sparktuner-wifi-powersave.conf; best-effort immediate reapply, reconnect/reboot may be needed",
+    "persistence": "starts now + persists nvidia-persistenced service state",
+    "kdump": "stops service now + persistent GRUB/service state; reboot to reclaim memory/undo",
     "protect": "persists systemd resource-weight drop-ins",
     "driver": "persists /etc/modprobe.d config + initramfs; reboot to apply/undo",
     "cppc": "persists /etc/modprobe.d config + initramfs; reboot to apply/undo",
     "cppcepp": "runtime only; normally resets at reboot",
     "power": "applies now + persists /etc/systemd/system/systemoptimiser-gpu-power.service at boot",
     "thp": "applies now + persists /etc/tmpfiles.d/sparktuner-thp.conf at boot",
-    "oom": "persists /etc/default/earlyoom + memory watchdog/drop-in policy",
+    "oom": "applies now + persists /etc/default/earlyoom + memory watchdog/drop-in policy",
     "macgpu": "runtime only; resets at reboot",
-    "macpower": "persists charger power preference",
-    "macheadless": "persists charger wake/power-return preferences",
+    "macpower": "applies now + persists charger power preference",
+    "macheadless": "applies now + persists charger wake/power-return preferences",
     "amdpower": "runtime only; resets at reboot",
     "amdpowercap": "runtime only; resets at reboot",
     "amdmem": "persists /etc/modprobe.d/ttm.conf + initramfs; reboot to apply/undo",
-    "linuxpower": "persists power-profile policy",
+    "linuxpower": "applies now + persists power-profile policy",
     "intelpowercap": "runtime only; resets at reboot/driver reload",
 }
 
@@ -10429,14 +10841,9 @@ def tui_help_screen(stdscr):
     import curses
 
     attrs = init_tui_colors(curses)
-    stdscr.erase()
-    height, width = stdscr.getmaxyx()
-    content_width = min(width - 8, 88)
-    x = max(2, (width - content_width) // 2)
-    y = max(1, height // 2 - 10)
     rows = [
-        ("↑ / ↓", "move through recommendations"),
-        ("← / →", "adjust values where the highlighted target offers them"),
+        ("↑↓ / KJ", "move through recommendations"),
+        ("←→ / HL", "adjust values where the highlighted target offers them"),
         ("Space", "toggle the highlighted recommendation or open Experimental"),
         ("● / ○", "filled rows are default-on recommendations; hollow rows are optional access/convenience trade-offs"),
         ("X", "open evidence-labelled experimental optimisations"),
@@ -10451,26 +10858,48 @@ def tui_help_screen(stdscr):
         ("Ctrl+C", "during apply: stop before the next step and roll back; pressing it again abandons rollback"),
         ("Q / Esc", "quit before mutation or go back from review"),
     ]
-    tui_center(stdscr, y, f"{BRAND_NAME} help", attrs["accent"] | attrs["bold"])
-    tui_center(stdscr, y + 1, "safe by default; review before mutation", attrs["muted"])
-    row = y + 3
-    for key, description in rows:
-        if row >= height - 2:
-            break
-        tui_write(stdscr, row, x, key, attrs["accent"] | attrs["bold"])
-        for line in clipped_wrap(description, content_width - 11, 2):
-            if row >= height - 2:
-                break
+    offset = 0
+    while True:
+        stdscr.erase()
+        height, width = stdscr.getmaxyx()
+        content_width = min(width - 8, 88)
+        x = max(2, (width - content_width) // 2)
+        y = max(1, height // 2 - 10)
+        row_start = y + 3
+        visible_count = max(1, height - 2 - row_start)
+        entries = []
+        for key, description in rows:
+            lines = clipped_wrap(description, content_width - 11, 2) or [""]
+            for index, line in enumerate(lines):
+                entries.append((key if index == 0 else "", line))
+        max_offset = max(0, len(entries) - visible_count)
+        offset = min(offset, max_offset)
+        tui_center(stdscr, y, f"{BRAND_NAME} help", attrs["accent"] | attrs["bold"])
+        tui_center(stdscr, y + 1, "safe by default; review before mutation", attrs["muted"])
+        row = row_start
+        for key, line in entries[offset:offset + visible_count]:
+            if key:
+                tui_write(stdscr, row, x, key, attrs["accent"] | attrs["bold"])
             tui_write(stdscr, row, x + 10, line, attrs["primary"])
             row += 1
-    tui_center(stdscr, height - 1, "press any key to return", attrs["muted"])
-    stdscr.refresh()
-    stdscr.timeout(-1)
-    stdscr.getch()
+        footer = "↑↓ scroll · any other key return" if max_offset else "press any key to return"
+        tui_center(stdscr, height - 1, footer, attrs["muted"])
+        stdscr.refresh()
+        stdscr.timeout(-1)
+        key = stdscr.getch()
+        if key in (curses.KEY_UP, ord("k")) and offset:
+            offset -= 1
+            continue
+        if key in (curses.KEY_DOWN, ord("j")) and offset < max_offset:
+            offset += 1
+            continue
+        break
     stdscr.timeout(100)
 
 
 def tui_confirm_experimental(stdscr, spec, attrs, value=None):
+    import curses
+
     while True:
         stdscr.erase()
         height, width = stdscr.getmaxyx()
@@ -10498,8 +10927,10 @@ def tui_confirm_experimental(stdscr, spec, attrs, value=None):
         stdscr.refresh()
         while True:
             key = stdscr.getch()
-            if key != -1:
-                return key in (ord("y"), ord("Y"))
+            if key in (ord("y"), ord("Y")):
+                return True
+            if key in (27, ord("n"), ord("N"), ord("q"), ord("Q"), curses.KEY_BACKSPACE):
+                return False
 
 
 def tui_experimental_menu(stdscr, args, enabled, confirmed):
@@ -10513,7 +10944,7 @@ def tui_experimental_menu(stdscr, args, enabled, confirmed):
     while True:
         stdscr.erase()
         height, width = stdscr.getmaxyx()
-        if height < 24 or width < 76:
+        if height < 30 or width < 76:
             return "fallback"
         attrs = init_tui_colors(curses)
         content_width = min(width - 8, 78)
@@ -10554,7 +10985,14 @@ def tui_experimental_menu(stdscr, args, enabled, confirmed):
             selected = (selected + 1) % len(specs)
         elif key in (curses.KEY_LEFT, curses.KEY_RIGHT, ord("h"), ord("l")):
             direction = -1 if key in (curses.KEY_LEFT, ord("h")) else 1
-            adjust_setting(args, specs[selected]["key"], direction)
+            key_name = specs[selected]["key"]
+            attr = TUI_ADJUST_STEPS.get(key_name, (None, []))[0]
+            old_value = getattr(args, attr, None) if attr else None
+            if adjust_setting(args, key_name, direction) and enabled.get(key_name, False):
+                if tui_confirm_experimental(stdscr, dynamic_spec_copy(specs[selected], args), attrs, short_value(specs[selected], args)):
+                    confirmed.add(key_name)
+                elif attr:
+                    setattr(args, attr, old_value)
         elif key == ord(" "):
             key_name = specs[selected]["key"]
             if key_name in skipped:
@@ -10583,6 +11021,7 @@ def tui_loop(stdscr, args, specs, ssh_targets, scan_status=None):
     enabled = {spec["key"]: spec["enabled"] for spec in specs}
     for spec in experimental_choice_specs(args):
         enabled.setdefault(spec["key"], False)
+    selection_memory = dict(enabled)
     confirmed_experimental = set()
     target_options = [None] + list(ssh_targets)
     if args.host and args.host not in target_options:
@@ -10601,14 +11040,20 @@ def tui_loop(stdscr, args, specs, ssh_targets, scan_status=None):
 
     def rebuild_platform_choices():
         nonlocal specs, enabled, selected
-        previous = dict(enabled)
-        if not previous.get("headless", False):
+        selection_memory.update(enabled)
+        if not enabled.get("headless", False):
             align_guided_display_default(args)
         skipped_names = set(split_names(args.skip))
         specs = tui_choice_specs(args, skipped_names)
-        enabled = {spec["key"]: previous.get(spec["key"], spec["enabled"]) if spec["key"] in previous else spec["enabled"] for spec in specs}
-        for spec in experimental_choice_specs(args):
-            enabled.setdefault(spec["key"], previous.get(spec["key"], False))
+        enabled = {spec["key"]: selection_memory.get(spec["key"], spec["enabled"]) for spec in specs}
+        experimental_keys = {spec["key"] for spec in experimental_choice_specs(args)}
+        for key in set(EXPERIMENTAL_TARGETS) | {"oom", "gpu"}:
+            if key in experimental_keys:
+                enabled[key] = False
+                selection_memory[key] = False
+            elif key != "gpu":
+                enabled.pop(key, None)
+                selection_memory[key] = False
         selected = min(selected, len(specs) - 1)
         confirmed_experimental.clear()
 
@@ -10714,8 +11159,7 @@ def tui_loop(stdscr, args, specs, ssh_targets, scan_status=None):
         tui_write(stdscr, body_y, count_x, count_text, curses.A_BOLD | accent)
 
         natural_title_width = max(len(spec["title"]) for spec in specs)
-        title_width = min(natural_title_width, max(16, int(right_width * 0.52)))
-        value_width = right_width - title_width - 11
+        title_width, value_width = recommendation_row_widths(right_width, natural_title_width)
         tui_write(stdscr, body_y + 1, right_x, "Use  Recommendation", muted)
         tui_write(stdscr, body_y + 1, right_x + right_width - 5, "Value", muted)
         for index, spec in enumerate(specs):
@@ -10778,9 +11222,7 @@ def tui_loop(stdscr, args, specs, ssh_targets, scan_status=None):
                 effect_lines = write_labeled(stdscr, benefit_y + benefit_lines, right_x, "Effect", target_effect_tag(spec["key"]), right_width, curses.A_BOLD | accent, limit=detail_limit)
             write_labeled(stdscr, benefit_y + benefit_lines + effect_lines, right_x, "Trade-off", spec["tradeoff"], right_width, curses.A_BOLD | warn, limit=detail_limit)
 
-        footer = "↑↓ Move · ←→ Tune · Space · X Exp · I Host · C Cluster · B Bench · P Sudo · Enter Review · ? Help"
-        if width < 100:
-            footer = "↑↓ Move · ←→ Tune · Space · X Exp · B Bench · Enter Review · ? Help"
+        footer = tui_footer(width)
         if notice["text"] and time.monotonic() < notice["until"]:
             notice_attr = attrs["error"] if notice["error"] else attrs["good"]
             tui_center(stdscr, height - 2, ellipsize(notice["text"], width - 8), notice_attr | curses.A_BOLD)
@@ -10803,7 +11245,8 @@ def tui_loop(stdscr, args, specs, ssh_targets, scan_status=None):
             current = specs[selected]["key"]
             disabled = tui_spec_disabled(specs[selected], enabled, args)
             if current == "experimental":
-                tui_experimental_menu(stdscr, args, enabled, confirmed_experimental)
+                if tui_experimental_menu(stdscr, args, enabled, confirmed_experimental) == "fallback":
+                    return "fallback"
             elif not disabled:
                 enabled[current] = not enabled[current]
                 if current == "headless" and not getattr(args, "display_explicit", False) and not getattr(args, "display_touched", False):
@@ -10859,6 +11302,7 @@ def tui_loop(stdscr, args, specs, ssh_targets, scan_status=None):
                 args.target_prepared = False
                 clear_remote_passwords(args)
                 clear_remote_probe(args)
+                rebuild_platform_choices()
                 set_notice("cluster mode off; target is local unless you choose another host")
             else:
                 candidates = list(dict.fromkeys(tui_manual_hosts + list(ssh_targets)))
@@ -10870,6 +11314,7 @@ def tui_loop(stdscr, args, specs, ssh_targets, scan_status=None):
                     args.target_prepared = False
                     clear_remote_passwords(args)
                     clear_remote_probe(args)
+                    rebuild_platform_choices()
                     if scanning_targets and not ssh_targets:
                         set_notice("cluster mode on; trusted peers are still scanning")
                     else:
@@ -10915,6 +11360,7 @@ def tui_loop(stdscr, args, specs, ssh_targets, scan_status=None):
                 clear_remote_passwords(args)
                 clear_remote_probe(args)
                 args.target_prepared = False
+                rebuild_platform_choices()
                 set_notice(f"{len(tui_manual_hosts)} manual host(s) added; Enter reviews them")
             elif entered:
                 args.cluster = False
@@ -10942,6 +11388,7 @@ def tui_loop(stdscr, args, specs, ssh_targets, scan_status=None):
                 if password is None:
                     set_notice("target unchanged")
                     continue
+                clear_remote_passwords(args)
                 args.ssh_password_text = password or None
                 args.ssh_password_auth = bool(password)
                 if entered not in target_options:
@@ -10986,7 +11433,8 @@ def tui_loop(stdscr, args, specs, ssh_targets, scan_status=None):
                     set_notice("benchmarks on with inference command" if command else "benchmarks on: memory/telemetry only")
         elif key in (ord("x"), ord("X")):
             if experimental_choice_specs(args):
-                tui_experimental_menu(stdscr, args, enabled, confirmed_experimental)
+                if tui_experimental_menu(stdscr, args, enabled, confirmed_experimental) == "fallback":
+                    return "fallback"
             else:
                 set_notice("no experimental options on the detected platform", error=True)
         elif key in (ord("?"), curses.KEY_F1):
@@ -11255,7 +11703,13 @@ def record_applied_target(state, target):
         applied.append(target)
 
 
-def validate_experiment_values(targets, args):
+def load_planning_state(dry_run):
+    if dry_run and hasattr(os, "geteuid") and os.geteuid() != 0 and not os.access(STATE_PATH, os.R_OK):
+        return {}
+    return load_state()
+
+
+def validate_experiment_values(targets, args, state=None):
     if "thp" in targets:
         parse_thp_mode(getattr(args, "thp_mode", "never"))
     if "macgpu" in targets:
@@ -11300,7 +11754,8 @@ def validate_experiment_values(targets, args):
         selected = select_amd_rows(rows, getattr(args, "amd_device", "all"))
         if not selected and (not args.dry_run or getattr(args, "strict_validation", False)):
             raise SystemExit("error: no verifiable AMD power1_cap sysfs interface was detected")
-        amd_power_cap_plan(getattr(args, "amd_power_cap", "90%"), selected or [])
+        if selected:
+            amd_power_cap_plan(getattr(args, "amd_power_cap", "90%"), selected)
     if "amdmem" in targets:
         _amd_gib, amd_pages = parse_amd_memory_limit(getattr(args, "amd_memory_limit", "65%"), meminfo_value("MemTotal") // 1024, system_page_size())
         amd_rows = amd_gpu_inventory()
@@ -11339,7 +11794,8 @@ def validate_experiment_values(targets, args):
         conflicts = conflicting_module_option_configs("nvidia", "NVreg_CoherentGPUMemoryMode", COHERENT_CONF)
         if conflicts and (not args.dry_run or getattr(args, "strict_validation", False)):
             raise SystemExit("error: conflicting NVIDIA coherent-memory configuration exists in " + ", ".join(str(path) for path in conflicts))
-        driver_exact = mode == "numa" and managed_text_file_matches(COHERENT_CONF, coherent_conf_content())
+        originals = (state or {}).get("originals", {})
+        driver_exact = (mode == "numa" and managed_text_file_matches(COHERENT_CONF, coherent_conf_content())) or (mode == "driver" and not path_lexists(COHERENT_CONF) and file_original_key(COHERENT_CONF) not in originals)
         if not initramfs_regen_command() and not driver_exact and (not args.dry_run or getattr(args, "strict_validation", False)):
             raise SystemExit("error: no supported initramfs regeneration tool was found; cannot persist a driver module option")
         if not args.dry_run or getattr(args, "strict_validation", False):
@@ -11350,7 +11806,7 @@ def validate_experiment_values(targets, args):
         if mode is None:
             if strict_check:
                 raise SystemExit("error: cppc auto_sel_mode is unavailable on this kernel")
-        elif mode not in {"N", "0", "Y", "1"}:
+        elif cppc_auto_sel_mode_state(mode) is None:
             if strict_check:
                 raise SystemExit(f"error: unexpected cppc auto_sel_mode value {mode!r}")
         elif module_builtin_in_kernel("cppc_cpufreq") and strict_check:
@@ -11382,7 +11838,8 @@ def validate_experiment_values(targets, args):
         selected = select_intel_rows(rows, getattr(args, "intel_device", "all"))
         if not selected and (not args.dry_run or getattr(args, "strict_validation", False)):
             raise SystemExit("error: no verifiable Intel xe power1_max/power1_rated_max sysfs interface was detected")
-        intel_power_cap_plan(getattr(args, "intel_power_cap", "90%"), selected or [])
+        if selected:
+            intel_power_cap_plan(getattr(args, "intel_power_cap", "90%"), selected)
     if "linuxpower" in targets:
         parse_linux_power(getattr(args, "linux_power", "performance"))
         if omarchy_detected() and (not args.dry_run or getattr(args, "strict_validation", False)):
@@ -11421,9 +11878,9 @@ def target_was_applied(state, target):
 
 def _apply_targets_unlocked(targets, args):
     validate_targets_for_platform(targets, args)
-    validate_experiment_values(targets, args)
+    state = load_planning_state(args.dry_run)
+    validate_experiment_values(targets, args, state)
     print_preflight(targets, args)
-    state = {} if args.dry_run else load_state()
     journal = []
     if not args.dry_run:
         existing_active = state.get("active_apply") or {}
@@ -11755,6 +12212,9 @@ def setup(args):
         targets = interactive_setup(args)
     else:
         targets = apply_skips(default_setup_targets(args), args.skip, args.keep_desktop)
+        root_error = local_root_error(args)
+        if root_error:
+            raise SystemExit(root_error)
         confirm_plan(targets, args)
     perform_apply(targets, args)
 
@@ -12204,10 +12664,15 @@ def print_preflight(targets, args=None):
 
 def configured_earlyoom_args():
     try:
-        matches = [match for line in EARLYOOM_DEFAULT.read_text().splitlines() if (match := re.match(r'^\s*EARLYOOM_ARGS=["\']?(.*?)["\']?\s*$', line))]
+        original = EARLYOOM_DEFAULT.read_text()
     except OSError:
-        matches = []
-    return matches[-1].group(1) if matches else "not configured"
+        return "not configured"
+    try:
+        tokens = earlyoom_existing_tokens(original)
+    except SystemExit:
+        matches = [match for line in original.splitlines() if (match := re.match(r'^\s*EARLYOOM_ARGS=["\']?(.*?)["\']?\s*$', line))]
+        return matches[-1].group(1) if matches else "not configured"
+    return " ".join(tokens) if tokens else "not configured"
 
 
 def running_earlyoom_args():
@@ -12236,7 +12701,7 @@ def memory_watchdog_mode_text():
             if match:
                 values[match.group(1).removeprefix("SPARKTUNER_MEMGUARD_")] = match.group(2)
     except OSError:
-        return "kill"
+        return "unknown; guard drop-in is unreadable"
     soft = values.get("SOFT_GIB", "8")
     hard = values.get("HARD_GIB", "3")
     return f"kill soft={soft} GiB hard={hard} GiB"
@@ -12293,6 +12758,11 @@ def applied_targets_status_text():
     return ",".join(state.get("applied_targets", [])) or "none"
 
 
+def print_next_step_hint():
+    if applied_targets_status_text() == "none":
+        print("next step: run `sudo systemoptimiser setup` for guided recommendations")
+
+
 def print_linux_generic_status():
     available = meminfo_value("MemAvailable")
     if available:
@@ -12338,6 +12808,7 @@ def print_linux_generic_status():
             percent = f" ({gib / (total_mb / 1024) * 100:.0f}% of RAM)" if total_mb else ""
             print(f"amd ttm: pages_limit={pages} pages, about {gib:.1f} GiB{percent}; config={'present' if path_lexists(AMD_TTM_CONF) else 'absent'}")
     print(f"applied targets: {applied_targets_status_text()}")
+    print_next_step_hint()
 
 
 def print_status():
@@ -12358,6 +12829,7 @@ def print_status():
         print("headless power: " + mac_headless_status_text(mac_headless_status()))
         print("mac persistence: macgpu is runtime-only until reboot; macpower/macheadless are persistent macOS power preferences")
         print(f"applied targets: {applied_targets_status_text()}")
+        print_next_step_hint()
         return
     sta_unsync, raw = rtc_status()
     rtc_note = "unknown"
@@ -12491,6 +12963,7 @@ def print_status():
         conservative = mem_available - meminfo_value("KReclaimable") + meminfo_value("SReclaimable")
         print(f"memory: MemAvailable={mem_available // 1024} MiB; conservative estimate={max(conservative, 0) // 1024} MiB")
     print(f"applied targets: {applied_targets_status_text()}")
+    print_next_step_hint()
     print("\nchecks: chronyc tracking | grep 'Leap status'; nvidia-smi")
 
 
@@ -12673,7 +13146,8 @@ def linux_memory_opportunity_lines():
         lines.append("optional managed services are active, but systemd did not expose per-unit memory accounting for them")
     if shutil.which("systemctl"):
         default_target = probe(["systemctl", "get-default"], timeout=3).stdout.strip()
-        if default_target and default_target != "multi-user.target":
+        display_manager = any(unit_exists(unit) for unit in ("gdm.service", "gdm3.service", "lightdm.service", "sddm.service", "xdm.service", "lxdm.service", "greetd.service"))
+        if default_target and default_target != "multi-user.target" and display_manager:
             lines.append("graphical-startup memory is avoidable only after reboot through the explicit headless choice; keep SSH or console recovery available first")
     crash_bytes = crashkernel_reserved_bytes()
     if crash_bytes:
@@ -12776,7 +13250,7 @@ def print_linux_ai_guidance():
             print(f"  amd gpu: {name}={mode}")
         print("  amd igpu: reproducible Strix Point llama.cpp evidence shows `high` can roughly double generation throughput when auto keeps fabric clocks low; test thermals and power")
     memory_policy = linux_memory_policy_summary()
-    if memory_policy:
+    if memory_policy and hardware_kind() != "linux-generic":
         print("  memory policy: " + memory_policy)
     print("  memory opportunities:")
     for line in linux_memory_opportunity_lines():
@@ -13211,7 +13685,7 @@ def clean(args):
                 print(f"warning: could not write {path}: {exc}", file=sys.stderr)
     if failures:
         raise RuntimeError("clean incomplete: " + "; ".join(failures))
-    print("cache drop and memory compaction requested")
+    print("Dry run: would request cache drop and memory compaction" if args.dry_run else "cache drop and memory compaction requested")
 
 
 def remove_path(path, dry_run):
@@ -13224,9 +13698,15 @@ def remove_path(path, dry_run):
             pass
 
 
-def cpufreq_restore_order(row, current_max=None):
+def cpufreq_restore_order(row, current_max=None, current_min=None):
     target_min = numeric_field(row.get("scaling_min")) if isinstance(row, dict) else None
-    order = ["scaling_max", "scaling_min"] if target_min is not None and current_max is not None and target_min > current_max else ["scaling_min", "scaling_max"]
+    target_max = numeric_field(row.get("scaling_max")) if isinstance(row, dict) else None
+    if target_min is not None and current_max is not None:
+        order = ["scaling_max", "scaling_min"] if target_min > current_max else ["scaling_min", "scaling_max"]
+    elif target_max is not None and current_min is not None:
+        order = ["scaling_max", "scaling_min"] if target_max >= current_min else ["scaling_min", "scaling_max"]
+    else:
+        order = ["scaling_min", "scaling_max"]
     order.append("governor")
     return order
 
@@ -13439,6 +13919,9 @@ def _undo_unlocked(args):
         targets = undo_expand_targets(args.targets, args)
     elif "applied_targets" in state:
         targets = list(reversed(state.get("applied_targets", [])))
+    elif not originals:
+        print("nothing is recorded as applied; there is nothing to roll back")
+        return
     else:
         targets = undo_expand_targets([], args)
     completed_undo_targets = []
@@ -13500,7 +13983,7 @@ def _undo_unlocked(args):
                 if not cpu_prior:
                     disable_managed_unit(CPU_UNIT.name, args.dry_run)
                 for path in (CPU_UNIT, CPU_HELPER):
-                    if not restore_file_original(originals, path, args.dry_run):
+                    if not restore_file_original(originals, path, args.dry_run, quiet=True):
                         if cpu_recorded:
                             remove_path(path, args.dry_run)
                         else:
@@ -13518,8 +14001,12 @@ def _undo_unlocked(args):
                         current_max = int((policy / "scaling_max_freq").read_text().strip())
                     except (OSError, ValueError):
                         current_max = None
+                    try:
+                        current_min = int((policy / "scaling_min_freq").read_text().strip())
+                    except (OSError, ValueError):
+                        current_min = None
                     filenames = {"scaling_min": "scaling_min_freq", "scaling_max": "scaling_max_freq", "governor": "scaling_governor"}
-                    for field in cpufreq_restore_order(row, current_max):
+                    for field in cpufreq_restore_order(row, current_max, current_min):
                         if field not in row:
                             continue
                         filename = filenames[field]
@@ -13554,7 +14041,7 @@ def _undo_unlocked(args):
                     if not gpu_priors[unit.name]:
                         disable_managed_unit(unit.name, args.dry_run)
                 for unit in (GPU_UNIT, LEGACY_GPU_UNIT):
-                    if not restore_file_original(originals, unit, args.dry_run):
+                    if not restore_file_original(originals, unit, args.dry_run, quiet=True):
                         if gpu_recorded:
                             remove_path(unit, args.dry_run)
                         else:
@@ -13634,7 +14121,7 @@ def _undo_unlocked(args):
                 power_prior = originals.get(f"service.{GPU_POWER_UNIT.name}", {})
                 if not power_prior:
                     disable_managed_unit(GPU_POWER_UNIT.name, args.dry_run)
-                if not restore_file_original(originals, GPU_POWER_UNIT, args.dry_run):
+                if not restore_file_original(originals, GPU_POWER_UNIT, args.dry_run, quiet=True):
                     print(f"no recorded power apply for {GPU_POWER_UNIT}; leaving current file unchanged")
                 run_change(["systemctl", "daemon-reload"], args.dry_run)
                 if power_prior:
@@ -14119,13 +14606,17 @@ def _undo_unlocked(args):
         print("note: reboot required to complete rollback for: " + ", ".join(boot_undo))
     if "firmware" in state.get("applied_targets", []):
         print("note: firmware updates are permanent and are not covered by rollback")
-    print("\nundo complete; apt packages are intentionally left installed")
+    if args.dry_run:
+        print("\nDry run complete; no rollback changes were written. Apt packages would intentionally be left installed")
+    else:
+        print("\nundo complete; apt packages are intentionally left installed")
 
 
 def undo(args):
     if getattr(args, "host", None):
         _undo_unlocked(args)
         return
+    require_root(args.dry_run)
     with state_lock(args.dry_run):
         _undo_unlocked(args)
 
@@ -14186,6 +14677,10 @@ def install_remote_termination_handlers():
             signal.signal(signum, interrupt)
 
 
+def lowercase_choice(value):
+    return str(value).strip().lower()
+
+
 def add_benchmark_options(parser, include_enable=False):
     if include_enable:
         parser.add_argument("--benchmark", action="store_true", help="measure each applied target with the lightweight built-in memory/telemetry benchmark")
@@ -14198,24 +14693,24 @@ def add_benchmark_options(parser, include_enable=False):
 
 
 def add_tune_options(parser):
-    parser.add_argument("--dry-run", action="store_true")
+    parser.add_argument("--dry-run", action="store_true", help="preview the planned actions without writing changes")
     parser.add_argument("--yes", "-y", action="store_true", help="accept recommended answers without prompting")
     parser.add_argument("--no-tui", action="store_true", help="use plain yes/no prompts instead of the TUI")
     parser.add_argument("--no-update-check", action="store_true", help="skip the interactive GitHub update check")
     parser.add_argument("--skip", action="append", help="skip tweak names, comma-separated or repeated")
     parser.add_argument("--keep-desktop", action="store_true", help="do not switch to headless boot")
     parser.add_argument("--keep-dashboard", action="store_true", help="do not disable DGX Dashboard")
-    parser.add_argument("--allow-non-gb10", action="store_true")
+    parser.add_argument("--allow-non-gb10", action="store_true", help="proceed when supported local-AI hardware is not detected")
     parser.add_argument("--force", action="store_true", help="allow unusually low CPU caps, above-default NVIDIA power limits, headless without detected SSH recovery, or explicitly forced AMD topology/kernel experiments")
     parser.add_argument("--gpu", "--gpu-max-mhz", default="2200", help="GPU ceiling in MHz, or uncapped (default: 2200)")
     parser.add_argument("--cpu", "--cpu-mhz", default="3000", help="P-core ceiling in MHz, or uncapped (default: 3000)")
-    parser.add_argument("--governor", default="schedutil", help="CPU governor (default: schedutil)")
+    parser.add_argument("--governor", type=lowercase_choice, choices=["schedutil", "performance", "powersave", "conservative", "ondemand", "userspace"], default="schedutil", help="CPU governor (default: schedutil)")
     parser.add_argument("--disk", "--readahead-device", help="disk for readahead, such as nvme0n1")
     parser.add_argument("--readahead", "--readahead-kb", type=int, default=8192, help="disk readahead in KiB, 128-32768 (default: 8192)")
     parser.add_argument("--min-free-mb", type=int, default=512, help="kernel free-memory floor in MiB (default: 512)")
     parser.add_argument("--watermark", type=int, default=100, help="vm.watermark_scale_factor (default: 100)")
-    parser.add_argument("--oom-policy", choices=["backstop", "ram-only"], default="backstop", help="OOM policy when applying oom (default: backstop)")
-    parser.add_argument("--thp-mode", choices=["never", "madvise", "always"], default="never", help="transparent hugepage mode for apply thp (default: never)")
+    parser.add_argument("--oom-policy", type=lowercase_choice, choices=["backstop", "ram-only"], default="backstop", help="OOM policy when applying oom (default: backstop)")
+    parser.add_argument("--thp-mode", type=lowercase_choice, choices=["never", "madvise", "always"], default="never", help="transparent hugepage mode for apply thp (default: never)")
     parser.add_argument("--oom-term-mib", type=int, default=None, help="memory available SIGTERM threshold in MiB (default: policy-dependent)")
     parser.add_argument("--oom-kill-mib", type=int, default=None, help="memory available SIGKILL threshold in MiB (default: half of TERM)")
     parser.add_argument("--oom-prefer", default=None, help="POSIX-ERE-style workload regex preferred by earlyoom/memguard")
@@ -14225,20 +14720,20 @@ def add_tune_options(parser):
     parser.add_argument("--oom-kill-group", action="store_true", help="let earlyoom kill the victim process group")
     parser.add_argument("--memguard-soft-gib", type=int, default=8, help="watchdog soft memory floor in GiB (default: 8)")
     parser.add_argument("--memguard-hard-gib", type=int, default=3, help="watchdog hard memory floor in GiB (default: 3)")
-    parser.add_argument("--display", default=None, help="display reservation: auto, 0.5, 1, 2, or 4 GB (default: 0.5 headless, auto desktop)")
-    parser.add_argument("--services", default="standard", help="basic, standard, or extended (default: standard)")
+    parser.add_argument("--display", type=display_value, choices=["auto", "0.5", "1", "2", "4"], default=None, help="display reservation: auto, 0.5, 1, 2, or 4 GB (default: 0.5 headless, auto desktop)")
+    parser.add_argument("--services", type=lowercase_choice, choices=["basic", "standard", "extended"], default="standard", help="service reduction level (default: standard)")
     parser.add_argument("--firmware-refresh-time", default="06:00", help="fwupd metadata refresh time: HH:MM or vendor (default: 06:00)")
-    parser.add_argument("--coherent-mode", choices=["numa", "driver"], default=None, help="coherent-memory mode for apply driver: numa, or driver to return to the stock driver default")
+    parser.add_argument("--coherent-mode", type=lowercase_choice, choices=["numa", "driver"], default=None, help="coherent-memory mode for apply driver: numa, or driver to return to the stock driver default")
     parser.add_argument("--power-limit", default="90%", help="GPU power limit for apply power: watts or percent of the board default (default: 90%%)")
     parser.add_argument("--cppc-epp", default="1", help="GB10 CPPC energy preference for apply cppcepp: 0-255, performance, balanced, or efficiency (default: 1, near-performance energy saving)")
     parser.add_argument("--mac-gpu-limit", default="80%", help="Apple Silicon GPU wired-memory limit for apply macgpu: MiB, percent, or default (default: 80%%)")
-    parser.add_argument("--mac-power", default="high", help="Apple Silicon charger power mode for apply macpower: automatic, low, or high (default: high)")
-    parser.add_argument("--amd-power", default="high", help="AMD GPU performance level for apply amdpower: auto, low, or high (default: high)")
+    parser.add_argument("--mac-power", type=lowercase_choice, choices=["automatic", "auto", "low", "high"], default="high", help="Apple Silicon charger power mode for apply macpower: automatic, low, or high (default: high)")
+    parser.add_argument("--amd-power", type=lowercase_choice, choices=["auto", "low", "high"], default="high", help="AMD GPU performance level for apply amdpower: auto, low, or high (default: high)")
     parser.add_argument("--amd-power-cap", default="90%", help="AMD GPU power cap for apply amdpowercap: watts, percent of factory default, minimum, or default (default: 90%%)")
     parser.add_argument("--amd-device", default="all", help="comma-separated AMD DRM card names such as card0,card1 for apply amdpower/amdpowercap (default: all)")
     parser.add_argument("--amd-memory-limit", default="65%", help="AMD TTM/GTT shared-memory ceiling for apply amdmem: percent of RAM or GiB (default: 65%%)")
-    parser.add_argument("--linux-power", default="performance", help="Linux power profile for apply linuxpower: performance, balanced, or power-saver (default: performance)")
-    parser.add_argument("--wifi-power", choices=["off", "on"], default="off", help="NetworkManager Wi-Fi power saving for apply wifi: off preserves the latency-oriented legacy behaviour, on saves idle power with possible latency/throughput cost (default: off)")
+    parser.add_argument("--linux-power", type=lowercase_choice, choices=["performance", "balanced", "power-saver"], default="performance", help="Linux power profile for apply linuxpower: performance, balanced, or power-saver (default: performance)")
+    parser.add_argument("--wifi-power", type=lowercase_choice, choices=["off", "on", "disable", "disabled", "enable", "enabled"], default="off", help="NetworkManager Wi-Fi power saving for apply wifi: off preserves the latency-oriented legacy behaviour, on saves idle power with possible latency/throughput cost (default: off)")
     parser.add_argument("--intel-power-cap", default="90%", help="Intel xe sustained power limit for apply intelpowercap: watts, percent of rated limit, or default (default: 90%%)")
     parser.add_argument("--intel-device", default="all", help="comma-separated Intel PCI addresses such as 0000:03:00.0 or 03:00.0 for apply intelpowercap (default: all)")
     parser.add_argument("--gpu-index", default=None, help="comma-separated NVIDIA GPU indices for power/clock operations (default: all detected)")
@@ -14263,13 +14758,14 @@ def build_parser():
     status_p.add_argument("--ssh-user", help="SSH username when --host is a bare IP address")
     status_p.add_argument("--ssh-via", "--via", dest="ssh_via", help="SSH relay/bastion host used with OpenSSH ProxyJump")
     status_p.add_argument("--ssh-password", dest="ssh_password_auth", action="store_true", help="prompt for an SSH password (requires sshpass)")
+    status_p.add_argument("--sudo-password", dest="sudo_password_auth", action="store_true", help="prompt for a remote sudo password so rollback state can be read")
 
     setup_p = sub.add_parser("setup", help="apply the recommended one-shot setup")
     add_tune_options(setup_p)
     setup_p.set_defaults(func=setup)
 
     apply_p = sub.add_parser("apply", help="apply selected tweaks (default: same as setup)")
-    apply_p.add_argument("targets", nargs="*", help="tweak names: time cpu gpu memory thp oom storage display headless services firmware docker wifi persistence power kdump protect driver cppc cppcepp macgpu macpower macheadless amdpower amdpowercap amdmem linuxpower intelpowercap; aliases: setup recommended core")
+    apply_p.add_argument("targets", nargs="*", help="tweak names: time cpu gpu memory thp oom storage display headless services firmware docker wifi persistence power kdump protect driver cppc cppcepp macgpu macpower macheadless amdpower amdpowercap amdmem linuxpower intelpowercap; aliases: setup recommended core; comma-separated lists accepted")
     add_tune_options(apply_p)
     apply_p.add_argument("--remote-payload", action="store_true", help=argparse.SUPPRESS)
     apply_p.add_argument("--strict-validation", action="store_true", help=argparse.SUPPRESS)
@@ -14280,7 +14776,7 @@ def build_parser():
     bench_p.set_defaults(func=bench)
 
     doctor_p = sub.add_parser("doctor", help="read-only GPU, firmware, memory, fan, and network diagnostics")
-    doctor_p.add_argument("--allow-non-gb10", action="store_true")
+    doctor_p.add_argument("--allow-non-gb10", action="store_true", help="proceed when supported local-AI hardware is not detected")
     doctor_p.set_defaults(func=doctor)
 
     cluster_p = sub.add_parser("cluster", help="read-only local fabric topology and trusted SSH peer detection")
@@ -14288,28 +14784,40 @@ def build_parser():
 
     for name in ("clean", "maintain"):
         clean_p = sub.add_parser(name, help="drop caches and compact memory once")
-        clean_p.add_argument("--dry-run", action="store_true")
+        clean_p.add_argument("--dry-run", action="store_true", help="preview the planned actions without writing changes")
         clean_p.set_defaults(func=clean)
 
     firmware_p = sub.add_parser("firmware", help="refresh and apply LVFS firmware updates")
-    firmware_p.add_argument("--dry-run", action="store_true")
-    firmware_p.add_argument("--allow-non-gb10", action="store_true")
+    firmware_p.add_argument("--dry-run", action="store_true", help="preview the planned actions without writing changes")
+    firmware_p.add_argument("--allow-non-gb10", action="store_true", help="proceed when supported local-AI hardware is not detected")
     firmware_p.add_argument("--yes", action="store_true", help="confirm the irreversible firmware update without an interactive prompt")
     firmware_p.set_defaults(func=firmware_command)
 
     for name in ("undo", "revert", "reset"):
         undo_p = sub.add_parser(name, help="best-effort rollback of managed changes")
-        undo_p.add_argument("targets", nargs="*", help="tweak names; default is the recorded applied-target history")
-        undo_p.add_argument("--dry-run", action="store_true")
+        undo_p.add_argument("targets", nargs="*", help="tweak names; comma-separated lists accepted; default is the recorded applied-target history")
+        undo_p.add_argument("--dry-run", action="store_true", help="preview the planned actions without writing changes")
         undo_p.add_argument("--host", help="SSH target, user@host or a bare IP")
         undo_p.add_argument("--ssh-user", help="SSH username when --host is a bare IP address")
         undo_p.add_argument("--ssh-via", "--via", dest="ssh_via", help="SSH relay/bastion host used with OpenSSH ProxyJump")
         undo_p.add_argument("--ssh-password", dest="ssh_password_auth", action="store_true", help="prompt for an SSH password (requires sshpass)")
         undo_p.add_argument("--sudo-password", dest="sudo_password_auth", action="store_true", help="prompt for a remote sudo password")
-        undo_p.add_argument("--allow-non-gb10", action="store_true")
+        undo_p.add_argument("--allow-non-gb10", action="store_true", help="proceed when supported local-AI hardware is not detected")
         undo_p.add_argument("--interrupted-rollback", action="store_true", help="rollback the recorded interrupted apply journal")
         undo_p.set_defaults(func=undo)
     return parser
+
+
+def validate_host_option_use(args):
+    if getattr(args, "host", None) or getattr(args, "hosts", None) or getattr(args, "cluster", False):
+        return
+    options = []
+    for attr, label in (("ssh_user", "--ssh-user"), ("ssh_via", "--ssh-via"), ("ssh_password_auth", "--ssh-password"), ("sudo_password_auth", "--sudo-password")):
+        if getattr(args, attr, None):
+            options.append(label)
+    if options:
+        verb = "requires" if len(options) == 1 else "require"
+        raise SystemExit("error: " + ", ".join(options) + f" {verb} --host, --hosts, or --cluster")
 
 
 def parse_cli_args(argv=None):
@@ -14323,10 +14831,19 @@ def main():
     if platform.system() not in {"Linux", "Darwin"} and not getattr(args, "host", None) and not cluster_batch_requested(args):
         raise SystemExit("error: local tuning currently supports Linux and Apple Silicon macOS; use --host user@machine or --hosts for supported targets over SSH")
     try:
+        if args.command in {"setup", "apply", "status", "undo", "revert", "reset"}:
+            validate_host_option_use(args)
         if args.command == "status":
             if args.host:
                 validate_remote_target(args)
-                remote_status(args.host, password_value(args), jump=effective_ssh_jump(args, args.host))
+                remote_status(
+                    args.host,
+                    password_value(args),
+                    jump=effective_ssh_jump(args, args.host),
+                    sudo_password=getattr(args, "sudo_password_text", None),
+                    sudo_nopasswd=bool(getattr(args, "remote_probe_info", {}).get("sudo_nopasswd", False)),
+                    remote_root=remote_probe_is_root(getattr(args, "remote_probe_info", {})),
+                )
             else:
                 print_status()
         else:

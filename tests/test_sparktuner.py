@@ -6,6 +6,8 @@ import io
 import json
 import os
 import shlex
+import signal
+import stat
 import struct
 import subprocess
 import sys
@@ -14,6 +16,7 @@ import threading
 import time
 import types
 import unittest
+import warnings
 from pathlib import Path
 from unittest import mock
 
@@ -175,6 +178,63 @@ class UtilityTests(unittest.TestCase):
     def test_apply_all_is_rejected_as_ambiguous(self):
         with self.assertRaises(SystemExit):
             mod.expand_targets(["all"], types.SimpleNamespace(remote_hardware_kind="gb10"))
+
+    def test_apply_targets_accept_comma_separated_lists(self):
+        args = types.SimpleNamespace(remote_hardware_kind="gb10")
+        self.assertEqual(mod.expand_targets(["cpu,gpu", "memory"], args), ["cpu", "gpu", "memory"])
+        self.assertEqual(mod.expand_targets(["cpu, gpu"], args), ["cpu", "gpu"])
+        self.assertEqual(mod.expand_targets(["CPU,Gpu-Clock-Cap"], args), ["cpu", "gpu"])
+        with self.assertRaisesRegex(SystemExit, "empty entries"):
+            mod.expand_targets(["cpu,"], args)
+        with self.assertRaisesRegex(SystemExit, "did you mean 'gpu'"):
+            mod.expand_targets(["gup"], args)
+        with self.assertRaisesRegex(SystemExit, "did you mean 'memory'"):
+            mod.expand_targets(["mem"], args)
+        with self.assertRaisesRegex(SystemExit, "unknown tweak 'zzz'") as missing:
+            mod.expand_targets(["zzz"], args)
+        self.assertNotIn("did you mean", str(missing.exception))
+        driver_args = mod.build_parser().parse_args(["apply", "driver,cppc"])
+        with self.assertRaisesRegex(SystemExit, "requires --coherent-mode"):
+            mod.validate_tune_options(driver_args)
+
+    def test_clean_dry_run_does_not_claim_memory_was_reclaimed(self):
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            mod.clean(types.SimpleNamespace(dry_run=True))
+        self.assertIn("Dry run: would request cache drop", output.getvalue())
+        self.assertNotIn("cache drop and memory compaction requested\n", output.getvalue())
+
+    def test_uncapped_cpu_gpu_dry_runs_do_not_claim_caps_were_removed(self):
+        output = io.StringIO()
+        with mock.patch.object(mod.shutil, "which", return_value=None), contextlib.redirect_stdout(output):
+            mod.apply_gpu_uncapped(True, {})
+        self.assertIn("Dry run: would remove the GPU clock cap", output.getvalue())
+        output = io.StringIO()
+        with mock.patch.object(mod, "cpufreq_snapshot", return_value={}), contextlib.redirect_stdout(output):
+            mod.apply_cpu_uncapped(True, {})
+        self.assertIn("Dry run: would remove the CPU clock cap", output.getvalue())
+
+    def test_cluster_dry_run_completion_does_not_claim_hosts_were_synced(self):
+        args = types.SimpleNamespace(
+            dry_run=True, include_local=False, ssh_via=None, host=None, ssh_password_text=None,
+            ssh_password_auth=False, sudo_password_text=None, remote_probe_info={}, remote_hardware_kind=None,
+            benchmark_report_id=None,
+        )
+        info = {"host": "peer", "description": "GB10", "source": "manual"}
+        output = io.StringIO()
+        with mock.patch.object(mod, "validate_cluster_request"), mock.patch.object(mod, "validate_ssh_via"), mock.patch.object(mod, "ensure_sudo_password"), mock.patch.object(mod, "cluster_candidates", return_value=[{"host": "peer", "source": "manual"}]), mock.patch.object(mod, "probe_cluster_candidates", return_value=[info]), mock.patch.object(mod, "cluster_greenlight"), mock.patch.object(mod, "confirm_cluster_apply"), mock.patch.object(mod, "remote_apply"), contextlib.redirect_stdout(output):
+            mod.perform_cluster_apply(["storage"], args)
+        self.assertIn("Cluster dry run complete", output.getvalue())
+        self.assertIn("no system changes were written", output.getvalue())
+        self.assertNotIn("Cluster sync complete", output.getvalue())
+
+    def test_undo_dry_run_does_not_claim_rollback_completed(self):
+        args = types.SimpleNamespace(host=None, dry_run=True, targets=[], interrupted_rollback=False)
+        output = io.StringIO()
+        with mock.patch.object(mod, "load_state", return_value={"applied_targets": []}), contextlib.redirect_stdout(output):
+            mod._undo_unlocked(args)
+        self.assertIn("Dry run complete; no rollback changes were written", output.getvalue())
+        self.assertNotIn("undo complete", output.getvalue())
 
     def test_wizard_rule_adapts_to_narrow_terminals(self):
         output = io.StringIO()
@@ -349,6 +409,34 @@ class UtilityTests(unittest.TestCase):
         self.assertTrue(result["ok"])
         self.assertIn("telemetry broke", result["sampler_error"])
 
+    def test_nvidia_load_metrics_skips_rows_with_unexpected_extra_columns(self):
+        output = "0, 100.0, 20, 55, 1500, 4096, 30, extra\n1, 100.0, 20, 55, 1500, 4096, 30\n"
+        with mock.patch.object(mod, "probe", return_value=subprocess.CompletedProcess(["nvidia-smi"], 0, output, "")), mock.patch.dict(mod._NVIDIA_LOAD_QUERY_KEYS, clear=True):
+            rows = mod.nvidia_load_metrics("/usr/bin/nvidia-smi")
+        self.assertEqual(list(rows), [1])
+
+    def test_nvidia_inventory_skips_rows_with_unexpected_extra_columns(self):
+        output = "0, NVIDIA Bad GPU, 12.0, 550.1, 350.0, 100.0, 450.0, 350.0, 2500, 5, 16, 5, 16, 8192, 10, extra\n1, NVIDIA Good GPU, 12.0, 550.1, 350.0, 100.0, 450.0, 350.0, 2500, 5, 16, 5, 16, 8192, 10\n"
+        with mock.patch.object(mod.shutil, "which", return_value="/usr/bin/nvidia-smi"), mock.patch.object(mod, "probe", return_value=subprocess.CompletedProcess(["nvidia-smi"], 0, output, "")), mock.patch.object(mod, "nvidia_gpu_identity_rows", return_value={}):
+            rows = mod.nvidia_gpu_inventory()
+        self.assertEqual([row["index"] for row in rows], [1])
+
+    def test_nvidia_diagnostic_parsers_skip_rows_with_unexpected_extra_columns(self):
+        cases = [
+            ("identity", lambda: mod.nvidia_gpu_identity_rows("/usr/bin/nvidia-smi"), "index,uuid", "0, GPU-12345678-1234-1234-1234-123456789abc, extra\n1, GPU-12345678-1234-1234-1234-123456789abc\n", 1),
+            ("memory", lambda: mod.nvidia_memory_metrics("/usr/bin/nvidia-smi"), "index,clocks.current.memory,clocks.max.memory,temperature.memory", "0, 8000, 9000, 60, extra\n1, 8000, 9000, 60\n", 1),
+            ("power-fan", lambda: mod.nvidia_power_fan_metrics("/usr/bin/nvidia-smi"), "index,power.draw,utilization.gpu,fan.speed", "0, 100, 20, 30, extra\n1, 100, 20, 30\n", 1),
+            ("throttle", lambda: mod.nvidia_throttle_states("/usr/bin/nvidia-smi"), "index,clocks_throttle_reasons.active,clocks_throttle_reasons.sw_power_cap,clocks_throttle_reasons.sw_thermal_slowdown,clocks_throttle_reasons.hw_slowdown,clocks_throttle_reasons.hw_thermal_slowdown,clocks_throttle_reasons.hw_power_brake_slowdown", "0, active, active, active, active, active, active, extra\n1, active, active, active, active, active, active\n", 1),
+        ]
+        for name, call, query, output, expected in cases:
+            with self.subTest(name=name):
+                def fake_probe(command, query=query, output=output, **kwargs):
+                    if command[1] == "--query-gpu=" + query:
+                        return subprocess.CompletedProcess(command, 0, output, "")
+                    return subprocess.CompletedProcess(command, 1, "", "unsupported")
+                with mock.patch.object(mod, "probe", fake_probe), mock.patch.dict(mod._NVIDIA_LOAD_QUERY_KEYS, clear=True):
+                    self.assertEqual(list(call()), [expected])
+
     def test_storage_apply_warns_when_kernel_clamps_readahead_write(self):
         state = {}
         writes = []
@@ -372,6 +460,19 @@ class UtilityTests(unittest.TestCase):
         with mock.patch.object(mod.Path, "exists", fake_exists), mock.patch.object(mod.Path, "read_text", fake_read_text), mock.patch.object(mod.Path, "write_text", fake_write_text), mock.patch.object(mod, "remember_file_original"), mock.patch.object(mod, "write_change"), mock.patch.object(mod, "run_change"), contextlib.redirect_stdout(io.StringIO()) as out:
             mod.apply_storage(256, "sda", False, state)
         self.assertIn("kernel reported 64 KiB", out.getvalue())
+
+    def test_storage_does_not_claim_runtime_write_when_only_persistence_is_missing(self):
+        original_read_text = mod.Path.read_text
+
+        def fake_read_text(path, *args, **kwargs):
+            if str(path) == "/sys/block/sda/queue/read_ahead_kb":
+                return "8192\n"
+            return original_read_text(path, *args, **kwargs)
+
+        with mock.patch.object(mod.Path, "read_text", fake_read_text), mock.patch.object(mod, "remember_file_original"), mock.patch.object(mod, "managed_text_file_matches", return_value=False), mock.patch.object(mod, "write_change") as write, mock.patch.object(mod, "run_change"), contextlib.redirect_stdout(io.StringIO()) as out:
+            mod.apply_storage(8192, "sda", True, {})
+        self.assertNotIn("+ set /sys/block/sda/queue/read_ahead_kb", out.getvalue())
+        write.assert_called_once()
 
     def test_benchmark_shell_drains_large_output_before_timeout(self):
         command = "python3 -c 'import sys; sys.stdout.write(\"x\" * 200000); print(\"tokens_per_second=3\")'"
@@ -516,7 +617,7 @@ class UtilityTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             marker = Path(td) / "terminated"
             ready = Path(td) / "ready"
-            code = "import signal,time,sys;signal.signal(signal.SIGTERM,lambda s,f:(open(sys.argv[1],'w').write('term'),sys.exit(0)));open(sys.argv[2],'w').write('ready');time.sleep(30)"
+            code = "import signal,time,sys;signal.signal(signal.SIGTERM,lambda s,f:(time.sleep(0.1),open(sys.argv[1],'w').write('term'),sys.exit(0)));open(sys.argv[2],'w').write('ready');time.sleep(30)"
             command = "python3 -c " + shlex.quote(code) + " " + shlex.quote(str(marker)) + " " + shlex.quote(str(ready))
 
             def cancel_when_ready():
@@ -972,6 +1073,33 @@ class UtilityTests(unittest.TestCase):
         with mock.patch.object(mod.subprocess, "Popen", return_value=StuckProcess()), mock.patch.object(mod.os, "killpg"), contextlib.redirect_stdout(io.StringIO()), self.assertRaisesRegex(RuntimeError, "command timed out"):
             mod.run_change(["sleep", "999"], timeout=0)
 
+    def test_run_change_timeout_sends_sigterm_before_sigkill(self):
+        class StuckProcess:
+            pid = 12345
+            returncode = None
+
+            def poll(self):
+                return None
+
+            def wait(self, timeout=None):
+                raise subprocess.TimeoutExpired(["sleep"], timeout)
+
+            def terminate(self):
+                pass
+
+            def kill(self):
+                pass
+
+        signals = []
+
+        def record_killpg(pgid, sig):
+            if sig:
+                signals.append(sig)
+
+        with mock.patch.object(mod.subprocess, "Popen", return_value=StuckProcess()), mock.patch.object(mod.os, "killpg", side_effect=record_killpg), contextlib.redirect_stdout(io.StringIO()), self.assertRaisesRegex(RuntimeError, "command timed out"):
+            mod.run_change(["sleep", "999"], timeout=0)
+        self.assertEqual(signals[:2], [signal.SIGTERM, signal.SIGKILL])
+
     def test_inference_stdout_result_wins_over_stderr_progress_rate(self):
         completed = subprocess.CompletedProcess(["sh"], 0, "tokens_per_second=20.5\n", "progress tokens_per_second=99\n")
         with mock.patch.object(mod, "run_benchmark_shell", return_value=completed), mock.patch.object(mod, "run_monitored", side_effect=lambda operation: (operation(), [], 1.0, [])):
@@ -1072,6 +1200,9 @@ class UtilityTests(unittest.TestCase):
             self.assertEqual(target.read_bytes(), b"data")
         self.assertGreaterEqual(len(fsyncs), 3)
 
+    def test_command_display_quoting_is_copyable_when_arguments_contain_spaces(self):
+        self.assertEqual(mod.q(["cmd", "two words", "plain"]), "cmd 'two words' plain")
+
     def test_remote_validation_reports_all_host_failures(self):
         infos = [{"host": "one"}, {"host": "two"}]
         args = types.SimpleNamespace()
@@ -1083,6 +1214,18 @@ class UtilityTests(unittest.TestCase):
             info = mod.local_cluster_info(types.SimpleNamespace())
         self.assertTrue(info["intel_powercap"])
 
+    def test_local_cluster_info_includes_cppc_epp_capability(self):
+        with mock.patch.object(mod, "cppc_epp_available", return_value=True):
+            info = mod.local_cluster_info(types.SimpleNamespace())
+        self.assertTrue(info["cppc_epp"])
+
+    def test_ssh_machine_key_treats_extra_at_signs_as_username_text(self):
+        self.assertEqual(mod.ssh_machine_key("user@domain@spark"), mod.ssh_machine_key("other@spark"))
+        self.assertNotEqual(mod.ssh_machine_key("user@domain@spark"), mod.ssh_machine_key("user@domain@other"))
+
+    def test_ssh_machine_key_distinguishes_ipv6_literal_from_custom_port(self):
+        self.assertNotEqual(mod.ssh_machine_key("[2001:db8::1:2222]"), mod.ssh_machine_key("[2001:db8::1]:2222"))
+
     def test_cluster_resets_benchmark_report_id_per_remote_host(self):
         entries = [{"host": "one", "source": "manual"}, {"host": "two", "source": "manual"}]
         infos = [{"host": "one", "source": "manual", "description": "one"}, {"host": "two", "source": "manual", "description": "two"}]
@@ -1093,7 +1236,7 @@ class UtilityTests(unittest.TestCase):
             seen.append(apply_args.benchmark_report_id)
             apply_args.benchmark_report_id = host + "-report"
 
-        with mock.patch.object(mod, "cluster_candidates", return_value=entries), mock.patch.object(mod, "probe_cluster_candidates", return_value=infos), mock.patch.object(mod, "cluster_greenlight"), mock.patch.object(mod, "validate_remote_plans"), mock.patch.object(mod, "confirm_cluster_apply"), mock.patch.object(mod, "ensure_sudo_password"), mock.patch.object(mod, "clear_remote_passwords"), mock.patch.object(mod, "remote_apply", side_effect=fake_remote_apply), mock.patch.object(mod, "validate_cluster_request"), mock.patch.object(mod, "validate_ssh_via"):
+        with mock.patch.object(mod, "cluster_candidates", return_value=entries), mock.patch.object(mod, "probe_cluster_candidates", return_value=infos), mock.patch.object(mod, "cluster_greenlight"), mock.patch.object(mod, "validate_remote_plans"), mock.patch.object(mod, "confirm_cluster_apply"), mock.patch.object(mod, "ensure_sudo_password"), mock.patch.object(mod, "clear_remote_passwords"), mock.patch.object(mod, "validate_remote_target"), mock.patch.object(mod, "remote_apply", side_effect=fake_remote_apply), mock.patch.object(mod, "validate_cluster_request"), mock.patch.object(mod, "validate_ssh_via"):
             mod.perform_cluster_apply(["storage"], args)
         self.assertEqual(seen, [None, None])
         self.assertIsNone(args.remote_hardware_kind)
@@ -1409,6 +1552,23 @@ class UtilityTests(unittest.TestCase):
             self.assertEqual(sample["cpu"], "cpu2")
             self.assertEqual(sample["mhz"], 3000)
 
+    def test_write_change_does_not_widen_existing_file_permissions(self):
+        with tempfile.TemporaryDirectory() as directory:
+            target = Path(directory) / "config.conf"
+            target.write_text("old\n")
+            target.chmod(0o600)
+            mod.write_change(target, "new\n")
+            self.assertEqual(stat.S_IMODE(target.stat().st_mode), 0o600)
+            target.chmod(0o666)
+            mod.write_change(target, "newer\n")
+            self.assertEqual(stat.S_IMODE(target.stat().st_mode), 0o644)
+            missing = Path(directory) / "missing.conf"
+            mod.write_change(missing, "created\n")
+            self.assertEqual(stat.S_IMODE(missing.stat().st_mode), 0o644)
+            os.setxattr(target, "user.systemoptimiser-test", b"preserved")
+            mod.write_change(target, "with xattr\n")
+            self.assertEqual(os.getxattr(target, "user.systemoptimiser-test"), b"preserved")
+
     def test_memory_watchdog_unit_uses_root_owned_python_interpreter(self):
         python_path = Path(mod.root_owned_python3())
         self.assertEqual(python_path.stat().st_uid, 0)
@@ -1525,7 +1685,7 @@ class UtilityTests(unittest.TestCase):
             self.assertIsNotNone(victim)
             self.assertEqual(victim[1], 11)
             self.assertEqual(victim[4], "nvml")
-            fixture.PREFER = fixture.re.compile("vllm")
+            fixture.PREFER = fixture.re.compile(b"vllm")
             with mock.patch.object(fixture, "process_info", side_effect=info):
                 victim = fixture.select_victim({10: 20 * 1024**3, 11: 8 * 1024**3, 12: 4 * 1024**3}, 0.5)
             self.assertEqual(victim[1], 12)
@@ -1625,10 +1785,29 @@ class UtilityTests(unittest.TestCase):
             mod.apply_memory_watchdog(False, {})
         self.assertIn(["systemctl", "enable", "--now", mod.MEMORY_WATCHDOG_UNIT.name], commands)
 
+    def test_memory_watchdog_process_info_turns_cmdline_nul_separators_into_spaces(self):
+        namespace = {}
+        exec(mod.memory_watchdog_text(), namespace)  # nosec B102 - intentionally executes the generated watchdog for regression coverage  # noqa: S102
+        child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(5)", "watchdog-marker"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        try:
+            deadline = time.monotonic() + 2
+            info = None
+            while time.monotonic() < deadline:
+                info = namespace["process_info"](child.pid)
+                if info and b"watchdog-marker" in info["cmdline_bytes"]:
+                    break
+                time.sleep(0.01)
+        finally:
+            child.terminate()
+            child.wait(timeout=5)
+        self.assertIsNotNone(info)
+        self.assertNotIn(b"\0", info["cmdline_bytes"])
+        self.assertIn(b"watchdog-marker", info["cmdline_bytes"])
+
     def test_watchdog_fallback_protect_list_matches_managed_default(self):
         script = mod.memory_watchdog_text()
         compile_lines = [line.strip() for line in script.splitlines() if line.strip().startswith("PROTECT = re.compile(")]
-        self.assertEqual(compile_lines[-1], 'PROTECT = re.compile("' + mod.DEFAULT_GUARD_PROTECT + '")')
+        self.assertEqual(compile_lines[-1], 'PROTECT = re.compile(b"' + mod.DEFAULT_GUARD_PROTECT + '")')
         self.assertNotIn("dgxgb10-memory|java", script)
 
     def test_apply_oom_enables_memory_guard_kill_mode(self):
@@ -1942,7 +2121,7 @@ class UtilityTests(unittest.TestCase):
     def test_linux_memory_opportunity_lines_quantify_existing_safe_levers(self):
         rows = [{"unit": "snapd.service", "active": "active", "memory_bytes": 35 * 1024 * 1024}]
         probe_result = types.SimpleNamespace(returncode=0, stdout="graphical.target\n")
-        with mock.patch.object(mod, "optional_service_memory_rows", return_value=rows), mock.patch.object(mod.shutil, "which", return_value="/usr/bin/systemctl"), mock.patch.object(mod, "probe", return_value=probe_result), mock.patch.object(mod, "crashkernel_reserved_bytes", return_value=4 * 1024**3), mock.patch.object(mod, "display_status", return_value=(3, 2048)):
+        with mock.patch.object(mod, "optional_service_memory_rows", return_value=rows), mock.patch.object(mod.shutil, "which", return_value="/usr/bin/systemctl"), mock.patch.object(mod, "probe", return_value=probe_result), mock.patch.object(mod, "crashkernel_reserved_bytes", return_value=4 * 1024**3), mock.patch.object(mod, "display_status", return_value=(3, 2048)), mock.patch.object(mod, "unit_exists", side_effect=lambda unit: unit == "gdm.service"):
             lines = mod.linux_memory_opportunity_lines()
         text = "\n".join(lines)
         self.assertIn("snapd.service 35 MiB", text)
@@ -1951,6 +2130,13 @@ class UtilityTests(unittest.TestCase):
         self.assertIn("display reservation is 2048 MiB", text)
         self.assertIn("return up to 1.5 GiB", text)
         self.assertIn("free RAM is not the target", text)
+
+    def test_linux_memory_opportunity_lines_skip_headless_advice_without_display_manager(self):
+        rows = [{"unit": "snapd.service", "active": "active", "memory_bytes": 35 * 1024 * 1024}]
+        probe_result = types.SimpleNamespace(returncode=0, stdout="graphical.target\n")
+        with mock.patch.object(mod, "optional_service_memory_rows", return_value=rows), mock.patch.object(mod.shutil, "which", return_value="/usr/bin/systemctl"), mock.patch.object(mod, "probe", return_value=probe_result), mock.patch.object(mod, "crashkernel_reserved_bytes", return_value=None), mock.patch.object(mod, "display_status", return_value=(None, None)), mock.patch.object(mod, "unit_exists", return_value=False):
+            text = "\n".join(mod.linux_memory_opportunity_lines())
+        self.assertNotIn("explicit headless choice", text)
 
     def test_linux_memory_opportunity_lines_distinguish_missing_service_accounting(self):
         rows = [{"unit": "snapd.service", "active": "active", "memory_bytes": None}]
@@ -2578,6 +2764,13 @@ AC Power:
             mod.apply_macpower(False, {"originals": {}}, args)
         run.assert_not_called()
 
+    def test_macpower_refuses_battery_power_capability_probe_for_charger_modes(self):
+        args = types.SimpleNamespace(mac_power="high")
+        for source in ("battery power", "ups power"):
+            with self.subTest(source=source), mock.patch.object(mod.shutil, "which", return_value="/usr/sbin/pmset"), mock.patch.object(mod, "mac_charger_power_mode", return_value=0), mock.patch.object(mod, "mac_pmset_capabilities", return_value={"highpowermode"}), mock.patch.object(mod, "mac_pmset_capability_source", return_value=source), mock.patch.object(mod, "run_change") as run, self.assertRaisesRegex(SystemExit, "connect the charger"):
+                mod.apply_macpower(False, {"originals": {}}, args)
+            run.assert_not_called()
+
     def test_macpower_apply_and_undo_restore_charger_mode(self):
         state = {"originals": {}}
         args = types.SimpleNamespace(mac_power="high")
@@ -2633,6 +2826,10 @@ autorestartatconnect
         with mock.patch.object(mod.shutil, "which", return_value="/usr/sbin/pmset"), mock.patch.object(mod, "probe", side_effect=fake_probe):
             self.assertTrue(mod.mac_headless_supported())
             caps = mod.mac_pmset_capabilities()
+            self.assertEqual(mod.mac_pmset_capability_source(), "ac power")
+        battery_capabilities = capabilities.replace("Capabilities for AC Power:", "Capabilities for Battery Power:")
+        with mock.patch.object(mod.shutil, "which", return_value="/usr/sbin/pmset"), mock.patch.object(mod, "probe", return_value=types.SimpleNamespace(returncode=0, stdout=battery_capabilities)):
+            self.assertFalse(mod.mac_headless_supported())
         self.assertEqual(mod.mac_headless_restart_key(caps), "autorestartatconnect")
         self.assertEqual(mod.mac_headless_plan(caps), {"sleep": 0, "womp": 1, "autorestartatconnect": 1})
         self.assertEqual(mod.mac_headless_plan({"sleep", "womp", "autorestart"}), {"sleep": 0, "womp": 1, "autorestart": 1})
@@ -2716,6 +2913,24 @@ autorestartatconnect
             mod.validate_macheadless_available(False)
         with mock.patch.object(mod.shutil, "which", return_value="/usr/sbin/pmset"), mock.patch.object(mod, "mac_pmset_capabilities", return_value={"sleep"}), mock.patch.object(mod, "mac_pmset_values", return_value={}), self.assertRaisesRegex(SystemExit, "rollback"):
             mod.validate_macheadless_available(False)
+
+    def test_capture_file_original_refuses_oversized_managed_file(self):
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "huge.conf"
+            with path.open("wb") as handle:
+                handle.truncate(mod.MANAGED_FILE_CAPTURE_LIMIT + 1)
+            with self.assertRaisesRegex(RuntimeError, "rollback capture limit"):
+                mod.capture_file_original(path)
+
+    def test_headless_strict_validation_requires_default_target_probe(self):
+        failed = subprocess.CompletedProcess(["systemctl", "get-default"], 1, stdout="", stderr="unavailable")
+        with mock.patch.object(mod, "probe", return_value=failed), self.assertRaisesRegex(RuntimeError, "current systemd default target"):
+            mod.apply_headless(True, {}, strict_validation=True)
+
+    def test_macheadless_validation_refuses_battery_power_capability_probe(self):
+        for source in ("battery power", "ups power"):
+            with self.subTest(source=source), mock.patch.object(mod.shutil, "which", return_value="/usr/sbin/pmset"), mock.patch.object(mod, "mac_pmset_capabilities", return_value={"sleep", "womp"}), mock.patch.object(mod, "mac_pmset_capability_source", return_value=source), self.assertRaisesRegex(SystemExit, "connect the charger"):
+                mod.validate_macheadless_available(False)
 
     def test_apple_headless_choice_is_optional_and_capability_gated(self):
         args = self.wizard_args(remote_hardware_kind="apple-silicon")
@@ -2801,6 +3016,21 @@ autorestartatconnect
         self.assertEqual(mod.intel_power_cap_rows([row]), [])
         with self.assertRaisesRegex(SystemExit, "zero"):
             mod.intel_power_cap_plan("80%", [row])
+
+    def test_nonstrict_power_cap_dry_run_validation_allows_missing_hardware_but_strict_refuses(self):
+        args = self.wizard_args(remote_hardware_kind="linux-generic", amd_power_cap="90%", intel_power_cap="90%", amd_device="all", intel_device="all")
+        with mock.patch.object(mod, "amd_gpu_inventory", return_value=[]), mock.patch.object(mod, "intel_gpu_inventory", return_value=[]):
+            mod.validate_experiment_values(["amdpowercap", "intelpowercap"], args)
+            args.strict_validation = True
+            with self.assertRaisesRegex(SystemExit, "AMD power1_cap"):
+                mod.validate_experiment_values(["amdpowercap", "intelpowercap"], args)
+
+    def test_intel_power_cap_dry_run_illustrates_without_detected_hardware(self):
+        args = types.SimpleNamespace(intel_power_cap="80%", intel_device="all")
+        with mock.patch.object(mod, "intel_gpu_inventory", return_value=[]), contextlib.redirect_stdout(io.StringIO()) as output:
+            self.assertTrue(mod.apply_intel_power_cap(True, {}, args))
+        self.assertIn("80 W", output.getvalue())
+        self.assertIn("illustrating with placeholder constraints", output.getvalue())
 
     def test_intel_power_cap_apply_records_original_and_writes_sysfs_value(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -2940,6 +3170,13 @@ autorestartatconnect
         paths = {"/sys/class/drm/card0/device/power_dpm_force_performance_level": "auto"}
         with mock.patch.object(mod, "amd_power_states", return_value=paths), mock.patch.object(mod, "sysfs_text", return_value="auto"), mock.patch.object(mod, "write_change"), contextlib.redirect_stdout(io.StringIO()), self.assertRaisesRegex(RuntimeError, "did not verify"):
             mod.apply_amd_power(False, state, types.SimpleNamespace(amd_power="high"))
+
+    def test_amd_power_cap_dry_run_illustrates_without_detected_hardware(self):
+        args = types.SimpleNamespace(amd_power_cap="90%", amd_device="all")
+        with mock.patch.object(mod, "amd_gpu_inventory", return_value=[]), mock.patch.object(mod, "active_lactd_owner_warning", return_value=None), contextlib.redirect_stdout(io.StringIO()) as output:
+            self.assertTrue(mod.apply_amd_power_cap(True, {}, args))
+        self.assertIn("270 W", output.getvalue())
+        self.assertIn("illustrating with placeholder constraints", output.getvalue())
 
     def test_amd_power_cap_apply_and_undo_restore_recorded_sysfs_values(self):
         row = self.amd_cap_row()
@@ -3311,6 +3548,8 @@ autorestartatconnect
         self.assertEqual(optional_keys, ["headless", "services"])
         self.assertTrue(all(not spec.get("default", True) for spec in mod.choice_specs(args)))
         self.assertTrue(all(spec.get("tier", "").startswith("Optional") for spec in mod.choice_specs(args)))
+        headless = next(spec for spec in mod.choice_specs(args) if spec["key"] == "headless")
+        self.assertEqual(headless["benefit"], "Frees memory and reduces idle power")
         self.assertEqual([spec["key"] for spec in mod.experimental_choice_specs(args)], ["thp"])
         self.assertNotIn("dashboard", [spec["key"] for spec in mod.tui_choice_specs(args, set())])
 
@@ -3369,6 +3608,40 @@ autorestartatconnect
         self.assertIn("GNOME Remote Desktop", joined)
         self.assertIn("persist across reboots", joined)
         self.assertIn("first-recorded settings", joined)
+
+    def test_review_power_warnings_track_selected_modes(self):
+        args = self.wizard_args(mac_power="low", amd_power="auto", wifi_power="on")
+        messages = [message for _kind, message in mod.review_messages(["macpower", "amdpower", "wifi", "power"], args)]
+        joined = "\n".join(messages)
+        self.assertIn("Low Power mode can substantially reduce", joined)
+        self.assertNotIn("macpower can increase heat", joined)
+        self.assertIn("driver-managed clocks/power", joined)
+        self.assertNotIn("forces higher AMD", joined)
+        self.assertIn("Wi-Fi power saving can increase latency", joined)
+        self.assertIn("no single value is evidence-backed as universal", joined)
+        args.mac_power = "high"
+        args.amd_power = "low"
+        args.wifi_power = "off"
+        messages = [message for _kind, message in mod.review_messages(["macpower", "amdpower", "wifi"], args)]
+        joined = "\n".join(messages)
+        self.assertIn("High Power mode can increase heat", joined)
+        self.assertIn("amdpower low forces lower", joined)
+        self.assertIn("can increase idle power use", joined)
+
+    def test_review_gpu_and_macgpu_warnings_track_uncapped_or_default_choices(self):
+        args = self.wizard_args(remote_hardware_kind="nvidia-pcie", gpu="uncapped", mac_gpu_limit="default")
+        messages = [message for _kind, message in mod.review_messages(["gpu", "macgpu"], args)]
+        joined = "\n".join(messages)
+        self.assertIn("restores burst boost", joined)
+        self.assertNotIn("clock ceilings persist", joined)
+        self.assertIn("returns the GPU wired-memory limit to automatic", joined)
+        self.assertNotIn("starve macOS/applications", joined)
+        args.gpu = "1800"
+        args.mac_gpu_limit = "90%"
+        messages = [message for _kind, message in mod.review_messages(["gpu", "macgpu"], args)]
+        joined = "\n".join(messages)
+        self.assertIn("clock ceilings persist", joined)
+        self.assertIn("starve macOS/applications", joined)
 
     def test_firmware_yes_uses_fwupd_noninteractive_confirmation(self):
         commands = []
@@ -3450,12 +3723,16 @@ autorestartatconnect
 
     def test_review_step_details_explain_persistence_runtime_and_reboot(self):
         args = self.wizard_args()
-        details = {target: mod.review_step_detail(target, args) for target in ("storage", "display", "thp", "intelpowercap", "firmware")}
+        details = {target: mod.review_step_detail(target, args) for target in ("storage", "display", "thp", "intelpowercap", "firmware", "wifi", "memory", "persistence", "linuxpower")}
         self.assertIn("99-dgxgb10-readahead.rules", details["storage"])
         self.assertIn("reboot to undo", details["display"])
         self.assertIn("sparktuner-thp.conf", details["thp"])
         self.assertIn("runtime only", details["intelpowercap"])
         self.assertIn("irreversible firmware update", details["firmware"])
+        for target in ("memory", "linuxpower"):
+            self.assertIn("applies now", details[target])
+        self.assertIn("reconnect/reboot may be needed", details["wifi"])
+        self.assertIn("starts now", details["persistence"])
 
     def test_nvidia_power_fan_metrics_parse_optional_fields(self):
         smi = "/usr/bin/nvidia-smi"
@@ -3573,16 +3850,24 @@ yes
     def test_stream_ssh_lines_cancellation_kills_process_group(self):
         process = mock.Mock()
         process.pid = 424242
-        process.stdout = iter(["partial\n"])
+        process.stdout = io.StringIO("partial\n")
         process.poll.return_value = -9
         process.wait.side_effect = [subprocess.TimeoutExpired(["ssh"], 1), -9]
         cancel = threading.Event()
         def seen(_line):
             cancel.set()
-        with mock.patch.object(mod.subprocess, "Popen", return_value=process) as popen, mock.patch.object(mod.os, "killpg") as killpg, self.assertRaises(KeyboardInterrupt):
+        probes = []
+
+        def killpg_side_effect(_pid, sig):
+            if sig == 0:
+                probes.append(sig)
+                if len(probes) > 1:
+                    raise ProcessLookupError
+
+        with mock.patch.object(mod.subprocess, "Popen", return_value=process) as popen, mock.patch.object(mod.os, "killpg", side_effect=killpg_side_effect) as killpg, mock.patch.object(mod.time, "sleep"), self.assertRaises(KeyboardInterrupt):
             mod.stream_ssh_lines("user@spark", "true", None, seen, cancel=cancel)
         self.assertTrue(popen.call_args.kwargs.get("start_new_session"))
-        self.assertEqual(killpg.call_args_list[:3], [mock.call(424242, mod.signal.SIGTERM), mock.call(424242, 0), mock.call(424242, mod.signal.SIGKILL)])
+        self.assertEqual(killpg.call_args_list, [mock.call(424242, mod.signal.SIGTERM), mock.call(424242, 0), mock.call(424242, 0)])
 
     def test_ssh_probe_rejects_malformed_nvidia_capability_rows(self):
         output = """__SPARKTUNER_UNAME__Linux
@@ -3658,7 +3943,10 @@ Apple M4 Max
 Mac16,5
 iogpu-wired:yes
 pmset:yes
+mac-cap-source:ac
 mac-cap-sleep:yes
+mac-cap-lowpowermode:yes
+mac-cap-highpowermode:yes
 --SUDO--
 yes
 --PYTHON--
@@ -3673,7 +3961,29 @@ yes
         self.assertTrue(info["mac_wired"])
         self.assertTrue(info["mac_pmset"])
         self.assertTrue(info["mac_headless"])
+        self.assertTrue(info["mac_low_power"])
+        self.assertTrue(info["mac_high_power"])
+        self.assertEqual(info["mac_capability_source"], "ac")
         self.assertNotIn("mac-cap", info["description"])
+
+    def test_ssh_probe_marks_non_ac_non_battery_pmset_capability_source(self):
+        output = """__SPARKTUNER_UNAME__Darwin
+--HARDWARE--
+15.2
+arm64
+Apple M4 Max
+pmset:yes
+mac-cap-source:other
+mac-cap-sleep:yes
+--SUDO--
+yes
+--PYTHON--
+yes
+"""
+        result = types.SimpleNamespace(returncode=0, stdout=output, stderr="")
+        with mock.patch.object(mod, "run_ssh_isolated", return_value=result):
+            info = mod.ssh_probe_host("mac.example")
+        self.assertEqual(info["mac_capability_source"], "other")
 
     def test_ssh_probe_detects_supported_generic_linux(self):
         output = """__SPARKTUNER_UNAME__Linux
@@ -3801,6 +4111,16 @@ yes
             mod.wizard_customise_value(args, "amdmem")
         self.assertEqual(args.amd_memory_limit, "70%")
         with mock.patch("builtins.input", return_value="85%"), mock.patch.object(mod, "mac_total_memory_mb", return_value=None):
+            mod.wizard_customise_value(args, "macgpu")
+        self.assertEqual(args.mac_gpu_limit, "85%")
+
+    def test_remote_wizard_macgpu_uses_probed_memory_for_validation(self):
+        args = self.wizard_args(host="user@mac", remote_probe_info={"memtotal_kib": 64 * 1024 * 1024}, mac_gpu_limit="80%")
+        with mock.patch.object(mod, "mac_total_memory_mb", return_value=None), mock.patch("builtins.input", return_value="96%"), contextlib.redirect_stdout(io.StringIO()) as output:
+            mod.wizard_customise_value(args, "macgpu")
+        self.assertEqual(args.mac_gpu_limit, "80%")
+        self.assertIn("invalid value", output.getvalue())
+        with mock.patch.object(mod, "mac_total_memory_mb", return_value=None), mock.patch("builtins.input", return_value="85%"):
             mod.wizard_customise_value(args, "macgpu")
         self.assertEqual(args.mac_gpu_limit, "85%")
 
@@ -3948,6 +4268,41 @@ yes
             mod.cluster_greenlight([info], args, require_sudo_nopasswd=True, targets=["macgpu"])
         self.assertIn("no hosts were changed", output.getvalue() + "no hosts were changed")
 
+    def test_cluster_greenlight_checks_requested_mac_power_mode_capability(self):
+        info = {
+            "host": "mac.example",
+            "source": "manual",
+            "system": "Darwin",
+            "linux": False,
+            "apple_silicon": True,
+            "detected": True,
+            "gb10": False,
+            "nvidia": False,
+            "description": "Apple M4 Max",
+            "sudo_nopasswd": True,
+            "python": True,
+            "mac_wired": True,
+            "mac_pmset": True,
+            "mac_low_power": True,
+            "mac_high_power": False,
+            "error": "",
+        }
+        args = types.SimpleNamespace(allow_non_gb10=False, dry_run=False, ssh_via=None, mac_power="high")
+        with mock.patch.object(mod, "sudo_password_value", return_value=None), contextlib.redirect_stdout(io.StringIO()), self.assertRaisesRegex(SystemExit, "highpowermode"):
+            mod.cluster_greenlight([info], args, require_sudo_nopasswd=True, targets=["macpower"])
+        args.mac_power = "low"
+        with mock.patch.object(mod, "sudo_password_value", return_value=None), contextlib.redirect_stdout(io.StringIO()):
+            mod.cluster_greenlight([info], args, require_sudo_nopasswd=True, targets=["macpower"])
+        info["mac_capability_source"] = "battery"
+        with mock.patch.object(mod, "sudo_password_value", return_value=None), contextlib.redirect_stdout(io.StringIO()), self.assertRaisesRegex(SystemExit, "connect the charger"):
+            mod.cluster_greenlight([info], args, require_sudo_nopasswd=True, targets=["macpower"])
+        info["mac_headless"] = True
+        with mock.patch.object(mod, "sudo_password_value", return_value=None), contextlib.redirect_stdout(io.StringIO()), self.assertRaisesRegex(SystemExit, "connect the charger"):
+            mod.cluster_greenlight([info], args, require_sudo_nopasswd=True, targets=["macheadless"])
+        info["mac_capability_source"] = "other"
+        with mock.patch.object(mod, "sudo_password_value", return_value=None), contextlib.redirect_stdout(io.StringIO()), self.assertRaisesRegex(SystemExit, "connect the charger"):
+            mod.cluster_greenlight([info], args, require_sudo_nopasswd=True, targets=["macheadless"])
+
     def test_linux_guidance_is_omarchy_aware(self):
         snapshot = {
             "omarchy": True,
@@ -3971,6 +4326,15 @@ yes
         mod.remember_original_mapping(state, "gpu_power_limits", {"0": 350.0})
         mod.remember_original_mapping(state, "gpu_power_limits", {"0": 300.0, "1": 250.0})
         self.assertEqual(state["originals"]["gpu_power_limits"], {"0": 350.0, "1": 250.0})
+
+    def test_linux_guidance_does_not_duplicate_generic_status_memory_policy(self):
+        snapshot = {"distro": "ubuntu", "power_profile": None, "platform_profile": None, "cpu_governors": [], "energy_preferences": [], "amd_power": {}}
+        with mock.patch.object(mod, "linux_power_snapshot", return_value=snapshot), mock.patch.object(mod, "linux_memory_policy_summary", return_value="swappiness=60"):
+            for kind, expected in (("linux-generic", False), ("gb10", True)):
+                output = io.StringIO()
+                with mock.patch.object(mod, "hardware_kind", return_value=kind), contextlib.redirect_stdout(output):
+                    mod.print_linux_ai_guidance()
+                self.assertEqual(("memory policy: swappiness=60" in output.getvalue()), expected, kind)
 
         state = {"originals": {}, "active_apply": {"targets": ["power"], "originals": {}}}
         with mock.patch.object(mod, "save_state") as save:
@@ -4016,6 +4380,19 @@ yes
         mac_specs = {spec["key"]: spec for spec in mod.experimental_choice_specs(mac_args)}
         self.assertIn("Reduces charger energy use", mac_specs["macpower"]["benefit"])
 
+    def test_experimental_copy_tracks_uncapped_gpu_and_default_macgpu(self):
+        args = self.wizard_args(host="user@rtx", remote_hardware_kind="nvidia-pcie", gpu="uncapped")
+        args.remote_probe_info = {"nv_clock": True, "nv_powercap": False}
+        specs = {spec["key"]: spec for spec in mod.experimental_choice_specs(args)}
+        self.assertIn("full boost-clock range", specs["gpu"]["benefit"])
+        self.assertIn("increase heat", specs["gpu"]["tradeoff"])
+        mac_args = self.wizard_args(host="user@mac", remote_hardware_kind="apple-silicon", mac_gpu_limit="default")
+        mac_args.remote_probe_info = {"mac_wired": True, "mac_pmset": False}
+        specs = {spec["key"]: spec for spec in mod.experimental_choice_specs(mac_args)}
+        self.assertIn("automatic macOS GPU memory", specs["macgpu"]["benefit"])
+        self.assertIn("automatic default", specs["macgpu"]["question"])
+        self.assertNotIn("Takes memory from macOS", specs["macgpu"]["tradeoff"])
+
     def test_gb10_cppc_epp_spec_is_capability_gated(self):
         args = self.wizard_args()
         with mock.patch.object(mod, "cppc_epp_available", return_value=True):
@@ -4030,9 +4407,11 @@ yes
         self.assertEqual(mod.targets_from_tui_enabled(args, enabled), ["time", "storage", "driver", "cppc"])
 
     def test_experimental_confirmation_ignores_timeout_before_keypress(self):
+        import curses
+
         class FakeScreen:
             def __init__(self):
-                self.keys = iter([-1, ord("y")])
+                self.keys = iter([-1, curses.KEY_LEFT, curses.KEY_RIGHT, ord("y")])
 
             def erase(self):
                 pass
@@ -4052,6 +4431,41 @@ yes
         attrs = {key: 0 for key in ("primary", "secondary", "muted", "inverse", "accent", "good", "warn", "error", "bold")}
         spec = mod.experimental_choice_specs(self.wizard_args())[0]
         self.assertTrue(mod.tui_confirm_experimental(FakeScreen(), spec, attrs))
+
+    def test_tui_help_scrolls_instead_of_clipping_keys_on_small_terminals(self):
+        import curses
+
+        class FakeScreen:
+            def __init__(self):
+                self.keys = iter([curses.KEY_DOWN, curses.KEY_DOWN, ord("x")])
+                self.writes = []
+                self.timeouts = []
+
+            def erase(self):
+                self.writes.append(("erase",))
+
+            def refresh(self):
+                pass
+
+            def getmaxyx(self):
+                return (24, 76)
+
+            def timeout(self, value):
+                self.timeouts.append(value)
+
+            def addnstr(self, y, x, text, limit, attr=0):
+                self.writes.append((y, str(text)[:limit]))
+
+            def getch(self):
+                return next(self.keys)
+
+        screen = FakeScreen()
+        with mock.patch.object(mod, "init_tui_colors", return_value={key: 0 for key in ("primary", "secondary", "muted", "inverse", "accent", "good", "warn", "error", "bold")}):
+            mod.tui_help_screen(screen)
+        text = "\n".join(str(item[1]) for item in screen.writes if len(item) > 1)
+        self.assertIn("scroll", text)
+        self.assertIn("Ctrl+C", text)
+        self.assertEqual(screen.timeouts[-1], 100)
 
     def test_interactive_driver_selection_defaults_to_numa_mode(self):
         args = self.wizard_args()
@@ -4192,10 +4606,18 @@ yes
     def test_wifi_powersave_config_can_enable_power_saving(self):
         self.assertIn("wifi.powersave = 3", mod.wifi_powersave_text("on"))
         self.assertEqual(mod.parse_wifi_power("enabled"), "on")
+        self.assertEqual(mod.parse_cli_args(["apply", "wifi", "--wifi-power", "enabled"]).wifi_power, "enabled")
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "wifi.conf"
             path.write_text("[connection]\nwifi.powersave = 3\n")
             self.assertEqual(mod.wifi_power_mode(path), "on")
+
+    def test_cppc_auto_selection_modes_include_vendor_numeric_and_text_modes(self):
+        for value in ("1", "2", "3", "Y", "performance", "balance_performance", "default_epp"):
+            self.assertIs(mod.cppc_auto_sel_mode_state(value), True)
+        for value in ("0", "N"):
+            self.assertIs(mod.cppc_auto_sel_mode_state(value), False)
+        self.assertIsNone(mod.cppc_auto_sel_mode_state("unexpected"))
 
     def test_cppc_epp_values_are_bounded_and_named(self):
         self.assertEqual(mod.parse_cppc_epp_value(None), 1)
@@ -4273,6 +4695,13 @@ yes
         self.assertIn("wifi.powersave = 3", write.call_args.args[1])
         reapply.assert_called_once_with(False)
         self.assertIn("latency or reduce throughput", output.getvalue())
+
+    def test_apply_wifi_dry_run_skips_when_no_wifi_interface_exists(self):
+        with mock.patch.object(mod, "wifi_interfaces", return_value=[]), mock.patch.object(mod, "write_change") as write, mock.patch.object(mod, "reapply_wifi_interfaces") as reapply, contextlib.redirect_stdout(io.StringIO()) as output:
+            self.assertFalse(mod.apply_wifi(True, {}))
+        write.assert_not_called()
+        reapply.assert_not_called()
+        self.assertIn("no NetworkManager Wi-Fi interface", output.getvalue())
 
     def test_apply_persistence_enables_nvidia_persistenced(self):
         state = {}
@@ -4643,6 +5072,19 @@ yes
             with mock.patch.object(mod, "DISPLAY_REQUEST", efi_path), mock.patch.object(mod, "display_request_immutable", return_value=True), mock.patch.object(mod, "run_change", side_effect=responses), self.assertRaisesRegex(RuntimeError, "could not be relocked"):
                 mod.remove_display_request(False)
 
+    def test_remove_display_dry_run_plans_immutable_unlock_and_relock(self):
+        with tempfile.TemporaryDirectory() as temp:
+            efi_path = Path(temp) / "efi-request"
+            efi_path.write_bytes(b"payload")
+            calls = []
+            def record(cmd, *args, **kwargs):
+                calls.append(cmd)
+                return types.SimpleNamespace(returncode=0)
+            with mock.patch.object(mod, "DISPLAY_REQUEST", efi_path), mock.patch.object(mod, "display_request_immutable", return_value=True), mock.patch.object(mod, "run_change", side_effect=record):
+                mod.remove_display_request(True)
+            self.assertEqual(efi_path.read_bytes(), b"payload")
+        self.assertEqual([call[:2] for call in calls], [["chattr", "-i"], ["chattr", "+i"]])
+
     def test_thp_preflight_rejects_missing_sysfs_controls_in_strict_validation(self):
         args = types.SimpleNamespace(dry_run=True, strict_validation=True)
         with mock.patch.object(mod, "THP_ENABLED_PATH", Path("/nonexistent-thp-enabled")), self.assertRaises(SystemExit):
@@ -4690,8 +5132,9 @@ yes
         self.assertEqual(mod.cluster_review_hosts(args, ["spark-b", "spark-c"]), ["local", "spark-b", "spark-c"])
 
     def test_review_step_labels_include_exact_values_and_device_selectors(self):
-        args = self.wizard_args(amd_device="card1", gpu_index="2", power_limit="272", min_free_mb=1024, watermark=100)
+        args = self.wizard_args(amd_device="card1", gpu_index="2", power_limit="272", min_free_mb=1024, watermark=100, wifi_power="on")
         self.assertEqual(mod.review_step_label("storage", args), "storage (8192 KiB)")
+        self.assertEqual(mod.review_step_label("wifi", args), "wifi (Power-save on)")
         self.assertEqual(mod.review_step_label("memory", args), "memory (1024 MiB / scale 100)")
         self.assertEqual(mod.review_step_label("power", args), "power (272; GPU 2)")
         self.assertEqual(mod.review_step_label("amdpowercap", args), "amdpowercap (90%; device card1)")
@@ -4842,9 +5285,22 @@ yes
         args = self.wizard_args(hosts="user@spark-b", host=None, yes=True, ssh_password_auth=False, dry_run=False)
         args.sudo_password_text = TEST_ONLY_CREDENTIAL
         infos = [{"host": "user@spark-b", "linux": True, "detected": True, "description": "DGX Spark", "sudo_nopasswd": True, "python": True, "error": "", "source": "manual"}]
-        with mock.patch.object(mod, "probe_cluster_candidates", return_value=infos), mock.patch.object(mod, "copy_remote_script", return_value=REMOTE_TEST_PATH), mock.patch.object(mod, "validate_remote_plan"), mock.patch.object(mod, "cleanup_remote_script"), mock.patch.object(mod, "remote_apply", side_effect=KeyboardInterrupt), self.assertRaises(KeyboardInterrupt), contextlib.redirect_stdout(io.StringIO()):
+        with mock.patch.object(mod, "probe_cluster_candidates", return_value=infos), mock.patch.object(mod, "copy_remote_script", return_value=REMOTE_TEST_PATH), mock.patch.object(mod, "validate_remote_plan"), mock.patch.object(mod, "validate_remote_target"), mock.patch.object(mod, "cleanup_remote_script"), mock.patch.object(mod, "remote_apply", side_effect=KeyboardInterrupt), self.assertRaises(KeyboardInterrupt), contextlib.redirect_stdout(io.StringIO()):
             mod.perform_cluster_apply(["cpu"], args)
         self.assertEqual(args.sudo_password_text, TEST_ONLY_CREDENTIAL)
+
+    def test_second_interrupt_abandons_cluster_peer_rollback(self):
+        args = self.wizard_args(dry_run=False)
+        infos = [
+            {"host": "user@spark-a", "source": "manual"},
+            {"host": "user@spark-b", "source": "manual"},
+        ]
+        with mock.patch.object(mod, "remote_undo", side_effect=KeyboardInterrupt) as remote, self.assertRaises(KeyboardInterrupt):
+            mod.rollback_completed_cluster_peers(["user@spark-a", "user@spark-b"], ["cpu"], args, infos)
+        remote.assert_called_once()
+        self.assertEqual(remote.call_args.args[0], "user@spark-b")
+        self.assertEqual(remote.call_args.args[1], ["cpu"])
+        self.assertEqual(remote.call_args.kwargs["strict_known"], False)
 
     def test_noninteractive_cluster_apply_requires_passwordless_sudo_before_mutation(self):
         args = self.wizard_args(hosts="user@spark-b", host=None, yes=True, ssh_password_auth=False, dry_run=False)
@@ -4869,6 +5325,13 @@ yes
         probe.assert_called_once()
         self.assertIn("sudo password verified", output.getvalue())
 
+    def test_cluster_preflight_distinguishes_rejected_sudo_password_from_missing_passwordless_sudo(self):
+        args = self.wizard_args(dry_run=False)
+        args.sudo_password_text = TEST_ONLY_CREDENTIAL
+        infos = [{"host": "user@spark-b", "linux": True, "detected": True, "description": "DGX Spark", "sudo_nopasswd": False, "python": True, "error": "", "source": "manual"}]
+        with mock.patch.object(mod, "ssh_probe_sudo_with_password", return_value=False), contextlib.redirect_stdout(io.StringIO()), self.assertRaisesRegex(SystemExit, "sudo password rejected"):
+            mod.cluster_greenlight(infos, args, require_sudo_nopasswd=True)
+
     def test_cluster_validates_every_remote_plan_before_apply(self):
         args = self.wizard_args(hosts="user@one,user@two", host=None, yes=True, ssh_password_auth=False, dry_run=False)
         infos = [
@@ -4880,9 +5343,11 @@ yes
             events.append("validate:" + host)
         def apply(host, *args, **kwargs):
             events.append("apply:" + host)
-        with mock.patch.object(mod, "probe_cluster_candidates", return_value=infos), mock.patch.object(mod, "copy_remote_script", return_value=REMOTE_TEST_PATH), mock.patch.object(mod, "validate_remote_plan", side_effect=validate), mock.patch.object(mod, "cleanup_remote_script"), mock.patch.object(mod, "remote_apply", side_effect=apply), contextlib.redirect_stdout(io.StringIO()):
+        def refresh_target(refresh_args):
+            events.append("refresh:" + refresh_args.host)
+        with mock.patch.object(mod, "probe_cluster_candidates", return_value=infos), mock.patch.object(mod, "copy_remote_script", return_value=REMOTE_TEST_PATH), mock.patch.object(mod, "validate_remote_plan", side_effect=validate), mock.patch.object(mod, "validate_remote_target", side_effect=refresh_target), mock.patch.object(mod, "cleanup_remote_script"), mock.patch.object(mod, "remote_apply", side_effect=apply), contextlib.redirect_stdout(io.StringIO()):
             mod.perform_cluster_apply(["storage"], args)
-        self.assertEqual(events, ["validate:user@one", "validate:user@two", "apply:user@one", "apply:user@two"])
+        self.assertEqual(events, ["validate:user@one", "validate:user@two", "refresh:user@one", "apply:user@one", "refresh:user@two", "apply:user@two"])
 
     def test_cluster_preflight_failure_happens_before_any_remote_apply(self):
         args = self.wizard_args(hosts="bad-host", host=None, yes=True, ssh_password_auth=False, allow_non_gb10=False)
@@ -4944,10 +5409,16 @@ yes
         return args
 
 
+    def test_plain_wizard_customises_cppc_epp(self):
+        args = self.wizard_args(cppc_epp="1")
+        with mock.patch("builtins.input", return_value="32"):
+            mod.wizard_customise_value(args, "cppcepp")
+        self.assertEqual(args.cppc_epp, "32")
+
     def test_plain_wizard_customises_values_with_enter_keeping_current(self):
         args = self.wizard_args()
-        answers = iter(["2808", "uncapped", "768,120", "0.5gb", "basic", "ram-only,3072,1536"])
-        for key in ("cpu", "gpu", "memory", "display", "services", "oom"):
+        answers = iter(["2808", "uncapped", "768,120", "0.5gb", "basic", "16384", "ram-only,3072,1536"])
+        for key in ("cpu", "gpu", "memory", "display", "services", "storage", "oom"):
             with mock.patch("builtins.input", side_effect=lambda prompt="", answers=answers: next(answers)):
                 mod.wizard_customise_value(args, key)
         self.assertEqual(args.cpu, 2808)
@@ -4955,6 +5426,7 @@ yes
         self.assertEqual((args.min_free_mb, args.watermark), (768, 120))
         self.assertEqual(args.display, "0.5")
         self.assertEqual(args.services, "basic")
+        self.assertEqual(args.readahead, 16384)
         self.assertEqual((args.oom_policy, args.oom_term_mib, args.oom_kill_mib), ("ram-only", 3072, 1536))
 
 
@@ -5030,6 +5502,33 @@ yes
         self.assertTrue(args.benchmark)
         self.assertEqual(args.benchmark_command, "printf 'tokens_per_second=42\\n'")
         self.assertIn("Inference command: printf", output.getvalue())
+
+    def test_interactive_preserves_or_disables_preexisting_benchmark_request(self):
+        args = self.wizard_args(benchmark=True, benchmark_command="printf 'tokens_per_second=42\\n'")
+
+        def keep_answer(prompt=""):
+            if "Apply this setup now?" in prompt:
+                return "y"
+            return ""
+
+        with mock.patch("builtins.input", side_effect=keep_answer), contextlib.redirect_stdout(io.StringIO()):
+            mod.interactive_setup(args)
+        self.assertTrue(args.benchmark)
+        self.assertEqual(args.benchmark_command, "printf 'tokens_per_second=42\\n'")
+
+        args = self.wizard_args(benchmark=True, benchmark_command="printf 'tokens_per_second=42\\n'")
+
+        def disable_answer(prompt=""):
+            if "Measure before/after each target" in prompt:
+                return "n"
+            if "Apply this setup now?" in prompt:
+                return "y"
+            return ""
+
+        with mock.patch("builtins.input", side_effect=disable_answer), contextlib.redirect_stdout(io.StringIO()):
+            mod.interactive_setup(args)
+        self.assertFalse(args.benchmark)
+        self.assertIsNone(args.benchmark_command)
 
     def test_interactive_can_explicitly_enable_oom(self):
         args = self.wizard_args()
@@ -5107,6 +5606,272 @@ yes
         self.assertTrue(by_key["cpu"]["tradeoff"])
         self.assertIn("dashboard", by_key)
 
+    def test_driver_short_value_defaults_to_numa_before_selection(self):
+        args = self.wizard_args()
+        args.coherent_mode = None
+        self.assertEqual(mod.short_value({"key": "driver", "value": "unused"}, args), "numa")
+
+    def test_experimental_menu_falls_back_before_evidence_is_clipped(self):
+        class Screen:
+            def erase(self):
+                pass
+            def getmaxyx(self):
+                return (24, 100)
+        args = self.wizard_args()
+        self.assertEqual(mod.tui_experimental_menu(Screen(), args, {}, set()), "fallback")
+
+    def test_enabled_experimental_value_change_requires_confirmation_or_reverts(self):
+        import curses
+
+        class Screen:
+            def __init__(self, keys):
+                self.keys = iter(keys)
+
+            def erase(self):
+                pass
+
+            def refresh(self):
+                pass
+
+            def getmaxyx(self):
+                return (34, 110)
+
+            def addnstr(self, *args):
+                pass
+
+            def getch(self):
+                return next(self.keys)
+
+        for approved, expected in ((False, "never"), (True, "madvise")):
+            with self.subTest(approved=approved):
+                args = self.wizard_args(thp_mode="never")
+                enabled = {"thp": True}
+                confirmed = {"thp"}
+                screen = Screen([curses.KEY_RIGHT, 27])
+                attrs = {name: 0 for name in ("primary", "secondary", "muted", "inverse", "accent", "good", "warn", "error", "bold")}
+                with mock.patch.object(mod, "init_tui_colors", return_value=attrs), mock.patch.object(mod, "tui_confirm_experimental", return_value=approved) as confirm:
+                    self.assertIsNone(mod.tui_experimental_menu(screen, args, enabled, confirmed))
+                self.assertEqual(args.thp_mode, expected)
+                confirm.assert_called_once()
+
+    def test_target_switch_disables_confirmed_experiments_until_reselected(self):
+        class Screen:
+            def __init__(self):
+                self.keys = iter([ord("x"), ord("t"), ord("x"), ord("q")])
+
+            def erase(self):
+                pass
+
+            def keypad(self, _value):
+                pass
+
+            def timeout(self, _value):
+                pass
+
+            def getmaxyx(self):
+                return (32, 110)
+
+            def addnstr(self, *args):
+                pass
+
+            def refresh(self):
+                pass
+
+            def getch(self):
+                return next(self.keys)
+
+        args = self.wizard_args(remote_hardware_kind="gb10")
+        scan_status = {"done": True, "merged": False, "infos": {"user@linux": {"host": "user@linux", "linux": True, "detected": True, "gb10": False, "nvidia": False, "apple_silicon": False, "description": "generic Linux", "error": ""}}}
+        specs = mod.tui_choice_specs(args, set())
+        attrs = {name: 0 for name in ("primary", "secondary", "muted", "inverse", "accent", "good", "warn", "error", "bold")}
+        menu_enabled = []
+
+        def experimental_menu(_screen, _args, enabled, confirmed):
+            menu_enabled.append(dict(enabled))
+            if len(menu_enabled) == 1:
+                enabled["driver"] = True
+                confirmed.add("driver")
+
+        with mock.patch.object(mod, "set_tui_cursor"), mock.patch.object(mod, "init_tui_colors", return_value=attrs), mock.patch.object(mod, "ansi_color_attrs", return_value={}), mock.patch.object(mod, "tui_experimental_menu", side_effect=experimental_menu):
+            self.assertIsNone(mod.tui_loop(Screen(), args, specs, ["user@linux"], scan_status))
+        self.assertEqual(len(menu_enabled), 2)
+        self.assertFalse(menu_enabled[0].get("driver", False))
+        self.assertFalse(menu_enabled[1].get("driver", False))
+
+    def test_target_switch_round_trip_preserves_stable_toggle_choices(self):
+        import curses
+
+        class Screen:
+            def __init__(self):
+                self.keys = iter([curses.KEY_DOWN, curses.KEY_DOWN, curses.KEY_DOWN, curses.KEY_DOWN, ord(" "), ord("t"), ord("t"), ord("\n"), ord("q")])
+
+            def erase(self):
+                pass
+
+            def keypad(self, _value):
+                pass
+
+            def timeout(self, _value):
+                pass
+
+            def getmaxyx(self):
+                return (32, 110)
+
+            def addnstr(self, *args):
+                pass
+
+            def refresh(self):
+                pass
+
+            def getch(self):
+                return next(self.keys)
+
+        args = self.wizard_args(remote_hardware_kind="gb10")
+        scan_status = {"done": True, "merged": False, "infos": {"user@linux": {"host": "user@linux", "linux": True, "detected": True, "gb10": False, "nvidia": False, "apple_silicon": False, "description": "generic Linux", "error": ""}}}
+        specs = mod.tui_choice_specs(args, set())
+        attrs = {name: 0 for name in ("primary", "secondary", "muted", "inverse", "accent", "good", "warn", "error", "bold")}
+        reviewed = []
+
+        def confirm(_screen, _args, targets, _ssh_targets, _scan_status=None):
+            reviewed.append(list(targets))
+            return False
+
+        with mock.patch.object(mod, "set_tui_cursor"), mock.patch.object(mod, "init_tui_colors", return_value=attrs), mock.patch.object(mod, "ansi_color_attrs", return_value={}), mock.patch.object(mod, "tui_confirm_apply", side_effect=confirm):
+            self.assertIsNone(mod.tui_loop(Screen(), args, specs, ["user@linux"], scan_status))
+        self.assertEqual(len(reviewed), 1)
+        self.assertNotIn("display", reviewed[0])
+
+    def test_main_tui_propagates_experimental_small_screen_fallback(self):
+        class Screen:
+            def erase(self):
+                pass
+            def keypad(self, _value):
+                pass
+            def timeout(self, _value):
+                pass
+            def getmaxyx(self):
+                return (24, 100)
+            def addnstr(self, *args):
+                pass
+            def refresh(self):
+                pass
+            def getch(self):
+                return getattr(self, "key", ord(" "))
+        args = self.wizard_args()
+        spec = {"key": "experimental", "title": "Experimental…", "enabled": False, "disabled": False, "menu": True, "benefit": "", "tradeoff": "", "tier": "Experimental", "tier_icon": "…", "why": ""}
+        attrs = {name: 0 for name in ("primary", "secondary", "muted", "inverse", "accent", "good", "warn", "error", "bold")}
+        with mock.patch.object(mod, "set_tui_cursor"), mock.patch.object(mod, "init_tui_colors", return_value=attrs), mock.patch.object(mod, "ansi_color_attrs", return_value={}):
+            screen = Screen()
+            self.assertEqual(mod.tui_loop(screen, args, [spec], []), "fallback")
+            screen = Screen()
+            screen.key = ord("x")
+            self.assertEqual(mod.tui_loop(screen, args, [spec], []), "fallback")
+
+    def test_cluster_toggle_rebuilds_platform_choices(self):
+        class Screen:
+            def __init__(self):
+                self.keys = iter([ord("c"), ord("c"), ord("q")])
+
+            def erase(self):
+                pass
+
+            def keypad(self, _value):
+                pass
+
+            def timeout(self, _value):
+                pass
+
+            def getmaxyx(self):
+                return (32, 110)
+
+            def addnstr(self, *args):
+                pass
+
+            def refresh(self):
+                pass
+
+            def getch(self):
+                return next(self.keys)
+
+        args = self.wizard_args(remote_hardware_kind="gb10")
+        real_specs = mod.tui_choice_specs(args, set())
+        scan_status = {"done": True, "merged": False, "infos": {"user@linux": {"host": "user@linux", "linux": True, "detected": True, "gb10": False, "nvidia": False, "apple_silicon": False, "description": "generic Linux", "error": ""}}}
+        attrs = {name: 0 for name in ("primary", "secondary", "muted", "inverse", "accent", "good", "warn", "error", "bold")}
+        calls = []
+        real = mod.tui_choice_specs
+
+        def counting(inner_args, skipped):
+            calls.append(1)
+            return real(inner_args, skipped)
+
+        with mock.patch.object(mod, "set_tui_cursor"), mock.patch.object(mod, "init_tui_colors", return_value=attrs), mock.patch.object(mod, "ansi_color_attrs", return_value={}), mock.patch.object(mod, "tui_choice_specs", side_effect=counting):
+            self.assertIsNone(mod.tui_loop(Screen(), args, real_specs, ["user@linux"], scan_status))
+        self.assertGreaterEqual(len(calls), 2)
+
+    def test_recommendation_rows_fit_their_column_width(self):
+        for right_width in (38, 44, 54):
+            title_width, value_width = mod.recommendation_row_widths(right_width, 80)
+            row_width = 12 + title_width + value_width
+            self.assertLessEqual(row_width, right_width)
+            self.assertGreaterEqual(value_width, 4)
+
+    def test_compact_tui_footer_keeps_host_cluster_and_sudo_discoverable(self):
+        compact = mod.tui_footer(76)
+        self.assertLessEqual(len(compact), 75)
+        for token in ("I Host", "C Cluster", "B Bench", "P Sudo", "? Help"):
+            self.assertIn(token, compact)
+        full = mod.tui_footer(100)
+        self.assertLessEqual(len(full), 99)
+        self.assertIn("Enter Review", full)
+
+    def test_plain_wizard_service_customiser_canonicalises_case(self):
+        args = self.wizard_args()
+        with mock.patch("builtins.input", return_value="Extended"), contextlib.redirect_stdout(io.StringIO()):
+            mod.wizard_customise_value(args, "services")
+        self.assertEqual(args.services, "extended")
+
+    def test_plain_wizard_oom_customiser_canonicalises_case(self):
+        args = self.wizard_args()
+        with mock.patch("builtins.input", return_value="RAM-Only"), contextlib.redirect_stdout(io.StringIO()):
+            mod.wizard_customise_value(args, "oom")
+        self.assertEqual(args.oom_policy, "ram-only")
+
+    def test_plain_wizard_memory_customiser_rejects_empty_csv_segments(self):
+        args = self.wizard_args()
+        old = args.min_free_mb
+        with mock.patch("builtins.input", return_value="512,,100"), contextlib.redirect_stdout(io.StringIO()):
+            mod.wizard_customise_value(args, "memory")
+        self.assertEqual(args.min_free_mb, old)
+
+    def test_plain_wizard_stores_canonical_thp_mode_for_remote_argv(self):
+        args = self.wizard_args()
+        with mock.patch("builtins.input", return_value="MADVISE"):
+            mod.wizard_customise_value(args, "thp")
+        self.assertEqual(args.thp_mode, "madvise")
+        argv = mod.remote_argv(REMOTE_TEST_PATH, ["thp"], args)
+        self.assertEqual(argv[argv.index("--thp-mode") + 1], "madvise")
+
+    def test_input_panel_shows_accept_and_cancel_keys(self):
+        writes = []
+
+        class Screen:
+            def getmaxyx(self):
+                return (24, 76)
+
+            def addnstr(self, y, x, text, limit, attr=0):
+                writes.append((y, x, text[:limit]))
+
+        attrs = {name: 0 for name in ("primary", "secondary", "muted", "inverse", "accent", "good", "warn", "error", "bold")}
+        mod.draw_input_panel(Screen(), "Prompt", attrs)
+        self.assertTrue(any("Enter accept · Esc cancel" in text for _y, _x, text in writes))
+
+    def test_tui_help_documents_vi_style_key_aliases(self):
+        source = Path("sparktuner").read_text()
+        help_start = source.index("def tui_help_screen(")
+        help_body = source[help_start:source.index("def tui_confirm_experimental", help_start)]
+        self.assertIn('("↑↓ / KJ"', help_body)
+        self.assertIn('("←→ / HL"', help_body)
+
     def test_square_art_aspect_matches_terminal_cells(self):
         for art in (mod.WHITEMAGE_ART_MINI, mod.WHITEMAGE_ART_MEDIUM):
             width = max(len(row) for row in art)
@@ -5132,7 +5897,7 @@ yes
         self.assertIn("filled rows are default-on recommendations", flattened)
 
     def test_left_right_adjusts_recommended_setting_steps(self):
-        args = types.SimpleNamespace(cpu=3000, gpu=2200, min_free_mb=512, display="auto", services="standard")
+        args = types.SimpleNamespace(cpu=3000, gpu=2200, min_free_mb=512, display="auto", services="standard", readahead=8192)
         self.assertTrue(mod.adjust_setting(args, "cpu", 1))
         self.assertEqual(args.cpu, 3200)
         mod.adjust_setting(args, "cpu", -1)
@@ -5146,7 +5911,15 @@ yes
         self.assertEqual(args.display, "1")
         mod.adjust_setting(args, "services", -1)
         self.assertEqual(args.services, "basic")
+        mod.adjust_setting(args, "storage", 1)
+        self.assertEqual(args.readahead, 16384)
         self.assertFalse(mod.adjust_setting(args, "headless", 1))
+        args.power_limit = "72%"
+        mod.adjust_setting(args, "power", 1)
+        self.assertEqual(args.power_limit, "75%")
+        args.cppc_epp = "33"
+        mod.adjust_setting(args, "cppcepp", 1)
+        self.assertEqual(args.cppc_epp, "128")
 
     def test_dashboard_availability_tracks_live_service_mode(self):
         args = self.wizard_args(services="basic")
@@ -5356,6 +6129,14 @@ yes
         self.assertEqual(args.sudo_password_text, "samepassword")
         self.assertEqual(mod.sudo_password_value(args), "samepassword")
 
+    def test_clear_remote_passwords_clears_stale_sudo_opt_in_when_switching_targets(self):
+        args = self.wizard_args()
+        args.sudo_password_text = "secret"
+        args.sudo_password_auth = True
+        mod.clear_remote_passwords(args)
+        self.assertIsNone(args.sudo_password_text)
+        self.assertFalse(args.sudo_password_auth)
+
     def test_sudo_password_flag_is_available_for_apply_and_undo(self):
         apply_args = mod.parse_cli_args(["apply", "cpu", "--sudo-password"])
         self.assertTrue(apply_args.sudo_password_auth)
@@ -5399,6 +6180,13 @@ yes
         self.assertEqual(command[-3:], ["--", "user@192.0.2.10", "uname -s"])
         self.assertEqual(mod.split_ssh_target("user@[192.0.2.10]:2222"), ("user", "192.0.2.10"))
         self.assertEqual(mod.ssh_configured_port("user@[192.0.2.10]:2222"), 2222)
+
+    def test_bracketed_ssh_target_accepts_at_signs_in_username(self):
+        command = mod.ssh_command("user@domain@[2001:db8::10]:2222", "uname -s")
+        self.assertIn("-p", command)
+        self.assertEqual(command[command.index("-p") + 1], "2222")
+        self.assertEqual(command[-3:], ["--", "user@domain@2001:db8::10", "uname -s"])
+        self.assertEqual(mod.split_ssh_target("user@domain@[2001:db8::10]:2222"), ("user@domain", "2001:db8::10"))
 
     def test_bracketed_ssh_target_without_port_preserves_ssh_config_port(self):
         command = mod.ssh_command("user@[192.0.2.10]", "uname -s")
@@ -5463,6 +6251,14 @@ yes
         with mock.patch.object(mod.shutil, "which", return_value="/usr/bin/ssh"), mock.patch.object(mod, "ssh_service_open", return_value=False), contextlib.redirect_stdout(output):
             mod.prepare_ssh_connection(args)
         self.assertIn("no SSH service detected", output.getvalue())
+
+    def test_interactive_cluster_entry_clears_manual_cli_hosts(self):
+        args = self.wizard_args(hosts="user@spark-a", cluster=False, cluster_hosts=None, host=None)
+        with mock.patch("builtins.input", return_value="cluster"), mock.patch.object(mod, "ask_yes_no", return_value=False), contextlib.redirect_stdout(io.StringIO()):
+            mod.configure_interactive_target(args)
+        self.assertTrue(args.cluster)
+        self.assertEqual(mod.manual_cluster_hosts(args), [])
+        self.assertIsNone(args.cluster_hosts)
 
     def test_interactive_bare_ip_prompts_for_user_and_password_choice(self):
         args = self.wizard_args()
@@ -5536,6 +6332,27 @@ yes
                 mod.write_display_request(b"payload", False)
         self.assertEqual(calls, [["chattr", "+i", str(request)]])
 
+    def test_display_dry_run_chattr_plan_matches_file_state(self):
+        def calls_for(existing, immutable):
+            calls = []
+            def record(cmd, *args, **kwargs):
+                calls.append(cmd)
+                return types.SimpleNamespace(returncode=0)
+            with tempfile.TemporaryDirectory() as tmp:
+                request = Path(tmp) / "request"
+                if existing:
+                    request.write_bytes(b"old")
+                with mock.patch.object(mod, "DISPLAY_REQUEST", request), mock.patch.object(mod, "display_request_immutable", return_value=immutable), mock.patch.object(mod, "run_change", side_effect=record), mock.patch.object(mod, "write_bytes_change"):
+                    mod.write_display_request(b"payload", True)
+            return calls
+
+        immutable_calls = calls_for(True, True)
+        self.assertEqual([call[:2] for call in immutable_calls], [["chattr", "-i"], ["chattr", "+i"]])
+        self.assertEqual(calls_for(True, False), [])
+        new_calls = calls_for(False, None)
+        self.assertEqual(len(new_calls), 1)
+        self.assertEqual(new_calls[0][:2], ["chattr", "+i"])
+
     def test_remote_undo_argv_uses_sudo_only_for_real_undo(self):
         args = self.wizard_args(dry_run=True)
         argv = mod.remote_undo_argv(REMOTE_TEST_PATH, ["cpu"], args)
@@ -5546,6 +6363,9 @@ yes
         args.remote_probe_info = {"uid": 0}
         argv = mod.remote_undo_argv(REMOTE_TEST_PATH, ["gpu"], args)
         self.assertEqual(argv, ["python3", REMOTE_TEST_PATH, "undo", "gpu", "--allow-non-gb10"])
+        args.remote_probe_info = {"uid": 1000, "sudo_nopasswd": True}
+        argv = mod.remote_undo_argv(REMOTE_TEST_PATH, ["gpu"], args)
+        self.assertEqual(argv, ["sudo", "-n", "python3", REMOTE_TEST_PATH, "undo", "gpu", "--allow-non-gb10"])
 
     def test_cpu_tui_copy_tracks_the_selected_clock(self):
         args = self.wizard_args(cpu=2808)
@@ -5564,6 +6384,47 @@ yes
         self.assertEqual(updated["benefit"], "Maximum speed; more heat")
         args.cpu = 3000
         self.assertEqual(mod.dynamic_spec_copy(spec, args)["benefit"], "3000 MHz recommended; less heat")
+
+    def test_power_mode_tui_copy_tracks_selected_modes(self):
+        thp_args = self.wizard_args(thp_mode="never")
+        thp_spec = {"key": "thp", "benefit": "old", "tradeoff": "old"}
+        self.assertIn("fragmentation", mod.dynamic_spec_copy(thp_spec, thp_args)["benefit"])
+        thp_args.thp_mode = "always"
+        always_copy = mod.dynamic_spec_copy(thp_spec, thp_args)
+        self.assertIn("large-allocation", always_copy["benefit"])
+        self.assertIn("High risk", always_copy["tradeoff"])
+        linux_args = self.wizard_args(linux_power="performance")
+        linux_spec = {"key": "linuxpower", "benefit": "old", "tradeoff": "old"}
+        self.assertIn("prompt/generation slowdowns", mod.dynamic_spec_copy(linux_spec, linux_args)["benefit"])
+        linux_args.linux_power = "power-saver"
+        power_saver_copy = mod.dynamic_spec_copy(linux_spec, linux_args)
+        self.assertIn("Reduces CPU/platform energy use", power_saver_copy["benefit"])
+        self.assertIn("severely reduce", power_saver_copy["tradeoff"])
+        mac_args = self.wizard_args(mac_power="high")
+        mac_spec = {"key": "macpower", "benefit": "old", "tradeoff": "old"}
+        self.assertIn("dramatically improve", mod.dynamic_spec_copy(mac_spec, mac_args)["benefit"])
+        mac_args.mac_power = "low"
+        self.assertIn("Reduces charger energy use", mod.dynamic_spec_copy(mac_spec, mac_args)["benefit"])
+        amd_args = self.wizard_args(amd_power="high")
+        amd_spec = {"key": "amdpower", "benefit": "old", "tradeoff": "old"}
+        self.assertIn("roughly double", mod.dynamic_spec_copy(amd_spec, amd_args)["benefit"])
+        amd_args.amd_power = "auto"
+        auto_copy = mod.dynamic_spec_copy(amd_spec, amd_args)
+        self.assertIn("driver-managed", auto_copy["benefit"])
+        self.assertIn("low fabric-clock slowdown", auto_copy["tradeoff"])
+
+    def test_services_tui_copy_discloses_the_selected_reduction_level(self):
+        args = self.wizard_args(services="standard")
+        spec = {"key": "services", "benefit": "old", "tradeoff": "old"}
+        standard = mod.dynamic_spec_copy(spec, args)
+        self.assertIn("DGX Dashboard", standard["tradeoff"])
+        self.assertNotIn("ModemManager", standard["tradeoff"])
+        args.services = "extended"
+        extended = mod.dynamic_spec_copy(spec, args)
+        self.assertIn("ModemManager", extended["tradeoff"])
+        self.assertIn("GNOME Remote Desktop", extended["tradeoff"])
+        static = next(item for item in mod.choice_specs(args) if item["key"] == "services")
+        self.assertIn("ModemManager", static["tradeoff"])
 
     def test_reset_alias_supports_remote_undo_flags(self):
         args = mod.build_parser().parse_args(["reset", "cpu", "--host", "user@spark", "--ssh-password"])
@@ -5730,6 +6591,102 @@ yes
             found, errors = mod.discover_ssh_target_details_with_errors()
         self.assertEqual(found, [])
         self.assertEqual(errors, [])
+
+    def test_public_help_describes_dry_run_and_non_gb10_override(self):
+        parser = mod.build_parser()
+        subparsers = next(action for action in parser._actions if action.dest == "command")
+        missing = []
+        for command in ("setup", "apply", "doctor", "clean", "maintain", "firmware", "undo", "revert", "reset"):
+            help_text = " ".join(subparsers.choices[command].format_help().split())
+            if "--dry-run" in help_text and "preview the planned actions without writing changes" not in help_text:
+                missing.append(command + " dry-run")
+            if "--allow-non-gb10" in help_text and "proceed when supported local-AI hardware is not detected" not in help_text:
+                missing.append(command + " allow-non-gb10")
+        self.assertEqual(missing, [])
+
+    def test_setup_help_exposes_fixed_governor_and_service_choices(self):
+        parser = mod.build_parser()
+        subparsers = next(action for action in parser._actions if action.dest == "command")
+        help_text = " ".join(subparsers.choices["setup"].format_help().split())
+        self.assertIn("--governor {schedutil,performance,powersave,conservative,ondemand,userspace}", help_text)
+        self.assertIn("--services {basic,standard,extended}", help_text)
+        self.assertIn("--display {auto,0.5,1,2,4}", help_text)
+        self.assertIn("--mac-power {automatic,auto,low,high}", help_text)
+        self.assertIn("--amd-power {auto,low,high}", help_text)
+        self.assertIn("--linux-power {performance,balanced,power-saver}", help_text)
+
+    def test_fixed_value_cli_choices_preserve_documented_case_and_gb_aliases(self):
+        args = mod.parse_cli_args(["setup", "--display", "0.5GB", "--mac-power", "AUTO", "--amd-power", "High", "--linux-power", "Power-Saver", "--governor", "Schedutil", "--oom-policy", "RAM-Only", "--thp-mode", "MADVISE", "--services", "Extended", "--wifi-power", "ON", "--coherent-mode", "NUMA", "--dry-run"])
+        self.assertEqual(args.display, "0.5")
+        self.assertEqual(args.mac_power, "auto")
+        self.assertEqual(args.amd_power, "high")
+        self.assertEqual(args.linux_power, "power-saver")
+        self.assertEqual(args.governor, "schedutil")
+        self.assertEqual(args.oom_policy, "ram-only")
+        self.assertEqual(args.thp_mode, "madvise")
+        self.assertEqual(args.services, "extended")
+        self.assertEqual(args.wifi_power, "on")
+        self.assertEqual(args.coherent_mode, "numa")
+
+    def test_noninteractive_setup_reports_root_requirement_before_confirmation(self):
+        args = mod.parse_cli_args(["setup"])
+        with mock.patch.object(mod.sys.stdin, "isatty", return_value=False), mock.patch.object(mod.sys.stdout, "isatty", return_value=False), mock.patch.object(mod.os, "geteuid", return_value=1000, create=True), self.assertRaises(SystemExit) as raised:
+            mod.setup(args)
+        self.assertIn("requires root", str(raised.exception))
+        self.assertNotIn("without confirmation", str(raised.exception))
+
+    def test_tui_single_host_entry_clears_prior_credentials_before_password_prompt(self):
+        source = Path("sparktuner").read_text()
+        branch = source.index('            elif entered:\n                args.cluster = False')
+        prompt = source.index('                password = tui_text_input(stdscr, "SSH password (blank = keys/agent)", echo=False)', branch)
+        clear = source.index('                clear_remote_passwords(args)', prompt)
+        assign = source.index('                args.ssh_password_text = password or None', prompt)
+        self.assertLess(prompt, clear)
+        self.assertLess(clear, assign)
+
+    def test_include_local_requires_a_cluster_or_manual_hosts(self):
+        args = types.SimpleNamespace(ssh_user=None, ssh_via=None, ssh_password_auth=False, host=None, hosts=None, cluster=False, include_local=True)
+        with self.assertRaisesRegex(SystemExit, "--include-local is only valid"):
+            mod.validate_cluster_request(args)
+        args.hosts = "user@example"
+        mod.validate_cluster_request(args)
+
+    def test_remote_only_status_and_undo_options_require_a_host(self):
+        for option in ("--ssh-user", "--ssh-via", "--ssh-password", "--sudo-password"):
+            with self.subTest(option=option):
+                kwargs = {"ssh_user": None, "ssh_via": None, "ssh_password_auth": False, "sudo_password_auth": False, "host": None}
+                if option == "--ssh-user":
+                    kwargs["ssh_user"] = "ubuntu"
+                elif option == "--ssh-via":
+                    kwargs["ssh_via"] = "relay"
+                elif option == "--ssh-password":
+                    kwargs["ssh_password_auth"] = True
+                else:
+                    kwargs["sudo_password_auth"] = True
+                with self.assertRaisesRegex(SystemExit, "requires? --host"):
+                    mod.validate_host_option_use(types.SimpleNamespace(**kwargs))
+                kwargs["host"] = "user@example"
+                mod.validate_host_option_use(types.SimpleNamespace(**kwargs))
+                kwargs["host"] = None
+                kwargs["hosts"] = "user@example"
+                mod.validate_host_option_use(types.SimpleNamespace(**kwargs))
+                kwargs["hosts"] = None
+                kwargs["cluster"] = True
+                mod.validate_host_option_use(types.SimpleNamespace(**kwargs))
+
+    def test_remote_status_does_not_guess_that_ssh_and_sudo_passwords_match(self):
+        source = Path("sparktuner").read_text()
+        status_call = source.index("                remote_status(")
+        self.assertIn('sudo_password=getattr(args, "sudo_password_text", None),', source[status_call:status_call + 700])
+
+    def test_remote_status_uses_sudo_only_when_available_or_explicit(self):
+        normal = mod.remote_status_argv("/tmp/systemoptimiser")
+        self.assertEqual(normal, ["python3", "/tmp/systemoptimiser", "status"])
+        self.assertEqual(mod.remote_status_argv("/tmp/systemoptimiser", sudo_nopasswd=True), ["sudo", "-n", *normal])
+        self.assertEqual(mod.remote_status_argv("/tmp/systemoptimiser", sudo_password=True), ["sudo", "-S", "-p", "", *normal])
+        self.assertEqual(mod.remote_status_argv("/tmp/systemoptimiser", sudo_password=True, sudo_nopasswd=True, remote_root=True), normal)
+        args = mod.parse_cli_args(["status", "--host", "user@example", "--sudo-password"])
+        self.assertTrue(args.sudo_password_auth)
 
     def test_copy_remote_script_parses_temp_path(self):
         remote_path = str(Path(tempfile.gettempdir()) / "sparktuner.abc123")
@@ -6087,6 +7044,13 @@ yes
             mod.require_text_capture({"kind": "base64", "data": "AAE="}, Path("config"))
         self.assertEqual(mod.require_text_capture("text", Path("config")), "text")
 
+    def test_ssh_config_inline_comments_do_not_become_hosts(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            config = Path(tmp) / "config"
+            config.write_text("Host spark-a # trusted host\n  HostName 192.0.2.13\n")
+            hosts = mod.ssh_config_hosts(config, set())
+        self.assertEqual(hosts, ["spark-a"])
+
     def test_ssh_config_equals_syntax_hosts_are_discovered(self):
         with tempfile.TemporaryDirectory() as tmp:
             ssh_dir = Path(tmp) / ".ssh"
@@ -6333,6 +7297,18 @@ yes
             self.assertNotIn("FETCH_HEAD", merge_command)
 
 
+    def test_perform_update_checkout_rejects_content_differing_from_validated_payload(self):
+        revision = "c" * 40
+        payload = b"#!/usr/bin/env python3\nprint('approved')\n"
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "sparktuner").write_bytes(b"#!/usr/bin/env python3\nprint('different')\n")
+            git_result = types.SimpleNamespace(returncode=0, stderr="")
+            result = {"remote": revision, "local": {"source": "checkout", "root": root}}
+            revision_probe = types.SimpleNamespace(stdout=revision + "\n", returncode=0)
+            with mock.patch.object(mod, "fetch_remote_script", return_value=payload), mock.patch.object(mod.subprocess, "run", return_value=git_result), mock.patch.object(mod, "git_repo_probe", return_value=revision_probe), self.assertRaisesRegex(RuntimeError, "byte-match"):
+                mod.perform_update(result)
+
     def test_checkout_update_rollback_only_runs_on_clean_checkout(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -6407,6 +7383,21 @@ yes
             args = types.SimpleNamespace(thp_mode="never")
             with mock.patch.object(mod, "THP_ENABLED_PATH", enabled), mock.patch.object(mod, "THP_DEFRAG_PATH", defrag), mock.patch.object(mod, "THP_CONF", Path(tmp) / "thp.conf"), mock.patch.object(mod, "write_change"), contextlib.redirect_stdout(io.StringIO()), self.assertRaisesRegex(RuntimeError, "incomplete"):
                 mod.apply_thp(False, {}, args)
+
+    def test_thp_strict_validation_refuses_incomplete_sysfs_controls(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            enabled = Path(tmp) / "enabled"
+            defrag = Path(tmp) / "defrag"
+            enabled.write_text("always [madvise] never\n")
+            args = types.SimpleNamespace(thp_mode="never", strict_validation=True)
+            with mock.patch.object(mod, "THP_ENABLED_PATH", enabled), mock.patch.object(mod, "THP_DEFRAG_PATH", defrag), mock.patch.object(mod, "THP_CONF", Path(tmp) / "thp.conf"), contextlib.redirect_stdout(io.StringIO()), self.assertRaisesRegex(RuntimeError, "incomplete"):
+                mod.apply_thp(True, {}, args)
+
+    def test_thp_nonstrict_dry_run_still_illustrates_missing_sysfs_controls(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            args = types.SimpleNamespace(thp_mode="never", strict_validation=False)
+            with mock.patch.object(mod, "THP_ENABLED_PATH", Path(tmp) / "enabled"), mock.patch.object(mod, "THP_DEFRAG_PATH", Path(tmp) / "defrag"), mock.patch.object(mod, "THP_CONF", Path(tmp) / "thp.conf"), contextlib.redirect_stdout(io.StringIO()):
+                self.assertTrue(mod.apply_thp(True, {}, args))
 
     def test_thp_undo_reports_missing_knob_as_incomplete(self):
         state = {"originals": {"thp_enabled": "madvise"}, "applied_targets": ["thp"]}
@@ -6652,6 +7643,9 @@ yes
         self.assertEqual(mod.cpufreq_restore_order(row, 3000000), ["scaling_max", "scaling_min", "governor"])
         row = {"scaling_min": 400000, "scaling_max": 3000000}
         self.assertEqual(mod.cpufreq_restore_order(row, 3900000), ["scaling_min", "scaling_max", "governor"])
+        self.assertEqual(mod.cpufreq_restore_order(row, None, 400000), ["scaling_max", "scaling_min", "governor"])
+        row = {"scaling_min": 400000, "scaling_max": 3000000}
+        self.assertEqual(mod.cpufreq_restore_order(row, None, 3500000), ["scaling_min", "scaling_max", "governor"])
 
 
 
@@ -6751,6 +7745,14 @@ yes
             with mock.patch.object(mod.os, "setxattr", side_effect=OSError("denied")), self.assertRaisesRegex(RuntimeError, "metadata restoration incomplete"):
                 mod.write_captured_content(path, "restored\n", False, {"mode": 0o644, "xattrs": {"user.test": "eWVz"}})
             self.assertEqual(path.read_text(), "restored\n")
+
+    def test_legacy_xattr_snapshot_refuses_to_replace_when_xattrs_are_unlistable(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "managed.conf"
+            path.write_text("new\n")
+            with mock.patch.object(mod.os, "listxattr", side_effect=OSError("denied")), self.assertRaisesRegex(RuntimeError, "refusing to replace it and drop metadata"):
+                mod.write_captured_content(path, "restored\n", False, {"mode": 0o644})
+            self.assertEqual(path.read_text(), "new\n")
 
     def test_undo_gpu_restores_recorded_locked_clock(self):
         originals = {"gpu_locked_clock": 2000}
@@ -6855,6 +7857,13 @@ yes
             with mock.patch.object(mod, "MEMORY_WATCHDOG_GUARD_DROPIN", dropin):
                 self.assertEqual(mod.memory_watchdog_mode_text(), "kill soft=7 GiB hard=2 GiB")
 
+    def test_memory_watchdog_mode_is_truthful_when_guard_dropin_is_unreadable(self):
+        with tempfile.TemporaryDirectory() as temp:
+            dropin = Path(temp) / "guard.conf"
+            dropin.write_text('[Service]\n')
+            with mock.patch.object(mod, "MEMORY_WATCHDOG_GUARD_DROPIN", dropin), mock.patch.object(Path, "read_text", side_effect=OSError("denied")):
+                self.assertEqual(mod.memory_watchdog_mode_text(), "unknown; guard drop-in is unreadable")
+
     def test_watchdog_victim_matching_uses_cmdline_for_python_launchers(self):
         namespace = {}
         with mock.patch.dict(mod.os.environ, {"SPARKTUNER_MEMGUARD_PREFER": "vllm"}):
@@ -6874,12 +7883,17 @@ yes
         namespace = {}
         with mock.patch.dict(mod.os.environ, {"SPARKTUNER_MEMGUARD_PREFER": "python$"}):
             exec(mod.memory_watchdog_text(), namespace)  # nosec B102 - intentionally executes the generated watchdog for regression coverage  # noqa: S102
-        self.assertTrue(namespace["PREFER"].search("python"))
-        self.assertFalse(namespace["PREFER"].search("python\n"))
+        self.assertTrue(namespace["PREFER"].search(b"python"))
+        self.assertFalse(namespace["PREFER"].search(b"python\n"))
         dotall = namespace["re"].compile(namespace["posix_ere_python_pattern"]("py.thon"), namespace["re"].DOTALL)
         self.assertTrue(dotall.search("py\nthon"))
         self.assertFalse(mod.re.search(mod.posix_ere_python_pattern("python$"), "python\n"))
         self.assertTrue(mod.re.search(mod.posix_ere_python_pattern("python$"), "python"))
+        ascii_boundary = namespace["re"].compile(namespace["posix_ere_python_bytes"](r"x\b"), namespace["re"].DOTALL | namespace["re"].ASCII)
+        self.assertTrue(ascii_boundary.search("xé".encode()))
+        self.assertFalse(ascii_boundary.search(b"xy"))
+        byte_width = namespace["re"].compile(namespace["posix_ere_python_bytes"]("[^a]{2}"), namespace["re"].DOTALL | namespace["re"].ASCII)
+        self.assertTrue(byte_width.search("é".encode()))
         with mock.patch.dict(mod.os.environ, {"SPARKTUNER_MEMGUARD_PREFER": "python$"}):
             anchored = {}
             exec(mod.memory_watchdog_text(), anchored)  # nosec B102 - intentionally executes the generated watchdog for regression coverage  # noqa: S102
@@ -7106,6 +8120,14 @@ yes
         self.assertEqual(args.oom_policy, "backstop")
         self.assertIn("invalid value", output.getvalue())
 
+    def test_wizard_rejects_empty_oom_csv_segments_without_reordering_policy(self):
+        args = self.wizard_args(oom_policy="backstop", oom_term_mib=None, oom_kill_mib=None)
+        for entered in (",backstop", "backstop,", "backstop,,6144"):
+            with self.subTest(entered=entered), mock.patch("builtins.input", return_value=entered), contextlib.redirect_stdout(io.StringIO()) as output:
+                mod.wizard_customise_value(args, "oom")
+            self.assertEqual((args.oom_policy, args.oom_term_mib, args.oom_kill_mib), ("backstop", None, None))
+            self.assertIn("invalid value", output.getvalue())
+
     def test_zero_watt_amd_power_cap_is_rejected(self):
         with self.assertRaisesRegex(SystemExit, "positive"):
             mod.parse_amd_power_cap_value("0")
@@ -7287,9 +8309,16 @@ class CoreHardeningRegressionTests(unittest.TestCase):
             self.assertEqual(mod.gpu_locked_clocks("/usr/bin/nvidia-smi"), {uuid: 0})
 
     def test_gpu_locked_clocks_reject_unparseable_value(self):
-        result = subprocess.CompletedProcess([], 0, "0, not-a-clock\n", "")
+        result = subprocess.CompletedProcess([], 0, "0, GPU-aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee, not-a-clock\n", "")
         with mock.patch.object(mod, "probe", return_value=result), self.assertRaisesRegex(RuntimeError, "locked clock"):
             mod.gpu_locked_clocks("/usr/bin/nvidia-smi")
+
+    def test_gpu_locked_clocks_skip_rows_with_unexpected_columns(self):
+        uuid = "GPU-aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
+        output = f"0, {uuid}, 2100, extra\n1, {uuid}, 2200\n"
+        result = subprocess.CompletedProcess([], 0, output, "")
+        with mock.patch.object(mod, "probe", return_value=result):
+            self.assertEqual(mod.gpu_locked_clocks("/usr/bin/nvidia-smi"), {uuid: 2200})
 
     def test_power_validation_requires_current_limit_for_rollback(self):
         rows = [{"index": 0, "power_min": 100.0, "power_max": 400.0, "power_limit": None}]
@@ -7336,11 +8365,58 @@ class CoreHardeningRegressionTests(unittest.TestCase):
         with self.assertRaisesRegex(SystemExit, "between 0.1 and 3600"):
             mod.earlyoom_arg_parts(types.SimpleNamespace(), 'EARLYOOM_ARGS="-r nan"\n')
 
+    def test_cppc_textual_and_numeric_vendor_modes_are_not_unexpected(self):
+        for mode in ("performance", "balance_performance", "default_epp", "2", "3"):
+            with self.subTest(mode=mode), mock.patch.object(mod, "cppc_mode", return_value=mode), mock.patch.object(mod.shutil, "which", return_value="/usr/sbin/update-initramfs"), mock.patch.object(mod, "write_change"), mock.patch.object(mod, "regenerate_initramfs"):
+                mod.apply_cppc(True, {})
+        args = types.SimpleNamespace(dry_run=False, strict_validation=True)
+        with mock.patch.object(mod, "cppc_mode", return_value="balance_performance"), mock.patch.object(mod, "module_builtin_in_kernel", return_value=False), mock.patch.object(mod, "conflicting_module_option_configs", return_value=[]), mock.patch.object(mod, "initramfs_regen_command", return_value=["update-initramfs", "-u", "-k", "all"]), mock.patch.object(mod, "managed_text_file_matches", return_value=False), mock.patch.object(mod, "refuse_unmanaged_modprobe_config"):
+            mod.validate_experiment_values(["cppc"], args)
+        self.assertIn("|2|3|", mod.SSH_PROBE_SCRIPT)
+
     def test_cppc_runtime_enabled_still_persists_configuration(self):
         with mock.patch.object(mod, "cppc_mode", return_value="Y"), mock.patch.object(mod.shutil, "which", return_value="/usr/sbin/update-initramfs"), mock.patch.object(mod, "write_change") as write, mock.patch.object(mod, "regenerate_initramfs") as regen:
             mod.apply_cppc(True, None)
         self.assertTrue(write.called)
         self.assertTrue(regen.called)
+
+
+    def test_persistent_module_dry_runs_skip_exact_existing_configuration(self):
+        with tempfile.TemporaryDirectory() as directory:
+            coherent = Path(directory) / "nvidia.conf"
+            cppc = Path(directory) / "cppc.conf"
+            coherent.write_text(mod.coherent_conf_content())
+            cppc.write_text(mod.cppc_conf_content())
+            with mock.patch.object(mod, "COHERENT_CONF", coherent), mock.patch.object(mod, "write_change") as write, mock.patch.object(mod, "regenerate_initramfs") as regen:
+                self.assertFalse(mod.apply_driver("numa", True, {}))
+            write.assert_not_called()
+            regen.assert_not_called()
+            with mock.patch.object(mod, "CPPC_CONF", cppc), mock.patch.object(mod, "cppc_mode", return_value="Y"), mock.patch.object(mod, "write_change") as write, mock.patch.object(mod, "regenerate_initramfs") as regen:
+                self.assertFalse(mod.apply_cppc(True, {}))
+            write.assert_not_called()
+            regen.assert_not_called()
+
+    def test_amd_memory_dry_run_skips_exact_existing_configuration(self):
+        args = types.SimpleNamespace(amd_memory_limit="65%")
+        with tempfile.TemporaryDirectory() as directory:
+            conf = Path(directory) / "ttm.conf"
+            page_size = mod.system_page_size()
+            total_mb = mod.meminfo_value("MemTotal") // 1024
+            _gib, pages = mod.parse_amd_memory_limit("65%", total_mb, page_size)
+            conf.write_text(mod.amd_ttm_conf_text(pages))
+            (Path(directory) / "pages_limit").write_text("1")
+            with contextlib.ExitStack() as stack:
+                stack.enter_context(mock.patch.object(mod, "AMD_TTM_CONF", conf))
+                stack.enter_context(mock.patch.object(mod, "amd_gpu_inventory", return_value=[{"integrated_hint": True}]))
+                stack.enter_context(mock.patch.object(mod, "raise_for_amd_ttm_shared_topology"))
+                stack.enter_context(mock.patch.object(mod, "AMD_TTM_PARAM_PATH", Path(directory) / "pages_limit"))
+                stack.enter_context(mock.patch.object(mod, "ttm_builtin_in_kernel", return_value=False))
+                stack.enter_context(mock.patch.object(mod, "conflicting_ttm_pages_limit_configs", return_value=[]))
+                write = stack.enter_context(mock.patch.object(mod, "write_change"))
+                regen = stack.enter_context(mock.patch.object(mod, "regenerate_initramfs_portable"))
+                self.assertFalse(mod.apply_amd_memory(True, {}, args))
+            write.assert_not_called()
+            regen.assert_not_called()
 
 
 class RemotePlanValidationTests(unittest.TestCase):
@@ -7552,16 +8628,39 @@ class PlatformCorrectnessRegressionTests(unittest.TestCase):
             mod.EARLYOOM_DEFAULT.write_text(original)
             self.assertEqual(mod.configured_earlyoom_args(), "-r 5 --prefer python")
 
+    def test_configured_earlyoom_args_show_effective_regex_escapes(self):
+        args = types.SimpleNamespace(oom_policy="backstop", oom_term_mib=None, oom_kill_mib=None, oom_prefer=r"python\b", oom_avoid="", oom_kill_group=False, memguard_soft_gib=8, memguard_hard_gib=3)
+        original = mod.earlyoom_config_text("", args)
+        self.assertIn("python\\\\\\\\b", original)
+        with tempfile.TemporaryDirectory() as temp, mock.patch.object(mod, "EARLYOOM_DEFAULT", Path(temp) / "earlyoom"):
+            mod.EARLYOOM_DEFAULT.write_text(original)
+            self.assertEqual(mod.configured_earlyoom_args(), "-r 60 -M 3145728,1572864 -s 10,5 --prefer python\\b")
+
+    def test_wifi_effect_tag_is_truthful_about_reapply(self):
+        tag = mod.target_effect_tag("wifi")
+        self.assertNotIn("applies now", tag)
+        self.assertIn("reconnect/reboot", tag)
+
     def test_earlyoom_combined_refresh_flag_is_rewritten_once(self):
         parts = mod.earlyoom_arg_parts(types.SimpleNamespace(), "EARLYOOM_ARGS=\"-r60 --prefer 'vllm'\"\n")
         self.assertEqual(parts.count("-r"), 1)
         self.assertEqual(parts[parts.index("-r") + 1], "60")
 
     def test_oom_regex_rejects_engine_dependent_lazy_and_possessive_quantifiers(self):
-        for pattern in ("vllm+?", "python*+", "ollama{2,4}?"):
-            with self.subTest(pattern=pattern), self.assertRaises(SystemExit):
+        for pattern in ("vllm+?", "python*+", "ollama{2,4}?", "python{,2}?", "python{1,2}+"):
+            with self.subTest(pattern=pattern), self.assertRaisesRegex(SystemExit, "repeated, lazy, or possessive"):
                 mod.validate_oom_regex(pattern, "--oom-prefer")
         self.assertEqual(mod.validate_oom_regex("vllm|llama-server", "--oom-prefer"), "vllm|llama-server")
+
+    def test_oom_repeated_quantifier_scanner_respects_classes_and_escaped_atoms(self):
+        for pattern in (r"python\++", "[?+]python", "[*+]python", "(python|vllm)+?"):
+            with self.subTest(pattern=pattern):
+                if pattern.endswith("+?"):
+                    with self.assertRaisesRegex(SystemExit, "repeated, lazy, or possessive"):
+                        mod.validate_oom_regex(pattern, "--oom-prefer")
+                else:
+                    self.assertEqual(mod.validate_oom_regex(pattern, "--oom-prefer"), pattern)
+        self.assertEqual(mod.validate_oom_regex("(python)+", "--oom-prefer"), "(python)+")
 
     def test_oom_regex_rejects_python_alphabetic_escapes_but_keeps_shared_word_boundaries(self):
         for pattern in (r"vllm\tserver", r"vllm\x41", r"vllm\0"):
@@ -7574,6 +8673,26 @@ class PlatformCorrectnessRegressionTests(unittest.TestCase):
             with self.subTest(pattern=pattern), self.assertRaises(SystemExit):
                 mod.validate_oom_regex(pattern, "--oom-prefer")
         self.assertEqual(mod.validate_oom_regex(r"\[worker\]\b", "--oom-prefer"), r"\[worker\]\b")
+
+    def test_oom_regex_rejects_gnu_angle_and_buffer_anchors(self):
+        for pattern in (r"\<python\>", r"\>python", r"\`python"):
+            with self.subTest(pattern=pattern), self.assertRaisesRegex(SystemExit, "GNU word/buffer anchors"):
+                mod.validate_oom_regex(pattern, "--oom-prefer")
+
+    def test_oom_regex_rejects_gnu_nonword_boundary_empty_string_mismatch(self):
+        with self.assertRaisesRegex(SystemExit, "differ at an empty process string"):
+            mod.validate_oom_regex(r"python|\B", "--oom-prefer")
+
+    def test_oom_regex_allows_escaped_literal_backslash_before_anchor_letters(self):
+        for pattern in (r"python\\B", r"python\\<", r"python\\>", r"python\\s", r"python\\1"):
+            with self.subTest(pattern=pattern):
+                self.assertEqual(mod.validate_oom_regex(pattern, "--oom-prefer"), pattern)
+
+    def test_oom_regex_validation_suppresses_python_nested_set_future_warning(self):
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            self.assertEqual(mod.validate_oom_regex("python[[]", "--oom-prefer"), "python[[]")
+        self.assertFalse([warning for warning in caught if issubclass(warning.category, FutureWarning)])
 
     def test_oom_regex_accepts_posix_empty_upper_interval(self):
         self.assertEqual(mod.validate_oom_regex("python{,}", "--oom-prefer"), "python{,}")
@@ -7681,6 +8800,56 @@ class PlatformCorrectnessRegressionTests(unittest.TestCase):
             text = mod.applied_targets_status_text()
         self.assertIn("unreadable rollback state", text)
 
+    def test_unknown_skip_names_suggest_closest_valid_target(self):
+        with self.assertRaisesRegex(SystemExit, "did you mean 'gpu'"):
+            mod.apply_skips(["cpu"], ["gup"])
+        with self.assertRaisesRegex(SystemExit, "unknown --skip") as plain:
+            mod.apply_skips(["cpu"], ["zzz"])
+        self.assertNotIn("did you mean", str(plain.exception))
+
+    def test_dry_run_write_change_shows_exact_content_preview(self):
+        with contextlib.redirect_stdout(io.StringIO()) as output:
+            mod.write_change(Path("/etc/example.conf"), "alpha=1\nbeta=2\n", dry_run=True)
+        text = output.getvalue()
+        self.assertIn("| alpha=1", text)
+        self.assertIn("| beta=2", text)
+        long_content = "\n".join(f"line{n}" for n in range(45)) + "\n"
+        with contextlib.redirect_stdout(io.StringIO()) as truncated:
+            mod.write_change(Path("/etc/big.conf"), long_content, dry_run=True)
+        self.assertIn("more lines", truncated.getvalue())
+        self.assertNotIn("| line44", truncated.getvalue())
+        self.assertIn("| line39", truncated.getvalue())
+
+    def test_non_root_reset_reports_root_requirement_before_lock_error(self):
+        args = mod.parse_cli_args(["reset"])
+        with mock.patch.object(mod.os, "geteuid", return_value=1000, create=True), self.assertRaises(SystemExit) as raised:
+            mod.undo(args)
+        self.assertIn("run this command as root", str(raised.exception))
+        self.assertNotIn("state lock", str(raised.exception))
+
+    def test_reset_with_nothing_recorded_short_circuits_cleanly(self):
+        args = mod.parse_cli_args(["reset", "--dry-run"])
+        with mock.patch.object(mod, "load_state", return_value={}), contextlib.redirect_stdout(io.StringIO()) as output:
+            mod._undo_unlocked(args)
+        text = output.getvalue()
+        self.assertIn("nothing is recorded as applied", text)
+        self.assertNotIn("== undo", text)
+
+    def test_explicit_reset_target_still_walks_without_recorded_state(self):
+        args = mod.parse_cli_args(["reset", "cpu", "--dry-run"])
+        with mock.patch.object(mod, "load_state", return_value={}), contextlib.redirect_stdout(io.StringIO()) as output:
+            mod._undo_unlocked(args)
+        self.assertIn("== undo cpu ==", output.getvalue())
+
+    def test_next_step_hint_only_appears_when_nothing_applied(self):
+        with mock.patch.object(mod, "load_state", return_value={}):
+            with contextlib.redirect_stdout(io.StringIO()) as empty_output:
+                mod.print_next_step_hint()
+            with contextlib.redirect_stdout(io.StringIO()) as applied_output, mock.patch.object(mod, "applied_targets_status_text", return_value="cpu,gpu"):
+                mod.print_next_step_hint()
+        self.assertIn("sudo systemoptimiser setup", empty_output.getvalue())
+        self.assertEqual(applied_output.getvalue(), "")
+
     def test_power_and_linux_tui_steps_increase_to_the_right(self):
         power = mod.TUI_ADJUST_STEPS["power"][1]
         self.assertLess(power.index("60%"), power.index("95%"))
@@ -7765,7 +8934,7 @@ class PlatformCorrectnessRegressionTests(unittest.TestCase):
         def remote_undo(host, targets, args, **kwargs):
             calls.append((host, targets))
 
-        with mock.patch.object(mod, "probe_cluster_candidates", return_value=infos), mock.patch.object(mod, "copy_remote_script", return_value=REMOTE_TEST_PATH), mock.patch.object(mod, "validate_remote_plan"), mock.patch.object(mod, "cleanup_remote_script"), mock.patch.object(mod, "remote_apply", side_effect=remote_apply), mock.patch.object(mod, "remote_undo", side_effect=remote_undo), self.assertRaises(KeyboardInterrupt):
+        with mock.patch.object(mod, "probe_cluster_candidates", return_value=infos), mock.patch.object(mod, "copy_remote_script", return_value=REMOTE_TEST_PATH), mock.patch.object(mod, "validate_remote_plan"), mock.patch.object(mod, "validate_remote_target"), mock.patch.object(mod, "cleanup_remote_script"), mock.patch.object(mod, "remote_apply", side_effect=remote_apply), mock.patch.object(mod, "remote_undo", side_effect=remote_undo), self.assertRaises(KeyboardInterrupt):
             mod.perform_cluster_apply(["storage"], args)
         self.assertEqual(calls, [("user@one", ["storage"])])
 
@@ -7784,7 +8953,7 @@ class PlatformCorrectnessRegressionTests(unittest.TestCase):
         def remote_undo(host, targets, args, **kwargs):
             calls.append((host, targets))
 
-        with mock.patch.object(mod, "probe_cluster_candidates", return_value=infos), mock.patch.object(mod, "copy_remote_script", return_value=REMOTE_TEST_PATH), mock.patch.object(mod, "validate_remote_plan"), mock.patch.object(mod, "cleanup_remote_script"), mock.patch.object(mod, "remote_apply", side_effect=remote_apply), mock.patch.object(mod, "remote_undo", side_effect=remote_undo), self.assertRaisesRegex(RuntimeError, "rolled back best-effort"):
+        with mock.patch.object(mod, "probe_cluster_candidates", return_value=infos), mock.patch.object(mod, "copy_remote_script", return_value=REMOTE_TEST_PATH), mock.patch.object(mod, "validate_remote_plan"), mock.patch.object(mod, "validate_remote_target"), mock.patch.object(mod, "cleanup_remote_script"), mock.patch.object(mod, "remote_apply", side_effect=remote_apply), mock.patch.object(mod, "remote_undo", side_effect=remote_undo), self.assertRaisesRegex(RuntimeError, "rolled back best-effort"):
             mod.perform_cluster_apply(["storage"], args)
         self.assertEqual(calls, [("user@one", ["storage"])])
 
@@ -7829,6 +8998,7 @@ class PlatformCorrectnessRegressionTests(unittest.TestCase):
         self.assertIsNone(mod.normalized_intel_device_selector("03:00.0,0000:03:00.0"))
         self.assertIsNone(mod.normalized_intel_device_selector("0000:03:00.0,00000000:03:00.0"))
         self.assertEqual(mod.normalized_intel_device_selector("0000:03:00.0,0000:04:00.0"), ["0000:03:00.0", "0000:04:00.0"])
+        self.assertEqual(mod.normalized_intel_device_selector("000:03:00.0"), ["0000:03:00.0"])
 
     def test_ssh_via_rejects_malformed_relay_shapes(self):
         for relay in ("host:2222", "@host", "host extra", "one,two"):
@@ -7842,6 +9012,13 @@ class PlatformCorrectnessRegressionTests(unittest.TestCase):
         self.assertEqual(mod.parse_explicit_tokens_per_second("decode tokens_per_second: 1.25e1"), 12.5)
         self.assertEqual(mod.parse_tokens_per_second("1.5e1 tokens/s"), 15.0)
         self.assertEqual(mod.parse_tokens_per_second("1.25e1"), 12.5)
+
+    def test_token_rate_parser_handles_comma_grouping_and_rejects_partial_numbers(self):
+        self.assertEqual(mod.parse_tokens_per_second("decode 1,234.5 tokens/s"), 1234.5)
+        self.assertEqual(mod.parse_explicit_tokens_per_second("tokens_per_second=1,234"), 1234.0)
+        self.assertEqual(mod.parse_tokens_per_second("1,234"), 1234.0)
+        self.assertIsNone(mod.parse_explicit_tokens_per_second("tokens_per_second=42abc"))
+        self.assertIsNone(mod.parse_tokens_per_second("decode 12,34 tokens/s"))
 
     def test_review_warns_about_strict_host_keys_for_discovered_cluster_peers(self):
         args = mod.build_parser().parse_args(["apply", "storage", "--cluster"])
@@ -8168,12 +9345,34 @@ class PlatformCorrectnessRegressionTests(unittest.TestCase):
             self.assertTrue(mod.managed_text_file_matches(path, "exact\n"))
             self.assertFalse(mod.managed_text_file_matches(path, "exact\n", 0o600))
             path.chmod(0o600)
+            self.assertTrue(mod.managed_text_file_matches(path, "exact\n"))
+            path.chmod(0o666)
             self.assertFalse(mod.managed_text_file_matches(path, "exact\n"))
             link = Path(directory) / "link"
             link.symlink_to(path)
             self.assertFalse(mod.managed_text_file_matches(link, "exact\n"))
             with mock.patch.object(mod.os, "geteuid", return_value=path.stat().st_uid + 1):
                 self.assertFalse(mod.managed_text_file_matches(path, "exact\n"))
+
+    def test_managed_executable_mode_requires_an_execute_bit(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "helper"
+            path.write_text("#!/bin/sh\n")
+            path.chmod(0o644)
+            self.assertFalse(mod.managed_text_file_matches(path, "#!/bin/sh\n", 0o755))
+            path.chmod(0o700)
+            self.assertTrue(mod.managed_text_file_matches(path, "#!/bin/sh\n", 0o755))
+
+    def test_write_change_restores_owner_execute_bit_for_managed_executables(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "helper"
+            path.write_text("old\n")
+            path.chmod(0o644)
+            mod.write_change(path, "#!/bin/sh\n", False, mode=0o755)
+            self.assertEqual(path.stat().st_mode & 0o777, 0o744)
+            path.chmod(0o600)
+            mod.write_change(path, "#!/bin/sh\necho ok\n", False, mode=0o755)
+            self.assertEqual(path.stat().st_mode & 0o777, 0o700)
 
     def test_managed_text_file_matches_accepts_root_owned_files_for_unprivileged_dry_runs(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -8208,6 +9407,28 @@ class PlatformCorrectnessRegressionTests(unittest.TestCase):
             mod.validate_experiment_values(["cppc"], cppc_args)
 
 
+    def test_load_planning_state_uses_readable_rollback_state_for_dry_runs(self):
+        state = {"originals": {}}
+        with mock.patch.object(mod.os, "geteuid", return_value=0), mock.patch.object(mod, "load_state", return_value=state) as load:
+            self.assertIs(mod.load_planning_state(True), state)
+        load.assert_called_once_with()
+
+    def test_load_planning_state_tolerates_unreadable_root_state_for_unprivileged_dry_runs(self):
+        with mock.patch.object(mod.os, "geteuid", return_value=1000), mock.patch.object(mod.os, "access", return_value=False), mock.patch.object(mod, "load_state") as load:
+            self.assertEqual(mod.load_planning_state(True), {})
+        load.assert_not_called()
+
+    def test_driver_default_absent_config_with_recorded_original_still_requires_initramfs_tool(self):
+        args = types.SimpleNamespace(dry_run=False, strict_validation=False, coherent_mode="driver")
+        state = {"originals": {mod.file_original_key(mod.COHERENT_CONF): "options nvidia NVreg_CoherentGPUMemoryMode=NUMa\n"}}
+        with mock.patch.object(mod, "module_builtin_in_kernel", return_value=False), mock.patch.object(mod, "conflicting_module_option_configs", return_value=[]), mock.patch.object(mod, "initramfs_regen_command", return_value=None), mock.patch.object(mod, "path_lexists", return_value=False), mock.patch.object(mod, "refuse_unmanaged_modprobe_config"), self.assertRaisesRegex(SystemExit, "initramfs regeneration"):
+            mod.validate_experiment_values(["driver"], args, state)
+
+    def test_driver_default_absent_config_does_not_require_initramfs_tool_in_validation(self):
+        args = types.SimpleNamespace(dry_run=False, strict_validation=False, coherent_mode="driver")
+        with mock.patch.object(mod, "module_builtin_in_kernel", return_value=False), mock.patch.object(mod, "conflicting_module_option_configs", return_value=[]), mock.patch.object(mod, "initramfs_regen_command", return_value=None), mock.patch.object(mod, "path_lexists", return_value=False), mock.patch.object(mod, "refuse_unmanaged_modprobe_config"):
+            mod.validate_experiment_values(["driver"], args)
+
     def test_amdmem_validation_uses_system_page_size(self):
         args = types.SimpleNamespace(dry_run=False, strict_validation=False, amd_memory_limit="65%", force=False)
         row = {"integrated_hint": True}
@@ -8226,6 +9447,12 @@ class PlatformCorrectnessRegressionTests(unittest.TestCase):
             conf.exists.return_value = False
             mod.validate_experiment_values(["amdmem"], args)
 
+
+    def test_driver_default_absent_config_is_truthful_noop_even_in_dry_run(self):
+        with mock.patch.object(mod, "module_builtin_in_kernel", return_value=False), mock.patch.object(mod, "conflicting_module_option_configs", return_value=[]), mock.patch.object(mod, "path_lexists", return_value=False), mock.patch.object(mod, "remove_path") as remove, contextlib.redirect_stdout(io.StringIO()) as out:
+            self.assertFalse(mod.apply_driver("driver", True, {}))
+        self.assertIn("already the driver default", out.getvalue())
+        remove.assert_not_called()
 
     def test_apply_cpu_and_gpu_propagate_uncapped_truthful_noop(self):
         with mock.patch.object(mod, "apply_cpu_uncapped", return_value=False):
@@ -8248,6 +9475,17 @@ class PlatformCorrectnessRegressionTests(unittest.TestCase):
             self.assertFalse(mod.apply_gpu_uncapped(False, {}))
         self.assertFalse(any(command[-1:] == ["-rgc"] for command in calls), calls)
 
+
+    def test_time_dry_run_skips_exact_main_chrony_configuration(self):
+        with tempfile.TemporaryDirectory() as directory:
+            main_conf = Path(directory) / "chrony.conf"
+            main_conf.write_text("server pool.ntp.org\n# rtcsync  # systemoptimiser: keep STA_UNSYNC set so the kernel does not write the EFI RTC\n")
+            writes = []
+            states = {"chrony.service": {"enabled": "enabled", "active": "active"}, "systemd-timesyncd.service": {"enabled": "disabled", "active": "inactive"}}
+            with mock.patch.object(mod, "CHRONY_CONF", main_conf), mock.patch.object(mod, "chrony_rtcsync_snippets", return_value=[]), mock.patch.object(mod.shutil, "which", return_value="/usr/sbin/chronyd"), mock.patch.object(mod, "unit_exists", side_effect=lambda unit: unit in states), mock.patch.object(mod, "unit_state", side_effect=lambda unit: states[unit]), mock.patch.object(mod, "write_change", side_effect=lambda path, text, dry: writes.append(path)), mock.patch.object(mod, "run_change"), contextlib.redirect_stdout(io.StringIO()) as output:
+                mod.apply_time(True, {"originals": {}})
+            self.assertNotIn(main_conf, writes)
+            self.assertIn("rtcsync is already disabled", output.getvalue())
 
     def test_time_dry_run_plans_chrony_conf_d_snippets(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -8544,6 +9782,103 @@ class PlatformCorrectnessRegressionTests(unittest.TestCase):
         process.poll.return_value = 0
         with mock.patch.object(mod.subprocess, "Popen", return_value=process), mock.patch.object(mod, "terminate_process_group"), self.assertRaisesRegex(RuntimeError, "remote command timed out"):
             mod.stream_ssh_lines("user@example-host", "true", None, lambda line: None, timeout=1)
+
+    def test_wifi_choice_is_capability_gated_and_mode_specific(self):
+        args = gauntlet_setup_args()
+        with mock.patch.object(mod, "wifi_interfaces", return_value=["wlan0"]):
+            specs = {spec["key"]: spec for spec in mod.choice_specs(args)}
+        self.assertIn("wifi", specs)
+        self.assertIn("latency", specs["wifi"]["benefit"].lower())
+        args = gauntlet_setup_args(wifi_power="on")
+        with mock.patch.object(mod, "wifi_interfaces", return_value=["wlan0"]):
+            specs = {spec["key"]: spec for spec in mod.choice_specs(args)}
+        self.assertIn("idle energy", specs["wifi"]["benefit"].lower())
+        args = gauntlet_setup_args()
+        with mock.patch.object(mod, "wifi_interfaces", return_value=[]):
+            self.assertNotIn("wifi", [spec["key"] for spec in mod.choice_specs(args)])
+
+    def test_tui_adjust_cycles_wifi_power_mode(self):
+        args = gauntlet_setup_args(wifi_power="off")
+        self.assertTrue(mod.adjust_setting(args, "wifi", 1))
+        self.assertEqual(args.wifi_power, "on")
+        self.assertTrue(mod.adjust_setting(args, "wifi", 1))
+        self.assertEqual(args.wifi_power, "off")
+
+    def test_plain_wizard_wifi_customiser_canonicalises_case(self):
+        args = gauntlet_setup_args(wifi_power="off")
+        with mock.patch("builtins.input", return_value="ON"), contextlib.redirect_stdout(io.StringIO()):
+            mod.wizard_customise_value(args, "wifi")
+        self.assertEqual(args.wifi_power, "on")
+
+    def test_ssh_probe_detects_wifi_capability_without_description_pollution(self):
+        output = """__SPARKTUNER_UNAME__Linux
+--HARDWARE--
+Laptop
+wifi:yes
+--SUDO--
+yes
+--PYTHON--
+yes
+"""
+        result = types.SimpleNamespace(returncode=0, stdout=output, stderr="")
+        with mock.patch.object(mod, "run_ssh_isolated", return_value=result):
+            info = mod.ssh_probe_host("linux.example")
+        self.assertTrue(info["wifi"])
+        self.assertNotIn("wifi:yes", info["description"])
+        output = output.replace("wifi:yes\n", "")
+        result = types.SimpleNamespace(returncode=0, stdout=output, stderr="")
+        with mock.patch.object(mod, "run_ssh_isolated", return_value=result):
+            self.assertFalse(mod.ssh_probe_host("linux.example")["wifi"])
+
+    def test_cluster_greenlight_requires_remote_wifi_interface(self):
+        info = {"host": "linux", "source": "manual", "linux": True, "detected": True, "gb10": False, "nvidia": False, "python": True, "sudo_nopasswd": True, "uid": 1000, "description": "Linux", "wifi": False}
+        args = types.SimpleNamespace(dry_run=True, allow_non_gb10=True)
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output), self.assertRaisesRegex(SystemExit, "cluster preflight failed"):
+            mod.cluster_greenlight([info], args, targets=["wifi"])
+        self.assertIn("NetworkManager Wi-Fi interface not detected", output.getvalue())
+        with contextlib.redirect_stdout(io.StringIO()):
+            mod.cluster_greenlight([dict(info, wifi=True)], args, targets=["wifi"])
+
+    def test_memory_watchdog_python_path_rejects_systemd_expansion_characters(self):
+        with mock.patch.object(mod, "root_owned_python3", return_value="/opt/python$bad/bin/python3"), self.assertRaisesRegex(RuntimeError, "cannot be represented safely"):
+            mod.memory_watchdog_unit_text()
+
+    def test_systemd_environment_line_escapes_percent_specifiers(self):
+        line = mod.systemd_environment_line("SPARKTUNER_MEMGUARD_PREFER", "worker%i|100%")
+        self.assertIn("worker%%i|100%%", line)
+        self.assertNotIn("worker%i", line)
+
+    def test_wifi_interface_probe_is_bounded_for_tui_startup(self):
+        result = subprocess.CompletedProcess(["nmcli"], 0, "wlan0:wifi\n", "")
+        with mock.patch.object(mod.shutil, "which", return_value="/usr/bin/nmcli"), mock.patch.object(mod, "probe", return_value=result) as probe_call:
+            self.assertEqual(mod.wifi_interfaces(), ["wlan0"])
+        self.assertEqual(probe_call.call_args.kwargs["timeout"], 3)
+
+    def test_local_cluster_info_reports_wifi_capability(self):
+        args = types.SimpleNamespace()
+        with mock.patch.object(mod, "detect_hardware", return_value=("Linux", "", False)), mock.patch.object(mod, "hardware_kind", return_value="linux-generic"), mock.patch.object(mod, "amd_gpu_inventory", return_value=[]), mock.patch.object(mod, "wifi_interfaces", return_value=["wlan0"]):
+            self.assertTrue(mod.local_cluster_info(args)["wifi"])
+        with mock.patch.object(mod, "detect_hardware", return_value=("Linux", "", False)), mock.patch.object(mod, "hardware_kind", return_value="linux-generic"), mock.patch.object(mod, "amd_gpu_inventory", return_value=[]), mock.patch.object(mod, "wifi_interfaces", return_value=[]):
+            self.assertFalse(mod.local_cluster_info(args)["wifi"])
+
+    def test_mixed_linux_cluster_accepts_generic_wifi_target_when_capable(self):
+        base = {"source": "manual", "linux": True, "detected": True, "python": True, "sudo_nopasswd": True, "uid": 1000, "wifi": True, "error": ""}
+        infos = [
+            dict(base, host="spark", gb10=True, nvidia=True, description="DGX Spark"),
+            dict(base, host="rtx", gb10=False, nvidia=True, description="RTX Linux"),
+        ]
+        args = types.SimpleNamespace(dry_run=True, allow_non_gb10=True)
+        with contextlib.redirect_stdout(io.StringIO()):
+            mod.cluster_greenlight(infos, args, targets=["wifi"])
+
+
+def gauntlet_setup_args(**overrides):
+    args = mod.build_parser().parse_args(["setup", "--dry-run"])
+    args.remote_hardware_kind = "gb10"
+    for key, value in overrides.items():
+        setattr(args, key, value)
+    return args
 
 
 if __name__ == "__main__":
