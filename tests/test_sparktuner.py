@@ -8800,6 +8800,27 @@ class PlatformCorrectnessRegressionTests(unittest.TestCase):
             text = mod.applied_targets_status_text()
         self.assertIn("unreadable rollback state", text)
 
+    def test_non_root_reset_reports_root_requirement_before_lock_error(self):
+        args = mod.parse_cli_args(["reset"])
+        with mock.patch.object(mod.os, "geteuid", return_value=1000, create=True), self.assertRaises(SystemExit) as raised:
+            mod.undo(args)
+        self.assertIn("run this command as root", str(raised.exception))
+        self.assertNotIn("state lock", str(raised.exception))
+
+    def test_reset_with_nothing_recorded_short_circuits_cleanly(self):
+        args = mod.parse_cli_args(["reset", "--dry-run"])
+        with mock.patch.object(mod, "load_state", return_value={}), contextlib.redirect_stdout(io.StringIO()) as output:
+            mod._undo_unlocked(args)
+        text = output.getvalue()
+        self.assertIn("nothing is recorded as applied", text)
+        self.assertNotIn("== undo", text)
+
+    def test_explicit_reset_target_still_walks_without_recorded_state(self):
+        args = mod.parse_cli_args(["reset", "cpu", "--dry-run"])
+        with mock.patch.object(mod, "load_state", return_value={}), contextlib.redirect_stdout(io.StringIO()) as output:
+            mod._undo_unlocked(args)
+        self.assertIn("== undo cpu ==", output.getvalue())
+
     def test_next_step_hint_only_appears_when_nothing_applied(self):
         with mock.patch.object(mod, "load_state", return_value={}):
             with contextlib.redirect_stdout(io.StringIO()) as empty_output:

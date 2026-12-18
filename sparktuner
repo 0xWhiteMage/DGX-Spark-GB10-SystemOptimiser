@@ -13910,6 +13910,9 @@ def _undo_unlocked(args):
         targets = undo_expand_targets(args.targets, args)
     elif "applied_targets" in state:
         targets = list(reversed(state.get("applied_targets", [])))
+    elif not originals:
+        print("nothing is recorded as applied; there is nothing to roll back")
+        return
     else:
         targets = undo_expand_targets([], args)
     completed_undo_targets = []
@@ -14604,6 +14607,7 @@ def undo(args):
     if getattr(args, "host", None):
         _undo_unlocked(args)
         return
+    require_root(args.dry_run)
     with state_lock(args.dry_run):
         _undo_unlocked(args)
 
