@@ -4445,11 +4445,6 @@ def initramfs_image_paths(boot_root=None, release=None):
     return images
 
 
-def initramfs_image_path():
-    images = initramfs_image_paths()
-    return images[0] if images else None
-
-
 def ttm_in_initramfs(images=None):
     images = initramfs_image_paths() if images is None else [Path(image) for image in images]
     if not images:
@@ -6359,6 +6354,8 @@ def validate_oom_regex(value, option):
         raise SystemExit(f"error: {option} must use POSIX ERE; Python/Perl-style constructs such as (?=...) are unsupported")
     if re.search(r"\\(?:[0-9]|(?![bB])[A-Za-z])", text):
         raise SystemExit(f"error: {option} must use POSIX ERE; backreferences and Python-only alphabetic escapes are unsupported")
+    if re.search(r"\\[<>`]", text):
+        raise SystemExit(f"error: {option} GNU word/buffer anchors such as \\<, \\>, and \\` are unsupported because earlyoom and the memory guard interpret them differently; use \\b where appropriate")
     if re.search(r"\[\[:|\[\[\.|\[\[=", text):
         raise SystemExit(f"error: {option} POSIX character classes such as [[:alpha:]] are unsupported because Python regex does not implement them")
     if re.search(r"(?:[*+?]|\{\d+(?:,\d*)?\})[?+]", text):
@@ -9457,6 +9454,7 @@ def wizard_customise_value(args, key):
         "services": (f"service level basic/standard/extended [{args.services}]", args.services),
         "power": (f"GPU power watts or percent [{getattr(args, 'power_limit', '90%')}]", str(getattr(args, "power_limit", "90%"))),
         "thp": (f"THP mode never/madvise/always [{getattr(args, 'thp_mode', 'never')}]", str(getattr(args, "thp_mode", "never"))),
+        "storage": (f"disk readahead KiB [{getattr(args, 'readahead', 8192)}]", str(getattr(args, "readahead", 8192))),
         "macgpu": (f"Apple GPU memory MiB/percent/default [{getattr(args, 'mac_gpu_limit', '80%')}]", str(getattr(args, "mac_gpu_limit", "80%"))),
         "macpower": (f"Mac charger power automatic/low/high [{getattr(args, 'mac_power', 'high')}]", str(getattr(args, "mac_power", "high"))),
         "amdpower": (f"AMD GPU power auto/low/high [{getattr(args, 'amd_power', 'high')}]", str(getattr(args, "amd_power", "high"))),
@@ -9475,7 +9473,7 @@ def wizard_customise_value(args, key):
         raise SystemExit("aborted") from None
     if not entered or entered == current:
         return
-    old = (args.cpu, args.gpu, args.min_free_mb, args.watermark, getattr(args, "oom_policy", "backstop"), getattr(args, "oom_term_mib", None), getattr(args, "oom_kill_mib", None), args.display, args.services, getattr(args, "power_limit", "90%"), getattr(args, "thp_mode", "never"), getattr(args, "mac_gpu_limit", "80%"), getattr(args, "mac_power", "high"), getattr(args, "amd_power", "high"), getattr(args, "amd_power_cap", "90%"), getattr(args, "amd_memory_limit", "65%"), getattr(args, "linux_power", "performance"), getattr(args, "intel_power_cap", "90%"), getattr(args, "cppc_epp", "1"))
+    old = (args.cpu, args.gpu, args.min_free_mb, args.watermark, getattr(args, "oom_policy", "backstop"), getattr(args, "oom_term_mib", None), getattr(args, "oom_kill_mib", None), args.display, args.services, getattr(args, "power_limit", "90%"), getattr(args, "thp_mode", "never"), getattr(args, "readahead", 8192), getattr(args, "mac_gpu_limit", "80%"), getattr(args, "mac_power", "high"), getattr(args, "amd_power", "high"), getattr(args, "amd_power_cap", "90%"), getattr(args, "amd_memory_limit", "65%"), getattr(args, "linux_power", "performance"), getattr(args, "intel_power_cap", "90%"), getattr(args, "cppc_epp", "1"))
     try:
         if key in {"cpu", "gpu"}:
             value = entered.lower()
@@ -9519,6 +9517,11 @@ def wizard_customise_value(args, key):
         elif key == "power":
             parse_power_limit(entered)
             args.power_limit = entered
+        elif key == "storage":
+            readahead = int(entered)
+            if not 128 <= readahead <= 32768:
+                raise ValueError("readahead must be 128-32768 KiB")
+            args.readahead = readahead
         elif key == "macgpu":
             total_mb = mac_total_memory_mb()
             remote_memtotal = (getattr(args, "remote_probe_info", {}) or {}).get("memtotal_kib")
@@ -9559,7 +9562,7 @@ def wizard_customise_value(args, key):
             parse_cppc_epp_value(entered)
             args.cppc_epp = entered
     except (ValueError, SystemExit) as exc:
-        args.cpu, args.gpu, args.min_free_mb, args.watermark, args.oom_policy, args.oom_term_mib, args.oom_kill_mib, args.display, args.services, args.power_limit, args.thp_mode, args.mac_gpu_limit, args.mac_power, args.amd_power, args.amd_power_cap, args.amd_memory_limit, args.linux_power, args.intel_power_cap, args.cppc_epp = old
+        args.cpu, args.gpu, args.min_free_mb, args.watermark, args.oom_policy, args.oom_term_mib, args.oom_kill_mib, args.display, args.services, args.power_limit, args.thp_mode, args.readahead, args.mac_gpu_limit, args.mac_power, args.amd_power, args.amd_power_cap, args.amd_memory_limit, args.linux_power, args.intel_power_cap, args.cppc_epp = old
         detail = str(exc).strip() or "invalid value"
         print(f"invalid value; keeping {current} ({detail})")
 
@@ -9785,10 +9788,6 @@ def parse_ansi_art(text):
     return rows
 
 
-def ansi_art_lines(lines, colors):
-    return "".join(f"\x1b[38;5;{color}m{line.rstrip()}\x1b[0m\n" if line.strip() else "\n" for line, color in zip(lines, colors))
-
-
 KEARUGA_LABS_ART_ANSI = (
     '\x1b[0m   \x1b[0m\x1b[38;5;235;48;5;241m▀\x1b[0m\x1b[38;5;250;48;5;255m▀▀▀▀\x1b[0m\x1b[38;5;241;48;5;250m▀\x1b[0m\x1b[38;5;245;48;5;250m▀\x1b[0m\x1b[38;5;250;48;5;255m▀▀\x1b[0m\x1b[38;5;245;48;5;250m▀\x1b[0m\x1b[38;5;235m▄\x1b[0m\x1b[38;5;250;48;5;255m▀▀▀▀▀▀▀\x1b[0m\x1b[38;5;245;48;5;250m▀\x1b[0m\x1b[38;5;235m▄\x1b[0m   \x1b[0m\x1b[38;5;241;48;5;250m▀\x1b[0m\x1b[38;5;250;48;5;255m▀\x1b[0m\x1b[38;5;245;48;5;250m▀\x1b[0m\x1b[38;5;235m▄\x1b[0m  \x1b[0m\x1b[38;5;235m▄\x1b[0m\x1b[38;5;250;48;5;255m▀▀▀▀▀\x1b[0m\x1b[38;5;241;48;5;255m▀\x1b[0m\x1b[38;5;245m▄\x1b[0m \x1b[0m\x1b[38;5;241;48;5;250m▀\x1b[0m\x1b[38;5;250;48;5;255m▀▀▀▀\x1b[0m\x1b[38;5;235m█\x1b[0m\x1b[38;5;241;48;5;245m▀\x1b[0m\x1b[38;5;250;48;5;255m▀▀▀\x1b[0m\x1b[38;5;235;48;5;241m▀\x1b[0m \x1b[0m\x1b[38;5;241m▄\x1b[0m\x1b[38;5;241;48;5;255m▀\x1b[0m\x1b[38;5;250;48;5;255m▀\x1b[0m\x1b[38;5;255m██\x1b[0m\x1b[38;5;250;48;5;255m▀\x1b[0m\x1b[38;5;245;48;5;255m▀\x1b[0m\x1b[38;5;241m▄\x1b[0m   \x1b[0m\x1b[38;5;235m▄\x1b[0m\x1b[38;5;250;48;5;255m▀▀\x1b[0m\x1b[38;5;241;48;5;245m▀\x1b[0m\n'
     '\x1b[0m   \x1b[0m\x1b[38;5;241m▀\x1b[0m\x1b[38;5;255;48;5;245m▀\x1b[0m\x1b[38;5;255m██\x1b[0m\x1b[38;5;255;48;5;241m▀\x1b[0m\x1b[38;5;241;48;5;235m▀\x1b[0m\x1b[38;5;250;48;5;255m▀\x1b[0m\x1b[38;5;255m█\x1b[0m\x1b[38;5;255;48;5;241m▀\x1b[0m\x1b[38;5;245;48;5;235m▀\x1b[0m\x1b[38;5;235m█\x1b[0m\x1b[38;5;250;48;5;235m▀\x1b[0m\x1b[38;5;255m██\x1b[0m\x1b[38;5;255;48;5;250m▀\x1b[0m\x1b[38;5;255;48;5;235m▀\x1b[0m\x1b[38;5;255;48;5;241m▀\x1b[0m\x1b[38;5;255m█\x1b[0m\x1b[38;5;245;48;5;241m▀\x1b[0m\x1b[38;5;235m█\x1b[0m  \x1b[0m\x1b[38;5;235;48;5;241m▀\x1b[0m\x1b[38;5;255m███\x1b[0m\x1b[38;5;235m█\x1b[0m  \x1b[0m\x1b[38;5;235m▀\x1b[0m\x1b[38;5;250;48;5;241m▀\x1b[0m\x1b[38;5;255m██\x1b[0m\x1b[38;5;255;48;5;241m▀▀\x1b[0m\x1b[38;5;255m██\x1b[0m\x1b[38;5;235;48;5;241m▀\x1b[0m\x1b[38;5;245m▀\x1b[0m\x1b[38;5;255;48;5;250m▀\x1b[0m\x1b[38;5;255m█\x1b[0m\x1b[38;5;255;48;5;250m▀\x1b[0m\x1b[38;5;250;48;5;235m▀\x1b[0m\x1b[38;5;235m█\x1b[0m\x1b[38;5;241m▀\x1b[0m\x1b[38;5;255;48;5;245m▀\x1b[0m\x1b[38;5;255m█\x1b[0m\x1b[38;5;250;48;5;235m▀\x1b[0m\x1b[38;5;235m█\x1b[0m\x1b[38;5;235;48;5;250m▀\x1b[0m\x1b[38;5;255m██\x1b[0m\x1b[38;5;255;48;5;245m▀\x1b[0m\x1b[38;5;255;48;5;235m▀▀\x1b[0m\x1b[38;5;255;48;5;245m▀\x1b[0m\x1b[38;5;255m█\x1b[0m\x1b[38;5;241;48;5;235m▀\x1b[0m   \x1b[0m\x1b[38;5;241;48;5;250m▀\x1b[0m\x1b[38;5;255m██\x1b[0m\x1b[38;5;250m█\x1b[0m\x1b[38;5;235m█\x1b[0m\n'
@@ -9893,6 +9892,7 @@ TUI_ADJUST_STEPS = {
     "memory": ("min_free_mb", [256, 512, 1024, 2048, 4096]),
     "oom": ("oom_policy", ["backstop", "ram-only"]),
     "thp": ("thp_mode", ["never", "madvise", "always"]),
+    "storage": ("readahead", [1024, 2048, 4096, 8192, 16384, 32768]),
     "display": ("display", ["auto", "0.5", "1", "2", "4"]),
     "services": ("services", ["basic", "standard", "extended"]),
     "power": ("power_limit", ["60%", "65%", "70%", "75%", "80%", "85%", "90%", "95%"]),

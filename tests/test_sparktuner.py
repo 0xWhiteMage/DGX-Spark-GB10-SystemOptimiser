@@ -5095,8 +5095,8 @@ yes
 
     def test_plain_wizard_customises_values_with_enter_keeping_current(self):
         args = self.wizard_args()
-        answers = iter(["2808", "uncapped", "768,120", "0.5gb", "basic", "ram-only,3072,1536"])
-        for key in ("cpu", "gpu", "memory", "display", "services", "oom"):
+        answers = iter(["2808", "uncapped", "768,120", "0.5gb", "basic", "16384", "ram-only,3072,1536"])
+        for key in ("cpu", "gpu", "memory", "display", "services", "storage", "oom"):
             with mock.patch("builtins.input", side_effect=lambda prompt="", answers=answers: next(answers)):
                 mod.wizard_customise_value(args, key)
         self.assertEqual(args.cpu, 2808)
@@ -5104,6 +5104,7 @@ yes
         self.assertEqual((args.min_free_mb, args.watermark), (768, 120))
         self.assertEqual(args.display, "0.5")
         self.assertEqual(args.services, "basic")
+        self.assertEqual(args.readahead, 16384)
         self.assertEqual((args.oom_policy, args.oom_term_mib, args.oom_kill_mib), ("ram-only", 3072, 1536))
 
 
@@ -5308,7 +5309,7 @@ yes
         self.assertIn("filled rows are default-on recommendations", flattened)
 
     def test_left_right_adjusts_recommended_setting_steps(self):
-        args = types.SimpleNamespace(cpu=3000, gpu=2200, min_free_mb=512, display="auto", services="standard")
+        args = types.SimpleNamespace(cpu=3000, gpu=2200, min_free_mb=512, display="auto", services="standard", readahead=8192)
         self.assertTrue(mod.adjust_setting(args, "cpu", 1))
         self.assertEqual(args.cpu, 3200)
         mod.adjust_setting(args, "cpu", -1)
@@ -5322,6 +5323,8 @@ yes
         self.assertEqual(args.display, "1")
         mod.adjust_setting(args, "services", -1)
         self.assertEqual(args.services, "basic")
+        mod.adjust_setting(args, "storage", 1)
+        self.assertEqual(args.readahead, 16384)
         self.assertFalse(mod.adjust_setting(args, "headless", 1))
 
     def test_dashboard_availability_tracks_live_service_mode(self):
@@ -7785,6 +7788,11 @@ class PlatformCorrectnessRegressionTests(unittest.TestCase):
             with self.subTest(pattern=pattern), self.assertRaises(SystemExit):
                 mod.validate_oom_regex(pattern, "--oom-prefer")
         self.assertEqual(mod.validate_oom_regex(r"\[worker\]\b", "--oom-prefer"), r"\[worker\]\b")
+
+    def test_oom_regex_rejects_gnu_angle_and_buffer_anchors(self):
+        for pattern in (r"\<python\>", r"\>python", r"\`python"):
+            with self.subTest(pattern=pattern), self.assertRaisesRegex(SystemExit, "GNU word/buffer anchors"):
+                mod.validate_oom_regex(pattern, "--oom-prefer")
 
     def test_oom_regex_accepts_posix_empty_upper_interval(self):
         self.assertEqual(mod.validate_oom_regex("python{,}", "--oom-prefer"), "python{,}")
