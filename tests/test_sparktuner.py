@@ -6264,6 +6264,43 @@ yes
         help_text = " ".join(subparsers.choices["setup"].format_help().split())
         self.assertIn("--governor {schedutil,performance,powersave,conservative,ondemand,userspace}", help_text)
         self.assertIn("--services {basic,standard,extended}", help_text)
+        self.assertIn("--display {auto,0.5,1,2,4}", help_text)
+        self.assertIn("--mac-power {automatic,auto,low,high}", help_text)
+        self.assertIn("--amd-power {auto,low,high}", help_text)
+        self.assertIn("--linux-power {performance,balanced,power-saver}", help_text)
+
+    def test_fixed_value_cli_choices_preserve_documented_case_and_gb_aliases(self):
+        args = mod.parse_cli_args(["setup", "--display", "0.5GB", "--mac-power", "AUTO", "--amd-power", "High", "--linux-power", "Power-Saver", "--dry-run"])
+        self.assertEqual(args.display, "0.5")
+        self.assertEqual(args.mac_power, "auto")
+        self.assertEqual(args.amd_power, "high")
+        self.assertEqual(args.linux_power, "power-saver")
+
+    def test_remote_only_status_and_undo_options_require_a_host(self):
+        for option in ("--ssh-user", "--ssh-via", "--ssh-password", "--sudo-password"):
+            with self.subTest(option=option):
+                kwargs = {"ssh_user": None, "ssh_via": None, "ssh_password_auth": False, "sudo_password_auth": False, "host": None}
+                if option == "--ssh-user":
+                    kwargs["ssh_user"] = "ubuntu"
+                elif option == "--ssh-via":
+                    kwargs["ssh_via"] = "relay"
+                elif option == "--ssh-password":
+                    kwargs["ssh_password_auth"] = True
+                else:
+                    kwargs["sudo_password_auth"] = True
+                with self.assertRaisesRegex(SystemExit, "requires? --host"):
+                    mod.validate_host_option_use(types.SimpleNamespace(**kwargs))
+                kwargs["host"] = "user@example"
+                mod.validate_host_option_use(types.SimpleNamespace(**kwargs))
+
+    def test_remote_status_uses_sudo_only_when_available_or_explicit(self):
+        normal = mod.remote_status_argv("/tmp/systemoptimiser")
+        self.assertEqual(normal, ["python3", "/tmp/systemoptimiser", "status"])
+        self.assertEqual(mod.remote_status_argv("/tmp/systemoptimiser", sudo_nopasswd=True), ["sudo", "-n", *normal])
+        self.assertEqual(mod.remote_status_argv("/tmp/systemoptimiser", sudo_password=True), ["sudo", "-S", "-p", "", *normal])
+        self.assertEqual(mod.remote_status_argv("/tmp/systemoptimiser", sudo_password=True, sudo_nopasswd=True, remote_root=True), normal)
+        args = mod.parse_cli_args(["status", "--host", "user@example", "--sudo-password"])
+        self.assertTrue(args.sudo_password_auth)
 
     def test_copy_remote_script_parses_temp_path(self):
         remote_path = str(Path(tempfile.gettempdir()) / "sparktuner.abc123")
