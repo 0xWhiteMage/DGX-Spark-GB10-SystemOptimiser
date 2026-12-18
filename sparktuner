@@ -8579,7 +8579,7 @@ def run_inference_once(command, timeout, cancel=None):
     if completed.returncode:
         row["error"] = f"benchmark command exited {completed.returncode}"
     elif tokens is None:
-        row["error"] = "could not parse tokens/s; print tokens_per_second=NUMBER, NUMBER tokens/sec, JSON, or a bare positive number"
+        row["error"] = "could not parse a positive tokens/s value; print tokens_per_second=NUMBER, NUMBER tokens/sec, JSON, or a bare positive number"
     row["ok"] = not row.get("error")
     return row
 
