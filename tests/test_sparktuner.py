@@ -3757,6 +3757,8 @@ Mac16,5
 iogpu-wired:yes
 pmset:yes
 mac-cap-sleep:yes
+mac-cap-lowpowermode:yes
+mac-cap-highpowermode:yes
 --SUDO--
 yes
 --PYTHON--
@@ -3771,6 +3773,8 @@ yes
         self.assertTrue(info["mac_wired"])
         self.assertTrue(info["mac_pmset"])
         self.assertTrue(info["mac_headless"])
+        self.assertTrue(info["mac_low_power"])
+        self.assertTrue(info["mac_high_power"])
         self.assertNotIn("mac-cap", info["description"])
 
     def test_ssh_probe_detects_supported_generic_linux(self):
@@ -4046,6 +4050,32 @@ yes
             mod.cluster_greenlight([info], args, require_sudo_nopasswd=True, targets=["macgpu"])
         self.assertIn("no hosts were changed", output.getvalue() + "no hosts were changed")
 
+    def test_cluster_greenlight_checks_requested_mac_power_mode_capability(self):
+        info = {
+            "host": "mac.example",
+            "source": "manual",
+            "system": "Darwin",
+            "linux": False,
+            "apple_silicon": True,
+            "detected": True,
+            "gb10": False,
+            "nvidia": False,
+            "description": "Apple M4 Max",
+            "sudo_nopasswd": True,
+            "python": True,
+            "mac_wired": True,
+            "mac_pmset": True,
+            "mac_low_power": True,
+            "mac_high_power": False,
+            "error": "",
+        }
+        args = types.SimpleNamespace(allow_non_gb10=False, dry_run=False, ssh_via=None, mac_power="high")
+        with mock.patch.object(mod, "sudo_password_value", return_value=None), contextlib.redirect_stdout(io.StringIO()), self.assertRaisesRegex(SystemExit, "highpowermode"):
+            mod.cluster_greenlight([info], args, require_sudo_nopasswd=True, targets=["macpower"])
+        args.mac_power = "low"
+        with mock.patch.object(mod, "sudo_password_value", return_value=None), contextlib.redirect_stdout(io.StringIO()):
+            mod.cluster_greenlight([info], args, require_sudo_nopasswd=True, targets=["macpower"])
+
     def test_linux_guidance_is_omarchy_aware(self):
         snapshot = {
             "omarchy": True,
@@ -4113,6 +4143,19 @@ yes
         mac_args = self.wizard_args(host="user@mac", remote_hardware_kind="apple-silicon", remote_probe_info={"mac_pmset": True}, mac_power="low")
         mac_specs = {spec["key"]: spec for spec in mod.experimental_choice_specs(mac_args)}
         self.assertIn("Reduces charger energy use", mac_specs["macpower"]["benefit"])
+
+    def test_experimental_copy_tracks_uncapped_gpu_and_default_macgpu(self):
+        args = self.wizard_args(host="user@rtx", remote_hardware_kind="nvidia-pcie", gpu="uncapped")
+        args.remote_probe_info = {"nv_clock": True, "nv_powercap": False}
+        specs = {spec["key"]: spec for spec in mod.experimental_choice_specs(args)}
+        self.assertIn("full boost-clock range", specs["gpu"]["benefit"])
+        self.assertIn("increase heat", specs["gpu"]["tradeoff"])
+        mac_args = self.wizard_args(host="user@mac", remote_hardware_kind="apple-silicon", mac_gpu_limit="default")
+        mac_args.remote_probe_info = {"mac_wired": True, "mac_pmset": False}
+        specs = {spec["key"]: spec for spec in mod.experimental_choice_specs(mac_args)}
+        self.assertIn("automatic macOS GPU memory", specs["macgpu"]["benefit"])
+        self.assertIn("automatic default", specs["macgpu"]["question"])
+        self.assertNotIn("Takes memory from macOS", specs["macgpu"]["tradeoff"])
 
     def test_gb10_cppc_epp_spec_is_capability_gated(self):
         args = self.wizard_args()
@@ -5136,6 +5179,33 @@ yes
         self.assertTrue(args.benchmark)
         self.assertEqual(args.benchmark_command, "printf 'tokens_per_second=42\\n'")
         self.assertIn("Inference command: printf", output.getvalue())
+
+    def test_interactive_preserves_or_disables_preexisting_benchmark_request(self):
+        args = self.wizard_args(benchmark=True, benchmark_command="printf 'tokens_per_second=42\\n'")
+
+        def keep_answer(prompt=""):
+            if "Apply this setup now?" in prompt:
+                return "y"
+            return ""
+
+        with mock.patch("builtins.input", side_effect=keep_answer), contextlib.redirect_stdout(io.StringIO()):
+            mod.interactive_setup(args)
+        self.assertTrue(args.benchmark)
+        self.assertEqual(args.benchmark_command, "printf 'tokens_per_second=42\\n'")
+
+        args = self.wizard_args(benchmark=True, benchmark_command="printf 'tokens_per_second=42\\n'")
+
+        def disable_answer(prompt=""):
+            if "Measure before/after each target" in prompt:
+                return "n"
+            if "Apply this setup now?" in prompt:
+                return "y"
+            return ""
+
+        with mock.patch("builtins.input", side_effect=disable_answer), contextlib.redirect_stdout(io.StringIO()):
+            mod.interactive_setup(args)
+        self.assertFalse(args.benchmark)
+        self.assertIsNone(args.benchmark_command)
 
     def test_interactive_can_explicitly_enable_oom(self):
         args = self.wizard_args()

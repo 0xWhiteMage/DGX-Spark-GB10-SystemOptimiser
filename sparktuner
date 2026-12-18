@@ -1904,7 +1904,7 @@ SSH_PROBE_SCRIPT = (
     "cppcauto=$(cat /sys/module/cppc_cpufreq/parameters/auto_sel_mode 2>/dev/null); case \"$cppcauto\" in Y|y|1|true|enabled|performance|balance_performance|balance-performance|default_epp) eppok=no; eppbad=no; for f in /sys/devices/system/cpu/cpu[0-9]*/acpi_cppc/energy_perf; do if [ -e \"$f\" ]; then eppok=yes; if [ ! -r \"$f\" ]; then eppbad=yes; fi; fi; done; if [ \"$eppok\" = yes ] && [ \"$eppbad\" = no ]; then echo cppc-epp:yes; fi;; esac; "
     'for d in /sys/class/drm/card[0-9]*/device; do if [ -r "$d/vendor" ] && [ "$(cat "$d/vendor" 2>/dev/null)" = 0x1002 ]; then for f in "$d"/hwmon/hwmon*/power1_cap; do if [ -r "$f" ] && [ -r "${f}_default" ] && [ -r "${f}_min" ] && [ -r "${f}_max" ]; then cap=$(cat "$f" 2>/dev/null); def=$(cat "${f}_default" 2>/dev/null); min=$(cat "${f}_min" 2>/dev/null); max=$(cat "${f}_max" 2>/dev/null); case "$cap" in ""|*[!0-9]*) continue;; esac; case "$def" in ""|*[!0-9]*) continue;; esac; case "$min" in ""|*[!0-9]*) continue;; esac; case "$max" in ""|*[!0-9]*) continue;; esac; if [ "$def" -gt 0 ] && [ "$max" -gt 0 ]; then echo "amd-cap:$f"; fi; fi; done; fi; done; if [ -e /sys/module/ttm/parameters/pages_limit ]; then echo ttm-pages:yes; fi; '
     "if command -v omarchy >/dev/null 2>&1 || [ -x \"$HOME/.local/share/omarchy/bin/omarchy\" ] || [ -x \"$HOME/.local/share/omarchy/omarchy\" ]; then echo omarchy:yes; fi; if command -v powerprofilesctl >/dev/null 2>&1; then pp=$(powerprofilesctl get 2>/dev/null); case \"$pp\" in performance|balanced|power-saver) echo powerprofiles:yes;; esac; fi; if command -v systemctl >/dev/null 2>&1; then for unit in tuned.service auto-cpufreq.service tlp.service; do if systemctl is-active --quiet \"$unit\" 2>/dev/null; then echo \"power-policy-conflict:$unit\"; fi; done; nvunit=$(systemctl list-unit-files nvidia-persistenced.service --no-legend 2>/dev/null); case \"$nvunit\" in *nvidia-persistenced.service*) echo nvidia-persistence:yes;; esac; fi; "
-    "if [ \"$(uname -s)\" = Darwin ]; then if sysctl -n iogpu.wired_limit_mb >/dev/null 2>&1; then echo iogpu-wired:yes; fi; if command -v pmset >/dev/null 2>&1; then echo pmset:yes; pmset -g cap 2>/dev/null | while read -r cap rest; do case \"$cap\" in sleep) echo \"mac-cap-$cap:yes\";; esac; done; fi; fi; "
+    "if [ \"$(uname -s)\" = Darwin ]; then if sysctl -n iogpu.wired_limit_mb >/dev/null 2>&1; then echo iogpu-wired:yes; fi; if command -v pmset >/dev/null 2>&1; then echo pmset:yes; pmset -g cap 2>/dev/null | while read -r cap rest; do case \"$cap\" in sleep|lowpowermode|highpowermode) echo \"mac-cap-$cap:yes\";; esac; done; fi; fi; "
     "printf \"\\n--SUDO--\\n\"; if sudo -n true 2>/dev/null; then echo yes; else echo no; fi; "
     "printf \"\\n--PYTHON--\\n\"; if python3 -c \"import sys; raise SystemExit(sys.version_info < (3, 9))\" >/dev/null 2>&1; then echo yes; else echo no; fi; printf \"\\n--UID--\\n\"; id -u 2>/dev/null || echo unknown'"
 )
@@ -1962,7 +1962,7 @@ def ssh_probe_host(host, connect_timeout=4, password=None, strict_known=False, j
     raw_hardware = " ".join(line.strip() for line in hardware_lines if line.strip())
     raw_lower = raw_hardware.lower()
     hardware_parts = []
-    capability_prefixes = ("memtotal-kib:", "boot-id:", "amd-dpm:", "amd-cap:", "amd-gpu:", "amd-device:", "ttm-pages:", "nv-powercap:", "nv-powercap-row:", "nv-clock:", "nv-clock-row:", "iogpu-wired:", "pmset:", "omarchy:", "powerprofiles:", "power-policy-conflict:", "nvidia-persistence:", "intel-powercap:", "cppc-epp:", "mac-cap-sleep:")
+    capability_prefixes = ("memtotal-kib:", "boot-id:", "amd-dpm:", "amd-cap:", "amd-gpu:", "amd-device:", "ttm-pages:", "nv-powercap:", "nv-powercap-row:", "nv-clock:", "nv-clock-row:", "iogpu-wired:", "pmset:", "omarchy:", "powerprofiles:", "power-policy-conflict:", "nvidia-persistence:", "intel-powercap:", "cppc-epp:", "mac-cap-")
     for line in hardware_lines:
         stripped = line.strip()
         if not stripped or stripped == "--HARDWARE--" or stripped.startswith(capability_prefixes):
@@ -2005,6 +2005,8 @@ def ssh_probe_host(host, connect_timeout=4, password=None, strict_known=False, j
     mac_wired = "iogpu-wired:yes" in raw_lower
     mac_pmset = "pmset:yes" in raw_lower
     mac_headless = "mac-cap-sleep:yes" in raw_lower
+    mac_low_power = "mac-cap-lowpowermode:yes" in raw_lower
+    mac_high_power = "mac-cap-highpowermode:yes" in raw_lower
     omarchy = "omarchy:yes" in raw_lower
     powerprofiles = "powerprofiles:yes" in raw_lower
     power_policy_conflicts = [line.strip().split(":", 1)[1] for line in hardware_lines if line.strip().startswith("power-policy-conflict:")]
@@ -2042,6 +2044,8 @@ def ssh_probe_host(host, connect_timeout=4, password=None, strict_known=False, j
         "mac_wired": mac_wired,
         "mac_pmset": mac_pmset,
         "mac_headless": mac_headless,
+        "mac_low_power": mac_low_power,
+        "mac_high_power": mac_high_power,
         "omarchy": omarchy,
         "powerprofiles": powerprofiles,
         "power_policy_conflicts": power_policy_conflicts,
@@ -2929,6 +2933,12 @@ def cluster_greenlight(infos, args, require_sudo_nopasswd=False, targets=None):
             reasons.append("macOS GPU wired-memory sysctl not detected")
         if "macpower" in (targets or []) and not info.get("mac_pmset"):
             reasons.append("macOS pmset not detected")
+        elif "macpower" in (targets or []):
+            mac_power_mode = parse_mac_power(getattr(args, "mac_power", "high"))
+            if mac_power_mode == 1 and not info.get("mac_low_power"):
+                reasons.append("macOS lowpowermode pmset capability not detected")
+            if mac_power_mode == 2 and not info.get("mac_high_power"):
+                reasons.append("macOS highpowermode pmset capability not detected")
         if "macheadless" in (targets or []) and not info.get("mac_headless"):
             reasons.append("macOS sleep pmset capability not detected")
         if not info.get("python", False):
@@ -2996,6 +3006,7 @@ def local_cluster_info(args):
     kind = hardware_kind()
     nvidia_rows = nvidia_gpu_inventory() if kind in {"gb10", "nvidia-pcie"} else []
     amd_rows = amd_gpu_inventory()
+    mac_capabilities = mac_pmset_capabilities() if platform.system() == "Darwin" else set()
     return {
         "host": "local",
         "linux": platform.system() == "Linux",
@@ -3012,7 +3023,9 @@ def local_cluster_info(args):
         "amd_integrated": any(row.get("integrated_hint") for row in amd_rows),
         "mac_wired": mac_wired_limit_mb() is not None,
         "mac_pmset": bool(shutil.which("pmset")),
-        "mac_headless": mac_headless_supported() if platform.system() == "Darwin" else False,
+        "mac_headless": "sleep" in mac_capabilities,
+        "mac_low_power": "lowpowermode" in mac_capabilities,
+        "mac_high_power": "highpowermode" in mac_capabilities,
         "omarchy": omarchy_detected(),
         "powerprofiles": bool(linux_power_profile()),
         "power_policy_conflicts": active_power_policy_conflicts(),
@@ -9249,19 +9262,21 @@ def experimental_choice_specs(args):
     if kind == "apple-silicon":
         apple_specs = []
         if macgpu_available:
+            mac_gpu_value = str(getattr(args, "mac_gpu_limit", "80%"))
+            mac_gpu_default = mac_gpu_value.strip().lower() in {"default", "automatic", "0"}
             apple_specs.append(
                 {
                     "key": "macgpu",
                     "title": "Apple GPU Memory Limit",
-                    "benefit": "Can let larger models stay GPU-resident instead of splitting to slower CPU memory",
-                    "tradeoff": "Takes memory from macOS/applications; too high can cause pressure, swap, slow loads, or instability",
-                    "question": f"Raise the Apple GPU wired-memory limit to {getattr(args, 'mac_gpu_limit', '80%')} until reboot?",
-                    "value": str(getattr(args, "mac_gpu_limit", "80%")),
+                    "benefit": "Restores automatic macOS GPU memory management" if mac_gpu_default else "Can let larger models stay GPU-resident instead of splitting to slower CPU memory",
+                    "tradeoff": "May reduce maximum model residency compared with a raised limit" if mac_gpu_default else "Takes memory from macOS/applications; too high can cause pressure, swap, slow loads, or instability",
+                    "question": "Return the Apple GPU wired-memory limit to the automatic default until reboot?" if mac_gpu_default else f"Raise the Apple GPU wired-memory limit to {mac_gpu_value} until reboot?",
+                    "value": mac_gpu_value,
                     "default": False,
                     "experimental": True,
                     "evidence": "Apple MLX documents the sysctl; Ollama/llama.cpp measurements show model residency improves, but it is undocumented macOS behaviour",
                     "short_evidence": "measured, undocumented",
-                    "risk": "Immediate memory-pressure change; resets at reboot",
+                    "risk": "Immediate memory-pressure change; resets at reboot" if not mac_gpu_default else "Immediate restoration of automatic memory management; reboot also resets it",
                 }
             )
         if macpower_available:
@@ -9284,13 +9299,14 @@ def experimental_choice_specs(args):
             )
         return apple_specs
     if kind == "nvidia-pcie":
+        gpu_uncapped = str(args.gpu).lower() == "uncapped"
         gpu_clock = {
             "key": "gpu",
             "title": "GPU Clock Ceiling",
-            "benefit": "May improve efficiency or benchmark consistency on memory-bandwidth-bound inference",
-            "tradeoff": "Can reduce peak speed or increase idle power; optimum is board/workload-specific",
-            "question": "Remove the GPU clock ceiling experimentally?" if str(args.gpu).lower() == "uncapped" else f"Enable an experimental GPU clock ceiling at {args.gpu} MHz?",
-            "value": "Uncapped" if str(args.gpu).lower() == "uncapped" else str(args.gpu),
+            "benefit": "Restores the full boost-clock range and peak burst speed" if gpu_uncapped else "May improve efficiency or benchmark consistency on memory-bandwidth-bound inference",
+            "tradeoff": "Can increase heat, power use, and fan noise; sustained throughput may remain memory-bound" if gpu_uncapped else "Can reduce peak speed or increase idle power; optimum is board/workload-specific",
+            "question": "Remove the GPU clock ceiling experimentally?" if gpu_uncapped else f"Enable an experimental GPU clock ceiling at {args.gpu} MHz?",
+            "value": "Uncapped" if gpu_uncapped else str(args.gpu),
             "default": False,
             "experimental": True,
             "evidence": "Vendor-supported mechanism; local-LLM benefit evidence is measured but conflicting",
@@ -9613,13 +9629,23 @@ def interactive_setup(args):
 
     if "driver" in chosen and not getattr(args, "coherent_mode", None):
         args.coherent_mode = "numa"
-    if ask_yes_no("Measure before/after each target with the lightweight benchmark?", False):
+    existing_benchmark_command = getattr(args, "benchmark_command", None)
+    if ask_yes_no("Measure before/after each target with the lightweight benchmark?", benchmark_requested(args)):
         args.benchmark = True
+        prompt = "Inference benchmark command; no secrets (blank = memory/telemetry only): "
+        if existing_benchmark_command:
+            prompt = "Inference benchmark command; no secrets (blank keeps current; memory = memory/telemetry only): "
         try:
-            command = input("Inference benchmark command; no secrets (blank = memory/telemetry only): ").strip()
+            command = input(prompt).strip()
         except EOFError:
             raise SystemExit("aborted") from None
-        args.benchmark_command = command or None
+        if command:
+            args.benchmark_command = None if command.lower() in {"memory", "none"} else command
+        elif not existing_benchmark_command:
+            args.benchmark_command = None
+    else:
+        args.benchmark = False
+        args.benchmark_command = None
     targets = [target for target in TUI_TARGET_ORDER if target in chosen]
     print()
     wizard_rule()
