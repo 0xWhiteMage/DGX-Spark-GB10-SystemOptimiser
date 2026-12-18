@@ -484,7 +484,7 @@ Platform gating is deliberate: `time`, `cpu`, `memory`, `oom`, `display`, `drive
 | --- | --- | --- | --- | --- |
 | `time` | automatic baseline | chrony, no `rtcsync` | Keeps NTP time but stops the kernel's periodic EFI RTC write associated with the GB10 clock-latch investigation. | `reset time` |
 | `storage` | automatic baseline | root disk, 8192 KiB | Raises sequential read-ahead and persists it through udev. | `--disk nvme0n1 --readahead 8192`; `reset storage` |
-| `cpu` | asked | `3000` MHz, `schedutil` | Caps only Cortex-X925 P-core policies; E-cores are not capped. | `--cpu 3000`, `--cpu uncapped`; `reset cpu` |
+| `cpu` | asked | `3000` MHz, `schedutil` | Caps only Cortex-X925 P-core policies; E-cores are not capped. | `--cpu 3000`, `--cpu uncapped`, `--governor performance`; `reset cpu` |
 | `gpu` | asked on GB10; experimental on PCIe | `2200` MHz GB10 starting point | Applies a locked graphics-clock ceiling now and at boot; PCIe mode can target `--gpu-index` and records per-GPU originals. | `--gpu 1800`, `--gpu uncapped`, `--gpu-index 0,1`; `reset gpu` |
 | `power` | experimental on PCIe NVIDIA, off by default | user-selected watts/percent, TUI starting point 90% | Validates against each VBIOS-reported power range, applies per-GPU limits immediately, and persists them through systemd. | `sudo systemoptimiser apply power --power-limit 280` or `--power-limit 85%`; `reset power` |
 | `macgpu` | experimental on Apple Silicon, off by default | `80%` wired-memory ceiling | Raises the macOS `iogpu.wired_limit_mb` ceiling immediately after validating memory headroom; resets at reboot. | `sudo systemoptimiser apply macgpu --mac-gpu-limit 80%`; `reset macgpu` |
