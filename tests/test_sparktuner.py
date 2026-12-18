@@ -5869,8 +5869,8 @@ yes
         source = Path("sparktuner").read_text()
         help_start = source.index("def tui_help_screen(")
         help_body = source[help_start:source.index("def tui_confirm_experimental", help_start)]
-        self.assertIn('("↑↓ / KJ"', help_body)
-        self.assertIn('("←→ / HL"', help_body)
+        self.assertIn('("↑↓ / kj"', help_body)
+        self.assertIn('("←→ / hl"', help_body)
 
     def test_square_art_aspect_matches_terminal_cells(self):
         for art in (mod.WHITEMAGE_ART_MINI, mod.WHITEMAGE_ART_MEDIUM):
