@@ -5681,6 +5681,18 @@ yes
         self.assertLessEqual(len(full), 99)
         self.assertIn("Enter Review", full)
 
+    def test_plain_wizard_service_customiser_canonicalises_case(self):
+        args = self.wizard_args()
+        with mock.patch("builtins.input", return_value="Extended"), contextlib.redirect_stdout(io.StringIO()):
+            mod.wizard_customise_value(args, "services")
+        self.assertEqual(args.services, "extended")
+
+    def test_plain_wizard_oom_customiser_canonicalises_case(self):
+        args = self.wizard_args()
+        with mock.patch("builtins.input", return_value="RAM-Only"), contextlib.redirect_stdout(io.StringIO()):
+            mod.wizard_customise_value(args, "oom")
+        self.assertEqual(args.oom_policy, "ram-only")
+
     def test_plain_wizard_memory_customiser_rejects_empty_csv_segments(self):
         args = self.wizard_args()
         old = args.min_free_mb
@@ -8120,9 +8132,16 @@ class CoreHardeningRegressionTests(unittest.TestCase):
             self.assertEqual(mod.gpu_locked_clocks("/usr/bin/nvidia-smi"), {uuid: 0})
 
     def test_gpu_locked_clocks_reject_unparseable_value(self):
-        result = subprocess.CompletedProcess([], 0, "0, not-a-clock\n", "")
+        result = subprocess.CompletedProcess([], 0, "0, GPU-aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee, not-a-clock\n", "")
         with mock.patch.object(mod, "probe", return_value=result), self.assertRaisesRegex(RuntimeError, "locked clock"):
             mod.gpu_locked_clocks("/usr/bin/nvidia-smi")
+
+    def test_gpu_locked_clocks_skip_rows_with_unexpected_columns(self):
+        uuid = "GPU-aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
+        output = f"0, {uuid}, 2100, extra\n1, {uuid}, 2200\n"
+        result = subprocess.CompletedProcess([], 0, output, "")
+        with mock.patch.object(mod, "probe", return_value=result):
+            self.assertEqual(mod.gpu_locked_clocks("/usr/bin/nvidia-smi"), {uuid: 2200})
 
     def test_power_validation_requires_current_limit_for_rollback(self):
         rows = [{"index": 0, "power_min": 100.0, "power_max": 400.0, "power_limit": None}]
