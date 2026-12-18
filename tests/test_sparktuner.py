@@ -3286,10 +3286,12 @@ autorestartatconnect
                 run.assert_not_called()
 
     def test_remote_argv_passes_linuxpower_value(self):
-        args = self.wizard_args(host="user@linux", linux_power="balanced")
+        args = self.wizard_args(host="user@linux", linux_power="balanced", cppc_epp="192", wifi_power="on")
         argv = mod.remote_argv(REMOTE_TEST_PATH, ["linuxpower"], args)
         index = argv.index("--linux-power")
         self.assertEqual(argv[index + 1], "balanced")
+        self.assertEqual(argv[argv.index("--cppc-epp") + 1], "192")
+        self.assertEqual(argv[argv.index("--wifi-power") + 1], "on")
 
     def test_remote_argv_passes_thp_and_intel_tuning_values(self):
         args = self.wizard_args(host="user@linux", thp_mode="madvise", intel_power_cap="80%", intel_device="03:00.0")
@@ -3301,7 +3303,7 @@ autorestartatconnect
     def test_generic_linux_defaults_and_gb10_targets_are_gated(self):
         args = self.wizard_args(remote_hardware_kind="linux-generic")
         self.assertEqual(mod.default_setup_targets(args), ["storage"])
-        for target in ("time", "cpu", "memory", "oom", "display", "driver", "cppc", "firmware", "gpu", "power", "macgpu", "macpower", "macheadless"):
+        for target in ("time", "cpu", "memory", "oom", "display", "driver", "cppc", "cppcepp", "firmware", "gpu", "power", "macgpu", "macpower", "macheadless"):
             with self.assertRaises(SystemExit, msg=target):
                 mod.validate_targets_for_platform([target], args)
         mod.validate_targets_for_platform(["storage", "thp", "amdpower"], args)
@@ -3518,6 +3520,8 @@ autorestartatconnect
         self.assertIn("${f}_min", mod.SSH_PROBE_SCRIPT)
         self.assertIn("${f}_max", mod.SSH_PROBE_SCRIPT)
         self.assertIn("nvidia-persistenced.service", mod.SSH_PROBE_SCRIPT)
+        self.assertIn("cppc-epp:yes", mod.SSH_PROBE_SCRIPT)
+        self.assertIn("acpi_cppc/energy_perf", mod.SSH_PROBE_SCRIPT)
 
     def test_remote_copy_tolerates_shell_startup_noise_before_tmp_marker(self):
         result = subprocess.CompletedProcess(["ssh"], 0, b"profile-noise__SPARKTUNER_TMP__/test/systemoptimiser.test\n", b"")
@@ -3844,6 +3848,14 @@ yes
         with mock.patch.object(mod, "sudo_password_value", return_value=None), contextlib.redirect_stdout(io.StringIO()), self.assertRaisesRegex(SystemExit, "outside the 1800-3003 MHz range"):
             mod.cluster_greenlight([gb10], args, require_sudo_nopasswd=True, targets=["gpu"])
 
+    def test_cluster_greenlight_checks_cppc_epp_capability_before_mutation(self):
+        gb10 = {"host": "spark", "linux": True, "detected": True, "gb10": True, "nvidia": True, "python": True, "sudo_nopasswd": True, "description": "DGX Spark", "source": "manual"}
+        args = types.SimpleNamespace(dry_run=False, allow_non_gb10=True, ssh_via=None, hosts="spark")
+        with mock.patch.object(mod, "sudo_password_value", return_value=None), contextlib.redirect_stdout(io.StringIO()), self.assertRaisesRegex(SystemExit, "energy_perf"):
+            mod.cluster_greenlight([dict(gb10, cppc_epp=False)], args, require_sudo_nopasswd=True, targets=["cppcepp"])
+        with mock.patch.object(mod, "sudo_password_value", return_value=None), contextlib.redirect_stdout(io.StringIO()):
+            mod.cluster_greenlight([dict(gb10, cppc_epp=True)], args, require_sudo_nopasswd=True, targets=["cppcepp"])
+
     def test_cluster_greenlight_checks_amd_capabilities_before_mutation(self):
         base = {"host": "amd", "linux": True, "detected": True, "python": True, "sudo_nopasswd": True, "description": "AMD Linux", "source": "manual", "amd_power": True}
         args = types.SimpleNamespace(dry_run=False, allow_non_gb10=True, ssh_via=None, hosts="amd")
@@ -3988,10 +4000,29 @@ yes
         experimental = {spec["key"]: spec for spec in mod.experimental_choice_specs(args)}
         self.assertEqual(set(experimental), {"thp", "oom", "driver", "cppc"})
         self.assertTrue(all(spec["experimental"] for spec in experimental.values()))
-        enabled = {"cpu": True, "memory": True, "display": True, "headless": True, "services": True, "thp": True, "oom": True, "driver": True, "cppc": True, "experimental": False}
-        self.assertEqual(mod.targets_from_tui_enabled(args, enabled), ["time", "cpu", "memory", "thp", "oom", "storage", "display", "headless", "services", "driver", "cppc"])
+        enabled = {"cpu": True, "memory": True, "display": True, "headless": True, "services": True, "thp": True, "oom": True, "driver": True, "cppc": True, "cppcepp": True, "experimental": False}
+        self.assertEqual(mod.targets_from_tui_enabled(args, enabled), ["time", "cpu", "memory", "thp", "oom", "storage", "display", "headless", "services", "driver", "cppc", "cppcepp"])
 
 
+
+    def test_experimental_power_copy_reflects_energy_or_performance_values(self):
+        linux_args = self.wizard_args(host="user@linux", remote_hardware_kind="linux-generic", remote_probe_info={"powerprofiles": True}, linux_power="power-saver")
+        linux_specs = {spec["key"]: spec for spec in mod.experimental_choice_specs(linux_args)}
+        self.assertIn("Reduces CPU/platform energy use", linux_specs["linuxpower"]["benefit"])
+        amd_args = self.wizard_args(host="user@amd", remote_hardware_kind="linux-generic", remote_probe_info={"amd_power": True, "amd_integrated": True}, amd_power="low")
+        amd_specs = {spec["key"]: spec for spec in mod.experimental_choice_specs(amd_args)}
+        self.assertIn("reduce energy", amd_specs["amdpower"]["benefit"])
+        mac_args = self.wizard_args(host="user@mac", remote_hardware_kind="apple-silicon", remote_probe_info={"mac_pmset": True}, mac_power="low")
+        mac_specs = {spec["key"]: spec for spec in mod.experimental_choice_specs(mac_args)}
+        self.assertIn("Reduces charger energy use", mac_specs["macpower"]["benefit"])
+
+    def test_gb10_cppc_epp_spec_is_capability_gated(self):
+        args = self.wizard_args()
+        with mock.patch.object(mod, "cppc_epp_available", return_value=True):
+            specs = {spec["key"]: spec for spec in mod.experimental_choice_specs(args)}
+        self.assertIn("cppcepp", specs)
+        self.assertIn("energy-efficient CPU frequencies", specs["cppcepp"]["benefit"])
+        self.assertTrue(specs["cppcepp"]["experimental"])
 
     def test_tui_experimental_selection_still_honours_skip(self):
         args = self.wizard_args(skip="thp,oom")
@@ -4158,12 +4189,90 @@ yes
     def test_wifi_powersave_config_disables_powersave(self):
         self.assertIn("wifi.powersave = 2", mod.wifi_powersave_text())
 
+    def test_wifi_powersave_config_can_enable_power_saving(self):
+        self.assertIn("wifi.powersave = 3", mod.wifi_powersave_text("on"))
+        self.assertEqual(mod.parse_wifi_power("enabled"), "on")
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "wifi.conf"
+            path.write_text("[connection]\nwifi.powersave = 3\n")
+            self.assertEqual(mod.wifi_power_mode(path), "on")
+
+    def test_cppc_epp_values_are_bounded_and_named(self):
+        self.assertEqual(mod.parse_cppc_epp_value(None), 1)
+        self.assertEqual(mod.parse_cppc_epp_value("1"), 1)
+        self.assertEqual(mod.parse_cppc_epp_value("performance"), 0)
+        self.assertEqual(mod.parse_cppc_epp_value("balance-performance"), 128)
+        self.assertEqual(mod.parse_cppc_epp_value("efficiency"), 255)
+        with self.assertRaises(SystemExit):
+            mod.parse_cppc_epp_value("256")
+
+    def test_cppc_epp_paths_use_numeric_cpu_order(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            for cpu in (10, 2):
+                base = root / f"cpu{cpu}" / "acpi_cppc"
+                base.mkdir(parents=True)
+                (base / "energy_perf").write_text("0\n")
+            self.assertEqual([path.parent.parent.name for path in mod.cppc_epp_paths(root)], ["cpu2", "cpu10"])
+
+    def test_apply_cppc_epp_records_and_writes_all_cpus(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            rows = []
+            for cpu in (0, 1):
+                base = root / f"cpu{cpu}" / "acpi_cppc"
+                base.mkdir(parents=True)
+                path = base / "energy_perf"
+                path.write_text("0\n")
+                rows.append({"path": path, "value": 0})
+            args = types.SimpleNamespace(cppc_epp="128")
+            state = {}
+            with mock.patch.object(mod, "cppc_epp_rows", return_value=rows), mock.patch.object(mod, "cppc_auto_selection_enabled", return_value=True), contextlib.redirect_stdout(io.StringIO()):
+                self.assertTrue(mod.apply_cppc_epp(False, state, args))
+            self.assertEqual((rows[0]["path"].read_text().strip(), rows[1]["path"].read_text().strip()), ("128", "128"))
+            self.assertEqual(set(state["originals"]["cppc_epp_values"].values()), {0})
+        with mock.patch.object(mod, "cppc_epp_rows", return_value=rows), mock.patch.object(mod, "cppc_auto_selection_enabled", return_value=False), self.assertRaisesRegex(SystemExit, "autonomous"):
+            mod.apply_cppc_epp(False, {}, args)
+
+    def test_cppc_epp_undo_restores_recorded_per_cpu_values(self):
+        path = "/sys/devices/system/cpu/cpu0/acpi_cppc/energy_perf"
+        state = {"originals": {"cppc_epp_values": {path: 7}}, "applied_targets": ["cppcepp"]}
+        args = types.SimpleNamespace(host=None, dry_run=False, targets=["cppcepp"], interrupted_rollback=False)
+        writes = []
+        def fake_write(self, text, *args, **kwargs):
+            writes.append((str(self), text))
+            return len(text)
+        with mock.patch.object(mod, "require_root"), mock.patch.object(mod, "load_state", return_value=state), mock.patch.object(mod, "save_state"), mock.patch("pathlib.Path.write_text", fake_write), mock.patch.object(mod, "sysfs_int", return_value=7), contextlib.redirect_stdout(io.StringIO()):
+            mod._undo_unlocked(args)
+        self.assertEqual(writes, [(path, "7\n")])
+
+    def test_connectx_hotplug_text_distinguishes_powered_down_and_cabled_states(self):
+        with tempfile.TemporaryDirectory() as directory:
+            existing = Path(directory) / "handler.sh"
+            existing.write_text("#!/bin/sh\n")
+            rule = Path(directory) / "90-mtk-hotplug.rules"
+            rule.write_text("ACTION==\"change\"\n")
+            missing = Path(directory) / "missing"
+            with mock.patch.object(mod, "CONNECTX_HOTPLUG_HANDLER", existing), mock.patch.object(mod, "CONNECTX_HOTPLUG_RULE", rule):
+                self.assertIn("consistent with the uncabled adapter being powered down", mod.connectx_hotplug_text([]))
+                self.assertIn("not while a cable remains plugged in", mod.connectx_hotplug_text([("mlx5_0", "9000", "up")]))
+            with mock.patch.object(mod, "CONNECTX_HOTPLUG_HANDLER", missing), mock.patch.object(mod, "CONNECTX_HOTPLUG_RULE", missing):
+                self.assertIn("hotplug support not detected", mod.connectx_hotplug_text([]))
+
     def test_apply_wifi_exact_config_is_truthful_noop(self):
         desired = mod.wifi_powersave_text()
         with mock.patch.object(mod, "wifi_interfaces", return_value=["wlan0"]), mock.patch.object(mod, "remember_file_original", return_value=desired), mock.patch.object(mod, "managed_text_file_matches", return_value=True), mock.patch.object(mod, "write_change") as write, mock.patch.object(mod, "run_change") as run:
             self.assertFalse(mod.apply_wifi(False, {}))
         write.assert_not_called()
         run.assert_not_called()
+
+    def test_apply_wifi_can_enable_power_saving(self):
+        args = types.SimpleNamespace(wifi_power="on")
+        with mock.patch.object(mod, "wifi_interfaces", return_value=["wlan0"]), mock.patch.object(mod, "remember_file_original"), mock.patch.object(mod, "managed_text_file_matches", return_value=False), mock.patch.object(mod, "write_change") as write, mock.patch.object(mod, "reapply_wifi_interfaces") as reapply, contextlib.redirect_stdout(io.StringIO()) as output:
+            self.assertTrue(mod.apply_wifi(False, {}, args))
+        self.assertIn("wifi.powersave = 3", write.call_args.args[1])
+        reapply.assert_called_once_with(False)
+        self.assertIn("latency or reduce throughput", output.getvalue())
 
     def test_apply_persistence_enables_nvidia_persistenced(self):
         state = {}
