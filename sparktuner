@@ -13122,7 +13122,8 @@ def linux_memory_opportunity_lines():
         lines.append("optional managed services are active, but systemd did not expose per-unit memory accounting for them")
     if shutil.which("systemctl"):
         default_target = probe(["systemctl", "get-default"], timeout=3).stdout.strip()
-        if default_target and default_target != "multi-user.target":
+        display_manager = any(unit_exists(unit) for unit in ("gdm.service", "gdm3.service", "lightdm.service", "sddm.service", "xdm.service", "lxdm.service", "greetd.service"))
+        if default_target and default_target != "multi-user.target" and display_manager:
             lines.append("graphical-startup memory is avoidable only after reboot through the explicit headless choice; keep SSH or console recovery available first")
     crash_bytes = crashkernel_reserved_bytes()
     if crash_bytes:

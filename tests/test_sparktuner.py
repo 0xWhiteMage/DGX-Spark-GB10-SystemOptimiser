@@ -2114,7 +2114,7 @@ class UtilityTests(unittest.TestCase):
     def test_linux_memory_opportunity_lines_quantify_existing_safe_levers(self):
         rows = [{"unit": "snapd.service", "active": "active", "memory_bytes": 35 * 1024 * 1024}]
         probe_result = types.SimpleNamespace(returncode=0, stdout="graphical.target\n")
-        with mock.patch.object(mod, "optional_service_memory_rows", return_value=rows), mock.patch.object(mod.shutil, "which", return_value="/usr/bin/systemctl"), mock.patch.object(mod, "probe", return_value=probe_result), mock.patch.object(mod, "crashkernel_reserved_bytes", return_value=4 * 1024**3), mock.patch.object(mod, "display_status", return_value=(3, 2048)):
+        with mock.patch.object(mod, "optional_service_memory_rows", return_value=rows), mock.patch.object(mod.shutil, "which", return_value="/usr/bin/systemctl"), mock.patch.object(mod, "probe", return_value=probe_result), mock.patch.object(mod, "crashkernel_reserved_bytes", return_value=4 * 1024**3), mock.patch.object(mod, "display_status", return_value=(3, 2048)), mock.patch.object(mod, "unit_exists", side_effect=lambda unit: unit == "gdm.service"):
             lines = mod.linux_memory_opportunity_lines()
         text = "\n".join(lines)
         self.assertIn("snapd.service 35 MiB", text)
@@ -2123,6 +2123,13 @@ class UtilityTests(unittest.TestCase):
         self.assertIn("display reservation is 2048 MiB", text)
         self.assertIn("return up to 1.5 GiB", text)
         self.assertIn("free RAM is not the target", text)
+
+    def test_linux_memory_opportunity_lines_skip_headless_advice_without_display_manager(self):
+        rows = [{"unit": "snapd.service", "active": "active", "memory_bytes": 35 * 1024 * 1024}]
+        probe_result = types.SimpleNamespace(returncode=0, stdout="graphical.target\n")
+        with mock.patch.object(mod, "optional_service_memory_rows", return_value=rows), mock.patch.object(mod.shutil, "which", return_value="/usr/bin/systemctl"), mock.patch.object(mod, "probe", return_value=probe_result), mock.patch.object(mod, "crashkernel_reserved_bytes", return_value=None), mock.patch.object(mod, "display_status", return_value=(None, None)), mock.patch.object(mod, "unit_exists", return_value=False):
+            text = "\n".join(mod.linux_memory_opportunity_lines())
+        self.assertNotIn("explicit headless choice", text)
 
     def test_linux_memory_opportunity_lines_distinguish_missing_service_accounting(self):
         rows = [{"unit": "snapd.service", "active": "active", "memory_bytes": None}]
