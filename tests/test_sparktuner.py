@@ -2072,7 +2072,7 @@ class UtilityTests(unittest.TestCase):
     def test_mac_and_generic_linux_default_undo_are_platform_scoped(self):
         mac = types.SimpleNamespace(remote_hardware_kind="apple-silicon")
         generic = types.SimpleNamespace(remote_hardware_kind="linux-generic")
-        self.assertEqual(set(mod.undo_expand_targets([], mac)), {"macgpu", "macpower"})
+        self.assertEqual(set(mod.undo_expand_targets([], mac)), {"macgpu", "macpower", "macheadless"})
         self.assertEqual(mod.undo_expand_targets([], generic), ["storage"])
 
     def test_amdmem_requires_supported_rdna35_kernel_without_force(self):
@@ -2531,6 +2531,12 @@ AC Power:
         with mock.patch.object(mod.shutil, "which", return_value="/usr/sbin/pmset"), mock.patch.object(mod, "mac_charger_power_mode", return_value=0), mock.patch.object(mod, "run_change"), self.assertRaisesRegex(RuntimeError, "did not apply"):
             mod.apply_macpower(False, {"originals": {}}, args)
 
+    def test_macpower_refuses_modes_missing_from_pmset_capabilities(self):
+        args = types.SimpleNamespace(mac_power="high")
+        with mock.patch.object(mod.shutil, "which", return_value="/usr/sbin/pmset"), mock.patch.object(mod, "mac_charger_power_mode", return_value=0), mock.patch.object(mod, "mac_pmset_capabilities", return_value={"lowpowermode"}), mock.patch.object(mod, "run_change") as run, self.assertRaisesRegex(SystemExit, "highpowermode"):
+            mod.apply_macpower(False, {"originals": {}}, args)
+        run.assert_not_called()
+
     def test_macpower_apply_and_undo_restore_charger_mode(self):
         state = {"originals": {}}
         args = types.SimpleNamespace(mac_power="high")
@@ -2546,6 +2552,142 @@ AC Power:
         with mock.patch.object(mod, "require_root"), mock.patch.object(mod, "load_state", return_value=state), mock.patch.object(mod, "save_state"), mock.patch.object(mod.shutil, "which", return_value="/usr/sbin/pmset"), mock.patch.object(mod, "mac_charger_power_mode", return_value=1), mock.patch.object(mod, "run_change", side_effect=lambda cmd, dry, **kwargs: commands.append(cmd)), contextlib.redirect_stdout(io.StringIO()):
             mod._undo_unlocked(args)
         self.assertEqual(commands, [["/usr/sbin/pmset", "-c", "powermode", "1"]])
+
+    def test_macheadless_pmset_parsers_and_plan(self):
+        custom = """Battery Power:
+ sleep                10
+ womp                 0
+AC Power:
+ sleep                15
+ womp                 0
+"""
+        current = """System-wide power settings:
+ SleepDisabled        0
+Currently in use:
+ sleep                15
+ womp                 0
+ autorestartatconnect 0
+"""
+        self.assertEqual(mod.pmset_section_values(custom, "ac power"), {"sleep": 15, "womp": 0})
+        self.assertEqual(mod.pmset_section_values(custom.replace("AC Power:", "Charger:"), "charger"), {"sleep": 15, "womp": 0})
+        self.assertEqual(mod.pmset_section_values(current, "currently in use")["autorestartatconnect"], 0)
+
+        def fake_custom_probe(cmd, **kwargs):
+            return types.SimpleNamespace(returncode=0, stdout=custom.replace("AC Power:", "Charger:"))
+
+        with mock.patch.object(mod, "probe", side_effect=fake_custom_probe):
+            self.assertEqual(mod.mac_pmset_values("/usr/sbin/pmset", custom=True), {"sleep": 15, "womp": 0})
+        capabilities = """Capabilities for AC Power:
+displaysleep
+sleep
+womp
+autorestart
+autorestartatconnect
+"""
+
+        def fake_probe(cmd, **kwargs):
+            self.assertEqual(cmd[1:], ["-g", "cap"])
+            return types.SimpleNamespace(returncode=0, stdout=capabilities)
+
+        with mock.patch.object(mod.shutil, "which", return_value="/usr/sbin/pmset"), mock.patch.object(mod, "probe", side_effect=fake_probe):
+            self.assertTrue(mod.mac_headless_supported())
+            caps = mod.mac_pmset_capabilities()
+        self.assertEqual(mod.mac_headless_restart_key(caps), "autorestartatconnect")
+        self.assertEqual(mod.mac_headless_plan(caps), {"sleep": 0, "womp": 1, "autorestartatconnect": 1})
+        self.assertEqual(mod.mac_headless_plan({"sleep", "womp", "autorestart"}), {"sleep": 0, "womp": 1, "autorestart": 1})
+        self.assertEqual(mod.mac_headless_plan({"sleep"}), {"sleep": 0})
+
+    def test_macheadless_apply_and_undo_restore_recorded_pmset_values(self):
+        ac_values = {"sleep": 15, "womp": 0}
+        current_values = {"autorestartatconnect": 0}
+        commands = []
+
+        def fake_values(pmset=None, custom=True):
+            return ac_values if custom else current_values
+
+        def fake_run(cmd, dry, **kwargs):
+            commands.append(cmd)
+            key, value = cmd[-2], int(cmd[-1])
+            if key in {"sleep", "womp"}:
+                ac_values[key] = value
+            else:
+                current_values[key] = value
+
+        state = {"originals": {}}
+        with mock.patch.object(mod, "validate_macheadless_available"), mock.patch.object(mod.shutil, "which", return_value="/usr/sbin/pmset"), mock.patch.object(mod, "mac_pmset_capabilities", return_value={"sleep", "womp", "autorestartatconnect"}), mock.patch.object(mod, "mac_pmset_values", side_effect=fake_values), mock.patch.object(mod, "run_change", side_effect=fake_run), contextlib.redirect_stdout(io.StringIO()):
+            self.assertTrue(mod.apply_macheadless(False, state, types.SimpleNamespace()))
+        self.assertEqual(state["originals"]["mac_headless_pmset"], {"sleep": 15, "womp": 0, "autorestartatconnect": 0})
+        self.assertEqual(commands, [
+            ["/usr/sbin/pmset", "-c", "sleep", "0"],
+            ["/usr/sbin/pmset", "-c", "womp", "1"],
+            ["/usr/sbin/pmset", "autorestartatconnect", "1"],
+        ])
+
+        state = {"originals": {"mac_headless_pmset": {"sleep": 15, "womp": 0, "autorestartatconnect": 0}}, "applied_targets": ["macheadless"]}
+        args = types.SimpleNamespace(host=None, dry_run=False, targets=["macheadless"], interrupted_rollback=False)
+        commands = []
+        with mock.patch.object(mod, "require_root"), mock.patch.object(mod, "load_state", return_value=state), mock.patch.object(mod, "save_state"), mock.patch.object(mod.shutil, "which", return_value="/usr/sbin/pmset"), mock.patch.object(mod, "mac_pmset_values", side_effect=fake_values), mock.patch.object(mod, "run_change", side_effect=fake_run), contextlib.redirect_stdout(io.StringIO()):
+            mod._undo_unlocked(args)
+        self.assertEqual(commands, [
+            ["/usr/sbin/pmset", "-c", "sleep", "15"],
+            ["/usr/sbin/pmset", "-c", "womp", "0"],
+            ["/usr/sbin/pmset", "autorestartatconnect", "0"],
+        ])
+
+    def test_macheadless_undo_attempts_remaining_values_after_one_failure(self):
+        state = {"originals": {"mac_headless_pmset": {"sleep": 15, "womp": 0, "autorestartatconnect": 0}}, "applied_targets": ["macheadless"]}
+        args = types.SimpleNamespace(host=None, dry_run=False, targets=["macheadless"], interrupted_rollback=False)
+        commands = []
+
+        def fail_sleep(cmd, dry, **kwargs):
+            commands.append(cmd)
+            if cmd[-2] == "sleep":
+                raise RuntimeError("write failed")
+
+        with mock.patch.object(mod, "require_root"), mock.patch.object(mod, "load_state", return_value=state), mock.patch.object(mod, "save_state"), mock.patch.object(mod.shutil, "which", return_value="/usr/sbin/pmset"), mock.patch.object(mod, "mac_pmset_values", return_value={"sleep": 0, "womp": 0, "autorestartatconnect": 0}), mock.patch.object(mod, "run_change", side_effect=fail_sleep), contextlib.redirect_stdout(io.StringIO()), self.assertRaisesRegex(RuntimeError, "undo incomplete"):
+            mod._undo_unlocked(args)
+        self.assertEqual([cmd[-2] for cmd in commands], ["sleep", "womp", "autorestartatconnect"])
+
+    def test_macheadless_apply_notes_unsupported_optional_capabilities(self):
+        state = {"originals": {}}
+        output = io.StringIO()
+        with mock.patch.object(mod, "validate_macheadless_available"), mock.patch.object(mod.shutil, "which", return_value="/usr/sbin/pmset"), mock.patch.object(mod, "mac_pmset_capabilities", return_value={"sleep"}), mock.patch.object(mod, "mac_pmset_values", side_effect=[{"sleep": 15}, {}, {"sleep": 0}, {}]), mock.patch.object(mod, "run_change"), contextlib.redirect_stdout(output):
+            self.assertTrue(mod.apply_macheadless(False, state, types.SimpleNamespace()))
+        self.assertIn("network wake", output.getvalue())
+        self.assertIn("automatic power startup", output.getvalue())
+
+    def test_macheadless_apply_refuses_missing_rollback_value_before_writing(self):
+        state = {"originals": {}}
+        with mock.patch.object(mod, "validate_macheadless_available"), mock.patch.object(mod.shutil, "which", return_value="/usr/sbin/pmset"), mock.patch.object(mod, "mac_pmset_capabilities", return_value={"sleep"}), mock.patch.object(mod, "mac_pmset_values", return_value={}), mock.patch.object(mod, "run_change") as run, self.assertRaisesRegex(SystemExit, "sleep"):
+            mod.apply_macheadless(True, state, types.SimpleNamespace())
+        run.assert_not_called()
+        self.assertNotIn("mac_headless_pmset", state["originals"])
+
+    def test_macheadless_status_text_is_explicit_about_support(self):
+        status = {"sleep": 0, "womp_supported": True, "womp": 1, "restart_key": "autorestartatconnect", "restart": 1}
+        self.assertEqual(mod.mac_headless_status_text(status), "charger sleep never; network wake on; startup on power connect")
+        status = {"sleep": 15, "womp_supported": False, "womp": None, "restart_key": "autorestart", "restart": 0}
+        self.assertEqual(mod.mac_headless_status_text(status), "charger sleep 15 min; network wake unsupported; power startup off")
+        self.assertEqual(mod.mac_headless_status_text(None), "unavailable")
+
+    def test_macheadless_validation_requires_sleep_capability(self):
+        with mock.patch.object(mod.shutil, "which", return_value="/usr/sbin/pmset"), mock.patch.object(mod, "mac_pmset_capabilities", return_value={"womp"}), self.assertRaisesRegex(SystemExit, "sleep"):
+            mod.validate_macheadless_available(False)
+        with mock.patch.object(mod.shutil, "which", return_value="/usr/sbin/pmset"), mock.patch.object(mod, "mac_pmset_capabilities", return_value={"sleep"}), mock.patch.object(mod, "mac_pmset_values", return_value={}), self.assertRaisesRegex(SystemExit, "rollback"):
+            mod.validate_macheadless_available(False)
+
+    def test_apple_headless_choice_is_optional_and_capability_gated(self):
+        args = self.wizard_args(remote_hardware_kind="apple-silicon")
+        with mock.patch.object(mod, "mac_headless_supported", return_value=True):
+            specs = mod.choice_specs(args)
+        self.assertEqual([spec["key"] for spec in specs], ["macheadless"])
+        self.assertFalse(specs[0]["default"])
+        self.assertEqual(specs[0]["tier"], "Optional access")
+        with mock.patch.object(mod, "mac_headless_supported", return_value=False):
+            self.assertEqual(mod.choice_specs(args), [])
+        remote = self.wizard_args(host="user@mac", remote_hardware_kind="apple-silicon")
+        remote.remote_probe_info = {"mac_headless": True}
+        self.assertEqual([spec["key"] for spec in mod.choice_specs(remote)], ["macheadless"])
 
     def test_amd_power_apply_and_undo_restore_recorded_levels(self):
         state = {"originals": {}}
@@ -3118,7 +3260,7 @@ AC Power:
     def test_generic_linux_defaults_and_gb10_targets_are_gated(self):
         args = self.wizard_args(remote_hardware_kind="linux-generic")
         self.assertEqual(mod.default_setup_targets(args), ["storage"])
-        for target in ("time", "cpu", "memory", "oom", "display", "driver", "cppc", "firmware", "gpu", "power", "macgpu", "macpower"):
+        for target in ("time", "cpu", "memory", "oom", "display", "driver", "cppc", "firmware", "gpu", "power", "macgpu", "macpower", "macheadless"):
             with self.assertRaises(SystemExit, msg=target):
                 mod.validate_targets_for_platform([target], args)
         mod.validate_targets_for_platform(["storage", "thp", "amdpower"], args)
@@ -3471,6 +3613,7 @@ Apple M4 Max
 Mac16,5
 iogpu-wired:yes
 pmset:yes
+mac-cap-sleep:yes
 --SUDO--
 yes
 --PYTHON--
@@ -3484,6 +3627,8 @@ yes
         self.assertIn("Apple M4 Max", info["description"])
         self.assertTrue(info["mac_wired"])
         self.assertTrue(info["mac_pmset"])
+        self.assertTrue(info["mac_headless"])
+        self.assertNotIn("mac-cap", info["description"])
 
     def test_ssh_probe_detects_supported_generic_linux(self):
         output = """__SPARKTUNER_UNAME__Linux
@@ -3674,7 +3819,7 @@ yes
             mod.validate_targets_for_platform(["storage", "thp"], args)
 
     def test_platform_target_compatibility_matrix(self):
-        self.assertEqual(mod.incompatible_targets_for_kind(["macgpu", "macpower"], "apple-silicon"), [])
+        self.assertEqual(mod.incompatible_targets_for_kind(["macgpu", "macpower", "macheadless"], "apple-silicon"), [])
         self.assertEqual(mod.incompatible_targets_for_kind(["storage"], "apple-silicon"), ["storage"])
         self.assertEqual(mod.incompatible_targets_for_kind(["power"], "gb10"), ["power"])
         self.assertEqual(mod.incompatible_targets_for_kind(["cpu", "storage"], "nvidia-pcie"), ["cpu"])

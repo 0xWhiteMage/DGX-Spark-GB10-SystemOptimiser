@@ -129,9 +129,9 @@ MANAGED_UNITS = {
 SETUP = ["time", "cpu", "gpu", "memory", "storage", "display", "headless", "services"]
 INTERACTIVE_SETUP = ["time", "cpu", "gpu", "memory", "oom", "storage", "display", "headless", "services"]
 EXPERIMENTAL_TARGETS = ["thp", "driver", "cppc", "power", "macgpu", "macpower", "amdpower", "amdpowercap", "amdmem", "linuxpower", "intelpowercap"]
-TUI_TARGET_ORDER = ["time", "cpu", "gpu", "memory", "thp", "oom", "storage", "display", "headless", "services", "persistence", "driver", "cppc", "power", "macgpu", "macpower", "amdpower", "amdpowercap", "amdmem", "linuxpower", "intelpowercap"]
+TUI_TARGET_ORDER = ["time", "cpu", "gpu", "memory", "thp", "oom", "storage", "display", "headless", "services", "persistence", "driver", "cppc", "power", "macgpu", "macpower", "macheadless", "amdpower", "amdpowercap", "amdmem", "linuxpower", "intelpowercap"]
 CORE = ["time", "cpu", "gpu", "memory", "storage", "display"]
-SIMPLE_TWEAKS = {"time", "cpu", "gpu", "memory", "thp", "oom", "storage", "display", "headless", "services", "firmware", "docker", "wifi", "persistence", "kdump", "protect", "driver", "cppc", "power", "macgpu", "macpower", "amdpower", "amdpowercap", "amdmem", "linuxpower", "intelpowercap"}
+SIMPLE_TWEAKS = {"time", "cpu", "gpu", "memory", "thp", "oom", "storage", "display", "headless", "services", "firmware", "docker", "wifi", "persistence", "kdump", "protect", "driver", "cppc", "power", "macgpu", "macpower", "macheadless", "amdpower", "amdpowercap", "amdmem", "linuxpower", "intelpowercap"}
 ALIASES = {
     "time-sync": "time",
     "gpu-clock-cap": "gpu",
@@ -1429,7 +1429,7 @@ def hardware_kind(refresh=False):
 
 
 GB10_ONLY_TARGETS = {"time", "cpu", "memory", "oom", "display", "driver", "cppc", "firmware"}
-APPLE_ONLY_TARGETS = {"macgpu", "macpower"}
+APPLE_ONLY_TARGETS = {"macgpu", "macpower", "macheadless"}
 LINUX_ONLY_TARGETS = {
     "time", "cpu", "gpu", "memory", "thp", "oom", "storage", "display", "headless", "services", "firmware", "docker", "wifi", "persistence", "kdump", "protect", "driver", "cppc", "power", "amdpower", "amdpowercap", "amdmem", "linuxpower", "intelpowercap",
 }
@@ -1467,10 +1467,10 @@ def validate_targets_for_platform(targets, args=None):
     if kind != "apple-silicon":
         apple = [target for target in targets if target in APPLE_ONLY_TARGETS]
         if apple:
-            raise SystemExit("error: macgpu/macpower require Apple Silicon macOS: " + ", ".join(apple))
+            raise SystemExit("error: macgpu/macpower/macheadless require Apple Silicon macOS: " + ", ".join(apple))
     elif set(targets) - APPLE_ONLY_TARGETS:
         blocked = sorted(set(targets) - APPLE_ONLY_TARGETS)
-        raise SystemExit("error: only the explicit experimental macgpu/macpower targets are currently supported on Apple Silicon; refused: " + ", ".join(blocked))
+        raise SystemExit("error: only the explicit macgpu/macpower/macheadless targets are currently supported on Apple Silicon; refused: " + ", ".join(blocked))
     if kind == "gb10" and "power" in targets:
         raise SystemExit("error: power is currently validated only for PCIe NVIDIA GPUs; use GB10 gpu clock tuning instead")
     if kind != "nvidia-pcie" and "power" in targets:
@@ -1526,8 +1526,8 @@ def recommendation_profile(args=None):
     if kind == "apple-silicon":
         return {
             "label": "Apple Silicon",
-            "compact": "No automatic tuning\nmacpower/macgpu are explicit experiments",
-            "detail": "macOS power and memory interfaces are validation-limited, so nothing mutates unless explicitly selected.",
+            "compact": "No automatic tuning\nOptional headless; macpower/macgpu experiments",
+            "detail": "Vendor-documented always-on headless power behaviour is optional and capability-gated; charger power and GPU wired-memory controls remain explicit validation-limited experiments.",
         }
     return {
         "label": "Unrecognised / unsupported",
@@ -1901,7 +1901,7 @@ SSH_PROBE_SCRIPT = (
     "for d in /sys/bus/pci/devices/*; do if [ -r \"$d/vendor\" ] && [ \"$(cat \"$d/vendor\" 2>/dev/null)\" = 0x8086 ]; then for f in \"$d\"/hwmon/hwmon*/power1_max; do if [ -r \"$f\" ] && [ -r \"${f%power1_max}power1_rated_max\" ]; then echo intel-powercap:yes; fi; done; fi; done; "
     'for d in /sys/class/drm/card[0-9]*/device; do if [ -r "$d/vendor" ] && [ "$(cat "$d/vendor" 2>/dev/null)" = 0x1002 ]; then for f in "$d"/hwmon/hwmon*/power1_cap; do if [ -r "$f" ] && [ -r "${f}_default" ] && [ -r "${f}_min" ] && [ -r "${f}_max" ]; then cap=$(cat "$f" 2>/dev/null); def=$(cat "${f}_default" 2>/dev/null); min=$(cat "${f}_min" 2>/dev/null); max=$(cat "${f}_max" 2>/dev/null); case "$cap" in ""|*[!0-9]*) continue;; esac; case "$def" in ""|*[!0-9]*) continue;; esac; case "$min" in ""|*[!0-9]*) continue;; esac; case "$max" in ""|*[!0-9]*) continue;; esac; if [ "$def" -gt 0 ] && [ "$max" -gt 0 ]; then echo "amd-cap:$f"; fi; fi; done; fi; done; if [ -e /sys/module/ttm/parameters/pages_limit ]; then echo ttm-pages:yes; fi; '
     "if command -v omarchy >/dev/null 2>&1 || [ -x \"$HOME/.local/share/omarchy/bin/omarchy\" ] || [ -x \"$HOME/.local/share/omarchy/omarchy\" ]; then echo omarchy:yes; fi; if command -v powerprofilesctl >/dev/null 2>&1; then pp=$(powerprofilesctl get 2>/dev/null); case \"$pp\" in performance|balanced|power-saver) echo powerprofiles:yes;; esac; fi; if command -v systemctl >/dev/null 2>&1; then for unit in tuned.service auto-cpufreq.service tlp.service; do if systemctl is-active --quiet \"$unit\" 2>/dev/null; then echo \"power-policy-conflict:$unit\"; fi; done; nvunit=$(systemctl list-unit-files nvidia-persistenced.service --no-legend 2>/dev/null); case \"$nvunit\" in *nvidia-persistenced.service*) echo nvidia-persistence:yes;; esac; fi; "
-    "if [ \"$(uname -s)\" = Darwin ]; then if sysctl -n iogpu.wired_limit_mb >/dev/null 2>&1; then echo iogpu-wired:yes; fi; if command -v pmset >/dev/null 2>&1; then echo pmset:yes; fi; fi; "
+    "if [ \"$(uname -s)\" = Darwin ]; then if sysctl -n iogpu.wired_limit_mb >/dev/null 2>&1; then echo iogpu-wired:yes; fi; if command -v pmset >/dev/null 2>&1; then echo pmset:yes; pmset -g cap 2>/dev/null | while read -r cap rest; do case \"$cap\" in sleep) echo \"mac-cap-$cap:yes\";; esac; done; fi; fi; "
     "printf \"\\n--SUDO--\\n\"; if sudo -n true 2>/dev/null; then echo yes; else echo no; fi; "
     "printf \"\\n--PYTHON--\\n\"; if python3 -c \"import sys; raise SystemExit(sys.version_info < (3, 9))\" >/dev/null 2>&1; then echo yes; else echo no; fi; printf \"\\n--UID--\\n\"; id -u 2>/dev/null || echo unknown'"
 )
@@ -1959,7 +1959,7 @@ def ssh_probe_host(host, connect_timeout=4, password=None, strict_known=False, j
     raw_hardware = " ".join(line.strip() for line in hardware_lines if line.strip())
     raw_lower = raw_hardware.lower()
     hardware_parts = []
-    capability_prefixes = ("memtotal-kib:", "boot-id:", "amd-dpm:", "amd-cap:", "amd-gpu:", "amd-device:", "ttm-pages:", "nv-powercap:", "nv-powercap-row:", "nv-clock:", "nv-clock-row:", "iogpu-wired:", "pmset:", "omarchy:", "powerprofiles:", "power-policy-conflict:", "nvidia-persistence:", "intel-powercap:")
+    capability_prefixes = ("memtotal-kib:", "boot-id:", "amd-dpm:", "amd-cap:", "amd-gpu:", "amd-device:", "ttm-pages:", "nv-powercap:", "nv-powercap-row:", "nv-clock:", "nv-clock-row:", "iogpu-wired:", "pmset:", "omarchy:", "powerprofiles:", "power-policy-conflict:", "nvidia-persistence:", "intel-powercap:", "mac-cap-sleep:")
     for line in hardware_lines:
         stripped = line.strip()
         if not stripped or stripped == "--HARDWARE--" or stripped.startswith(capability_prefixes):
@@ -2001,6 +2001,7 @@ def ssh_probe_host(host, connect_timeout=4, password=None, strict_known=False, j
             amd_integrated = True
     mac_wired = "iogpu-wired:yes" in raw_lower
     mac_pmset = "pmset:yes" in raw_lower
+    mac_headless = "mac-cap-sleep:yes" in raw_lower
     omarchy = "omarchy:yes" in raw_lower
     powerprofiles = "powerprofiles:yes" in raw_lower
     power_policy_conflicts = [line.strip().split(":", 1)[1] for line in hardware_lines if line.strip().startswith("power-policy-conflict:")]
@@ -2036,6 +2037,7 @@ def ssh_probe_host(host, connect_timeout=4, password=None, strict_known=False, j
         "amd_integrated": amd_integrated,
         "mac_wired": mac_wired,
         "mac_pmset": mac_pmset,
+        "mac_headless": mac_headless,
         "omarchy": omarchy,
         "powerprofiles": powerprofiles,
         "power_policy_conflicts": power_policy_conflicts,
@@ -2918,6 +2920,8 @@ def cluster_greenlight(infos, args, require_sudo_nopasswd=False, targets=None):
             reasons.append("macOS GPU wired-memory sysctl not detected")
         if "macpower" in (targets or []) and not info.get("mac_pmset"):
             reasons.append("macOS pmset not detected")
+        if "macheadless" in (targets or []) and not info.get("mac_headless"):
+            reasons.append("macOS sleep pmset capability not detected")
         if not info.get("python", False):
             reasons.append("python3 unavailable")
         if reasons:
@@ -2999,6 +3003,7 @@ def local_cluster_info(args):
         "amd_integrated": any(row.get("integrated_hint") for row in amd_rows),
         "mac_wired": mac_wired_limit_mb() is not None,
         "mac_pmset": bool(shutil.which("pmset")),
+        "mac_headless": mac_headless_supported() if platform.system() == "Darwin" else False,
         "omarchy": omarchy_detected(),
         "powerprofiles": bool(linux_power_profile()),
         "power_policy_conflicts": active_power_policy_conflicts(),
@@ -3422,12 +3427,209 @@ def apply_macpower(dry_run, state, args):
     if current == mode:
         print(f"skip macpower: charger power mode is already {mode}")
         return False
+    required_capability = {1: "lowpowermode", 2: "highpowermode"}.get(mode)
+    capabilities = mac_pmset_capabilities(pmset) if pmset else set()
+    if required_capability and capabilities and required_capability not in capabilities:
+        raise SystemExit(f"error: this Mac does not report {required_capability} support in pmset capabilities")
     remember(state, "mac_power_mode_charger", 0 if current is None else current)
     run_change([pmset or "pmset", "-c", "powermode", str(mode)], dry_run)
     if not dry_run and mac_charger_power_mode() != mode:
         raise RuntimeError(f"macOS did not apply charger power mode {mode}; this Mac may not support the requested mode")
     print("note: charger power mode is persistent in macOS power preferences; battery power mode is unchanged")
     return True
+
+
+MAC_HEADLESS_AC_KEYS = ("sleep", "womp")
+MAC_HEADLESS_RESTART_KEYS = ("autorestartatconnect", "autorestart")
+
+
+def pmset_section_values(text, wanted_section):
+    values = {}
+    section = None
+    for raw in str(text or "").splitlines():
+        line = raw.strip()
+        if not line:
+            continue
+        if line.endswith(":"):
+            section = line[:-1].strip().lower()
+            continue
+        parts = line.split()
+        if section == wanted_section and len(parts) >= 2 and re.fullmatch(r"-?\d+", parts[1]):
+            values[parts[0]] = int(parts[1])
+    return values
+
+
+def mac_pmset_values(pmset=None, custom=True):
+    pmset = pmset or shutil.which("pmset")
+    if not pmset:
+        return {}
+    command = [pmset, "-g"] + (["custom"] if custom else [])
+    result = probe(command, timeout=4)
+    if getattr(result, "returncode", 1):
+        return {}
+    if not custom:
+        return pmset_section_values(result.stdout, "currently in use")
+    for section in ("ac power", "charger", "ac"):
+        values = pmset_section_values(result.stdout, section)
+        if values:
+            return values
+    return {}
+
+
+def mac_pmset_capabilities(pmset=None):
+    pmset = pmset or shutil.which("pmset")
+    if not pmset:
+        return set()
+    result = probe([pmset, "-g", "cap"], timeout=4)
+    if getattr(result, "returncode", 1):
+        return set()
+    capabilities = set()
+    for raw in result.stdout.splitlines():
+        line = raw.strip().lower()
+        if not line or line.endswith(":"):
+            continue
+        capability = line.split()[0]
+        if re.fullmatch(r"[a-z0-9_]+", capability):
+            capabilities.add(capability)
+    return capabilities
+
+
+def mac_headless_supported(pmset=None):
+    return "sleep" in mac_pmset_capabilities(pmset)
+
+
+def mac_headless_restart_key(capabilities):
+    for key in MAC_HEADLESS_RESTART_KEYS:
+        if key in capabilities:
+            return key
+    return None
+
+
+def mac_headless_plan(capabilities):
+    plan = {"sleep": 0}
+    if "womp" in capabilities:
+        plan["womp"] = 1
+    restart_key = mac_headless_restart_key(capabilities)
+    if restart_key:
+        plan[restart_key] = 1
+    return plan
+
+
+def mac_headless_command(pmset, key, value):
+    command = [pmset]
+    if key in MAC_HEADLESS_AC_KEYS:
+        command.append("-c")
+    return command + [key, str(value)]
+
+
+def validate_macheadless_available(dry_run=False):
+    if dry_run and platform.system() != "Darwin":
+        return
+    pmset = shutil.which("pmset")
+    if not pmset:
+        raise SystemExit("error: pmset is unavailable; macheadless requires macOS power management support")
+    capabilities = mac_pmset_capabilities(pmset)
+    missing = sorted({"sleep"} - capabilities)
+    if missing:
+        raise SystemExit("error: this Mac does not report the required pmset capabilities for macheadless: " + ", ".join(missing))
+    plan = mac_headless_plan(capabilities)
+    ac_values = mac_pmset_values(pmset, custom=True)
+    current_values = mac_pmset_values(pmset, custom=False)
+    unreadable = []
+    for key in plan:
+        source = ac_values if key in MAC_HEADLESS_AC_KEYS else current_values
+        if key not in source:
+            unreadable.append(key)
+    if unreadable:
+        raise SystemExit("error: could not read the current macOS power setting(s) needed for macheadless rollback: " + ", ".join(unreadable))
+
+
+def apply_macheadless(dry_run, state, _args):
+    validate_macheadless_available(dry_run)
+    pmset = shutil.which("pmset") or "pmset"
+    capabilities = mac_pmset_capabilities(pmset) if not (dry_run and platform.system() != "Darwin") else {"sleep", "womp", "autorestartatconnect"}
+    plan = mac_headless_plan(capabilities)
+    unsupported = []
+    if "womp" not in capabilities:
+        unsupported.append("network wake")
+    if not any(key in plan for key in MAC_HEADLESS_RESTART_KEYS):
+        unsupported.append("automatic power startup")
+    if unsupported:
+        print("note: this Mac does not report " + " or ".join(unsupported) + " support; charger sleep prevention will still be configured")
+    ac_values = mac_pmset_values(pmset, custom=True)
+    current_values = mac_pmset_values(pmset, custom=False)
+    originals = {}
+    current = {}
+    for key in plan:
+        source = ac_values if key in MAC_HEADLESS_AC_KEYS else current_values
+        if key not in source:
+            raise SystemExit(f"error: could not read the current macOS {key} power setting; refusing to apply without rollback information")
+        originals[key] = source.get(key, 0)
+        current[key] = source.get(key)
+    if all(current.get(key) == value for key, value in plan.items()):
+        print("skip macheadless: macOS headless power settings already match the plan")
+        return False
+    remember_original_mapping(state, "mac_headless_pmset", originals)
+    changed = False
+    for key, value in plan.items():
+        if current.get(key) == value:
+            continue
+        run_change(mac_headless_command(pmset, key, value), dry_run)
+        changed = True
+    if not dry_run:
+        updated_ac = mac_pmset_values(pmset, custom=True)
+        updated_current = mac_pmset_values(pmset, custom=False)
+        failures = []
+        for key, value in plan.items():
+            source = updated_ac if key in MAC_HEADLESS_AC_KEYS else updated_current
+            if source.get(key) != value:
+                failures.append(f"{key} remained {source.get(key)!r}")
+        if failures:
+            raise RuntimeError("macOS did not apply the requested headless power settings: " + "; ".join(failures))
+    print("note: macOS has no supported true headless mode; this keeps the Mac awake on charger and enables network wake/power return where supported; Remote Login remains separate")
+    return changed
+
+
+def mac_headless_status():
+    pmset = shutil.which("pmset")
+    if not pmset:
+        return None
+    capabilities = mac_pmset_capabilities(pmset)
+    if not capabilities:
+        return None
+    restart_key = mac_headless_restart_key(capabilities)
+    ac_values = mac_pmset_values(pmset, custom=True)
+    current_values = mac_pmset_values(pmset, custom=False)
+    return {
+        "sleep": ac_values.get("sleep"),
+        "womp_supported": "womp" in capabilities,
+        "womp": ac_values.get("womp"),
+        "restart_key": restart_key,
+        "restart": current_values.get(restart_key) if restart_key else None,
+    }
+
+
+def mac_headless_status_text(status):
+    if not status:
+        return "unavailable"
+    sleep = status.get("sleep")
+    sleep_text = "never" if sleep == 0 else (f"{sleep} min" if isinstance(sleep, int) else "unknown")
+    if not status.get("womp_supported"):
+        wake_text = "network wake unsupported"
+    else:
+        wake = status.get("womp")
+        wake_text = "network wake " + ("on" if wake == 1 else "off" if wake == 0 else "unknown")
+    restart_key = status.get("restart_key")
+    restart = status.get("restart")
+    if not restart_key:
+        restart_text = "power startup unsupported"
+    elif restart == 1:
+        restart_text = "startup on power connect" if restart_key == "autorestartatconnect" else "startup after power loss"
+    elif restart == 0:
+        restart_text = "power startup off"
+    else:
+        restart_text = "power startup unknown"
+    return f"charger sleep {sleep_text}; {wake_text}; {restart_text}"
 
 
 def sysfs_text(path):
@@ -8286,6 +8488,8 @@ def review_messages(targets, args, cluster_mode=False):
         warning("macgpu can starve macOS/applications of memory if set too high; it resets at reboot")
     if "macpower" in targets:
         warning("macpower can increase heat, fan noise, and charger power use")
+    if "macheadless" in targets:
+        warning("macheadless disables automatic system sleep on charger and can increase idle energy use; newer supported Macs may start whenever power is connected, and FileVault/login plus SSH access remain user-owned")
     if "amdpower" in targets:
         warning("amdpower forces higher AMD GPU power/clocks and normally resets at reboot")
     if "amdpowercap" in targets:
@@ -8677,6 +8881,25 @@ def choice_specs(args):
         return pcie_specs
     if kind == "linux-generic":
         return [spec for spec in specs if spec["key"] in {"headless", "services"}]
+    if kind == "apple-silicon":
+        remote_info = getattr(args, "remote_probe_info", {}) if getattr(args, "host", None) else {}
+        available = bool(remote_info.get("mac_headless")) if getattr(args, "host", None) else mac_headless_supported()
+        if not available:
+            return []
+        return [
+            {
+                "key": "macheadless",
+                "title": "Mac Always-On Headless",
+                "tier": "Optional access",
+                "tier_icon": "○",
+                "why": "server/SSH use",
+                "benefit": "Stays awake on charger; network wake and power return are enabled where supported",
+                "tradeoff": "Uses more idle power; power-connect startup can be automatic, and FileVault/login or SSH access remains user-owned",
+                "question": "Configure vendor-supported always-on headless power behaviour?",
+                "value": "Awake on charger",
+                "default": False,
+            }
+        ]
     if kind != "gb10":
         return []
     return specs
@@ -9365,6 +9588,7 @@ def short_value(spec, args, width=None):
         "power": str(getattr(args, "power_limit", "90%")),
         "macgpu": str(getattr(args, "mac_gpu_limit", "80%")),
         "macpower": str(getattr(args, "mac_power", "high")).capitalize(),
+        "macheadless": "Awake on charger",
         "amdpower": str(getattr(args, "amd_power", "high")),
         "amdpowercap": str(getattr(args, "amd_power_cap", "90%")),
         "amdmem": str(getattr(args, "amd_memory_limit", "65%")),
@@ -9855,6 +10079,7 @@ TARGET_EFFECT_TAGS = {
     "oom": "persists /etc/default/earlyoom + memory watchdog/drop-in policy",
     "macgpu": "runtime only; resets at reboot",
     "macpower": "persists charger power preference",
+    "macheadless": "persists charger wake/power-return preferences",
     "amdpower": "runtime only; resets at reboot",
     "amdpowercap": "runtime only; resets at reboot",
     "amdmem": "persists /etc/modprobe.d/ttm.conf + initramfs; reboot to apply/undo",
@@ -9894,7 +10119,7 @@ def platform_capability_note(args):
     if kind == "nvidia-pcie":
         return "PCIe NVIDIA system: GB10/UMA-only steps hidden"
     if kind == "apple-silicon":
-        return "Apple Silicon: only evidence-labelled macgpu/macpower controls are offered"
+        return "Apple Silicon: optional vendor headless power behaviour plus evidence-labelled macgpu/macpower controls are offered"
     if kind == "mac-intel":
         return "Intel macOS: no supported tuning interface detected"
     if kind == "unknown":
@@ -10854,6 +11079,8 @@ def validate_experiment_values(targets, args):
             raise SystemExit("error: pmset is unavailable; macpower requires macOS power management support")
         if (not args.dry_run or getattr(args, "strict_validation", False)) and mac_charger_power_mode() is None:
             raise SystemExit("error: could not read the current charger power mode; refusing to apply without rollback information")
+    if "macheadless" in targets:
+        validate_macheadless_available(args.dry_run and not getattr(args, "strict_validation", False))
     if "amdpower" in targets:
         parse_amd_power(getattr(args, "amd_power", "high"))
         detected_states = amd_power_states()
@@ -11066,6 +11293,8 @@ def _apply_targets_unlocked(targets, args):
                     result = apply_macgpu(args.dry_run, state, args)
                 elif target == "macpower":
                     result = apply_macpower(args.dry_run, state, args)
+                elif target == "macheadless":
+                    result = apply_macheadless(args.dry_run, state, args)
                 elif target == "amdpower":
                     result = apply_amd_power(args.dry_run, state, args)
                 elif target == "amdpowercap":
@@ -11342,7 +11571,7 @@ def apply(args):
         prepare_target(args)
     targets = apply_skips(expand_targets(args.targets, args), args.skip, args.keep_desktop)
     if not targets:
-        raise SystemExit("error: no stable setup targets are available on this platform; run interactive setup to review experimental options or list explicit targets")
+        raise SystemExit("error: no stable setup targets are available on this platform; run interactive setup to review optional/experimental options or list explicit targets")
     if not cluster_batch_requested(args):
         validate_targets_for_platform(targets, args)
     confirm_plan(targets, args)
@@ -11689,6 +11918,7 @@ def print_preflight(targets, args=None):
             print(f"preflight memory: {total} MiB unified memory")
         print("preflight gpu memory: " + ("wired-limit sysctl unavailable" if wired is None else (f"{wired} MiB" if wired else "automatic macOS default")))
         print("preflight power: " + ("pmset unavailable" if mode is None else "charger " + {0: "automatic", 1: "low", 2: "high"}.get(mode, str(mode))))
+        print("preflight headless: " + mac_headless_status_text(mac_headless_status()))
         return
     if any(target in {"gpu", "power", "persistence"} for target in targets):
         rows = nvidia_gpu_inventory()
@@ -11907,7 +12137,8 @@ def print_status():
             print(f"memory: {total} MiB unified memory")
         print("gpu wired limit: " + ("unavailable" if wired is None else (f"{wired} MiB" if wired else "automatic macOS default")))
         print("charger power mode: " + ("unavailable" if mode is None else {0: "automatic", 1: "low", 2: "high"}.get(mode, str(mode))))
-        print("mac persistence: macgpu is runtime-only until reboot; macpower is a persistent macOS power preference")
+        print("headless power: " + mac_headless_status_text(mac_headless_status()))
+        print("mac persistence: macgpu is runtime-only until reboot; macpower/macheadless are persistent macOS power preferences")
         print(f"applied targets: {applied_targets_status_text()}")
         return
     sta_unsync, raw = rtc_status()
@@ -12290,6 +12521,7 @@ def print_apple_ai_guidance():
         print(f"  gpu wired limit: {wired} MiB" if wired else "  gpu wired limit: automatic macOS default")
     if mode is not None:
         print("  charger power mode: " + {0: "automatic", 1: "low", 2: "high"}.get(mode, str(mode)))
+    print("  headless power: " + mac_headless_status_text(mac_headless_status()))
     low_power = mac_low_power_mode()
     if low_power is True:
         print("  warning: macOS Low Power Mode is enabled; expect substantial throughput loss. Leave it enabled intentionally or change it in macOS settings rather than hiding the policy behind tuning")
@@ -12303,6 +12535,7 @@ def print_apple_ai_guidance():
         print(f"  memory headroom guidance: leave roughly {reserve // 1024} GiB or more for macOS/applications; measured default GPU ceilings vary from about 74% of 24 GB systems to about 90% of 512 GB systems")
     print("  power: independent local-LLM measurements show large throughput losses in Low Power mode and major gains in High Power mode on supported Macs; measure plugged-in sustained runs")
     print("  memory: raising iogpu.wired_limit_mb is a capacity unlock, not a speed tweak. It can keep larger models GPU-resident, but it takes memory from macOS/applications and resets at reboot; leave headroom and reload the inference server")
+    print("  headless: macOS has no supported true headless mode; explicit macheadless only configures vendor pmset sleep/network-wake/power-return behaviour, while FileVault/login and SSH access remain user-owned")
     print("  runtimes: Metal/MLX, llama.cpp, Ollama, LM Studio, and model-specific engines have different kernel/quantisation/speculative-decoding behaviour; engine choice is application-owned")
     print("  not automated: SIP weakening, kernel patches, undocumented persistence hacks, runtime model/quantisation selection, or forcing memory limits that leave unsafe headroom")
 
@@ -12750,6 +12983,8 @@ def clear_completed_undo_originals(state, target):
         exact.add("mac_gpu_wired_limit")
     elif target == "macpower":
         exact.add("mac_power_mode_charger")
+    elif target == "macheadless":
+        exact.add("mac_headless_pmset")
     elif target == "amdpower":
         exact.add("amd_power_levels")
     elif target == "amdpowercap":
@@ -13101,6 +13336,32 @@ def _undo_unlocked(args):
                 run_change([shutil.which("pmset") or "pmset", "-c", "powermode", str(mode)], args.dry_run)
                 if not args.dry_run and mac_charger_power_mode() != mode:
                     raise RuntimeError(f"macOS did not restore charger power mode {mode}")
+            elif target == "macheadless":
+                recorded = originals.get("mac_headless_pmset")
+                if not isinstance(recorded, dict) or not recorded:
+                    raise RuntimeError("no recorded macOS headless power settings; refusing to guess the rollback values")
+                allowed = set(MAC_HEADLESS_AC_KEYS) | set(MAC_HEADLESS_RESTART_KEYS)
+                restore_failures = []
+                pmset = shutil.which("pmset") or "pmset"
+                for key, value in recorded.items():
+                    boolean_key = key in {"womp", "autorestart", "autorestartatconnect"}
+                    invalid_boolean = boolean_key and value not in {0, 1}
+                    if key not in allowed or not isinstance(value, int) or isinstance(value, bool) or value < 0 or invalid_boolean:
+                        restore_failures.append(f"invalid recorded {key} value {value!r}")
+                        continue
+                    try:
+                        run_change(mac_headless_command(pmset, key, value), args.dry_run)
+                    except (RuntimeError, OSError, subprocess.CalledProcessError, SystemExit) as exc:
+                        restore_failures.append(f"{key}: {exception_text(exc)}")
+                if not args.dry_run and not restore_failures:
+                    updated_ac = mac_pmset_values(pmset, custom=True)
+                    updated_current = mac_pmset_values(pmset, custom=False)
+                    for key, value in recorded.items():
+                        source = updated_ac if key in MAC_HEADLESS_AC_KEYS else updated_current
+                        if source.get(key) != value:
+                            restore_failures.append(f"{key} remained {source.get(key)!r}")
+                if restore_failures:
+                    raise RuntimeError("macOS headless power undo incomplete: " + "; ".join(restore_failures))
             elif target == "amdpower":
                 levels = originals.get("amd_power_levels", {})
                 if not isinstance(levels, dict):
@@ -13626,7 +13887,7 @@ def build_parser():
     setup_p.set_defaults(func=setup)
 
     apply_p = sub.add_parser("apply", help="apply selected tweaks (default: same as setup)")
-    apply_p.add_argument("targets", nargs="*", help="tweak names: time cpu gpu memory thp oom storage display headless services firmware docker wifi persistence power kdump protect driver cppc macgpu macpower amdpower amdpowercap amdmem linuxpower intelpowercap; aliases: setup recommended core")
+    apply_p.add_argument("targets", nargs="*", help="tweak names: time cpu gpu memory thp oom storage display headless services firmware docker wifi persistence power kdump protect driver cppc macgpu macpower macheadless amdpower amdpowercap amdmem linuxpower intelpowercap; aliases: setup recommended core")
     add_tune_options(apply_p)
     apply_p.add_argument("--remote-payload", action="store_true", help=argparse.SUPPRESS)
     apply_p.add_argument("--strict-validation", action="store_true", help=argparse.SUPPRESS)
