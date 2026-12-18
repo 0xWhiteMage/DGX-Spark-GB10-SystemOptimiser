@@ -4354,7 +4354,7 @@ def normalized_intel_device_selector(value):
     short_names = [name for name in canonical if name.count(":") == 1]
     if any(full.endswith(short) for full in full_names for short in short_names):
         return None
-    return names
+    return canonical
 
 
 def select_intel_rows(rows, selector="all"):
@@ -6384,6 +6384,57 @@ def regex_interval_problem(pattern):
     return ""
 
 
+def regex_has_repeated_quantifier(pattern):
+    in_class = False
+    first = False
+    escaped = False
+    previous_quantifier = False
+    index = 0
+    while index < len(pattern):
+        char = pattern[index]
+        if escaped:
+            escaped = False
+            previous_quantifier = False
+            index += 1
+            continue
+        if char == "\\":
+            if not in_class:
+                escaped = True
+            index += 1
+            continue
+        if in_class:
+            if first and char == "^":
+                index += 1
+                continue
+            if char == "]" and not first:
+                in_class = False
+            first = False
+            previous_quantifier = False
+            index += 1
+            continue
+        if char == "[":
+            in_class = True
+            first = True
+            previous_quantifier = False
+        elif char in "*+?":
+            if previous_quantifier:
+                return True
+            previous_quantifier = True
+        elif char == "{":
+            match = re.match(r"\{(\d+(?:,\d*)?|,\d*)\}", pattern[index:])
+            if match:
+                if previous_quantifier:
+                    return True
+                previous_quantifier = True
+                index += len(match.group(0))
+                continue
+            previous_quantifier = False
+        else:
+            previous_quantifier = False
+        index += 1
+    return False
+
+
 def regex_unescaped_escape_chars(text):
     escaped = []
     index = 0
@@ -6422,8 +6473,8 @@ def validate_oom_regex(value, option):
         raise SystemExit(f"error: {option} \\B is unsupported because GNU regex and Python regex differ at an empty process string; use a more explicit pattern")
     if re.search(r"\[\[:|\[\[\.|\[\[=", text):
         raise SystemExit(f"error: {option} POSIX character classes such as [[:alpha:]] are unsupported because Python regex does not implement them")
-    if re.search(r"(?:[*+?]|\{\d+(?:,\d*)?\})[?+]", text):
-        raise SystemExit(f"error: {option} lazy or possessive quantifiers are unsupported because earlyoom and the memory guard use different regex engines")
+    if regex_has_repeated_quantifier(text):
+        raise SystemExit(f"error: {option} repeated, lazy, or possessive quantifiers are unsupported because earlyoom and the memory guard use different regex engines")
     if regex_backslash_in_character_class(text):
         raise SystemExit(f"error: {option} backslashes inside bracket expressions are unsupported because earlyoom and the memory guard interpret them differently")
     interval_problem = regex_interval_problem(text)
@@ -6906,26 +6957,27 @@ def write_display_request(payload, dry_run):
 
 def remove_display_request(dry_run):
     print(f"+ remove {DISPLAY_REQUEST}")
-    if dry_run or not DISPLAY_REQUEST.exists():
+    if not DISPLAY_REQUEST.exists():
         return
     immutable = display_request_immutable()
-    if immutable is None:
+    if not dry_run and immutable is None:
         raise RuntimeError(f"could not inspect immutable flag on {DISPLAY_REQUEST}; refusing an unsafe EFI delete")
     unlock = bool(immutable)
     if unlock:
         result = run_change(["chattr", "-i", str(DISPLAY_REQUEST)], dry_run, check=False)
-        if result.returncode:
+        if not dry_run and result.returncode:
             raise RuntimeError(f"could not clear immutable flag on {DISPLAY_REQUEST}")
     unlink_error = None
     relock_error = None
     try:
-        DISPLAY_REQUEST.unlink()
+        if not dry_run:
+            DISPLAY_REQUEST.unlink()
     except OSError as exc:
         unlink_error = RuntimeError(f"could not remove {DISPLAY_REQUEST}: {exc}")
     finally:
-        if unlock and DISPLAY_REQUEST.exists():
+        if unlock and (dry_run or DISPLAY_REQUEST.exists()):
             result = run_change(["chattr", "+i", str(DISPLAY_REQUEST)], dry_run, check=False)
-            if result.returncode:
+            if not dry_run and result.returncode:
                 relock_error = RuntimeError(f"EFI display request could not be relocked; run: sudo chattr +i {DISPLAY_REQUEST}")
     if unlink_error is not None:
         if relock_error is not None:

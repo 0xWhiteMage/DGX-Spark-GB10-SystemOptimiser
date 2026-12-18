@@ -4812,6 +4812,19 @@ yes
             with mock.patch.object(mod, "DISPLAY_REQUEST", efi_path), mock.patch.object(mod, "display_request_immutable", return_value=True), mock.patch.object(mod, "run_change", side_effect=responses), self.assertRaisesRegex(RuntimeError, "could not be relocked"):
                 mod.remove_display_request(False)
 
+    def test_remove_display_dry_run_plans_immutable_unlock_and_relock(self):
+        with tempfile.TemporaryDirectory() as temp:
+            efi_path = Path(temp) / "efi-request"
+            efi_path.write_bytes(b"payload")
+            calls = []
+            def record(cmd, *args, **kwargs):
+                calls.append(cmd)
+                return types.SimpleNamespace(returncode=0)
+            with mock.patch.object(mod, "DISPLAY_REQUEST", efi_path), mock.patch.object(mod, "display_request_immutable", return_value=True), mock.patch.object(mod, "run_change", side_effect=record):
+                mod.remove_display_request(True)
+            self.assertEqual(efi_path.read_bytes(), b"payload")
+        self.assertEqual([call[:2] for call in calls], [["chattr", "-i"], ["chattr", "+i"]])
+
     def test_thp_preflight_rejects_missing_sysfs_controls_in_strict_validation(self):
         args = types.SimpleNamespace(dry_run=True, strict_validation=True)
         with mock.patch.object(mod, "THP_ENABLED_PATH", Path("/nonexistent-thp-enabled")), self.assertRaises(SystemExit):
@@ -7850,10 +7863,20 @@ class PlatformCorrectnessRegressionTests(unittest.TestCase):
         self.assertEqual(parts[parts.index("-r") + 1], "60")
 
     def test_oom_regex_rejects_engine_dependent_lazy_and_possessive_quantifiers(self):
-        for pattern in ("vllm+?", "python*+", "ollama{2,4}?"):
-            with self.subTest(pattern=pattern), self.assertRaises(SystemExit):
+        for pattern in ("vllm+?", "python*+", "ollama{2,4}?", "python{,2}?", "python{1,2}+"):
+            with self.subTest(pattern=pattern), self.assertRaisesRegex(SystemExit, "repeated, lazy, or possessive"):
                 mod.validate_oom_regex(pattern, "--oom-prefer")
         self.assertEqual(mod.validate_oom_regex("vllm|llama-server", "--oom-prefer"), "vllm|llama-server")
+
+    def test_oom_repeated_quantifier_scanner_respects_classes_and_escaped_atoms(self):
+        for pattern in (r"python\++", "[?+]python", "[*+]python", "(python|vllm)+?"):
+            with self.subTest(pattern=pattern):
+                if pattern.endswith("+?"):
+                    with self.assertRaisesRegex(SystemExit, "repeated, lazy, or possessive"):
+                        mod.validate_oom_regex(pattern, "--oom-prefer")
+                else:
+                    self.assertEqual(mod.validate_oom_regex(pattern, "--oom-prefer"), pattern)
+        self.assertEqual(mod.validate_oom_regex("(python)+", "--oom-prefer"), "(python)+")
 
     def test_oom_regex_rejects_python_alphabetic_escapes_but_keeps_shared_word_boundaries(self):
         for pattern in (r"vllm\tserver", r"vllm\x41", r"vllm\0"):
@@ -8141,6 +8164,7 @@ class PlatformCorrectnessRegressionTests(unittest.TestCase):
         self.assertIsNone(mod.normalized_intel_device_selector("03:00.0,0000:03:00.0"))
         self.assertIsNone(mod.normalized_intel_device_selector("0000:03:00.0,00000000:03:00.0"))
         self.assertEqual(mod.normalized_intel_device_selector("0000:03:00.0,0000:04:00.0"), ["0000:03:00.0", "0000:04:00.0"])
+        self.assertEqual(mod.normalized_intel_device_selector("000:03:00.0"), ["0000:03:00.0"])
 
     def test_ssh_via_rejects_malformed_relay_shapes(self):
         for relay in ("host:2222", "@host", "host extra", "one,two"):
