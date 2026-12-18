@@ -4721,7 +4721,20 @@ def apply_time(dry_run, state):
         raise RuntimeError(f"{chrony_unit} is unavailable after installing chrony; refusing to change time configuration without service management")
     config_changed = False
     if dry_run:
-        print(f"+ disable rtcsync in {CHRONY_CONF}")
+        try:
+            dry_original = capture_file_original(CHRONY_CONF)[0]
+            dry_original = require_text_capture(dry_original, CHRONY_CONF) if dry_original is not None else None
+        except RuntimeError as exc:
+            print(f"note: could not inspect {CHRONY_CONF} in dry run: {exc}")
+            dry_original = None
+        if dry_original is None:
+            print(f"+ disable rtcsync in {CHRONY_CONF} after chrony is installed")
+        else:
+            dry_replacement = disable_rtcsync_text(dry_original)
+            if dry_replacement != dry_original:
+                write_change(CHRONY_CONF, dry_replacement, dry_run)
+            else:
+                print(f"skip {CHRONY_CONF}: rtcsync is already disabled")
         planned_snippets = []
         for snippet in chrony_rtcsync_snippets():
             try:
@@ -10721,11 +10734,6 @@ def tui_help_screen(stdscr):
     import curses
 
     attrs = init_tui_colors(curses)
-    stdscr.erase()
-    height, width = stdscr.getmaxyx()
-    content_width = min(width - 8, 88)
-    x = max(2, (width - content_width) // 2)
-    y = max(1, height // 2 - 10)
     rows = [
         ("↑ / ↓", "move through recommendations"),
         ("← / →", "adjust values where the highlighted target offers them"),
@@ -10743,22 +10751,42 @@ def tui_help_screen(stdscr):
         ("Ctrl+C", "during apply: stop before the next step and roll back; pressing it again abandons rollback"),
         ("Q / Esc", "quit before mutation or go back from review"),
     ]
-    tui_center(stdscr, y, f"{BRAND_NAME} help", attrs["accent"] | attrs["bold"])
-    tui_center(stdscr, y + 1, "safe by default; review before mutation", attrs["muted"])
-    row = y + 3
-    for key, description in rows:
-        if row >= height - 2:
-            break
-        tui_write(stdscr, row, x, key, attrs["accent"] | attrs["bold"])
-        for line in clipped_wrap(description, content_width - 11, 2):
-            if row >= height - 2:
-                break
+    offset = 0
+    while True:
+        stdscr.erase()
+        height, width = stdscr.getmaxyx()
+        content_width = min(width - 8, 88)
+        x = max(2, (width - content_width) // 2)
+        y = max(1, height // 2 - 10)
+        row_start = y + 3
+        visible_count = max(1, height - 2 - row_start)
+        entries = []
+        for key, description in rows:
+            lines = clipped_wrap(description, content_width - 11, 2) or [""]
+            for index, line in enumerate(lines):
+                entries.append((key if index == 0 else "", line))
+        max_offset = max(0, len(entries) - visible_count)
+        offset = min(offset, max_offset)
+        tui_center(stdscr, y, f"{BRAND_NAME} help", attrs["accent"] | attrs["bold"])
+        tui_center(stdscr, y + 1, "safe by default; review before mutation", attrs["muted"])
+        row = row_start
+        for key, line in entries[offset:offset + visible_count]:
+            if key:
+                tui_write(stdscr, row, x, key, attrs["accent"] | attrs["bold"])
             tui_write(stdscr, row, x + 10, line, attrs["primary"])
             row += 1
-    tui_center(stdscr, height - 1, "press any key to return", attrs["muted"])
-    stdscr.refresh()
-    stdscr.timeout(-1)
-    stdscr.getch()
+        footer = "↑↓ scroll · any other key return" if max_offset else "press any key to return"
+        tui_center(stdscr, height - 1, footer, attrs["muted"])
+        stdscr.refresh()
+        stdscr.timeout(-1)
+        key = stdscr.getch()
+        if key in (curses.KEY_UP, ord("k")) and offset:
+            offset -= 1
+            continue
+        if key in (curses.KEY_DOWN, ord("j")) and offset < max_offset:
+            offset += 1
+            continue
+        break
     stdscr.timeout(100)
 
 

@@ -4270,6 +4270,41 @@ yes
         spec = mod.experimental_choice_specs(self.wizard_args())[0]
         self.assertTrue(mod.tui_confirm_experimental(FakeScreen(), spec, attrs))
 
+    def test_tui_help_scrolls_instead_of_clipping_keys_on_small_terminals(self):
+        import curses
+
+        class FakeScreen:
+            def __init__(self):
+                self.keys = iter([curses.KEY_DOWN, curses.KEY_DOWN, ord("x")])
+                self.writes = []
+                self.timeouts = []
+
+            def erase(self):
+                self.writes.append(("erase",))
+
+            def refresh(self):
+                pass
+
+            def getmaxyx(self):
+                return (24, 76)
+
+            def timeout(self, value):
+                self.timeouts.append(value)
+
+            def addnstr(self, y, x, text, limit, attr=0):
+                self.writes.append((y, str(text)[:limit]))
+
+            def getch(self):
+                return next(self.keys)
+
+        screen = FakeScreen()
+        with mock.patch.object(mod, "init_tui_colors", return_value={key: 0 for key in ("primary", "secondary", "muted", "inverse", "accent", "good", "warn", "error", "bold")}):
+            mod.tui_help_screen(screen)
+        text = "\n".join(str(item[1]) for item in screen.writes if len(item) > 1)
+        self.assertIn("scroll", text)
+        self.assertIn("Ctrl+C", text)
+        self.assertEqual(screen.timeouts[-1], 100)
+
     def test_interactive_driver_selection_defaults_to_numa_mode(self):
         args = self.wizard_args()
 
@@ -9012,6 +9047,17 @@ class PlatformCorrectnessRegressionTests(unittest.TestCase):
             self.assertFalse(mod.apply_gpu_uncapped(False, {}))
         self.assertFalse(any(command[-1:] == ["-rgc"] for command in calls), calls)
 
+
+    def test_time_dry_run_skips_exact_main_chrony_configuration(self):
+        with tempfile.TemporaryDirectory() as directory:
+            main_conf = Path(directory) / "chrony.conf"
+            main_conf.write_text("server pool.ntp.org\n# rtcsync  # systemoptimiser: keep STA_UNSYNC set so the kernel does not write the EFI RTC\n")
+            writes = []
+            states = {"chrony.service": {"enabled": "enabled", "active": "active"}, "systemd-timesyncd.service": {"enabled": "disabled", "active": "inactive"}}
+            with mock.patch.object(mod, "CHRONY_CONF", main_conf), mock.patch.object(mod, "chrony_rtcsync_snippets", return_value=[]), mock.patch.object(mod.shutil, "which", return_value="/usr/sbin/chronyd"), mock.patch.object(mod, "unit_exists", side_effect=lambda unit: unit in states), mock.patch.object(mod, "unit_state", side_effect=lambda unit: states[unit]), mock.patch.object(mod, "write_change", side_effect=lambda path, text, dry: writes.append(path)), mock.patch.object(mod, "run_change"), contextlib.redirect_stdout(io.StringIO()) as output:
+                mod.apply_time(True, {"originals": {}})
+            self.assertNotIn(main_conf, writes)
+            self.assertIn("rtcsync is already disabled", output.getvalue())
 
     def test_time_dry_run_plans_chrony_conf_d_snippets(self):
         with tempfile.TemporaryDirectory() as directory:
