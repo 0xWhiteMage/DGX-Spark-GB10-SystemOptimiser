@@ -1930,6 +1930,47 @@ class UtilityTests(unittest.TestCase):
         self.assertIn("zswap=Y max_pool=20%", text)
         self.assertIn("zram0=1024 MiB", text)
 
+    def test_systemctl_memory_rows_parse_batch_memory_accounting(self):
+        output = """MemoryCurrent=[not set]\nId=bluetooth.service\nActiveState=inactive\n\nMemoryCurrent=35074048\nId=snapd.service\nActiveState=active\n\nMemoryCurrent=18446744073709551615\nId=cups.service\nActiveState=active\n\n"""
+        result = types.SimpleNamespace(returncode=0, stdout=output)
+        with mock.patch.object(mod.shutil, "which", return_value="/usr/bin/systemctl"), mock.patch.object(mod, "probe", return_value=result):
+            rows = mod.systemctl_memory_rows(["bluetooth.service", "snapd.service", "cups.service"])
+        self.assertEqual(rows[0], {"unit": "bluetooth.service", "active": "inactive", "memory_bytes": None})
+        self.assertEqual(rows[1], {"unit": "snapd.service", "active": "active", "memory_bytes": 35074048})
+        self.assertIsNone(rows[2]["memory_bytes"])
+
+    def test_linux_memory_opportunity_lines_quantify_existing_safe_levers(self):
+        rows = [{"unit": "snapd.service", "active": "active", "memory_bytes": 35 * 1024 * 1024}]
+        probe_result = types.SimpleNamespace(returncode=0, stdout="graphical.target\n")
+        with mock.patch.object(mod, "optional_service_memory_rows", return_value=rows), mock.patch.object(mod.shutil, "which", return_value="/usr/bin/systemctl"), mock.patch.object(mod, "probe", return_value=probe_result), mock.patch.object(mod, "crashkernel_reserved_bytes", return_value=4 * 1024**3), mock.patch.object(mod, "display_status", return_value=(3, 2048)):
+            lines = mod.linux_memory_opportunity_lines()
+        text = "\n".join(lines)
+        self.assertIn("snapd.service 35 MiB", text)
+        self.assertIn("explicit headless choice", text)
+        self.assertIn("crashkernel currently reserves 4.0 GiB", text)
+        self.assertIn("display reservation is 2048 MiB", text)
+        self.assertIn("return up to 1.5 GiB", text)
+        self.assertIn("free RAM is not the target", text)
+
+    def test_linux_memory_opportunity_lines_distinguish_missing_service_accounting(self):
+        rows = [{"unit": "snapd.service", "active": "active", "memory_bytes": None}]
+        probe_result = types.SimpleNamespace(returncode=0, stdout="multi-user.target\n")
+        with mock.patch.object(mod, "optional_service_memory_rows", return_value=rows), mock.patch.object(mod.shutil, "which", return_value="/usr/bin/systemctl"), mock.patch.object(mod, "probe", return_value=probe_result), mock.patch.object(mod, "crashkernel_reserved_bytes", return_value=None), mock.patch.object(mod, "display_status", return_value=(None, None)):
+            text = "\n".join(mod.linux_memory_opportunity_lines())
+        self.assertIn("did not expose per-unit memory accounting", text)
+        self.assertNotIn("no measurable optional-service", text)
+
+    def test_crashkernel_reserved_bytes_supports_new_and_legacy_sysfs_paths(self):
+        values = {"/sys/kernel/kexec_crash_size": "67108864"}
+        with mock.patch.object(mod, "sysfs_int", side_effect=lambda path: int(values.get(str(path), "0")) if str(path) in values else None):
+            self.assertEqual(mod.crashkernel_reserved_bytes(), 67108864)
+
+    def test_mac_vm_stat_memory_mb_parses_compressor_and_wired_pages(self):
+        fixture = """Mach Virtual Memory Statistics: (page size of 16384 bytes)\nPages wired down: 100.\nPages occupied by compressor: 200.\n"""
+        values = mod.mac_vm_stat_memory_mb(fixture)
+        self.assertAlmostEqual(values["wired"], 1.5625)
+        self.assertAlmostEqual(values["compressed"], 3.125)
+
     def test_pci_display_numa_rows_and_guidance_cover_gpu_nodes(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
