@@ -179,7 +179,7 @@ def probe(cmd, timeout=20):
 
 
 def q(cmd):
-    return " ".join(str(part) for part in cmd)
+    return shlex.join(str(part) for part in cmd)
 
 
 def run_change(cmd, dry_run=False, check=True, passthrough=False, timeout=120, env=None):
@@ -1836,12 +1836,14 @@ def ssh_endpoint_port(target):
 def ssh_hostname_key(value):
     user, hostname = split_ssh_target(value or "")
     port = ssh_endpoint_port(value or "")
-    hostkey = hostname.strip("[]").lower() if port == 22 else f"{hostname.strip('[]').lower()}:{port}"
+    stripped = hostname.strip("[]").lower()
+    hostpart = f"[{stripped}]" if ":" in stripped else stripped
+    hostkey = hostpart if port == 22 else f"{hostpart}:{port}"
     return f"{user or ''}@{hostkey}"
 
 
 def ssh_machine_key(value):
-    return ssh_hostname_key(value).split("@", 1)[1]
+    return ssh_hostname_key(value).rsplit("@", 1)[-1]
 
 
 def effective_ssh_jump(args, host):
@@ -3015,6 +3017,7 @@ def local_cluster_info(args):
         "powerprofiles": bool(linux_power_profile()),
         "power_policy_conflicts": active_power_policy_conflicts(),
         "intel_powercap": bool(intel_power_cap_rows(intel_gpu_inventory())),
+        "cppc_epp": cppc_epp_available() if platform.system() == "Linux" else False,
         "memtotal_kib": total_memory_kib(),
         "boot_id": local_boot_id(),
         "description": description,
@@ -7901,10 +7904,16 @@ def services_affected_text(args):
     return ", ".join(groups)
 
 
-TOKEN_RATE_LABEL_RE = re.compile(r"(?:tokens?[_ -]*(?:per[_ -]*sec(?:ond)?|/s(?:ec)?)|tok/s(?:ec)?)(?!\w)\s*[:=]?\s*([0-9]+(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?)", re.IGNORECASE)
-TOKEN_RATE_JSON_RE = re.compile(r'"(?:tokens_per_second|tokens_per_sec|decode_tokens_per_second|tps)"\s*:\s*([0-9]+(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?)', re.IGNORECASE)
-TOKEN_RATE_NUMBER_RE = re.compile(r"([0-9]+(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?)\s*(?:tokens?/s(?:ec)?|tok/s(?:ec)?|tokens?\s+per\s+sec(?:ond)?)(?!\w)", re.IGNORECASE)
+TOKEN_RATE_VALUE_PATTERN = r"[0-9]{1,3}(?:,[0-9]{3})+(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?|[0-9]+(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?"
+TOKEN_RATE_VALUE_RE = r"(?<![\w.,])(" + TOKEN_RATE_VALUE_PATTERN + r")(?![\w.]|,\d)"
+TOKEN_RATE_LABEL_RE = re.compile(r"(?:tokens?[_ -]*(?:per[_ -]*sec(?:ond)?|/s(?:ec)?)|tok/s(?:ec)?)(?!\w)\s*[:=]?\s*" + TOKEN_RATE_VALUE_RE, re.IGNORECASE)
+TOKEN_RATE_JSON_RE = re.compile(r'"(?:tokens_per_second|tokens_per_sec|decode_tokens_per_second|tps)"\s*:\s*' + TOKEN_RATE_VALUE_RE, re.IGNORECASE)
+TOKEN_RATE_NUMBER_RE = re.compile(TOKEN_RATE_VALUE_RE + r"\s*(?:tokens?/s(?:ec)?|tok/s(?:ec)?|tokens?\s+per\s+sec(?:ond)?)(?!\w)", re.IGNORECASE)
 BENCHMARK_DELAYED_TARGETS = {"time", "display", "headless", "driver", "cppc", "amdmem", "kdump", "protect", "firmware"}
+
+
+def token_rate_numeric_field(value):
+    return numeric_field(str(value).replace(",", ""))
 
 
 def parse_explicit_tokens_per_second(text):
@@ -7923,7 +7932,7 @@ def parse_explicit_tokens_per_second(text):
         for pattern in (TOKEN_RATE_JSON_RE, TOKEN_RATE_LABEL_RE, TOKEN_RATE_NUMBER_RE):
             match = pattern.search(line)
             if match:
-                value = numeric_field(match.group(1))
+                value = token_rate_numeric_field(match.group(1))
                 if value is not None and value > 0:
                     return value
     return None
@@ -7935,8 +7944,8 @@ def parse_tokens_per_second(text):
         return explicit
     lines = [line.strip() for line in str(text or "").splitlines() if line.strip()]
     for line in reversed(lines):
-        if re.fullmatch(r"[0-9]+(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?", line):
-            value = numeric_field(line)
+        if re.fullmatch(TOKEN_RATE_VALUE_PATTERN, line):
+            value = token_rate_numeric_field(line)
             if value is not None and value > 0:
                 return value
     return None
@@ -9035,16 +9044,73 @@ def choice_specs(args):
     return specs
 
 
+def thp_mode_copy(mode):
+    benefit = {
+        "never": "May reduce transparent-hugepage fragmentation and allocation stalls",
+        "madvise": "Lets applications opt into hugepages without globally forcing them",
+        "always": "Can improve selected large-allocation workloads when hugepages help",
+    }[mode]
+    tradeoff = {
+        "never": "Can reduce large-copy bandwidth or increase page-table overhead in workloads that benefit from hugepages",
+        "madvise": "Applications that do not opt in see little benefit; results remain workload-dependent",
+        "always": "High risk: can increase allocation latency, fragmentation, and memory pressure",
+    }[mode]
+    return benefit, tradeoff
+
+
+def mac_power_mode_copy(mode):
+    benefit = {
+        0: "Lets macOS balance sustained performance and energy use automatically",
+        1: "Reduces charger energy use, heat, and fan noise when idle or under load",
+        2: "High Power mode can dramatically improve sustained LLM throughput on supported Macs",
+    }[mode]
+    tradeoff = {
+        0: "No guaranteed maximum sustained performance; unsupported models may reject explicit modes",
+        1: "Can substantially reduce sustained LLM throughput; unsupported models may reject it",
+        2: "More heat, fan noise, and power use; unsupported models may reject it",
+    }[mode]
+    return benefit, tradeoff
+
+
+def amd_power_mode_copy(mode):
+    benefit = {
+        "auto": "Restores driver-managed dynamic clocks/power for idle energy savings",
+        "low": "Forces lower GPU clocks/power to reduce energy, heat, and fan noise",
+        "high": "Can roughly double generation throughput on affected Strix Point iGPU systems",
+    }[mode]
+    tradeoff = {
+        "auto": "May reproduce the low fabric-clock slowdown seen on affected Strix Point systems",
+        "low": "Can sharply reduce inference speed even when the workload needs more performance",
+        "high": "Forces clocks/power high; more heat, fan noise, idle power, and battery drain",
+    }[mode]
+    return benefit, tradeoff
+
+
+def linux_power_mode_copy(mode):
+    benefit = {
+        "power-saver": "Reduces CPU/platform energy use, heat, and fan noise when idle or under load",
+        "balanced": "Keeps distribution-managed dynamic performance/energy balance",
+        "performance": "Can avoid severe prompt/generation slowdowns caused by power-saver CPU/platform policy",
+    }[mode]
+    tradeoff = {
+        "power-saver": "Can severely reduce prompt/generation speed; desktop/OS policy may retake ownership",
+        "balanced": "Does not guarantee maximum inference performance; desktop/OS policy may retake ownership",
+        "performance": "More power, heat, fan noise, and battery drain; desktop/OS policy may retake ownership",
+    }[mode]
+    return benefit, tradeoff
+
+
 def experimental_choice_specs(args):
     if cluster_batch_requested(args):
         # Cluster hosts can differ; explicit CLI targets still get per-host green-light validation.
         return []
+    initial_thp_benefit, initial_thp_tradeoff = thp_mode_copy(parse_thp_mode(getattr(args, "thp_mode", "never")))
     specs = [
         {
             "key": "thp",
             "title": "Transparent Hugepage Mode",
-            "benefit": "May reduce memory fragmentation and allocation-pressure stalls",
-            "tradeoff": "Can reduce large-copy bandwidth and regress some AI workloads",
+            "benefit": initial_thp_benefit,
+            "tradeoff": initial_thp_tradeoff,
             "question": f"Enable experimental transparent hugepage {getattr(args, 'thp_mode', 'never')} mode?",
             "value": str(getattr(args, "thp_mode", "never")),
             "default": False,
@@ -9170,16 +9236,7 @@ def experimental_choice_specs(args):
             )
         if macpower_available:
             mac_mode = parse_mac_power(getattr(args, "mac_power", "high"))
-            mac_benefit = {
-                0: "Lets macOS balance sustained performance and energy use automatically",
-                1: "Reduces charger energy use, heat, and fan noise when idle or under load",
-                2: "High Power mode can dramatically improve sustained LLM throughput on supported Macs",
-            }[mac_mode]
-            mac_tradeoff = {
-                0: "No guaranteed maximum sustained performance; unsupported models may reject explicit modes",
-                1: "Can substantially reduce sustained LLM throughput; unsupported models may reject it",
-                2: "More heat, fan noise, and power use; unsupported models may reject it",
-            }[mac_mode]
+            mac_benefit, mac_tradeoff = mac_power_mode_copy(mac_mode)
             apple_specs.append(
                 {
                     "key": "macpower",
@@ -9243,16 +9300,7 @@ def experimental_choice_specs(args):
         )
     if linux_kind and linuxpower_available:
         linux_mode = parse_linux_power(getattr(args, "linux_power", "performance"))
-        linux_benefit = {
-            "power-saver": "Reduces CPU/platform energy use, heat, and fan noise when idle or under load",
-            "balanced": "Keeps distribution-managed dynamic performance/energy balance",
-            "performance": "Can avoid severe prompt/generation slowdowns caused by power-saver CPU/platform policy",
-        }[linux_mode]
-        linux_tradeoff = {
-            "power-saver": "Can severely reduce prompt/generation speed; desktop/OS policy may retake ownership",
-            "balanced": "Does not guarantee maximum inference performance; desktop/OS policy may retake ownership",
-            "performance": "More power, heat, fan noise, and battery drain; desktop/OS policy may retake ownership",
-        }[linux_mode]
+        linux_benefit, linux_tradeoff = linux_power_mode_copy(linux_mode)
         chosen.append(
             {
                 "key": "linuxpower",
@@ -9286,16 +9334,7 @@ def experimental_choice_specs(args):
         )
     if linux_kind and amd_power_available:
         amd_mode = parse_amd_power(getattr(args, "amd_power", "high"))
-        amd_benefit = {
-            "auto": "Restores driver-managed dynamic clocks/power for idle energy savings",
-            "low": "Forces lower GPU clocks/power to reduce energy, heat, and fan noise",
-            "high": "Can roughly double generation throughput on affected Strix Point iGPU systems",
-        }[amd_mode]
-        amd_tradeoff = {
-            "auto": "May reproduce the low fabric-clock slowdown seen on affected Strix Point systems",
-            "low": "Can sharply reduce inference speed even when the workload needs more performance",
-            "high": "Forces clocks/power high; more heat, fan noise, idle power, and battery drain",
-        }[amd_mode]
+        amd_benefit, amd_tradeoff = amd_power_mode_copy(amd_mode)
         chosen.append(
             {
                 "key": "amdpower",
@@ -9379,6 +9418,7 @@ def wizard_customise_value(args, key):
         "amdmem": (f"AMD shared memory percent/GiB [{getattr(args, 'amd_memory_limit', '65%')}]", str(getattr(args, "amd_memory_limit", "65%"))),
         "linuxpower": (f"Linux power performance/balanced/power-saver [{getattr(args, 'linux_power', 'performance')}]", str(getattr(args, "linux_power", "performance"))),
         "intelpowercap": (f"Intel power cap watts/percent/default [{getattr(args, 'intel_power_cap', '90%')}]", str(getattr(args, "intel_power_cap", "90%"))),
+        "cppcepp": (f"GB10 CPPC energy preference 0-255/performance/balanced/efficiency [{getattr(args, 'cppc_epp', '1')}]", str(getattr(args, "cppc_epp", "1"))),
     }
     if key not in prompts:
         return
@@ -9775,6 +9815,7 @@ def short_value(spec, args, width=None):
         "macgpu": str(getattr(args, "mac_gpu_limit", "80%")),
         "macpower": str(getattr(args, "mac_power", "high")).capitalize(),
         "macheadless": "Awake on charger",
+        "wifi": "Power-save on" if parse_wifi_power(getattr(args, "wifi_power", "off")) == "on" else "Power-save off",
         "amdpower": str(getattr(args, "amd_power", "high")),
         "amdpowercap": str(getattr(args, "amd_power_cap", "90%")),
         "amdmem": str(getattr(args, "amd_memory_limit", "65%")),
@@ -10046,6 +10087,14 @@ def dynamic_spec_copy(spec, args):
         else:
             copy["benefit"] = "Balanced debloat; firmware checks stay"
         copy["tradeoff"] = "Bluetooth, printing, snaps stop; firmware metadata refresh stays enabled"
+    elif key == "thp":
+        copy["benefit"], copy["tradeoff"] = thp_mode_copy(parse_thp_mode(getattr(args, "thp_mode", "never")))
+    elif key == "linuxpower":
+        copy["benefit"], copy["tradeoff"] = linux_power_mode_copy(parse_linux_power(getattr(args, "linux_power", "performance")))
+    elif key == "macpower":
+        copy["benefit"], copy["tradeoff"] = mac_power_mode_copy(parse_mac_power(getattr(args, "mac_power", "high")))
+    elif key == "amdpower":
+        copy["benefit"], copy["tradeoff"] = amd_power_mode_copy(parse_amd_power(getattr(args, "amd_power", "high")))
     return copy if copy != spec else spec
 
 
@@ -14238,7 +14287,7 @@ def add_tune_options(parser):
     parser.add_argument("--amd-device", default="all", help="comma-separated AMD DRM card names such as card0,card1 for apply amdpower/amdpowercap (default: all)")
     parser.add_argument("--amd-memory-limit", default="65%", help="AMD TTM/GTT shared-memory ceiling for apply amdmem: percent of RAM or GiB (default: 65%%)")
     parser.add_argument("--linux-power", default="performance", help="Linux power profile for apply linuxpower: performance, balanced, or power-saver (default: performance)")
-    parser.add_argument("--wifi-power", choices=["off", "on"], default="off", help="NetworkManager Wi-Fi power saving for apply wifi: off preserves the latency-oriented legacy behaviour, on saves idle power with possible latency/throughput cost (default: off)")
+    parser.add_argument("--wifi-power", choices=["off", "on", "disable", "disabled", "enable", "enabled"], default="off", help="NetworkManager Wi-Fi power saving for apply wifi: off preserves the latency-oriented legacy behaviour, on saves idle power with possible latency/throughput cost (default: off)")
     parser.add_argument("--intel-power-cap", default="90%", help="Intel xe sustained power limit for apply intelpowercap: watts, percent of rated limit, or default (default: 90%%)")
     parser.add_argument("--intel-device", default="all", help="comma-separated Intel PCI addresses such as 0000:03:00.0 or 03:00.0 for apply intelpowercap (default: all)")
     parser.add_argument("--gpu-index", default=None, help="comma-separated NVIDIA GPU indices for power/clock operations (default: all detected)")

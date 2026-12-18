@@ -1072,6 +1072,9 @@ class UtilityTests(unittest.TestCase):
             self.assertEqual(target.read_bytes(), b"data")
         self.assertGreaterEqual(len(fsyncs), 3)
 
+    def test_command_display_quoting_is_copyable_when_arguments_contain_spaces(self):
+        self.assertEqual(mod.q(["cmd", "two words", "plain"]), "cmd 'two words' plain")
+
     def test_remote_validation_reports_all_host_failures(self):
         infos = [{"host": "one"}, {"host": "two"}]
         args = types.SimpleNamespace()
@@ -1082,6 +1085,18 @@ class UtilityTests(unittest.TestCase):
         with mock.patch.object(mod, "intel_gpu_inventory", return_value=[{"pci": "0000:03:00.0"}]), mock.patch.object(mod, "intel_power_cap_rows", return_value=[{"pci": "0000:03:00.0"}]):
             info = mod.local_cluster_info(types.SimpleNamespace())
         self.assertTrue(info["intel_powercap"])
+
+    def test_local_cluster_info_includes_cppc_epp_capability(self):
+        with mock.patch.object(mod, "cppc_epp_available", return_value=True):
+            info = mod.local_cluster_info(types.SimpleNamespace())
+        self.assertTrue(info["cppc_epp"])
+
+    def test_ssh_machine_key_treats_extra_at_signs_as_username_text(self):
+        self.assertEqual(mod.ssh_machine_key("user@domain@spark"), mod.ssh_machine_key("other@spark"))
+        self.assertNotEqual(mod.ssh_machine_key("user@domain@spark"), mod.ssh_machine_key("user@domain@other"))
+
+    def test_ssh_machine_key_distinguishes_ipv6_literal_from_custom_port(self):
+        self.assertNotEqual(mod.ssh_machine_key("[2001:db8::1:2222]"), mod.ssh_machine_key("[2001:db8::1]:2222"))
 
     def test_cluster_resets_benchmark_report_id_per_remote_host(self):
         entries = [{"host": "one", "source": "manual"}, {"host": "two", "source": "manual"}]
@@ -3573,7 +3588,7 @@ yes
     def test_stream_ssh_lines_cancellation_kills_process_group(self):
         process = mock.Mock()
         process.pid = 424242
-        process.stdout = iter(["partial\n"])
+        process.stdout = io.StringIO("partial\n")
         process.poll.return_value = -9
         process.wait.side_effect = [subprocess.TimeoutExpired(["ssh"], 1), -9]
         cancel = threading.Event()
@@ -4192,6 +4207,7 @@ yes
     def test_wifi_powersave_config_can_enable_power_saving(self):
         self.assertIn("wifi.powersave = 3", mod.wifi_powersave_text("on"))
         self.assertEqual(mod.parse_wifi_power("enabled"), "on")
+        self.assertEqual(mod.parse_cli_args(["apply", "wifi", "--wifi-power", "enabled"]).wifi_power, "enabled")
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "wifi.conf"
             path.write_text("[connection]\nwifi.powersave = 3\n")
@@ -4690,8 +4706,9 @@ yes
         self.assertEqual(mod.cluster_review_hosts(args, ["spark-b", "spark-c"]), ["local", "spark-b", "spark-c"])
 
     def test_review_step_labels_include_exact_values_and_device_selectors(self):
-        args = self.wizard_args(amd_device="card1", gpu_index="2", power_limit="272", min_free_mb=1024, watermark=100)
+        args = self.wizard_args(amd_device="card1", gpu_index="2", power_limit="272", min_free_mb=1024, watermark=100, wifi_power="on")
         self.assertEqual(mod.review_step_label("storage", args), "storage (8192 KiB)")
+        self.assertEqual(mod.review_step_label("wifi", args), "wifi (Power-save on)")
         self.assertEqual(mod.review_step_label("memory", args), "memory (1024 MiB / scale 100)")
         self.assertEqual(mod.review_step_label("power", args), "power (272; GPU 2)")
         self.assertEqual(mod.review_step_label("amdpowercap", args), "amdpowercap (90%; device card1)")
@@ -4943,6 +4960,12 @@ yes
             setattr(args, key, value)
         return args
 
+
+    def test_plain_wizard_customises_cppc_epp(self):
+        args = self.wizard_args(cppc_epp="1")
+        with mock.patch("builtins.input", return_value="32"):
+            mod.wizard_customise_value(args, "cppcepp")
+        self.assertEqual(args.cppc_epp, "32")
 
     def test_plain_wizard_customises_values_with_enter_keeping_current(self):
         args = self.wizard_args()
@@ -5564,6 +5587,34 @@ yes
         self.assertEqual(updated["benefit"], "Maximum speed; more heat")
         args.cpu = 3000
         self.assertEqual(mod.dynamic_spec_copy(spec, args)["benefit"], "3000 MHz recommended; less heat")
+
+    def test_power_mode_tui_copy_tracks_selected_modes(self):
+        thp_args = self.wizard_args(thp_mode="never")
+        thp_spec = {"key": "thp", "benefit": "old", "tradeoff": "old"}
+        self.assertIn("fragmentation", mod.dynamic_spec_copy(thp_spec, thp_args)["benefit"])
+        thp_args.thp_mode = "always"
+        always_copy = mod.dynamic_spec_copy(thp_spec, thp_args)
+        self.assertIn("large-allocation", always_copy["benefit"])
+        self.assertIn("High risk", always_copy["tradeoff"])
+        linux_args = self.wizard_args(linux_power="performance")
+        linux_spec = {"key": "linuxpower", "benefit": "old", "tradeoff": "old"}
+        self.assertIn("prompt/generation slowdowns", mod.dynamic_spec_copy(linux_spec, linux_args)["benefit"])
+        linux_args.linux_power = "power-saver"
+        power_saver_copy = mod.dynamic_spec_copy(linux_spec, linux_args)
+        self.assertIn("Reduces CPU/platform energy use", power_saver_copy["benefit"])
+        self.assertIn("severely reduce", power_saver_copy["tradeoff"])
+        mac_args = self.wizard_args(mac_power="high")
+        mac_spec = {"key": "macpower", "benefit": "old", "tradeoff": "old"}
+        self.assertIn("dramatically improve", mod.dynamic_spec_copy(mac_spec, mac_args)["benefit"])
+        mac_args.mac_power = "low"
+        self.assertIn("Reduces charger energy use", mod.dynamic_spec_copy(mac_spec, mac_args)["benefit"])
+        amd_args = self.wizard_args(amd_power="high")
+        amd_spec = {"key": "amdpower", "benefit": "old", "tradeoff": "old"}
+        self.assertIn("roughly double", mod.dynamic_spec_copy(amd_spec, amd_args)["benefit"])
+        amd_args.amd_power = "auto"
+        auto_copy = mod.dynamic_spec_copy(amd_spec, amd_args)
+        self.assertIn("driver-managed", auto_copy["benefit"])
+        self.assertIn("low fabric-clock slowdown", auto_copy["tradeoff"])
 
     def test_reset_alias_supports_remote_undo_flags(self):
         args = mod.build_parser().parse_args(["reset", "cpu", "--host", "user@spark", "--ssh-password"])
@@ -7842,6 +7893,13 @@ class PlatformCorrectnessRegressionTests(unittest.TestCase):
         self.assertEqual(mod.parse_explicit_tokens_per_second("decode tokens_per_second: 1.25e1"), 12.5)
         self.assertEqual(mod.parse_tokens_per_second("1.5e1 tokens/s"), 15.0)
         self.assertEqual(mod.parse_tokens_per_second("1.25e1"), 12.5)
+
+    def test_token_rate_parser_handles_comma_grouping_and_rejects_partial_numbers(self):
+        self.assertEqual(mod.parse_tokens_per_second("decode 1,234.5 tokens/s"), 1234.5)
+        self.assertEqual(mod.parse_explicit_tokens_per_second("tokens_per_second=1,234"), 1234.0)
+        self.assertEqual(mod.parse_tokens_per_second("1,234"), 1234.0)
+        self.assertIsNone(mod.parse_explicit_tokens_per_second("tokens_per_second=42abc"))
+        self.assertIsNone(mod.parse_tokens_per_second("decode 12,34 tokens/s"))
 
     def test_review_warns_about_strict_host_keys_for_discovered_cluster_peers(self):
         args = mod.build_parser().parse_args(["apply", "storage", "--cluster"])
