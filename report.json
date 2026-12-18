@@ -17,18 +17,18 @@
     "mode": "docker (--network none, read-only)",
     "profile": "balanced",
     "files": 20,
-    "seconds": 11.4,
-    "scanned_at": "2026-12-18T17:35:33Z",
+    "seconds": 16.3,
+    "scanned_at": "2026-12-18T17:54:22Z",
     "tools": {
       "gitleaks": {
         "findings": 0,
-        "seconds": 0.7,
+        "seconds": 1.0,
         "ok": true,
         "version": "8.30.1"
       },
       "semgrep": {
         "findings": 0,
-        "seconds": 2.1,
+        "seconds": 2.7,
         "ok": true,
         "version": "1.188.0"
       },
@@ -40,13 +40,13 @@
       },
       "bandit": {
         "findings": 34,
-        "seconds": 1.8,
+        "seconds": 2.1,
         "ok": true,
         "version": "1.9.4"
       },
       "agent-checks": {
         "findings": 16,
-        "seconds": 5.1,
+        "seconds": 6.2,
         "ok": true,
         "files": 20
       },
@@ -116,7 +116,7 @@
         {
           "value": "github.com",
           "file": "CHANGELOG.md",
-          "line": 277,
+          "line": 279,
           "count": 90,
           "doc": true,
           "test": false,
@@ -775,8 +775,8 @@
     "coverage": {
       "files_total": 20,
       "files_scanned": 11,
-      "bytes_total": 2322101,
-      "bytes_scanned": 964869,
+      "bytes_total": 2326932,
+      "bytes_scanned": 969064,
       "bytes_scanned_pct": 41.6,
       "skipped": {
         "archive": 0,
@@ -941,9 +941,9 @@
     "image_ref": "ghcr.io/javierbits/repobeagle:v1.205.0",
     "image_digest": "ghcr.io/javierbits/repobeagle@sha256:3c8d2d88be8508a71d4c941e9fcf4b911150b5bd13423e9f95b361ec6f0528f2",
     "toolchain_ref": "04f272460f6c36b5debb90ce8a03b927800a9bae",
-    "run_url": "https://github.com/0xWhiteMage/DGX-Spark-GB10-SystemOptimiser/actions/runs/50350877423",
+    "run_url": "https://github.com/0xWhiteMage/DGX-Spark-GB10-SystemOptimiser/actions/runs/50354378811",
     "scanned_repo": "0xWhiteMage/DGX-Spark-GB10-SystemOptimiser",
-    "scanned_sha": "375863ebb02b38001cfc167f22a7568b9ac4dc37"
+    "scanned_sha": "b95a82c5fd4a1d1062b6efb0ccbb0146fa254761"
   },
   "privacy_summary": {
     "pii": [
@@ -1385,9 +1385,9 @@
       "severity": "low",
       "rule": "Bandit B106",
       "file": "tests/test_sparktuner.py",
-      "line": 9617,
+      "line": 9655,
       "title": "Bandit B106: hardcoded_password_funcarg",
-      "snippet": "9616 with mock.patch.object(mod.os, \"geteuid\", return_value=0), mock.patch.dict(mod.os.environ, {\"SUDO_USER\": user}, clear=False), mock.patch.object(mod.shutil,",
+      "snippet": "9654 with mock.patch.object(mod.os, \"geteuid\", return_value=0), mock.patch.dict(mod.os.environ, {\"SUDO_USER\": user}, clear=False), mock.patch.object(mod.shutil,",
       "meaning": "Possible hardcoded password: 'secret'",
       "evidence": "static",
       "remediation": "read the bandit rule documentation for the flagged call and fix the call site",
@@ -1398,7 +1398,7 @@
       "severity": "low",
       "rule": "pii-log",
       "file": "sparktuner",
-      "line": 13398,
+      "line": 13401,
       "title": "pii-log: log line with PII",
       "snippet": "print(\" platform: mobile/workstation cards may reject `nvidia-smi -pl` depending on driver/VBIOS/platform design; use the vendor platform profile instead of for",
       "meaning": "A log/print statement names personal data: it can end up in log files, log shippers and crash reports.",
