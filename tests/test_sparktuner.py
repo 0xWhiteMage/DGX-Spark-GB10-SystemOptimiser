@@ -4519,6 +4519,13 @@ yes
             path.write_text("[connection]\nwifi.powersave = 3\n")
             self.assertEqual(mod.wifi_power_mode(path), "on")
 
+    def test_cppc_auto_selection_modes_include_vendor_numeric_and_text_modes(self):
+        for value in ("1", "2", "3", "Y", "performance", "balance_performance", "default_epp"):
+            self.assertIs(mod.cppc_auto_sel_mode_state(value), True)
+        for value in ("0", "N"):
+            self.assertIs(mod.cppc_auto_sel_mode_state(value), False)
+        self.assertIsNone(mod.cppc_auto_sel_mode_state("unexpected"))
+
     def test_cppc_epp_values_are_bounded_and_named(self):
         self.assertEqual(mod.parse_cppc_epp_value(None), 1)
         self.assertEqual(mod.parse_cppc_epp_value("1"), 1)
@@ -8187,6 +8194,15 @@ class CoreHardeningRegressionTests(unittest.TestCase):
     def test_earlyoom_non_finite_refresh_is_rejected(self):
         with self.assertRaisesRegex(SystemExit, "between 0.1 and 3600"):
             mod.earlyoom_arg_parts(types.SimpleNamespace(), 'EARLYOOM_ARGS="-r nan"\n')
+
+    def test_cppc_textual_and_numeric_vendor_modes_are_not_unexpected(self):
+        for mode in ("performance", "balance_performance", "default_epp", "2", "3"):
+            with self.subTest(mode=mode), mock.patch.object(mod, "cppc_mode", return_value=mode), mock.patch.object(mod.shutil, "which", return_value="/usr/sbin/update-initramfs"), mock.patch.object(mod, "write_change"), mock.patch.object(mod, "regenerate_initramfs"):
+                mod.apply_cppc(True, {})
+        args = types.SimpleNamespace(dry_run=False, strict_validation=True)
+        with mock.patch.object(mod, "cppc_mode", return_value="balance_performance"), mock.patch.object(mod, "module_builtin_in_kernel", return_value=False), mock.patch.object(mod, "conflicting_module_option_configs", return_value=[]), mock.patch.object(mod, "initramfs_regen_command", return_value=["update-initramfs", "-u", "-k", "all"]), mock.patch.object(mod, "managed_text_file_matches", return_value=False), mock.patch.object(mod, "refuse_unmanaged_modprobe_config"):
+            mod.validate_experiment_values(["cppc"], args)
+        self.assertIn("|2|3|", mod.SSH_PROBE_SCRIPT)
 
     def test_cppc_runtime_enabled_still_persists_configuration(self):
         with mock.patch.object(mod, "cppc_mode", return_value="Y"), mock.patch.object(mod.shutil, "which", return_value="/usr/sbin/update-initramfs"), mock.patch.object(mod, "write_change") as write, mock.patch.object(mod, "regenerate_initramfs") as regen:
