@@ -6,6 +6,7 @@ import io
 import json
 import os
 import shlex
+import signal
 import stat
 import struct
 import subprocess
@@ -1022,6 +1023,33 @@ class UtilityTests(unittest.TestCase):
 
         with mock.patch.object(mod.subprocess, "Popen", return_value=StuckProcess()), mock.patch.object(mod.os, "killpg"), contextlib.redirect_stdout(io.StringIO()), self.assertRaisesRegex(RuntimeError, "command timed out"):
             mod.run_change(["sleep", "999"], timeout=0)
+
+    def test_run_change_timeout_sends_sigterm_before_sigkill(self):
+        class StuckProcess:
+            pid = 12345
+            returncode = None
+
+            def poll(self):
+                return None
+
+            def wait(self, timeout=None):
+                raise subprocess.TimeoutExpired(["sleep"], timeout)
+
+            def terminate(self):
+                pass
+
+            def kill(self):
+                pass
+
+        signals = []
+
+        def record_killpg(pgid, sig):
+            if sig:
+                signals.append(sig)
+
+        with mock.patch.object(mod.subprocess, "Popen", return_value=StuckProcess()), mock.patch.object(mod.os, "killpg", side_effect=record_killpg), contextlib.redirect_stdout(io.StringIO()), self.assertRaisesRegex(RuntimeError, "command timed out"):
+            mod.run_change(["sleep", "999"], timeout=0)
+        self.assertEqual(signals[:2], [signal.SIGTERM, signal.SIGKILL])
 
     def test_inference_stdout_result_wins_over_stderr_progress_rate(self):
         completed = subprocess.CompletedProcess(["sh"], 0, "tokens_per_second=20.5\n", "progress tokens_per_second=99\n")
@@ -5611,6 +5639,14 @@ yes
         full = mod.tui_footer(100)
         self.assertLessEqual(len(full), 99)
         self.assertIn("Enter Review", full)
+
+    def test_plain_wizard_stores_canonical_thp_mode_for_remote_argv(self):
+        args = self.wizard_args()
+        with mock.patch("builtins.input", return_value="MADVISE"):
+            mod.wizard_customise_value(args, "thp")
+        self.assertEqual(args.thp_mode, "madvise")
+        argv = mod.remote_argv(REMOTE_TEST_PATH, ["thp"], args)
+        self.assertEqual(argv[argv.index("--thp-mode") + 1], "madvise")
 
     def test_input_panel_shows_accept_and_cancel_keys(self):
         writes = []
