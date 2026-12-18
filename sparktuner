@@ -300,7 +300,14 @@ def write_change(path, content, dry_run=False, mode=0o644):
     if str(path).startswith("/sys/"):
         Path(path).write_text(content)
         return
-    atomic_write_bytes(path, content.encode(), mode)
+    write_mode = mode
+    try:
+        existing_mode = path.lstat().st_mode
+        if stat.S_ISREG(existing_mode):
+            write_mode &= existing_mode & 0o7777
+    except OSError:
+        pass
+    atomic_write_bytes(path, content.encode(), write_mode)
 
 
 def write_bytes_change(path, content, dry_run=False):

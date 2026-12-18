@@ -6,6 +6,7 @@ import io
 import json
 import os
 import shlex
+import stat
 import struct
 import subprocess
 import sys
@@ -1472,6 +1473,20 @@ class UtilityTests(unittest.TestCase):
                 sample = mod.cppc_feedback_sample(cpu=5, interval=0.2, cpu_root=root)
             self.assertEqual(sample["cpu"], "cpu2")
             self.assertEqual(sample["mhz"], 3000)
+
+    def test_write_change_does_not_widen_existing_file_permissions(self):
+        with tempfile.TemporaryDirectory() as directory:
+            target = Path(directory) / "config.conf"
+            target.write_text("old\n")
+            target.chmod(0o600)
+            mod.write_change(target, "new\n")
+            self.assertEqual(stat.S_IMODE(target.stat().st_mode), 0o600)
+            target.chmod(0o666)
+            mod.write_change(target, "newer\n")
+            self.assertEqual(stat.S_IMODE(target.stat().st_mode), 0o644)
+            missing = Path(directory) / "missing.conf"
+            mod.write_change(missing, "created\n")
+            self.assertEqual(stat.S_IMODE(missing.stat().st_mode), 0o644)
 
     def test_memory_watchdog_unit_uses_root_owned_python_interpreter(self):
         python_path = Path(mod.root_owned_python3())
