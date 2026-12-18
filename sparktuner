@@ -11293,6 +11293,7 @@ def tui_loop(stdscr, args, specs, ssh_targets, scan_status=None):
                 args.target_prepared = False
                 clear_remote_passwords(args)
                 clear_remote_probe(args)
+                rebuild_platform_choices()
                 set_notice("cluster mode off; target is local unless you choose another host")
             else:
                 candidates = list(dict.fromkeys(tui_manual_hosts + list(ssh_targets)))
@@ -11304,6 +11305,7 @@ def tui_loop(stdscr, args, specs, ssh_targets, scan_status=None):
                     args.target_prepared = False
                     clear_remote_passwords(args)
                     clear_remote_probe(args)
+                    rebuild_platform_choices()
                     if scanning_targets and not ssh_targets:
                         set_notice("cluster mode on; trusted peers are still scanning")
                     else:
@@ -11349,6 +11351,7 @@ def tui_loop(stdscr, args, specs, ssh_targets, scan_status=None):
                 clear_remote_passwords(args)
                 clear_remote_probe(args)
                 args.target_prepared = False
+                rebuild_platform_choices()
                 set_notice(f"{len(tui_manual_hosts)} manual host(s) added; Enter reviews them")
             elif entered:
                 args.cluster = False

@@ -5743,6 +5743,47 @@ yes
             screen.key = ord("x")
             self.assertEqual(mod.tui_loop(screen, args, [spec], []), "fallback")
 
+    def test_cluster_toggle_rebuilds_platform_choices(self):
+        class Screen:
+            def __init__(self):
+                self.keys = iter([ord("c"), ord("c"), ord("q")])
+
+            def erase(self):
+                pass
+
+            def keypad(self, _value):
+                pass
+
+            def timeout(self, _value):
+                pass
+
+            def getmaxyx(self):
+                return (32, 110)
+
+            def addnstr(self, *args):
+                pass
+
+            def refresh(self):
+                pass
+
+            def getch(self):
+                return next(self.keys)
+
+        args = self.wizard_args(remote_hardware_kind="gb10")
+        real_specs = mod.tui_choice_specs(args, set())
+        scan_status = {"done": True, "merged": False, "infos": {"user@linux": {"host": "user@linux", "linux": True, "detected": True, "gb10": False, "nvidia": False, "apple_silicon": False, "description": "generic Linux", "error": ""}}}
+        attrs = {name: 0 for name in ("primary", "secondary", "muted", "inverse", "accent", "good", "warn", "error", "bold")}
+        calls = []
+        real = mod.tui_choice_specs
+
+        def counting(inner_args, skipped):
+            calls.append(1)
+            return real(inner_args, skipped)
+
+        with mock.patch.object(mod, "set_tui_cursor"), mock.patch.object(mod, "init_tui_colors", return_value=attrs), mock.patch.object(mod, "ansi_color_attrs", return_value={}), mock.patch.object(mod, "tui_choice_specs", side_effect=counting):
+            self.assertIsNone(mod.tui_loop(Screen(), args, real_specs, ["user@linux"], scan_status))
+        self.assertGreaterEqual(len(calls), 2)
+
     def test_recommendation_rows_fit_their_column_width(self):
         for right_width in (38, 44, 54):
             title_width, value_width = mod.recommendation_row_widths(right_width, 80)
