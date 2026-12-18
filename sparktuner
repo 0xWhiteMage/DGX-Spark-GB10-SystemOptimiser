@@ -3016,8 +3016,9 @@ def cluster_greenlight(infos, args, require_sudo_nopasswd=False, targets=None):
                 jump = effective_ssh_jump(args, host)
                 sudo_verified[host] = ssh_probe_sudo_with_password(host, sudo_secret, strict_known=info.get("source") == "discovered", jump=jump)
             if not sudo_verified.get(host, False):
-                failures.append(f"{host}: passwordless sudo unavailable")
-                print(f"  ✗ {host} ({source}): passwordless sudo unavailable for noninteractive apply")
+                reason = "remote sudo password rejected or sudo unavailable" if sudo_secret else "passwordless sudo unavailable"
+                failures.append(f"{host}: {reason}")
+                print(f"  ✗ {host} ({source}): {reason} for noninteractive apply")
                 continue
             note = (info.get("description") or "unknown hardware") + f" [{ssh_info_kind(info)}]"
             if not info.get("detected"):
@@ -10016,7 +10017,7 @@ def recommendation_row_widths(right_width, natural_title_width):
 def tui_footer(width):
     if width >= 100:
         return "↑↓ Move · ←→ Tune · Space · X Exp · I Host · C Cluster · B Bench · P Sudo · Enter Review · ? Help"
-    return "↑↓ ←→ Space · X Exp · I Host · C Cluster · B Bench · P Sudo · Enter · ?"
+    return "↑↓←→ Space · X Exp · I Host · C Cluster · B Bench · P Sudo · Enter · ? Help"
 
 
 def ansi_color_attrs(curses, art_sets):
@@ -10203,14 +10204,15 @@ def draw_input_panel(stdscr, prompt, attrs):
     height, width = stdscr.getmaxyx()
     box_width = min(68, width - 8)
     x = max(2, (width - box_width) // 2)
-    y = max(1, height - 6)
+    y = max(1, height - 7)
     inner = box_width - 4
     border = attrs["muted"]
     tui_write(stdscr, y, x, "╭" + "─" * (box_width - 2) + "╮", border)
-    tui_write(stdscr, y + 1, x, "│" + " " * (box_width - 2) + "│", border)
-    tui_write(stdscr, y + 2, x, "│" + " " * (box_width - 2) + "│", border)
-    tui_write(stdscr, y + 3, x, "╰" + "─" * (box_width - 2) + "╯", border)
+    for offset in (1, 2, 3):
+        tui_write(stdscr, y + offset, x, "│" + " " * (box_width - 2) + "│", border)
+    tui_write(stdscr, y + 4, x, "╰" + "─" * (box_width - 2) + "╯", border)
     tui_write(stdscr, y + 1, x + 2, prompt[:inner], attrs["accent"] | attrs["bold"])
+    tui_write(stdscr, y + 3, x + 2, "Enter accept · Esc cancel", attrs["muted"])
     return y + 2, x + 2, inner
 
 
@@ -10735,8 +10737,8 @@ def tui_help_screen(stdscr):
 
     attrs = init_tui_colors(curses)
     rows = [
-        ("↑ / ↓", "move through recommendations"),
-        ("← / →", "adjust values where the highlighted target offers them"),
+        ("↑↓ / KJ", "move through recommendations"),
+        ("←→ / HL", "adjust values where the highlighted target offers them"),
         ("Space", "toggle the highlighted recommendation or open Experimental"),
         ("● / ○", "filled rows are default-on recommendations; hollow rows are optional access/convenience trade-offs"),
         ("X", "open evidence-labelled experimental optimisations"),

@@ -5156,6 +5156,13 @@ yes
         probe.assert_called_once()
         self.assertIn("sudo password verified", output.getvalue())
 
+    def test_cluster_preflight_distinguishes_rejected_sudo_password_from_missing_passwordless_sudo(self):
+        args = self.wizard_args(dry_run=False)
+        args.sudo_password_text = TEST_ONLY_CREDENTIAL
+        infos = [{"host": "user@spark-b", "linux": True, "detected": True, "description": "DGX Spark", "sudo_nopasswd": False, "python": True, "error": "", "source": "manual"}]
+        with mock.patch.object(mod, "ssh_probe_sudo_with_password", return_value=False), contextlib.redirect_stdout(io.StringIO()), self.assertRaisesRegex(SystemExit, "sudo password rejected"):
+            mod.cluster_greenlight(infos, args, require_sudo_nopasswd=True)
+
     def test_cluster_validates_every_remote_plan_before_apply(self):
         args = self.wizard_args(hosts="user@one,user@two", host=None, yes=True, ssh_password_auth=False, dry_run=False)
         infos = [
@@ -5599,11 +5606,32 @@ yes
     def test_compact_tui_footer_keeps_host_cluster_and_sudo_discoverable(self):
         compact = mod.tui_footer(76)
         self.assertLessEqual(len(compact), 75)
-        for token in ("I Host", "C Cluster", "B Bench", "P Sudo"):
+        for token in ("I Host", "C Cluster", "B Bench", "P Sudo", "? Help"):
             self.assertIn(token, compact)
         full = mod.tui_footer(100)
         self.assertLessEqual(len(full), 99)
         self.assertIn("Enter Review", full)
+
+    def test_input_panel_shows_accept_and_cancel_keys(self):
+        writes = []
+
+        class Screen:
+            def getmaxyx(self):
+                return (24, 76)
+
+            def addnstr(self, y, x, text, limit, attr=0):
+                writes.append((y, x, text[:limit]))
+
+        attrs = {name: 0 for name in ("primary", "secondary", "muted", "inverse", "accent", "good", "warn", "error", "bold")}
+        mod.draw_input_panel(Screen(), "Prompt", attrs)
+        self.assertTrue(any("Enter accept · Esc cancel" in text for _y, _x, text in writes))
+
+    def test_tui_help_documents_vi_style_key_aliases(self):
+        source = Path("sparktuner").read_text()
+        help_start = source.index("def tui_help_screen(")
+        help_body = source[help_start:source.index("def tui_confirm_experimental", help_start)]
+        self.assertIn('("↑↓ / KJ"', help_body)
+        self.assertIn('("←→ / HL"', help_body)
 
     def test_square_art_aspect_matches_terminal_cells(self):
         for art in (mod.WHITEMAGE_ART_MINI, mod.WHITEMAGE_ART_MEDIUM):
