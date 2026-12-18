@@ -6621,6 +6621,13 @@ yes
         self.assertEqual(args.wifi_power, "on")
         self.assertEqual(args.coherent_mode, "numa")
 
+    def test_noninteractive_setup_reports_root_requirement_before_confirmation(self):
+        args = mod.parse_cli_args(["setup"])
+        with mock.patch.object(mod.sys.stdin, "isatty", return_value=False), mock.patch.object(mod.sys.stdout, "isatty", return_value=False), mock.patch.object(mod.os, "geteuid", return_value=1000, create=True), self.assertRaises(SystemExit) as raised:
+            mod.setup(args)
+        self.assertIn("requires root", str(raised.exception))
+        self.assertNotIn("without confirmation", str(raised.exception))
+
     def test_tui_single_host_entry_clears_prior_credentials_before_password_prompt(self):
         source = Path("sparktuner").read_text()
         branch = source.index('            elif entered:\n                args.cluster = False')

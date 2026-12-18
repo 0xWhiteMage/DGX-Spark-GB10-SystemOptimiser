@@ -12199,6 +12199,9 @@ def setup(args):
         targets = interactive_setup(args)
     else:
         targets = apply_skips(default_setup_targets(args), args.skip, args.keep_desktop)
+        root_error = local_root_error(args)
+        if root_error:
+            raise SystemExit(root_error)
         confirm_plan(targets, args)
     perform_apply(targets, args)
 
