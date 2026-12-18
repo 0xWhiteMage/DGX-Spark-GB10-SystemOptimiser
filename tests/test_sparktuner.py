@@ -8859,6 +8859,15 @@ class PlatformCorrectnessRegressionTests(unittest.TestCase):
             mod._undo_unlocked(args)
         self.assertIn("== undo cpu ==", output.getvalue())
 
+    def test_status_distinguishes_permission_denied_from_corrupt_state(self):
+        cause = PermissionError(13, "Permission denied")
+        error = RuntimeError("could not read rollback state")
+        error.__cause__ = cause
+        with mock.patch.object(mod, "load_state", side_effect=error):
+            text = mod.applied_targets_status_text()
+        self.assertIn("root-only", text)
+        self.assertNotIn("unreadable", text)
+
     def test_next_step_hint_only_appears_when_nothing_applied(self):
         with mock.patch.object(mod, "load_state", return_value={}):
             with contextlib.redirect_stdout(io.StringIO()) as empty_output:

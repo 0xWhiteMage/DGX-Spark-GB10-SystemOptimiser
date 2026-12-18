@@ -12755,6 +12755,8 @@ def applied_targets_status_text():
     try:
         state = load_state()
     except RuntimeError as exc:
+        if isinstance(exc.__cause__, PermissionError):
+            return "root-only (rerun with sudo to view rollback state)"
         return "unreadable rollback state (" + exception_text(exc) + ")"
     return ",".join(state.get("applied_targets", [])) or "none"
 
