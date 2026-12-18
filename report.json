@@ -17,18 +17,18 @@
     "mode": "docker (--network none, read-only)",
     "profile": "balanced",
     "files": 20,
-    "seconds": 16.8,
-    "scanned_at": "2026-12-18T18:09:23Z",
+    "seconds": 11.5,
+    "scanned_at": "2026-12-18T18:11:13Z",
     "tools": {
       "gitleaks": {
         "findings": 0,
-        "seconds": 0.9,
+        "seconds": 0.8,
         "ok": true,
         "version": "8.30.1"
       },
       "semgrep": {
         "findings": 0,
-        "seconds": 2.9,
+        "seconds": 2.2,
         "ok": true,
         "version": "1.188.0"
       },
@@ -40,13 +40,13 @@
       },
       "bandit": {
         "findings": 34,
-        "seconds": 2.6,
+        "seconds": 1.7,
         "ok": true,
         "version": "1.9.4"
       },
       "agent-checks": {
         "findings": 16,
-        "seconds": 5.9,
+        "seconds": 5.1,
         "ok": true,
         "files": 20
       },
@@ -775,7 +775,7 @@
     "coverage": {
       "files_total": 20,
       "files_scanned": 11,
-      "bytes_total": 2327176,
+      "bytes_total": 2327296,
       "bytes_scanned": 969065,
       "bytes_scanned_pct": 41.6,
       "skipped": {
@@ -941,9 +941,9 @@
     "image_ref": "ghcr.io/javierbits/repobeagle:v1.205.0",
     "image_digest": "ghcr.io/javierbits/repobeagle@sha256:3c8d2d88be8508a71d4c941e9fcf4b911150b5bd13423e9f95b361ec6f0528f2",
     "toolchain_ref": "04f272460f6c36b5debb90ce8a03b927800a9bae",
-    "run_url": "https://github.com/0xWhiteMage/DGX-Spark-GB10-SystemOptimiser/actions/runs/50357117931",
+    "run_url": "https://github.com/0xWhiteMage/DGX-Spark-GB10-SystemOptimiser/actions/runs/50357414479",
     "scanned_repo": "0xWhiteMage/DGX-Spark-GB10-SystemOptimiser",
-    "scanned_sha": "52a5c32fccecf026440b6cb3fbe218d207031678"
+    "scanned_sha": "9955acf15cbeba992ac83fa31984521a64f5742c"
   },
   "privacy_summary": {
     "pii": [
@@ -1398,7 +1398,7 @@
       "severity": "low",
       "rule": "pii-log",
       "file": "sparktuner",
-      "line": 13401,
+      "line": 13402,
       "title": "pii-log: log line with PII",
       "snippet": "print(\" platform: mobile/workstation cards may reject `nvidia-smi -pl` depending on driver/VBIOS/platform design; use the vendor platform profile instead of for",
       "meaning": "A log/print statement names personal data: it can end up in log files, log shippers and crash reports.",
@@ -1411,7 +1411,7 @@
       "severity": "low",
       "rule": "pii-log",
       "file": "sparktuner",
-      "line": 7148,
+      "line": 7149,
       "title": "pii-log: logged object likely containing PII",
       "snippet": "print(\"skip headless: systemd already boots to multi-user.target\")",
       "meaning": "The logged argument name suggests personal data (user/account/profile/\u2026); verify the destination and retention. Seen 4 times.",
