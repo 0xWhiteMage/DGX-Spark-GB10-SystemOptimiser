@@ -401,6 +401,34 @@ class UtilityTests(unittest.TestCase):
         self.assertTrue(result["ok"])
         self.assertIn("telemetry broke", result["sampler_error"])
 
+    def test_nvidia_load_metrics_skips_rows_with_unexpected_extra_columns(self):
+        output = "0, 100.0, 20, 55, 1500, 4096, 30, extra\n1, 100.0, 20, 55, 1500, 4096, 30\n"
+        with mock.patch.object(mod, "probe", return_value=subprocess.CompletedProcess(["nvidia-smi"], 0, output, "")), mock.patch.dict(mod._NVIDIA_LOAD_QUERY_KEYS, clear=True):
+            rows = mod.nvidia_load_metrics("/usr/bin/nvidia-smi")
+        self.assertEqual(list(rows), [1])
+
+    def test_nvidia_inventory_skips_rows_with_unexpected_extra_columns(self):
+        output = "0, NVIDIA Bad GPU, 12.0, 550.1, 350.0, 100.0, 450.0, 350.0, 2500, 5, 16, 5, 16, 8192, 10, extra\n1, NVIDIA Good GPU, 12.0, 550.1, 350.0, 100.0, 450.0, 350.0, 2500, 5, 16, 5, 16, 8192, 10\n"
+        with mock.patch.object(mod.shutil, "which", return_value="/usr/bin/nvidia-smi"), mock.patch.object(mod, "probe", return_value=subprocess.CompletedProcess(["nvidia-smi"], 0, output, "")), mock.patch.object(mod, "nvidia_gpu_identity_rows", return_value={}):
+            rows = mod.nvidia_gpu_inventory()
+        self.assertEqual([row["index"] for row in rows], [1])
+
+    def test_nvidia_diagnostic_parsers_skip_rows_with_unexpected_extra_columns(self):
+        cases = [
+            ("identity", lambda: mod.nvidia_gpu_identity_rows("/usr/bin/nvidia-smi"), "index,uuid", "0, GPU-12345678-1234-1234-1234-123456789abc, extra\n1, GPU-12345678-1234-1234-1234-123456789abc\n", 1),
+            ("memory", lambda: mod.nvidia_memory_metrics("/usr/bin/nvidia-smi"), "index,clocks.current.memory,clocks.max.memory,temperature.memory", "0, 8000, 9000, 60, extra\n1, 8000, 9000, 60\n", 1),
+            ("power-fan", lambda: mod.nvidia_power_fan_metrics("/usr/bin/nvidia-smi"), "index,power.draw,utilization.gpu,fan.speed", "0, 100, 20, 30, extra\n1, 100, 20, 30\n", 1),
+            ("throttle", lambda: mod.nvidia_throttle_states("/usr/bin/nvidia-smi"), "index,clocks_throttle_reasons.active,clocks_throttle_reasons.sw_power_cap,clocks_throttle_reasons.sw_thermal_slowdown,clocks_throttle_reasons.hw_slowdown,clocks_throttle_reasons.hw_thermal_slowdown,clocks_throttle_reasons.hw_power_brake_slowdown", "0, active, active, active, active, active, active, extra\n1, active, active, active, active, active, active\n", 1),
+        ]
+        for name, call, query, output, expected in cases:
+            with self.subTest(name=name):
+                def fake_probe(command, query=query, output=output, **kwargs):
+                    if command[1] == "--query-gpu=" + query:
+                        return subprocess.CompletedProcess(command, 0, output, "")
+                    return subprocess.CompletedProcess(command, 1, "", "unsupported")
+                with mock.patch.object(mod, "probe", fake_probe), mock.patch.dict(mod._NVIDIA_LOAD_QUERY_KEYS, clear=True):
+                    self.assertEqual(list(call()), [expected])
+
     def test_storage_apply_warns_when_kernel_clamps_readahead_write(self):
         state = {}
         writes = []
@@ -5653,6 +5681,13 @@ yes
         self.assertLessEqual(len(full), 99)
         self.assertIn("Enter Review", full)
 
+    def test_plain_wizard_memory_customiser_rejects_empty_csv_segments(self):
+        args = self.wizard_args()
+        old = args.min_free_mb
+        with mock.patch("builtins.input", return_value="512,,100"), contextlib.redirect_stdout(io.StringIO()):
+            mod.wizard_customise_value(args, "memory")
+        self.assertEqual(args.min_free_mb, old)
+
     def test_plain_wizard_stores_canonical_thp_mode_for_remote_argv(self):
         args = self.wizard_args()
         with mock.patch("builtins.input", return_value="MADVISE"):
@@ -9091,6 +9126,28 @@ class PlatformCorrectnessRegressionTests(unittest.TestCase):
             mod.validate_experiment_values(["driver"], driver_args)
             mod.validate_experiment_values(["cppc"], cppc_args)
 
+
+    def test_load_planning_state_uses_readable_rollback_state_for_dry_runs(self):
+        state = {"originals": {}}
+        with mock.patch.object(mod.os, "geteuid", return_value=0), mock.patch.object(mod, "load_state", return_value=state) as load:
+            self.assertIs(mod.load_planning_state(True), state)
+        load.assert_called_once_with()
+
+    def test_load_planning_state_tolerates_unreadable_root_state_for_unprivileged_dry_runs(self):
+        with mock.patch.object(mod.os, "geteuid", return_value=1000), mock.patch.object(mod.os, "access", return_value=False), mock.patch.object(mod, "load_state") as load:
+            self.assertEqual(mod.load_planning_state(True), {})
+        load.assert_not_called()
+
+    def test_driver_default_absent_config_with_recorded_original_still_requires_initramfs_tool(self):
+        args = types.SimpleNamespace(dry_run=False, strict_validation=False, coherent_mode="driver")
+        state = {"originals": {mod.file_original_key(mod.COHERENT_CONF): "options nvidia NVreg_CoherentGPUMemoryMode=NUMa\n"}}
+        with mock.patch.object(mod, "module_builtin_in_kernel", return_value=False), mock.patch.object(mod, "conflicting_module_option_configs", return_value=[]), mock.patch.object(mod, "initramfs_regen_command", return_value=None), mock.patch.object(mod, "path_lexists", return_value=False), mock.patch.object(mod, "refuse_unmanaged_modprobe_config"), self.assertRaisesRegex(SystemExit, "initramfs regeneration"):
+            mod.validate_experiment_values(["driver"], args, state)
+
+    def test_driver_default_absent_config_does_not_require_initramfs_tool_in_validation(self):
+        args = types.SimpleNamespace(dry_run=False, strict_validation=False, coherent_mode="driver")
+        with mock.patch.object(mod, "module_builtin_in_kernel", return_value=False), mock.patch.object(mod, "conflicting_module_option_configs", return_value=[]), mock.patch.object(mod, "initramfs_regen_command", return_value=None), mock.patch.object(mod, "path_lexists", return_value=False), mock.patch.object(mod, "refuse_unmanaged_modprobe_config"):
+            mod.validate_experiment_values(["driver"], args)
 
     def test_amdmem_validation_uses_system_page_size(self):
         args = types.SimpleNamespace(dry_run=False, strict_validation=False, amd_memory_limit="65%", force=False)

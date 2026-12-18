@@ -1087,7 +1087,7 @@ def nvidia_gpu_identity_rows(smi):
         return {}
     rows = {}
     for parts in csv.reader(output.splitlines()):
-        if len(parts) < 2:
+        if len(parts) != len(keys):
             continue
         index = numeric_field(parts[0])
         if index is None:
@@ -1142,7 +1142,7 @@ def nvidia_gpu_inventory(smi=None):
         "pci.bus_id": "pci_bus_id",
     }
     for parts in csv.reader(output.splitlines()):
-        if len(parts) < len(keys):
+        if len(parts) != len(keys):
             continue
         row = {}
         for key, part in zip(keys, parts):
@@ -1261,7 +1261,7 @@ def nvidia_resizable_bar_states(smi):
     bus_result = probe([smi, "--query-gpu=index,pci.bus_id,memory.total", "--format=csv,noheader,nounits"], timeout=5)
     if getattr(bus_result, "returncode", 1) == 0 and bus_result.stdout.strip():
         for parts in csv.reader(bus_result.stdout.strip().splitlines()):
-            if len(parts) < 3:
+            if len(parts) != 3:
                 continue
             index = numeric_field(parts[0])
             if index is None:
@@ -1273,7 +1273,7 @@ def nvidia_resizable_bar_states(smi):
     if getattr(result, "returncode", 0) or not result.stdout.strip():
         return states
     for parts in csv.reader(result.stdout.strip().splitlines()):
-        if len(parts) < 2:
+        if len(parts) != 2:
             continue
         index = numeric_field(parts[0])
         if index is not None:
@@ -1297,7 +1297,7 @@ def nvidia_memory_metrics(smi):
             break
     metrics = {}
     for parts in csv.reader(output.splitlines()):
-        if len(parts) < width:
+        if len(parts) != width:
             continue
         index = numeric_field(parts[0])
         if index is not None:
@@ -1322,7 +1322,7 @@ def nvidia_power_fan_metrics(smi):
             continue
         metrics = {}
         for parts in csv.reader(result.stdout.strip().splitlines()):
-            if len(parts) < len(keys):
+            if len(parts) != len(keys):
                 continue
             index = numeric_field(parts[0])
             if index is None:
@@ -1346,7 +1346,7 @@ def nvidia_throttle_states(smi):
     states = {}
     keys = ["active", "sw_power_cap", "sw_thermal", "hw_slowdown", "hw_thermal", "hw_power_brake"]
     for parts in csv.reader(result.stdout.strip().splitlines()):
-        if len(parts) < 7:
+        if len(parts) != 7:
             continue
         index = numeric_field(parts[0])
         if index is not None:
@@ -8256,7 +8256,7 @@ def nvidia_load_metrics(smi):
             continue
         rows = {}
         for parts in csv.reader(result.stdout.strip().splitlines()):
-            if len(parts) < len(keys):
+            if len(parts) != len(keys):
                 continue
             index = numeric_field(parts[0])
             if index is None:
@@ -9654,8 +9654,8 @@ def wizard_customise_value(args, key):
             parsed = parse_cpu_value(value, getattr(args, "force", False)) if key == "cpu" else parse_gpu_value(value, planned_hardware_kind(args) == "nvidia-pcie" or cluster_batch_requested(args))
             setattr(args, key, parsed)
         elif key == "memory":
-            parts = [part.strip() for part in re.split(r"[,\s]+", entered) if part.strip()]
-            if len(parts) != 2:
+            parts = [part.strip() for part in entered.split(",")] if "," in entered else entered.split()
+            if len(parts) != 2 or any(not part for part in parts):
                 raise ValueError("expected memory MiB and watermark")
             min_free_mb = int(parts[0])
             watermark = int(parts[1])
@@ -11585,7 +11585,13 @@ def record_applied_target(state, target):
         applied.append(target)
 
 
-def validate_experiment_values(targets, args):
+def load_planning_state(dry_run):
+    if dry_run and hasattr(os, "geteuid") and os.geteuid() != 0 and not os.access(STATE_PATH, os.R_OK):
+        return {}
+    return load_state()
+
+
+def validate_experiment_values(targets, args, state=None):
     if "thp" in targets:
         parse_thp_mode(getattr(args, "thp_mode", "never"))
     if "macgpu" in targets:
@@ -11670,7 +11676,8 @@ def validate_experiment_values(targets, args):
         conflicts = conflicting_module_option_configs("nvidia", "NVreg_CoherentGPUMemoryMode", COHERENT_CONF)
         if conflicts and (not args.dry_run or getattr(args, "strict_validation", False)):
             raise SystemExit("error: conflicting NVIDIA coherent-memory configuration exists in " + ", ".join(str(path) for path in conflicts))
-        driver_exact = mode == "numa" and managed_text_file_matches(COHERENT_CONF, coherent_conf_content())
+        originals = (state or {}).get("originals", {})
+        driver_exact = (mode == "numa" and managed_text_file_matches(COHERENT_CONF, coherent_conf_content())) or (mode == "driver" and not path_lexists(COHERENT_CONF) and file_original_key(COHERENT_CONF) not in originals)
         if not initramfs_regen_command() and not driver_exact and (not args.dry_run or getattr(args, "strict_validation", False)):
             raise SystemExit("error: no supported initramfs regeneration tool was found; cannot persist a driver module option")
         if not args.dry_run or getattr(args, "strict_validation", False):
@@ -11753,9 +11760,9 @@ def target_was_applied(state, target):
 
 def _apply_targets_unlocked(targets, args):
     validate_targets_for_platform(targets, args)
-    validate_experiment_values(targets, args)
+    state = load_planning_state(args.dry_run)
+    validate_experiment_values(targets, args, state)
     print_preflight(targets, args)
-    state = {} if args.dry_run else load_state()
     journal = []
     if not args.dry_run:
         existing_active = state.get("active_apply") or {}
