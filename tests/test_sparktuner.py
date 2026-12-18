@@ -3434,6 +3434,40 @@ autorestartatconnect
         self.assertIn("persist across reboots", joined)
         self.assertIn("first-recorded settings", joined)
 
+    def test_review_power_warnings_track_selected_modes(self):
+        args = self.wizard_args(mac_power="low", amd_power="auto", wifi_power="on")
+        messages = [message for _kind, message in mod.review_messages(["macpower", "amdpower", "wifi", "power"], args)]
+        joined = "\n".join(messages)
+        self.assertIn("Low Power mode can substantially reduce", joined)
+        self.assertNotIn("macpower can increase heat", joined)
+        self.assertIn("driver-managed clocks/power", joined)
+        self.assertNotIn("forces higher AMD", joined)
+        self.assertIn("Wi-Fi power saving can increase latency", joined)
+        self.assertIn("no single value is evidence-backed as universal", joined)
+        args.mac_power = "high"
+        args.amd_power = "low"
+        args.wifi_power = "off"
+        messages = [message for _kind, message in mod.review_messages(["macpower", "amdpower", "wifi"], args)]
+        joined = "\n".join(messages)
+        self.assertIn("High Power mode can increase heat", joined)
+        self.assertIn("amdpower low forces lower", joined)
+        self.assertIn("can increase idle power use", joined)
+
+    def test_review_gpu_and_macgpu_warnings_track_uncapped_or_default_choices(self):
+        args = self.wizard_args(remote_hardware_kind="nvidia-pcie", gpu="uncapped", mac_gpu_limit="default")
+        messages = [message for _kind, message in mod.review_messages(["gpu", "macgpu"], args)]
+        joined = "\n".join(messages)
+        self.assertIn("restores burst boost", joined)
+        self.assertNotIn("clock ceilings persist", joined)
+        self.assertIn("returns the GPU wired-memory limit to automatic", joined)
+        self.assertNotIn("starve macOS/applications", joined)
+        args.gpu = "1800"
+        args.mac_gpu_limit = "90%"
+        messages = [message for _kind, message in mod.review_messages(["gpu", "macgpu"], args)]
+        joined = "\n".join(messages)
+        self.assertIn("clock ceilings persist", joined)
+        self.assertIn("starve macOS/applications", joined)
+
     def test_firmware_yes_uses_fwupd_noninteractive_confirmation(self):
         commands = []
 

@@ -8628,15 +8628,34 @@ def review_messages(targets, args, cluster_mode=False):
         if mode == "always":
             warning("THP always is the highest-risk mode: it can increase latency, fragmentation, and memory pressure")
     if "power" in targets:
-        warning("GPU power limits persist across reboots through systemd until reset; they are board/workload-specific and the 90% starting point is not evidence-backed")
+        warning("GPU power limits persist across reboots through systemd until reset; they are board/workload-specific and no single value is evidence-backed as universal")
     if "macgpu" in targets:
-        warning("macgpu can starve macOS/applications of memory if set too high; it resets at reboot")
+        mac_gpu_value = str(getattr(args, "mac_gpu_limit", "80%")).strip().lower()
+        if mac_gpu_value in {"default", "automatic", "0"}:
+            warning("macgpu default returns the GPU wired-memory limit to automatic macOS management until reboot")
+        else:
+            warning("macgpu can starve macOS/applications of memory if set too high; it resets at reboot")
     if "macpower" in targets:
-        warning("macpower can increase heat, fan noise, and charger power use")
+        mac_mode = parse_mac_power(getattr(args, "mac_power", "high"))
+        if mac_mode == 2:
+            warning("macpower High Power mode can increase heat, fan noise, and charger power use")
+        elif mac_mode == 1:
+            warning("macpower Low Power mode can substantially reduce sustained LLM throughput")
     if "macheadless" in targets:
         warning("macheadless disables automatic system sleep on charger and can increase idle energy use; newer supported Macs may start whenever power is connected, and FileVault/login plus SSH access remain user-owned")
     if "amdpower" in targets:
-        warning("amdpower forces higher AMD GPU power/clocks and normally resets at reboot")
+        amd_mode = parse_amd_power(getattr(args, "amd_power", "high"))
+        if amd_mode == "high":
+            warning("amdpower high forces higher AMD GPU power/clocks and normally resets at reboot")
+        elif amd_mode == "low":
+            warning("amdpower low forces lower AMD GPU clocks/power, can sharply reduce inference speed, and normally resets at reboot")
+        else:
+            warning("amdpower auto restores driver-managed clocks/power and may reproduce the low fabric-clock slowdown on affected systems")
+    if "wifi" in targets:
+        if parse_wifi_power(getattr(args, "wifi_power", "off")) == "on":
+            warning("Wi-Fi power saving can increase latency or reduce throughput; interface/driver support varies")
+        else:
+            warning("Disabling Wi-Fi power saving favours latency/throughput but can increase idle power use")
     if "amdpowercap" in targets:
         warning("amdpowercap can sharply reduce prompt-processing speed if set too low; it normally resets at reboot")
     if "amdmem" in targets:
@@ -8648,7 +8667,10 @@ def review_messages(targets, args, cluster_mode=False):
     if "cppcepp" in targets:
         warning("cppcepp can reduce CPU frequency/inference responsiveness at higher values; it normally resets at reboot")
     if "gpu" in targets and planned_hardware_kind(args) == "nvidia-pcie":
-        warning("PCIe GPU clock ceilings persist across reboots through systemd until reset and remove burst boost")
+        if str(getattr(args, "gpu", "")).strip().lower() == "uncapped":
+            warning("Removing PCIe GPU clock ceilings restores burst boost but can increase heat, power use, and fan noise")
+        else:
+            warning("PCIe GPU clock ceilings persist across reboots through systemd until reset and remove burst boost")
     if "driver" in targets or "cppc" in targets:
         warning("Driver/CPPC experiments regenerate initramfs and need reboot")
     if "firmware" in targets:
