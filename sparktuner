@@ -14755,7 +14755,7 @@ def add_tune_options(parser):
 
 def build_parser():
     parser = argparse.ArgumentParser(description=f"{BRAND_NAME} {BRAND_BYLINE}: tune supported NVIDIA, AMD Radeon/Ryzen, Linux, and Apple Silicon local-AI systems with one simple command.", epilog="Safest first: systemoptimiser doctor; preview: systemoptimiser setup --dry-run --yes; apply interactively: sudo systemoptimiser setup")
-    parser.add_argument("--version", action="version", version=VERSION)
+    parser.add_argument("--version", action="version", version=f"systemoptimiser {VERSION}")
     sub = parser.add_subparsers(dest="command", required=True)
 
     status_p = sub.add_parser("status", help="read-only current tuning status")
