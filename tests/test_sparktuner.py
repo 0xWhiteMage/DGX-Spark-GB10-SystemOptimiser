@@ -1782,7 +1782,13 @@ class UtilityTests(unittest.TestCase):
         exec(mod.memory_watchdog_text(), namespace)  # nosec B102 - intentionally executes the generated watchdog for regression coverage  # noqa: S102
         child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(5)", "watchdog-marker"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         try:
-            info = namespace["process_info"](child.pid)
+            deadline = time.monotonic() + 2
+            info = None
+            while time.monotonic() < deadline:
+                info = namespace["process_info"](child.pid)
+                if info and b"watchdog-marker" in info["cmdline_bytes"]:
+                    break
+                time.sleep(0.01)
         finally:
             child.terminate()
             child.wait(timeout=5)
@@ -2743,6 +2749,12 @@ AC Power:
             mod.apply_macpower(False, {"originals": {}}, args)
         run.assert_not_called()
 
+    def test_macpower_refuses_battery_power_capability_probe_for_charger_modes(self):
+        args = types.SimpleNamespace(mac_power="high")
+        with mock.patch.object(mod.shutil, "which", return_value="/usr/sbin/pmset"), mock.patch.object(mod, "mac_charger_power_mode", return_value=0), mock.patch.object(mod, "mac_pmset_capabilities", return_value={"highpowermode"}), mock.patch.object(mod, "mac_pmset_capability_source", return_value="battery power"), mock.patch.object(mod, "run_change") as run, self.assertRaisesRegex(SystemExit, "connect the charger"):
+            mod.apply_macpower(False, {"originals": {}}, args)
+        run.assert_not_called()
+
     def test_macpower_apply_and_undo_restore_charger_mode(self):
         state = {"originals": {}}
         args = types.SimpleNamespace(mac_power="high")
@@ -2798,6 +2810,7 @@ autorestartatconnect
         with mock.patch.object(mod.shutil, "which", return_value="/usr/sbin/pmset"), mock.patch.object(mod, "probe", side_effect=fake_probe):
             self.assertTrue(mod.mac_headless_supported())
             caps = mod.mac_pmset_capabilities()
+            self.assertEqual(mod.mac_pmset_capability_source(), "ac power")
         self.assertEqual(mod.mac_headless_restart_key(caps), "autorestartatconnect")
         self.assertEqual(mod.mac_headless_plan(caps), {"sleep": 0, "womp": 1, "autorestartatconnect": 1})
         self.assertEqual(mod.mac_headless_plan({"sleep", "womp", "autorestart"}), {"sleep": 0, "womp": 1, "autorestart": 1})
@@ -2880,6 +2893,10 @@ autorestartatconnect
         with mock.patch.object(mod.shutil, "which", return_value="/usr/sbin/pmset"), mock.patch.object(mod, "mac_pmset_capabilities", return_value={"womp"}), self.assertRaisesRegex(SystemExit, "sleep"):
             mod.validate_macheadless_available(False)
         with mock.patch.object(mod.shutil, "which", return_value="/usr/sbin/pmset"), mock.patch.object(mod, "mac_pmset_capabilities", return_value={"sleep"}), mock.patch.object(mod, "mac_pmset_values", return_value={}), self.assertRaisesRegex(SystemExit, "rollback"):
+            mod.validate_macheadless_available(False)
+
+    def test_macheadless_validation_refuses_battery_power_capability_probe(self):
+        with mock.patch.object(mod.shutil, "which", return_value="/usr/sbin/pmset"), mock.patch.object(mod, "mac_pmset_capabilities", return_value={"sleep", "womp"}), mock.patch.object(mod, "mac_pmset_capability_source", return_value="battery power"), self.assertRaisesRegex(SystemExit, "connect the charger"):
             mod.validate_macheadless_available(False)
 
     def test_apple_headless_choice_is_optional_and_capability_gated(self):
@@ -3673,12 +3690,15 @@ autorestartatconnect
 
     def test_review_step_details_explain_persistence_runtime_and_reboot(self):
         args = self.wizard_args()
-        details = {target: mod.review_step_detail(target, args) for target in ("storage", "display", "thp", "intelpowercap", "firmware")}
+        details = {target: mod.review_step_detail(target, args) for target in ("storage", "display", "thp", "intelpowercap", "firmware", "wifi", "memory", "persistence", "linuxpower")}
         self.assertIn("99-dgxgb10-readahead.rules", details["storage"])
         self.assertIn("reboot to undo", details["display"])
         self.assertIn("sparktuner-thp.conf", details["thp"])
         self.assertIn("runtime only", details["intelpowercap"])
         self.assertIn("irreversible firmware update", details["firmware"])
+        for target in ("wifi", "memory", "linuxpower"):
+            self.assertIn("applies now", details[target])
+        self.assertIn("starts now", details["persistence"])
 
     def test_nvidia_power_fan_metrics_parse_optional_fields(self):
         smi = "/usr/bin/nvidia-smi"
@@ -3889,6 +3909,7 @@ Apple M4 Max
 Mac16,5
 iogpu-wired:yes
 pmset:yes
+mac-cap-source:ac
 mac-cap-sleep:yes
 mac-cap-lowpowermode:yes
 mac-cap-highpowermode:yes
@@ -3908,6 +3929,7 @@ yes
         self.assertTrue(info["mac_headless"])
         self.assertTrue(info["mac_low_power"])
         self.assertTrue(info["mac_high_power"])
+        self.assertEqual(info["mac_capability_source"], "ac")
         self.assertNotIn("mac-cap", info["description"])
 
     def test_ssh_probe_detects_supported_generic_linux(self):
@@ -4218,6 +4240,12 @@ yes
         args.mac_power = "low"
         with mock.patch.object(mod, "sudo_password_value", return_value=None), contextlib.redirect_stdout(io.StringIO()):
             mod.cluster_greenlight([info], args, require_sudo_nopasswd=True, targets=["macpower"])
+        info["mac_capability_source"] = "battery"
+        with mock.patch.object(mod, "sudo_password_value", return_value=None), contextlib.redirect_stdout(io.StringIO()), self.assertRaisesRegex(SystemExit, "connect the charger"):
+            mod.cluster_greenlight([info], args, require_sudo_nopasswd=True, targets=["macpower"])
+        info["mac_headless"] = True
+        with mock.patch.object(mod, "sudo_password_value", return_value=None), contextlib.redirect_stdout(io.StringIO()), self.assertRaisesRegex(SystemExit, "connect the charger"):
+            mod.cluster_greenlight([info], args, require_sudo_nopasswd=True, targets=["macheadless"])
 
     def test_linux_guidance_is_omarchy_aware(self):
         snapshot = {
@@ -6469,7 +6497,7 @@ yes
         self.assertIn("--linux-power {performance,balanced,power-saver}", help_text)
 
     def test_fixed_value_cli_choices_preserve_documented_case_and_gb_aliases(self):
-        args = mod.parse_cli_args(["setup", "--display", "0.5GB", "--mac-power", "AUTO", "--amd-power", "High", "--linux-power", "Power-Saver", "--governor", "Schedutil", "--oom-policy", "RAM-Only", "--thp-mode", "MADVISE", "--services", "Extended", "--wifi-power", "ON", "--dry-run"])
+        args = mod.parse_cli_args(["setup", "--display", "0.5GB", "--mac-power", "AUTO", "--amd-power", "High", "--linux-power", "Power-Saver", "--governor", "Schedutil", "--oom-policy", "RAM-Only", "--thp-mode", "MADVISE", "--services", "Extended", "--wifi-power", "ON", "--coherent-mode", "NUMA", "--dry-run"])
         self.assertEqual(args.display, "0.5")
         self.assertEqual(args.mac_power, "auto")
         self.assertEqual(args.amd_power, "high")
@@ -6479,6 +6507,7 @@ yes
         self.assertEqual(args.thp_mode, "madvise")
         self.assertEqual(args.services, "extended")
         self.assertEqual(args.wifi_power, "on")
+        self.assertEqual(args.coherent_mode, "numa")
 
     def test_tui_single_host_entry_clears_prior_credentials_before_password_prompt(self):
         source = Path("sparktuner").read_text()
