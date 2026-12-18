@@ -6872,8 +6872,8 @@ def write_display_request(payload, dry_run):
     immutable = display_request_immutable()
     if not dry_run and existed and immutable is None:
         raise RuntimeError(f"could not inspect immutable flag on {DISPLAY_REQUEST}; refusing an unsafe EFI write")
-    unlock = not dry_run and existed and bool(immutable)
-    if dry_run or unlock:
+    unlock = existed and bool(immutable)
+    if unlock:
         result = run_change(["chattr", "-i", str(DISPLAY_REQUEST)], dry_run, check=False)
         if not dry_run and result.returncode:
             raise RuntimeError(f"could not clear immutable flag on {DISPLAY_REQUEST}")
@@ -6889,13 +6889,13 @@ def write_display_request(payload, dry_run):
         except (OSError, RuntimeError) as exc:
             write_error = exc
     finally:
-        if dry_run or unlock:
+        if unlock:
             result = run_change(["chattr", "+i", str(DISPLAY_REQUEST)], dry_run, check=False)
             if not dry_run and result.returncode:
                 relock_error = RuntimeError(f"EFI display request was written but could not be relocked; run: sudo chattr +i {DISPLAY_REQUEST}")
-    if not dry_run and not existed and DISPLAY_REQUEST.exists():
+    if not existed and (dry_run or DISPLAY_REQUEST.exists()):
         result = run_change(["chattr", "+i", str(DISPLAY_REQUEST)], dry_run, check=False)
-        if result.returncode:
+        if not dry_run and result.returncode:
             relock_error = RuntimeError(f"EFI display request was written but could not be relocked; run: sudo chattr +i {DISPLAY_REQUEST}")
     if write_error is not None:
         if relock_error is not None:
@@ -9892,6 +9892,17 @@ def tui_center(stdscr, y, text, attr=0):
     tui_write(stdscr, y, max(0, (width - len(text)) // 2), text, attr)
 
 
+def recommendation_row_widths(right_width, natural_title_width):
+    title_width = min(natural_title_width, max(16, int(right_width * 0.52)))
+    return title_width, max(4, right_width - title_width - 12)
+
+
+def tui_footer(width):
+    if width >= 100:
+        return "↑↓ Move · ←→ Tune · Space · X Exp · I Host · C Cluster · B Bench · P Sudo · Enter Review · ? Help"
+    return "↑↓ ←→ Space · X Exp · I Host · C Cluster · B Bench · P Sudo · Enter · ?"
+
+
 def ansi_color_attrs(curses, art_sets):
     if not curses.has_colors() or curses.COLORS < 256:
         return {}
@@ -9985,11 +9996,18 @@ def adjust_setting(args, key, direction):
     try:
         index = values.index(current)
     except ValueError:
-        numeric = [value for value in values if isinstance(value, int)]
         try:
-            index = values.index(min(numeric, key=lambda value: abs(float(value) - float(current))))
+            current_numeric = float(str(current).removesuffix("%"))
         except (TypeError, ValueError):
             index = 0
+        else:
+            numeric = []
+            for value in values:
+                try:
+                    numeric.append((value, float(str(value).removesuffix("%"))))
+                except (TypeError, ValueError):
+                    pass
+            index = values.index(min(numeric, key=lambda pair: abs(pair[1] - current_numeric))[0]) if numeric else 0
     setattr(args, attr, values[(index + direction) % len(values)])
     return True
 
@@ -10885,8 +10903,7 @@ def tui_loop(stdscr, args, specs, ssh_targets, scan_status=None):
         tui_write(stdscr, body_y, count_x, count_text, curses.A_BOLD | accent)
 
         natural_title_width = max(len(spec["title"]) for spec in specs)
-        title_width = min(natural_title_width, max(16, int(right_width * 0.52)))
-        value_width = right_width - title_width - 11
+        title_width, value_width = recommendation_row_widths(right_width, natural_title_width)
         tui_write(stdscr, body_y + 1, right_x, "Use  Recommendation", muted)
         tui_write(stdscr, body_y + 1, right_x + right_width - 5, "Value", muted)
         for index, spec in enumerate(specs):
@@ -10949,9 +10966,7 @@ def tui_loop(stdscr, args, specs, ssh_targets, scan_status=None):
                 effect_lines = write_labeled(stdscr, benefit_y + benefit_lines, right_x, "Effect", target_effect_tag(spec["key"]), right_width, curses.A_BOLD | accent, limit=detail_limit)
             write_labeled(stdscr, benefit_y + benefit_lines + effect_lines, right_x, "Trade-off", spec["tradeoff"], right_width, curses.A_BOLD | warn, limit=detail_limit)
 
-        footer = "↑↓ Move · ←→ Tune · Space · X Exp · I Host · C Cluster · B Bench · P Sudo · Enter Review · ? Help"
-        if width < 100:
-            footer = "↑↓ Move · ←→ Tune · Space · X Exp · B Bench · Enter Review · ? Help"
+        footer = tui_footer(width)
         if notice["text"] and time.monotonic() < notice["until"]:
             notice_attr = attrs["error"] if notice["error"] else attrs["good"]
             tui_center(stdscr, height - 2, ellipsize(notice["text"], width - 8), notice_attr | curses.A_BOLD)

@@ -5311,6 +5311,22 @@ yes
         self.assertTrue(by_key["cpu"]["tradeoff"])
         self.assertIn("dashboard", by_key)
 
+    def test_recommendation_rows_fit_their_column_width(self):
+        for right_width in (38, 44, 54):
+            title_width, value_width = mod.recommendation_row_widths(right_width, 80)
+            row_width = 12 + title_width + value_width
+            self.assertLessEqual(row_width, right_width)
+            self.assertGreaterEqual(value_width, 4)
+
+    def test_compact_tui_footer_keeps_host_cluster_and_sudo_discoverable(self):
+        compact = mod.tui_footer(76)
+        self.assertLessEqual(len(compact), 75)
+        for token in ("I Host", "C Cluster", "B Bench", "P Sudo"):
+            self.assertIn(token, compact)
+        full = mod.tui_footer(100)
+        self.assertLessEqual(len(full), 99)
+        self.assertIn("Enter Review", full)
+
     def test_square_art_aspect_matches_terminal_cells(self):
         for art in (mod.WHITEMAGE_ART_MINI, mod.WHITEMAGE_ART_MEDIUM):
             width = max(len(row) for row in art)
@@ -5353,6 +5369,12 @@ yes
         mod.adjust_setting(args, "storage", 1)
         self.assertEqual(args.readahead, 16384)
         self.assertFalse(mod.adjust_setting(args, "headless", 1))
+        args.power_limit = "72%"
+        mod.adjust_setting(args, "power", 1)
+        self.assertEqual(args.power_limit, "75%")
+        args.cppc_epp = "33"
+        mod.adjust_setting(args, "cppcepp", 1)
+        self.assertEqual(args.cppc_epp, "128")
 
     def test_dashboard_availability_tracks_live_service_mode(self):
         args = self.wizard_args(services="basic")
@@ -5748,6 +5770,27 @@ yes
             with mock.patch.object(mod, "DISPLAY_REQUEST", request), mock.patch.object(mod, "run_change", side_effect=record), mock.patch.object(mod, "write_bytes_change", side_effect=create):
                 mod.write_display_request(b"payload", False)
         self.assertEqual(calls, [["chattr", "+i", str(request)]])
+
+    def test_display_dry_run_chattr_plan_matches_file_state(self):
+        def calls_for(existing, immutable):
+            calls = []
+            def record(cmd, *args, **kwargs):
+                calls.append(cmd)
+                return types.SimpleNamespace(returncode=0)
+            with tempfile.TemporaryDirectory() as tmp:
+                request = Path(tmp) / "request"
+                if existing:
+                    request.write_bytes(b"old")
+                with mock.patch.object(mod, "DISPLAY_REQUEST", request), mock.patch.object(mod, "display_request_immutable", return_value=immutable), mock.patch.object(mod, "run_change", side_effect=record), mock.patch.object(mod, "write_bytes_change"):
+                    mod.write_display_request(b"payload", True)
+            return calls
+
+        immutable_calls = calls_for(True, True)
+        self.assertEqual([call[:2] for call in immutable_calls], [["chattr", "-i"], ["chattr", "+i"]])
+        self.assertEqual(calls_for(True, False), [])
+        new_calls = calls_for(False, None)
+        self.assertEqual(len(new_calls), 1)
+        self.assertEqual(new_calls[0][:2], ["chattr", "+i"])
 
     def test_remote_undo_argv_uses_sudo_only_for_real_undo(self):
         args = self.wizard_args(dry_run=True)
