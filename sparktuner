@@ -11092,7 +11092,7 @@ def tui_loop(stdscr, args, specs, ssh_targets, scan_status=None):
         body_y = top + header_height
 
         tui_center(stdscr, top, f"{BRAND_NAME}  v{VERSION}", curses.A_BOLD | accent)
-        tui_center(stdscr, top + 1, f"{BRAND_BYLINE}  ·  x.com/0xWhiteMage  ·  KearugaLabs", secondary)
+        tui_center(stdscr, top + 1, f"{BRAND_BYLINE}  ·  x.com/0xWhiteMage  ·  Kearuga Labs", secondary)
         rule_width = min(width - 8, 72)
         tui_center(stdscr, top + 2, "─" * rule_width, muted)
 
