@@ -128,10 +128,10 @@ MANAGED_UNITS = {
 
 SETUP = ["time", "cpu", "gpu", "memory", "storage", "display", "headless", "services"]
 INTERACTIVE_SETUP = ["time", "cpu", "gpu", "memory", "oom", "storage", "display", "headless", "services"]
-EXPERIMENTAL_TARGETS = ["thp", "driver", "cppc", "power", "macgpu", "macpower", "amdpower", "amdpowercap", "amdmem", "linuxpower", "intelpowercap"]
-TUI_TARGET_ORDER = ["time", "cpu", "gpu", "memory", "thp", "oom", "storage", "display", "headless", "services", "persistence", "driver", "cppc", "power", "macgpu", "macpower", "macheadless", "amdpower", "amdpowercap", "amdmem", "linuxpower", "intelpowercap"]
+EXPERIMENTAL_TARGETS = ["thp", "driver", "cppc", "cppcepp", "power", "macgpu", "macpower", "amdpower", "amdpowercap", "amdmem", "linuxpower", "intelpowercap"]
+TUI_TARGET_ORDER = ["time", "cpu", "gpu", "memory", "thp", "oom", "storage", "display", "headless", "services", "persistence", "driver", "cppc", "cppcepp", "power", "macgpu", "macpower", "macheadless", "amdpower", "amdpowercap", "amdmem", "linuxpower", "intelpowercap"]
 CORE = ["time", "cpu", "gpu", "memory", "storage", "display"]
-SIMPLE_TWEAKS = {"time", "cpu", "gpu", "memory", "thp", "oom", "storage", "display", "headless", "services", "firmware", "docker", "wifi", "persistence", "kdump", "protect", "driver", "cppc", "power", "macgpu", "macpower", "macheadless", "amdpower", "amdpowercap", "amdmem", "linuxpower", "intelpowercap"}
+SIMPLE_TWEAKS = {"time", "cpu", "gpu", "memory", "thp", "oom", "storage", "display", "headless", "services", "firmware", "docker", "wifi", "persistence", "kdump", "protect", "driver", "cppc", "cppcepp", "power", "macgpu", "macpower", "macheadless", "amdpower", "amdpowercap", "amdmem", "linuxpower", "intelpowercap"}
 ALIASES = {
     "time-sync": "time",
     "gpu-clock-cap": "gpu",
@@ -1428,10 +1428,10 @@ def hardware_kind(refresh=False):
     return kind
 
 
-GB10_ONLY_TARGETS = {"time", "cpu", "memory", "oom", "display", "driver", "cppc", "firmware"}
+GB10_ONLY_TARGETS = {"time", "cpu", "memory", "oom", "display", "driver", "cppc", "cppcepp", "firmware"}
 APPLE_ONLY_TARGETS = {"macgpu", "macpower", "macheadless"}
 LINUX_ONLY_TARGETS = {
-    "time", "cpu", "gpu", "memory", "thp", "oom", "storage", "display", "headless", "services", "firmware", "docker", "wifi", "persistence", "kdump", "protect", "driver", "cppc", "power", "amdpower", "amdpowercap", "amdmem", "linuxpower", "intelpowercap",
+    "time", "cpu", "gpu", "memory", "thp", "oom", "storage", "display", "headless", "services", "firmware", "docker", "wifi", "persistence", "kdump", "protect", "driver", "cppc", "cppcepp", "power", "amdpower", "amdpowercap", "amdmem", "linuxpower", "intelpowercap",
 }
 PCIE_SETUP = ["storage", "persistence", "headless", "services"]
 LINUX_GENERIC_SETUP = ["storage"]
@@ -1899,6 +1899,7 @@ SSH_PROBE_SCRIPT = (
     "for f in /sys/class/drm/card[0-9]*/device/power_dpm_force_performance_level; do if [ -r \"$f\" ]; then echo \"amd-dpm:$f\"; fi; done; "
     "for d in /sys/class/drm/card[0-9]*/device; do if [ -r \"$d/vendor\" ] && [ \"$(cat \"$d/vendor\" 2>/dev/null)\" = 0x1002 ]; then echo amd-gpu:yes; pci=$(sed -n \"s/^PCI_ID=.*://p\" \"$d/uevent\" 2>/dev/null | head -n 1); vram=$(cat \"$d/mem_info_vram_total\" 2>/dev/null); gtt=$(cat \"$d/mem_info_gtt_total\" 2>/dev/null); apu=no; for label in \"$d\"/hwmon/hwmon*/in*_label; do if [ -r \"$label\" ] && [ \"$(cat \"$label\" 2>/dev/null)\" = vddnb ]; then apu=yes; fi; done; echo \"amd-device:${pci:-unknown}:${vram}:${gtt}:${apu}\"; fi; done; "
     "for d in /sys/bus/pci/devices/*; do if [ -r \"$d/vendor\" ] && [ \"$(cat \"$d/vendor\" 2>/dev/null)\" = 0x8086 ]; then for f in \"$d\"/hwmon/hwmon*/power1_max; do if [ -r \"$f\" ] && [ -r \"${f%power1_max}power1_rated_max\" ]; then echo intel-powercap:yes; fi; done; fi; done; "
+    "cppcauto=$(cat /sys/module/cppc_cpufreq/parameters/auto_sel_mode 2>/dev/null); case \"$cppcauto\" in Y|y|1|true|enabled|performance|balance_performance|balance-performance|default_epp) eppok=no; eppbad=no; for f in /sys/devices/system/cpu/cpu[0-9]*/acpi_cppc/energy_perf; do if [ -e \"$f\" ]; then eppok=yes; if [ ! -r \"$f\" ]; then eppbad=yes; fi; fi; done; if [ \"$eppok\" = yes ] && [ \"$eppbad\" = no ]; then echo cppc-epp:yes; fi;; esac; "
     'for d in /sys/class/drm/card[0-9]*/device; do if [ -r "$d/vendor" ] && [ "$(cat "$d/vendor" 2>/dev/null)" = 0x1002 ]; then for f in "$d"/hwmon/hwmon*/power1_cap; do if [ -r "$f" ] && [ -r "${f}_default" ] && [ -r "${f}_min" ] && [ -r "${f}_max" ]; then cap=$(cat "$f" 2>/dev/null); def=$(cat "${f}_default" 2>/dev/null); min=$(cat "${f}_min" 2>/dev/null); max=$(cat "${f}_max" 2>/dev/null); case "$cap" in ""|*[!0-9]*) continue;; esac; case "$def" in ""|*[!0-9]*) continue;; esac; case "$min" in ""|*[!0-9]*) continue;; esac; case "$max" in ""|*[!0-9]*) continue;; esac; if [ "$def" -gt 0 ] && [ "$max" -gt 0 ]; then echo "amd-cap:$f"; fi; fi; done; fi; done; if [ -e /sys/module/ttm/parameters/pages_limit ]; then echo ttm-pages:yes; fi; '
     "if command -v omarchy >/dev/null 2>&1 || [ -x \"$HOME/.local/share/omarchy/bin/omarchy\" ] || [ -x \"$HOME/.local/share/omarchy/omarchy\" ]; then echo omarchy:yes; fi; if command -v powerprofilesctl >/dev/null 2>&1; then pp=$(powerprofilesctl get 2>/dev/null); case \"$pp\" in performance|balanced|power-saver) echo powerprofiles:yes;; esac; fi; if command -v systemctl >/dev/null 2>&1; then for unit in tuned.service auto-cpufreq.service tlp.service; do if systemctl is-active --quiet \"$unit\" 2>/dev/null; then echo \"power-policy-conflict:$unit\"; fi; done; nvunit=$(systemctl list-unit-files nvidia-persistenced.service --no-legend 2>/dev/null); case \"$nvunit\" in *nvidia-persistenced.service*) echo nvidia-persistence:yes;; esac; fi; "
     "if [ \"$(uname -s)\" = Darwin ]; then if sysctl -n iogpu.wired_limit_mb >/dev/null 2>&1; then echo iogpu-wired:yes; fi; if command -v pmset >/dev/null 2>&1; then echo pmset:yes; pmset -g cap 2>/dev/null | while read -r cap rest; do case \"$cap\" in sleep) echo \"mac-cap-$cap:yes\";; esac; done; fi; fi; "
@@ -1959,7 +1960,7 @@ def ssh_probe_host(host, connect_timeout=4, password=None, strict_known=False, j
     raw_hardware = " ".join(line.strip() for line in hardware_lines if line.strip())
     raw_lower = raw_hardware.lower()
     hardware_parts = []
-    capability_prefixes = ("memtotal-kib:", "boot-id:", "amd-dpm:", "amd-cap:", "amd-gpu:", "amd-device:", "ttm-pages:", "nv-powercap:", "nv-powercap-row:", "nv-clock:", "nv-clock-row:", "iogpu-wired:", "pmset:", "omarchy:", "powerprofiles:", "power-policy-conflict:", "nvidia-persistence:", "intel-powercap:", "mac-cap-sleep:")
+    capability_prefixes = ("memtotal-kib:", "boot-id:", "amd-dpm:", "amd-cap:", "amd-gpu:", "amd-device:", "ttm-pages:", "nv-powercap:", "nv-powercap-row:", "nv-clock:", "nv-clock-row:", "iogpu-wired:", "pmset:", "omarchy:", "powerprofiles:", "power-policy-conflict:", "nvidia-persistence:", "intel-powercap:", "cppc-epp:", "mac-cap-sleep:")
     for line in hardware_lines:
         stripped = line.strip()
         if not stripped or stripped == "--HARDWARE--" or stripped.startswith(capability_prefixes):
@@ -2007,6 +2008,7 @@ def ssh_probe_host(host, connect_timeout=4, password=None, strict_known=False, j
     power_policy_conflicts = [line.strip().split(":", 1)[1] for line in hardware_lines if line.strip().startswith("power-policy-conflict:")]
     nv_persistence = "nvidia-persistence:yes" in raw_lower
     intel_powercap = "intel-powercap:yes" in raw_lower
+    cppc_epp = "cppc-epp:yes" in raw_lower
     powercap_rows = [line.strip().split(":", 1)[1] for line in hardware_lines if line.strip().lower().startswith("nv-powercap-row:")]
     clock_rows = [line.strip().split(":", 1)[1] for line in hardware_lines if line.strip().lower().startswith("nv-clock-row:")]
     nvidia_gpu_count = sum(1 for line in hardware_lines if line.strip().lower().startswith("nvidia-gpu:"))
@@ -2042,6 +2044,7 @@ def ssh_probe_host(host, connect_timeout=4, password=None, strict_known=False, j
         "powerprofiles": powerprofiles,
         "power_policy_conflicts": power_policy_conflicts,
         "intel_powercap": intel_powercap,
+        "cppc_epp": cppc_epp,
         "memtotal_kib": memtotal_kib,
         "error": "",
     }
@@ -2283,6 +2286,7 @@ def remote_argv(remote_path, targets, args, streaming=False, sudo_password=False
     argv.extend(["--gpu", str(args.gpu), "--cpu", str(args.cpu), "--governor", args.governor])
     argv.extend(["--thp-mode", str(getattr(args, "thp_mode", "never"))])
     argv.extend(["--power-limit", str(getattr(args, "power_limit", "90%"))])
+    argv.extend(["--cppc-epp", str(getattr(args, "cppc_epp", "1"))])
     argv.extend(["--mac-gpu-limit", str(getattr(args, "mac_gpu_limit", "80%"))])
     argv.extend(["--mac-power", str(getattr(args, "mac_power", "high"))])
     argv.extend(["--amd-power", str(getattr(args, "amd_power", "high"))])
@@ -2290,6 +2294,7 @@ def remote_argv(remote_path, targets, args, streaming=False, sudo_password=False
     argv.extend(["--amd-device", str(getattr(args, "amd_device", "all"))])
     argv.extend(["--amd-memory-limit", str(getattr(args, "amd_memory_limit", "65%"))])
     argv.extend(["--linux-power", str(getattr(args, "linux_power", "performance"))])
+    argv.extend(["--wifi-power", str(getattr(args, "wifi_power", "off"))])
     argv.extend(["--intel-power-cap", str(getattr(args, "intel_power_cap", "90%"))])
     argv.extend(["--intel-device", str(getattr(args, "intel_device", "all"))])
     if getattr(args, "gpu_index", None):
@@ -2916,6 +2921,8 @@ def cluster_greenlight(infos, args, require_sudo_nopasswd=False, targets=None):
             reasons.append("power-profiles-daemon interface not detected")
         if "intelpowercap" in (targets or []) and not info.get("intel_powercap"):
             reasons.append("Intel xe power1_max/power1_rated_max interface not detected")
+        if "cppcepp" in (targets or []) and not info.get("cppc_epp"):
+            reasons.append("active CPPC autonomous energy_perf interface not detected")
         if "macgpu" in (targets or []) and not info.get("mac_wired"):
             reasons.append("macOS GPU wired-memory sysctl not detected")
         if "macpower" in (targets or []) and not info.get("mac_pmset"):
@@ -3230,6 +3237,8 @@ def validate_tune_options(args):
     if normalized_intel_device_selector(getattr(args, "intel_device", "all")) is None:
         raise SystemExit("error: --intel-device must be all or comma-separated PCI addresses such as 0000:03:00.0 or 03:00.0")
     parse_linux_power(getattr(args, "linux_power", "performance"))
+    parse_wifi_power(getattr(args, "wifi_power", "off"))
+    parse_cppc_epp_value(getattr(args, "cppc_epp", "1"))
     if getattr(args, "coherent_mode", None) not in {None, "numa", "driver"}:
         raise SystemExit("error: --coherent-mode must be numa or driver")
     if "driver" in getattr(args, "targets", []) and not getattr(args, "coherent_mode", None):
@@ -6997,6 +7006,72 @@ def cppc_conf_content():
     )
 
 
+def parse_cppc_epp_value(value):
+    text = str("1" if value is None else value).strip().lower().replace("-", "_")
+    named = {"performance": 0, "balanced": 128, "balance_performance": 128, "efficiency": 255, "energy_efficiency": 255}
+    if text in named:
+        return named[text]
+    if not re.fullmatch(r"\d+", text):
+        raise SystemExit("error: --cppc-epp must be an integer 0-255, performance, balanced, or efficiency")
+    value_int = int(text)
+    if not 0 <= value_int <= 255:
+        raise SystemExit("error: --cppc-epp must be between 0 (performance) and 255 (energy efficiency)")
+    return value_int
+
+
+def cppc_epp_paths(cpu_root=Path("/sys/devices/system/cpu")):
+    try:
+        paths = [path for path in cpu_root.glob("cpu[0-9]*/acpi_cppc/energy_perf") if path.exists()]
+    except OSError:
+        return []
+    return sorted(paths, key=cpu_numbered_path_key)
+
+
+def cppc_epp_rows(cpu_root=Path("/sys/devices/system/cpu")):
+    return [{"path": path, "value": sysfs_int(path)} for path in cppc_epp_paths(cpu_root)]
+
+
+def cppc_auto_selection_enabled(mode=None):
+    text = str(cppc_mode() if mode is None else mode or "").strip().lower()
+    return text in {"y", "yes", "1", "true", "on", "enabled", "performance", "balance_performance", "balance-performance", "default_epp"}
+
+
+def cppc_epp_available():
+    return bool(cppc_epp_paths()) and cppc_auto_selection_enabled()
+
+
+def apply_cppc_epp(dry_run, state, args):
+    target = parse_cppc_epp_value(getattr(args, "cppc_epp", "1"))
+    rows = cppc_epp_rows()
+    if not rows:
+        if dry_run:
+            print(f"+ write /sys/devices/system/cpu/cpu*/acpi_cppc/energy_perf to {target}")
+            print("note: GB10 CPPC energy preference is runtime-only and normally resets at reboot")
+            return True
+        raise SystemExit("error: no ACPI CPPC energy_perf sysfs controls were detected")
+    if not cppc_auto_selection_enabled():
+        if dry_run:
+            print("warning: CPPC autonomous selection is not active; apply cppc and reboot before expecting energy_perf to control frequency")
+        else:
+            raise SystemExit("error: CPPC autonomous selection is not active; apply cppc, reboot, then apply cppcepp")
+    unreadable = [str(row["path"]) for row in rows if row.get("value") is None or not 0 <= int(row["value"]) <= 255]
+    if unreadable and not dry_run:
+        raise SystemExit("error: could not read every CPPC energy_perf value needed for rollback: " + ", ".join(unreadable))
+    if rows and all(row.get("value") == target for row in rows):
+        print("skip cppcepp: CPPC energy preference already matches the requested value")
+        return False
+    originals = {str(row["path"]): int(row["value"]) for row in rows if row.get("value") is not None}
+    remember_original_mapping(state, "cppc_epp_values", originals)
+    for row in rows:
+        write_change(row["path"], str(target) + "\n", dry_run)
+        if not dry_run:
+            actual = sysfs_int(row["path"])
+            if actual != target:
+                print(f"warning: {row['path']} reported {actual!r} after writing {target}; firmware or the kernel may clamp/reject CPPC energy preference values")
+    print("note: GB10 CPPC energy preference is immediate but runtime-only; higher values can reduce CPU/inference responsiveness, so benchmark before keeping it")
+    return True
+
+
 def regenerate_initramfs(state, path, dry_run):
     command = initramfs_regen_command()
     if not command and not dry_run:
@@ -7453,8 +7528,29 @@ def wifi_interfaces():
     return interfaces
 
 
-def wifi_powersave_text():
-    return "# Managed by systemoptimiser. Remove with: systemoptimiser undo wifi\n[connection]\nwifi.powersave = 2\n"
+def parse_wifi_power(value):
+    text = str(value or "off").strip().lower()
+    if text in {"on", "enable", "enabled"}:
+        return "on"
+    if text in {"off", "disable", "disabled"}:
+        return "off"
+    raise SystemExit("error: --wifi-power must be on or off")
+
+
+def wifi_powersave_text(mode="off"):
+    value = 3 if parse_wifi_power(mode) == "on" else 2
+    return f"# Managed by systemoptimiser. Remove with: systemoptimiser undo wifi\n[connection]\nwifi.powersave = {value}\n"
+
+
+def wifi_power_mode(path=WIFI_POWERSAVE_CONF):
+    try:
+        text = Path(path).read_text(errors="ignore")
+    except OSError:
+        return "absent"
+    match = re.search(r"(?im)^\s*wifi\.powersave\s*=\s*([0-3])\s*$", text)
+    if not match:
+        return "unknown"
+    return {"0": "default", "1": "ignore", "2": "off", "3": "on"}.get(match.group(1), "unknown")
 
 
 def reapply_wifi_interfaces(dry_run):
@@ -7465,19 +7561,24 @@ def reapply_wifi_interfaces(dry_run):
         run_change(["nmcli", "device", "reapply", interface], dry_run, check=False)
 
 
-def apply_wifi(dry_run, state):
+def apply_wifi(dry_run, state, args=None):
+    mode = parse_wifi_power(getattr(args, "wifi_power", "off"))
     interfaces = wifi_interfaces()
     if not interfaces and not dry_run:
         print("skip Wi-Fi power-save tuning: no NetworkManager Wi-Fi interface detected")
         return False
-    desired = wifi_powersave_text()
+    desired = wifi_powersave_text(mode)
     remember_file_original(state, WIFI_POWERSAVE_CONF)
     if managed_text_file_matches(WIFI_POWERSAVE_CONF, desired):
         print("skip Wi-Fi power-save tuning: managed NetworkManager configuration already matches")
         return False
     write_change(WIFI_POWERSAVE_CONF, desired, dry_run)
     reapply_wifi_interfaces(dry_run)
-    print("note: Wi-Fi power saving is disabled and NetworkManager reapplication was attempted; reconnect Wi-Fi or reboot if it does not apply immediately")
+    state_text = "enabled" if mode == "on" else "disabled"
+    consequence = "can reduce idle power but may add latency or reduce throughput" if mode == "on" else "favours latency/throughput over idle power"
+    action_text = "would be" if dry_run else "is"
+    reapply_text = "would be attempted" if dry_run else "was attempted"
+    print(f"note: Wi-Fi power saving {action_text} {state_text} and NetworkManager reapplication {reapply_text}; reconnect Wi-Fi or reboot if it does not apply immediately; this {consequence}")
     return True
 
 
@@ -8527,6 +8628,8 @@ def review_messages(targets, args, cluster_mode=False):
         warning("linuxpower changes system-wide power/thermal/battery behaviour and desktop policy may retake ownership")
     if "intelpowercap" in targets:
         warning("intelpowercap can sharply reduce prompt/generation speed if set too low; it normally resets at reboot/driver reload")
+    if "cppcepp" in targets:
+        warning("cppcepp can reduce CPU frequency/inference responsiveness at higher values; it normally resets at reboot")
     if "gpu" in targets and planned_hardware_kind(args) == "nvidia-pcie":
         warning("PCIe GPU clock ceilings persist across reboots through systemd until reset and remove burst boost")
     if "driver" in targets or "cppc" in targets:
@@ -9019,6 +9122,7 @@ def experimental_choice_specs(args):
             capabilities = {
                 "linuxpower": bool(remote_info.get("powerprofiles")) and not remote_info.get("omarchy") and not remote_info.get("power_policy_conflicts"),
                 "intelpowercap": bool(remote_info.get("intel_powercap")),
+                "cppcepp": bool(remote_info.get("cppc_epp")),
                 "amd_power": bool(remote_info.get("amd_power") and remote_info.get("amd_integrated")),
                 "amd_powercap": bool(remote_info.get("amd_powercap")),
                 "amdmem": bool(remote_info.get("amd_gpu") and remote_info.get("amd_ttm") and remote_info.get("amd_integrated")),
@@ -9030,6 +9134,7 @@ def experimental_choice_specs(args):
             capabilities = {
                 "linuxpower": platform.system() == "Linux" and bool(linux_power_profile()) and not omarchy_detected() and not active_power_policy_conflicts(),
                 "intelpowercap": platform.system() == "Linux" and bool(intel_power_cap_rows(intel_gpu_inventory())),
+                "cppcepp": platform.system() == "Linux" and cppc_epp_available(),
                 "amd_power": platform.system() == "Linux" and bool(amd_power_states()) and any(row.get("integrated_hint") for row in amd_rows),
                 "amd_powercap": bool(amd_power_cap_rows(amd_rows)),
                 "amdmem": bool(amd_rows and AMD_TTM_PARAM_PATH.exists() and any(row.get("integrated_hint") for row in amd_rows)),
@@ -9039,6 +9144,7 @@ def experimental_choice_specs(args):
         args._experimental_capabilities = (capability_key, capabilities)
     linuxpower_available = capabilities["linuxpower"]
     intelpowercap_available = capabilities["intelpowercap"]
+    cppcepp_available = capabilities["cppcepp"]
     amd_power_available = capabilities["amd_power"]
     amd_powercap_available = capabilities["amd_powercap"]
     amdmem_available = capabilities["amdmem"]
@@ -9063,12 +9169,23 @@ def experimental_choice_specs(args):
                 }
             )
         if macpower_available:
+            mac_mode = parse_mac_power(getattr(args, "mac_power", "high"))
+            mac_benefit = {
+                0: "Lets macOS balance sustained performance and energy use automatically",
+                1: "Reduces charger energy use, heat, and fan noise when idle or under load",
+                2: "High Power mode can dramatically improve sustained LLM throughput on supported Macs",
+            }[mac_mode]
+            mac_tradeoff = {
+                0: "No guaranteed maximum sustained performance; unsupported models may reject explicit modes",
+                1: "Can substantially reduce sustained LLM throughput; unsupported models may reject it",
+                2: "More heat, fan noise, and power use; unsupported models may reject it",
+            }[mac_mode]
             apple_specs.append(
                 {
                     "key": "macpower",
                     "title": "Mac Charger Power Mode",
-                    "benefit": "High Power mode can dramatically improve sustained LLM throughput on supported Macs",
-                    "tradeoff": "More heat, fan noise, and power use; unsupported models may reject it",
+                    "benefit": mac_benefit,
+                    "tradeoff": mac_tradeoff,
                     "question": f"Set charger power mode to {getattr(args, 'mac_power', 'high')} (battery unchanged)?",
                     "value": str(getattr(args, "mac_power", "high")),
                     "default": False,
@@ -9108,13 +9225,40 @@ def experimental_choice_specs(args):
     else:
         chosen = []
     linux_kind = kind in {"gb10", "nvidia-pcie", "linux-generic"}
+    if kind == "gb10" and cppcepp_available:
+        chosen.append(
+            {
+                "key": "cppcepp",
+                "title": "GB10 CPPC Energy Preference",
+                "benefit": "Lets autonomous CPPC prefer energy-efficient CPU frequencies, especially at idle or light load",
+                "tradeoff": "Higher values can reduce CPU/inference responsiveness; runtime-only and depends on active autonomous CPPC",
+                "question": f"Set GB10 CPPC energy_perf to {getattr(args, 'cppc_epp', '1')} until reboot?",
+                "value": str(getattr(args, "cppc_epp", "1")),
+                "default": False,
+                "experimental": True,
+                "evidence": "NVIDIA kernel patches expose energy_perf as a performance/energy-saving preference; independent idle-power measurements are still limited",
+                "short_evidence": "vendor mechanism, limited measurement",
+                "risk": "Immediate CPU frequency-policy change; rollback restores recorded per-CPU values but reboot also resets them",
+            }
+        )
     if linux_kind and linuxpower_available:
+        linux_mode = parse_linux_power(getattr(args, "linux_power", "performance"))
+        linux_benefit = {
+            "power-saver": "Reduces CPU/platform energy use, heat, and fan noise when idle or under load",
+            "balanced": "Keeps distribution-managed dynamic performance/energy balance",
+            "performance": "Can avoid severe prompt/generation slowdowns caused by power-saver CPU/platform policy",
+        }[linux_mode]
+        linux_tradeoff = {
+            "power-saver": "Can severely reduce prompt/generation speed; desktop/OS policy may retake ownership",
+            "balanced": "Does not guarantee maximum inference performance; desktop/OS policy may retake ownership",
+            "performance": "More power, heat, fan noise, and battery drain; desktop/OS policy may retake ownership",
+        }[linux_mode]
         chosen.append(
             {
                 "key": "linuxpower",
                 "title": "Linux Power Profile",
-                "benefit": "Can avoid severe prompt/generation slowdowns caused by power-saver CPU/platform policy",
-                "tradeoff": "More power, heat, fan noise, and battery drain; desktop/OS policy may retake ownership",
+                "benefit": linux_benefit,
+                "tradeoff": linux_tradeoff,
                 "question": f"Set power-profiles-daemon to {getattr(args, 'linux_power', 'performance')}?",
                 "value": str(getattr(args, "linux_power", "performance")),
                 "default": False,
@@ -9141,12 +9285,23 @@ def experimental_choice_specs(args):
             }
         )
     if linux_kind and amd_power_available:
+        amd_mode = parse_amd_power(getattr(args, "amd_power", "high"))
+        amd_benefit = {
+            "auto": "Restores driver-managed dynamic clocks/power for idle energy savings",
+            "low": "Forces lower GPU clocks/power to reduce energy, heat, and fan noise",
+            "high": "Can roughly double generation throughput on affected Strix Point iGPU systems",
+        }[amd_mode]
+        amd_tradeoff = {
+            "auto": "May reproduce the low fabric-clock slowdown seen on affected Strix Point systems",
+            "low": "Can sharply reduce inference speed even when the workload needs more performance",
+            "high": "Forces clocks/power high; more heat, fan noise, idle power, and battery drain",
+        }[amd_mode]
         chosen.append(
             {
                 "key": "amdpower",
                 "title": "AMD GPU Performance Level",
-                "benefit": "Can roughly double generation throughput on affected Strix Point iGPU systems",
-                "tradeoff": "Forces clocks/power high; more heat, fan noise, idle power, and battery drain",
+                "benefit": amd_benefit,
+                "tradeoff": amd_tradeoff,
                 "question": f"Set AMD GPU power_dpm_force_performance_level to {getattr(args, 'amd_power', 'high')} until reboot?",
                 "value": str(getattr(args, "amd_power", "high")),
                 "default": False,
@@ -9234,7 +9389,7 @@ def wizard_customise_value(args, key):
         raise SystemExit("aborted") from None
     if not entered or entered == current:
         return
-    old = (args.cpu, args.gpu, args.min_free_mb, args.watermark, getattr(args, "oom_policy", "backstop"), getattr(args, "oom_term_mib", None), getattr(args, "oom_kill_mib", None), args.display, args.services, getattr(args, "power_limit", "90%"), getattr(args, "thp_mode", "never"), getattr(args, "mac_gpu_limit", "80%"), getattr(args, "mac_power", "high"), getattr(args, "amd_power", "high"), getattr(args, "amd_power_cap", "90%"), getattr(args, "amd_memory_limit", "65%"), getattr(args, "linux_power", "performance"), getattr(args, "intel_power_cap", "90%"))
+    old = (args.cpu, args.gpu, args.min_free_mb, args.watermark, getattr(args, "oom_policy", "backstop"), getattr(args, "oom_term_mib", None), getattr(args, "oom_kill_mib", None), args.display, args.services, getattr(args, "power_limit", "90%"), getattr(args, "thp_mode", "never"), getattr(args, "mac_gpu_limit", "80%"), getattr(args, "mac_power", "high"), getattr(args, "amd_power", "high"), getattr(args, "amd_power_cap", "90%"), getattr(args, "amd_memory_limit", "65%"), getattr(args, "linux_power", "performance"), getattr(args, "intel_power_cap", "90%"), getattr(args, "cppc_epp", "1"))
     try:
         if key in {"cpu", "gpu"}:
             value = entered.lower()
@@ -9314,8 +9469,11 @@ def wizard_customise_value(args, key):
         elif key == "intelpowercap":
             parse_intel_power_cap_value(entered)
             args.intel_power_cap = entered
+        elif key == "cppcepp":
+            parse_cppc_epp_value(entered)
+            args.cppc_epp = entered
     except (ValueError, SystemExit) as exc:
-        args.cpu, args.gpu, args.min_free_mb, args.watermark, args.oom_policy, args.oom_term_mib, args.oom_kill_mib, args.display, args.services, args.power_limit, args.thp_mode, args.mac_gpu_limit, args.mac_power, args.amd_power, args.amd_power_cap, args.amd_memory_limit, args.linux_power, args.intel_power_cap = old
+        args.cpu, args.gpu, args.min_free_mb, args.watermark, args.oom_policy, args.oom_term_mib, args.oom_kill_mib, args.display, args.services, args.power_limit, args.thp_mode, args.mac_gpu_limit, args.mac_power, args.amd_power, args.amd_power_cap, args.amd_memory_limit, args.linux_power, args.intel_power_cap, args.cppc_epp = old
         detail = str(exc).strip() or "invalid value"
         print(f"invalid value; keeping {current} ({detail})")
 
@@ -9611,6 +9769,7 @@ def short_value(spec, args, width=None):
         "services": args.services.capitalize() if getattr(args, "firmware_refresh_time", "06:00") == "vendor" else f"{args.services.capitalize()} · {args.firmware_refresh_time}",
         "driver": str(getattr(args, "coherent_mode", "numa")),
         "cppc": "auto_sel=1",
+        "cppcepp": str(getattr(args, "cppc_epp", "1")),
         "dashboard": "Off",
         "power": str(getattr(args, "power_limit", "90%")),
         "macgpu": str(getattr(args, "mac_gpu_limit", "80%")),
@@ -9646,6 +9805,7 @@ TUI_ADJUST_STEPS = {
     "amdpowercap": ("amd_power_cap", ["minimum", "75%", "80%", "85%", "90%", "95%", "default"]),
     "amdmem": ("amd_memory_limit", ["50%", "55%", "60%", "65%", "70%", "75%", "80%"]),
     "linuxpower": ("linux_power", ["power-saver", "balanced", "performance"]),
+    "cppcepp": ("cppc_epp", ["0", "1", "32", "128", "255"]),
     "intelpowercap": ("intel_power_cap", ["60%", "70%", "80%", "90%", "95%", "default"]),
 }
 
@@ -10101,6 +10261,7 @@ TARGET_EFFECT_TAGS = {
     "protect": "persists systemd resource-weight drop-ins",
     "driver": "persists /etc/modprobe.d config + initramfs; reboot to apply/undo",
     "cppc": "persists /etc/modprobe.d config + initramfs; reboot to apply/undo",
+    "cppcepp": "runtime only; normally resets at reboot",
     "power": "applies now + persists /etc/systemd/system/systemoptimiser-gpu-power.service at boot",
     "thp": "applies now + persists /etc/tmpfiles.d/sparktuner-thp.conf at boot",
     "oom": "persists /etc/default/earlyoom + memory watchdog/drop-in policy",
@@ -11202,6 +11363,13 @@ def validate_experiment_values(targets, args):
             raise SystemExit("error: no supported initramfs regeneration tool was found; cannot persist a cppc module option")
         if not args.dry_run or getattr(args, "strict_validation", False):
             refuse_unmanaged_modprobe_config(CPPC_CONF)
+    if "cppcepp" in targets:
+        parse_cppc_epp_value(getattr(args, "cppc_epp", "1"))
+        strict_check = not args.dry_run or getattr(args, "strict_validation", False)
+        if strict_check and not cppc_epp_rows():
+            raise SystemExit("error: no ACPI CPPC energy_perf sysfs controls were detected")
+        if strict_check and not cppc_auto_selection_enabled():
+            raise SystemExit("error: CPPC autonomous selection is not active; apply cppc, reboot, then apply cppcepp")
     if "intelpowercap" in targets:
         inventory = intel_gpu_inventory()
         rows = intel_power_cap_rows(inventory)
@@ -11350,7 +11518,7 @@ def _apply_targets_unlocked(targets, args):
                 elif target == "docker":
                     result = apply_docker(args.dry_run, state)
                 elif target == "wifi":
-                    result = apply_wifi(args.dry_run, state)
+                    result = apply_wifi(args.dry_run, state, args)
                 elif target == "persistence":
                     result = apply_persistence(args.dry_run, state)
                 elif target == "kdump":
@@ -11361,6 +11529,8 @@ def _apply_targets_unlocked(targets, args):
                     result = apply_driver(getattr(args, "coherent_mode", None), args.dry_run, state)
                 elif target == "cppc":
                     result = apply_cppc(args.dry_run, state)
+                elif target == "cppcepp":
+                    result = apply_cppc_epp(args.dry_run, state, args)
                 elif target == "firmware":
                     result = firmware_update(args.dry_run, assume_yes=getattr(args, "yes", False))
                 if result is False:
@@ -11926,6 +12096,23 @@ def network_topology():
     return {"classification": "unknown", "rows": rows, "rationale": "link is up but passive neighbour data cannot distinguish direct attachment from a quiet switch"}
 
 
+CONNECTX_HOTPLUG_RULE = Path("/lib/udev/rules.d/90-mtk-hotplug.rules")
+CONNECTX_HOTPLUG_HANDLER = Path("/opt/nvidia/dgx-spark-mlnx-hotplug/mtk-hotplug-handler.sh")
+
+
+def connectx_hotplug_installed():
+    return CONNECTX_HOTPLUG_RULE.exists() and CONNECTX_HOTPLUG_HANDLER.exists()
+
+
+def connectx_hotplug_text(rows):
+    installed = connectx_hotplug_installed()
+    if installed and not rows:
+        return "connectx power: hotplug support detected and no mlx5 interface is visible; this is consistent with the uncabled adapter being powered down (NVIDIA reports up to 18 W saved), but hardware absence/failure looks the same"
+    if installed:
+        return "connectx power: hotplug support detected; NVIDIA powers the adapter down only when the cable is absent, not while a cable remains plugged in"
+    return "connectx power: complete hotplug support not detected; current DGX OS releases can save up to 18 W automatically when the ConnectX-7 cable is absent"
+
+
 def network_topology_text(topology):
     rows = topology.get("rows", [])
     row_text = ", ".join(
@@ -11985,8 +12172,12 @@ def print_preflight(targets, args=None):
     if "headless" in targets:
         module, fan_units, fan_active = fan_control_state()
         print(f"preflight fan: module={'loaded' if module else 'absent'}; daemon={'active' if fan_active else 'inactive' if fan_units else 'absent'}")
-    if "cppc" in targets or "cpu" in targets:
+    if "cppc" in targets or "cpu" in targets or "cppcepp" in targets:
         print("preflight cppc: auto_sel_mode=" + (cppc_mode() or "unavailable"))
+    if "cppcepp" in targets:
+        rows = cppc_epp_rows()
+        values = sorted({str(row.get("value")) for row in rows})
+        print(f"preflight cppc energy_perf: controls={len(rows)}; current={','.join(values) if values else 'unavailable'}")
     if "thp" in targets:
         if (not THP_ENABLED_PATH.exists() or not THP_DEFRAG_PATH.exists()) and args is not None and (not getattr(args, "dry_run", False) or getattr(args, "strict_validation", False)):
             raise SystemExit("error: THP sysfs controls are unavailable; no targets were changed")
@@ -12211,6 +12402,9 @@ def print_status():
         print("cpu: cpufreq not available")
     if kind == "gb10":
         print("cppc: auto_sel_mode=" + (cppc_mode() or "unavailable"))
+        epp_rows = cppc_epp_rows()
+        epp_values = sorted({str(row.get("value")) for row in epp_rows})
+        print(f"cppc energy_perf: controls={len(epp_rows)}; current={','.join(epp_values) if epp_values else 'unavailable'}")
     if kind == "gb10":
         for key in ("vm.min_free_kbytes", "vm.watermark_scale_factor", "vm.watermark_boost_factor"):
             print(f"{key}: {probe(['sysctl', '-n', key]).stdout.strip() or 'unknown'}")
@@ -12257,7 +12451,8 @@ def print_status():
     docker_state = unit_state("docker.service") if unit_exists("docker.service") else {"enabled": "absent", "active": "absent"}
     print(f"docker: service={docker_state['enabled']}/{docker_state['active']}; config={'present' if DOCKER_DAEMON_JSON.exists() else 'absent'}")
     wifi = wifi_interfaces()
-    print("wifi: " + (",".join(wifi) + f"; powersave_config={'present' if WIFI_POWERSAVE_CONF.exists() else 'absent'}" if wifi else "no NetworkManager Wi-Fi interface detected"))
+    wifi_mode = wifi_power_mode()
+    print("wifi: " + (",".join(wifi) + f"; powersave={wifi_mode}" if wifi else "no NetworkManager Wi-Fi interface detected"))
     versions = firmware_versions()
     if versions:
         print("firmware: " + ", ".join(f"{key}={value}" for key, value in sorted(versions.items())))
@@ -12286,6 +12481,8 @@ def print_status():
             print("network note: only one mlx5 interface was detected; verify both ConnectX-7 rails are present when this is a cluster node")
     else:
         print("network: no mlx5/ConnectX interfaces detected")
+    if kind == "gb10":
+        print(connectx_hotplug_text(network_rows))
     tuners = competing_tuners()
     if tuners:
         print("tuners: " + ", ".join(tuners))
@@ -12524,6 +12721,36 @@ def print_numa_topology_guidance():
     print("  numa advisory: pin CPUs/memory/IRQ affinity per service rather than using a global system setting; measure tokens/s and latency because cross-node topology is platform-specific")
 
 
+def linux_idle_power_lines():
+    lines = []
+    wifi = wifi_interfaces()
+    if wifi:
+        mode = wifi_power_mode()
+        if mode == "on":
+            lines.append("NetworkManager Wi-Fi power saving is enabled; expect some latency/throughput trade-off")
+        elif mode == "off":
+            lines.append("managed Wi-Fi power saving is disabled; explicit `apply wifi --wifi-power on` can save idle power but may add latency or reduce throughput")
+        else:
+            lines.append("Wi-Fi power saving is not managed by this optimiser; explicit `apply wifi --wifi-power on` can enable it with a latency/throughput trade-off")
+    persistence = unit_state(PERSISTENCE_UNIT) if unit_exists(PERSISTENCE_UNIT) else {}
+    if persistence.get("active") == "active":
+        lines.append("NVIDIA persistence is active; it reduces repeated GPU initialisation latency at a small idle cost, while disabling it is usage-dependent and not automated")
+    if cppc_epp_paths():
+        values = sorted({str(row.get("value")) for row in cppc_epp_rows()})
+        if cppc_auto_selection_enabled():
+            lines.append(f"GB10 CPPC energy_perf is {','.join(values)}; explicit experimental `cppcepp` can prefer energy efficiency until reboot")
+        else:
+            lines.append("GB10 CPPC energy_perf exists but autonomous selection is inactive; the cppc boot experiment must be active before cppcepp is useful")
+    profile = linux_power_profile()
+    if profile == "performance":
+        lines.append("the Linux power profile is performance-oriented; explicit linuxpower can select balanced or power-saver, but power-saver can severely reduce inference speed")
+    elif profile in {"balanced", "power-saver"}:
+        lines.append(f"the Linux power profile is {profile}; verify inference latency/throughput rather than assuming lower watts mean better efficiency")
+    lines.append("GPU power caps and performance/power modes exposed by this optimiser primarily trade energy under load, not necessarily idle power; measure watts and tokens/s together")
+    lines.append("not automated: powertop auto-tune, PCIe ASPM/boot flags, USB autosuspend, disk spindown, or forcing ConnectX-7 off while cabled because device/access regressions are not safely universal")
+    return lines
+
+
 def print_linux_ai_guidance():
     snapshot = linux_power_snapshot()
     print("\nlinux power guidance:")
@@ -12553,6 +12780,9 @@ def print_linux_ai_guidance():
         print("  memory policy: " + memory_policy)
     print("  memory opportunities:")
     for line in linux_memory_opportunity_lines():
+        print("    - " + line)
+    print("  idle power opportunities:")
+    for line in linux_idle_power_lines():
         print("    - " + line)
     dmem = dmem_status()
     if dmem.get("controller"):
@@ -12657,7 +12887,7 @@ def print_apple_ai_guidance():
     if total:
         reserve = 8192 if total <= 65536 else 16384
         print(f"  memory headroom guidance: leave roughly {reserve // 1024} GiB or more for macOS/applications; measured default GPU ceilings vary from about 74% of 24 GB systems to about 90% of 512 GB systems")
-    print("  power: independent local-LLM measurements show large throughput losses in Low Power mode and major gains in High Power mode on supported Macs; measure plugged-in sustained runs")
+    print("  power: independent local-LLM measurements show large throughput losses in Low Power mode and major gains in High Power mode on supported Macs; explicit macpower low can reduce charger energy/heat/noise but can cost substantial throughput, so measure plugged-in sustained runs")
     print("  memory: raising iogpu.wired_limit_mb is a capacity unlock, not a speed tweak. It can keep larger models GPU-resident, but it takes memory from macOS/applications and resets at reboot; leave headroom and reload the inference server")
     print("  headless: macOS has no supported true headless mode and macheadless saves no memory because the graphical stack remains installed; explicit macheadless only configures vendor pmset sleep/network-wake/power-return behaviour, while FileVault/login and SSH access remain user-owned")
     print("  runtimes: Metal/MLX, llama.cpp, Ollama, LM Studio, and model-specific engines have different kernel/quantisation/speculative-decoding behaviour; engine choice is application-owned")
@@ -12683,6 +12913,7 @@ def print_pcie_ai_guidance(rows, cuda_version=None):
     if cuda_version:
         print("  cuda driver api: " + cuda_version)
     print("  stable: enable the NVIDIA persistence daemon when available; keep driver/CUDA capability visible before changing anything")
+    print("  idle power: persistence trades a small idle cost for lower repeated initialisation latency, while fixed clocks can increase idle power; power caps mainly trade energy under load, so measure actual watts before changing either")
     print("  baseline benchmark: use floating clocks, the board-default/maximum power limit, and `nvidia-smi dmon -s pcu` before comparing any cap or lock")
     print("  experimental: sweep one clock/power variable at a time in small steps; keep it only when tokens/s per watt, TTFT/TPOT, temperature, and stability all remain acceptable")
     print("  measurement: use before/after tokens/s plus `nvidia-smi dmon -s pcu` or equivalent power/clock/temperature logging; short burst benchmarks can hide sustained throttling")
@@ -12953,6 +13184,8 @@ def doctor(args):
         print("  no obvious issues detected")
     if topology.get("rows") or kind == "gb10":
         print("  network topology heuristic: " + network_topology_text(topology))
+    if kind == "gb10":
+        print("  " + connectx_hotplug_text(topology.get("rows", [])))
     if kind == "gb10" and not display_supported():
         print("  note: display EFI variables are absent; the display-memory tweak is unsupported on this firmware.")
     if platform.system() == "Linux":
@@ -13119,6 +13352,8 @@ def clear_completed_undo_originals(state, target):
         exact.add("linux_power_profile")
     elif target == "intelpowercap":
         exact.add("intel_power_caps")
+    elif target == "cppcepp":
+        exact.add("cppc_epp_values")
     elif target == "thp":
         exact.update({"thp_enabled", "thp_defrag"})
         exact.update(file_keys(THP_CONF))
@@ -13539,6 +13774,27 @@ def _undo_unlocked(args):
                 elif included is None:
                     regenerate_initramfs_portable({"originals": originals}, AMD_TTM_CONF, args.dry_run)
                 print("note: AMD TTM/GTT shared-memory setting restored; reboot required")
+            elif target == "cppcepp":
+                values = originals.get("cppc_epp_values", {})
+                if not isinstance(values, dict):
+                    raise RuntimeError("invalid recorded CPPC energy preference values")
+                cppc_epp_failures = []
+                for name, value in values.items():
+                    path = Path(str(name))
+                    if not re.fullmatch(r"/sys/devices/system/cpu/cpu\d+/acpi_cppc/energy_perf", str(path)) or not isinstance(value, int) or isinstance(value, bool) or not 0 <= value <= 255:
+                        cppc_epp_failures.append(f"{path}: invalid recorded energy preference")
+                        continue
+                    print(f"+ restore {path} to {value}")
+                    if not args.dry_run:
+                        try:
+                            path.write_text(str(value) + "\n")
+                            actual = sysfs_int(path)
+                            if actual != value:
+                                cppc_epp_failures.append(f"{path}: kernel reported {actual!r} after restoring {value}")
+                        except OSError as exc:
+                            cppc_epp_failures.append(f"{path}: {exc}")
+                if cppc_epp_failures:
+                    raise RuntimeError("CPPC energy-preference undo incomplete: " + "; ".join(cppc_epp_failures))
             elif target == "intelpowercap":
                 caps = originals.get("intel_power_caps", {})
                 if not isinstance(caps, dict):
@@ -13974,6 +14230,7 @@ def add_tune_options(parser):
     parser.add_argument("--firmware-refresh-time", default="06:00", help="fwupd metadata refresh time: HH:MM or vendor (default: 06:00)")
     parser.add_argument("--coherent-mode", choices=["numa", "driver"], default=None, help="coherent-memory mode for apply driver: numa, or driver to return to the stock driver default")
     parser.add_argument("--power-limit", default="90%", help="GPU power limit for apply power: watts or percent of the board default (default: 90%%)")
+    parser.add_argument("--cppc-epp", default="1", help="GB10 CPPC energy preference for apply cppcepp: 0-255, performance, balanced, or efficiency (default: 1, near-performance energy saving)")
     parser.add_argument("--mac-gpu-limit", default="80%", help="Apple Silicon GPU wired-memory limit for apply macgpu: MiB, percent, or default (default: 80%%)")
     parser.add_argument("--mac-power", default="high", help="Apple Silicon charger power mode for apply macpower: automatic, low, or high (default: high)")
     parser.add_argument("--amd-power", default="high", help="AMD GPU performance level for apply amdpower: auto, low, or high (default: high)")
@@ -13981,6 +14238,7 @@ def add_tune_options(parser):
     parser.add_argument("--amd-device", default="all", help="comma-separated AMD DRM card names such as card0,card1 for apply amdpower/amdpowercap (default: all)")
     parser.add_argument("--amd-memory-limit", default="65%", help="AMD TTM/GTT shared-memory ceiling for apply amdmem: percent of RAM or GiB (default: 65%%)")
     parser.add_argument("--linux-power", default="performance", help="Linux power profile for apply linuxpower: performance, balanced, or power-saver (default: performance)")
+    parser.add_argument("--wifi-power", choices=["off", "on"], default="off", help="NetworkManager Wi-Fi power saving for apply wifi: off preserves the latency-oriented legacy behaviour, on saves idle power with possible latency/throughput cost (default: off)")
     parser.add_argument("--intel-power-cap", default="90%", help="Intel xe sustained power limit for apply intelpowercap: watts, percent of rated limit, or default (default: 90%%)")
     parser.add_argument("--intel-device", default="all", help="comma-separated Intel PCI addresses such as 0000:03:00.0 or 03:00.0 for apply intelpowercap (default: all)")
     parser.add_argument("--gpu-index", default=None, help="comma-separated NVIDIA GPU indices for power/clock operations (default: all detected)")
@@ -14011,7 +14269,7 @@ def build_parser():
     setup_p.set_defaults(func=setup)
 
     apply_p = sub.add_parser("apply", help="apply selected tweaks (default: same as setup)")
-    apply_p.add_argument("targets", nargs="*", help="tweak names: time cpu gpu memory thp oom storage display headless services firmware docker wifi persistence power kdump protect driver cppc macgpu macpower macheadless amdpower amdpowercap amdmem linuxpower intelpowercap; aliases: setup recommended core")
+    apply_p.add_argument("targets", nargs="*", help="tweak names: time cpu gpu memory thp oom storage display headless services firmware docker wifi persistence power kdump protect driver cppc cppcepp macgpu macpower macheadless amdpower amdpowercap amdmem linuxpower intelpowercap; aliases: setup recommended core")
     add_tune_options(apply_p)
     apply_p.add_argument("--remote-payload", action="store_true", help=argparse.SUPPRESS)
     apply_p.add_argument("--strict-validation", action="store_true", help=argparse.SUPPRESS)

@@ -268,7 +268,7 @@ The guided interface uses a heavy visual hierarchy rather than one undifferentia
 
 | Detected setup | Automatic low-impact baseline | Default-on recommendation | Optional high-impact choices | Measurement-gated experiments |
 | --- | --- | --- | --- | --- |
-| GB10 / DGX Spark | `time` + 8192 KiB storage read-ahead | CPU 3000 MHz, GPU 2200 MHz, memory reserve 512 MiB/watermark 100, display Auto for desktop or 0.5 GiB when headless is chosen | Headless boot, idle-service reduction, DGX Dashboard removal | THP, UMA memory guard, coherent NUMA driver mode, CPPC, Linux power profile |
+| GB10 / DGX Spark | `time` + 8192 KiB storage read-ahead | CPU 3000 MHz, GPU 2200 MHz, memory reserve 512 MiB/watermark 100, display Auto for desktop or 0.5 GiB when headless is chosen | Headless boot, idle-service reduction, DGX Dashboard removal | THP, UMA memory guard, coherent NUMA driver mode, CPPC/CPPC energy preference, Linux power profile |
 | PCIe NVIDIA / RTX Linux | 8192 KiB storage read-ahead | NVIDIA persistence daemon when that driver unit is detected | Headless boot, idle-service reduction | Power limit, clock ceiling, THP, Linux power profile |
 | Generic Linux, including AMD/Intel systems | 8192 KiB storage read-ahead | No additional universal recommendation | Headless boot, idle-service reduction | THP, Linux power profile, AMD power/cap/shared memory, Intel xe power cap only when the hardware interface is detected |
 | Apple Silicon macOS | None | No automatic recommendation | `macheadless` always-on power behaviour only when `pmset` reports support | `macpower` charger mode and `macgpu` wired-memory ceiling only when supported |
@@ -347,7 +347,7 @@ The agent should stop after verification unless you explicitly approve an apply 
 | Command | Meaning |
 | --- | --- |
 | `systemoptimiser status` | Read-only hardware/platform status, GPU inventory/capability, firmware/fan/CPPC on GB10, and ConnectX-7 topology diagnostics; add `--host user@spark` for SSH. |
-| `systemoptimiser doctor` | Read-only GPU, PCIe-link, AI-capability, firmware, memory, memory-saving opportunity, fan, OOM, display-support, network issue checks, and saved benchmark evidence. |
+| `systemoptimiser doctor` | Read-only GPU, PCIe-link, AI-capability, firmware, memory, memory-saving opportunity, idle-power opportunity, fan, OOM, display-support, network issue checks, and saved benchmark evidence. |
 | `systemoptimiser bench` | Run the lightweight memory-copy/telemetry benchmark, optionally wrapping your own inference benchmark command. |
 | `systemoptimiser cluster` | Detect local fabric topology and trusted GB10 SSH peers. |
 | `sudo systemoptimiser` / `sudo systemoptimiser setup` | Open the guided TUI and apply the chosen setup after review. |
@@ -409,14 +409,15 @@ The evidence rule is explicit: vendor documentation or reproducible cross-system
 | `intelpowercap` (Intel xe) | May improve tokens per watt, temperatures, and acoustics on supported Intel GPUs | Too low can sharply reduce prompt/generation speed; firmware may clamp arbitrary values; support exists only on particular xe platforms. Immediate rollback of the recorded microWatt value. | [Linux kernel xe hwmon sysfs ABI](https://www.kernel.org/doc/Documentation/ABI/testing/sysfs-driver-intel-xe-hwmon), [Intel Xe performance checklist](https://dgpu-docs.intel.com/configuration-and-optimization/performance-resources.html), and credit to [BarzinL/arc-a770-pytorch-notes](https://github.com/BarzinL/arc-a770-pytorch-notes) for the xe-versus-i915 measurement trail. Intel-specific AI benefit evidence remains limited, so this stays experimental. |
 | `thp` | `never` may reduce fragmentation/allocation stalls; `madvise` lets applications opt in; `always` is available only as an explicit high-risk comparison mode | Hugepages can regress bandwidth, increase allocation latency, fragmentation, or memory pressure. `always` is especially risky. Applies immediately, persists through tmpfiles, and rollback restores the exact recorded enabled/defrag modes. | [Linux THP documentation](https://docs.kernel.org/admin-guide/mm/transhuge.html), [Tensward hugepage measurement](https://tensward.com/blog/huge-pages-llama-cpp), and credit to ggml/llama.cpp contributors in [PR #32758](https://github.com/ggml-org/llama.cpp/pull/32758) and [PR #34060](https://github.com/ggml-org/llama.cpp/pull/34060). Harness-specific flags are not installed; only the kernel mode is exposed. |
 | `macgpu` | Can keep larger models GPU-resident on Apple Silicon | Can starve macOS/applications, increases memory pressure, resets at reboot; rollback restores first recorded value. | [Apple MLX `set_wired_limit` documentation](https://ml-explore.github.io/mlx/build/html/python/_autosummary/mlx.core.set_wired_limit.html). |
-| `macpower` | High Power mode can improve sustained throughput on supported Macs | More heat, fan noise, and charger power use; unsupported hardware may reject it; rollback restores recorded charger mode. | [Apple Power Modes documentation](https://support.apple.com/en-us/101613) plus independent measurements in the evidence matrix. |
-| `amdpower` | Can roughly double generation throughput on affected Strix Point iGPU systems | Forces clocks/power high, increasing heat/noise/idle power/battery drain; normally resets at reboot and rollback restores exact per-card modes. Positive integrated-memory topology is required unless `--force` is explicit. | [Reproducible Radeon 890M measurement](https://github.com/ggml-org/llama.cpp/discussions/27051) and [gfx1150 benchmark harness](https://github.com/chris-youngblut-solutions/gfx1150-bench). |
+| `macpower` | High Power can improve sustained throughput, while Low Power can reduce charger energy/heat/noise | High Power uses more energy; Low Power can substantially reduce throughput; unsupported hardware may reject explicit modes; rollback restores recorded charger mode. | [Apple Power Modes documentation](https://support.apple.com/en-us/101613) plus independent measurements in the evidence matrix. |
+| `amdpower` | `high` can roughly double generation throughput on affected Strix Point iGPU systems; `auto` restores dynamic idle behaviour and `low` forces lower energy use | `high` increases heat/noise/idle power/battery drain, while `low` can sharply reduce inference speed; normally resets at reboot and rollback restores exact per-card modes. Positive integrated-memory topology is required unless `--force` is explicit. | [Reproducible Radeon 890M measurement](https://github.com/ggml-org/llama.cpp/discussions/27051) and [gfx1150 benchmark harness](https://github.com/chris-youngblut-solutions/gfx1150-bench). |
 | `amdpowercap` | May improve tokens per watt, temperatures, and acoustics with a small decode cost | Too low can sharply reduce prompt processing; card/cooling/model/phase-specific. Immediate microWatt rollback. | [Linux AMD power/thermal sysfs documentation](https://docs.kernel.org/gpu/amdgpu/thermal.html) and credit to [szafranski/rx7900xtx-qwen3.8-27b-tuning](https://github.com/szafranski/rx7900xtx-qwen3.8-27b-tuning/). |
 | `amdmem` | Can expose much more unified memory to large models on RDNA3.5/Ryzen APU systems | Boot configuration, possible initramfs regeneration, reboot, global TTM side effects, and memory-pressure risk; rollback needs another reboot. Mixed/discrete/unreported AMD topology and kernels without established RDNA3.5 support are refused unless `--force` is explicit. | [AMD RDNA3.5 shared-memory guidance](https://rocm.docs.amd.com/en/latest/reference/system-optimization/rdna3-5.html), plus credit to Omarchy for the mixed-GPU regression evidence in [PR #22049](https://github.com/omacom/omarchy/pull/22049). |
-| `linuxpower` | Can avoid severe power-saver prompt/generation slowdowns | More heat, power use, fan noise, and battery drain; desktop policy may retake ownership. Refused when Omarchy, TuneD, auto-cpufreq, or TLP owns policy; rollback restores recorded profile. | [Framework/Ryzen AI platform measurements](https://www.phoronix.com/review/framework-13-ryzen-ai-power/6), [TuneD documentation](https://github.com/redhat-performance/tuned), and [Omarchy power documentation](https://omarchylinux.org/hardware/battery-power/). |
+| `linuxpower` | `performance` can avoid severe power-saver prompt/generation slowdowns; `balanced`/`power-saver` can reduce energy use | `performance` costs more power/heat/noise/battery, while power-saver can severely reduce inference speed; desktop policy may retake ownership. Refused when Omarchy, TuneD, auto-cpufreq, or TLP owns policy; rollback restores recorded profile. | [Framework/Ryzen AI platform measurements](https://www.phoronix.com/review/framework-13-ryzen-ai-power/6), [TuneD documentation](https://github.com/redhat-performance/tuned), and [Omarchy power documentation](https://omarchylinux.org/hardware/battery-power/). |
 | `oom` | Pressure-aware reclaim and careful workload termination on GB10 | May terminate the selected GPU workload; physically unvalidated here. Rollback restores service/config state. | New GB10 userspace mitigation; evidence remains limited, so it remains experimental. |
 | `driver` | May avoid specific CUDA weight-loading stalls on affected GB10 systems | Initramfs change and reboot; rollback needs another reboot. | Community-reported workaround; exact kernel/driver validation is required. |
 | `cppc` | May correct CPU frequency-floor behaviour on affected GB10 kernels | Initramfs change and reboot; unsupported kernels are skipped. | [Linux CPPC sysfs documentation](https://docs.kernel.org/admin-guide/acpi/cppc_sysfs.html) plus hardware-specific reports traced in the evidence matrix. |
+| `cppcepp` (GB10) | Can tell active autonomous CPPC to prefer energy-efficient CPU frequencies, especially at idle/light load | Immediate but runtime-only; higher values can reduce CPU/inference responsiveness; requires active autonomous CPPC and exact per-CPU rollback. | NVIDIA kernel-patch evidence exposes `energy_perf` as a 0–255 performance/energy-saving preference, but independent idle-power measurements remain limited, so it stays experimental. |
 
 These are not part of normal `setup`. Inspect first, then opt in explicitly, for example:
 
@@ -446,6 +447,20 @@ On Linux, the highest-confidence memory-saving levers are the existing explicit 
 | Apple Silicon macOS | No memory-reduction target; `doctor` reports swap/compressed memory, while `macgpu` is a capacity ceiling rather than a memory saving | GUI removal, SIP/kernel/persistence hacks, treating `macheadless` as memory saving |
 | Windows | Unsupported; no target | memory compression/page combining/WDDM shared-memory changes because Microsoft documents these as OS/driver-managed |
 
+### Idle power and energy reality
+
+There is no safe universal “lower idle power” preset. `doctor` now separates the reversible choices that already exist from measures whose evidence is insufficient or whose access/device regressions are not acceptable. Power caps mainly reduce energy under load; idle savings usually depend on device power states, cable/link state, operating-system policy, and whether the machine is actually idle.
+
+| Platform | Safely exposed in v0.4 | Honest limits and diagnostics |
+| --- | --- | --- |
+| GB10 / DGX Spark | `headless`/`services`/`display`/`kdump` can reduce memory and some idle work; explicit `linuxpower`, `wifi --wifi-power on`, and experimental `cppcepp` are available with trade-offs | ConnectX-7 hotplug is automatic in supported DGX OS releases: NVIDIA reports up to 18 W saved only when the cable is absent, and NVIDIA forum guidance says there is no supported disable while the cable remains plugged. `doctor` reports whether the hotplug support and powered-down-looking state are detected, without forcing removal. |
+| PCIe NVIDIA / RTX Linux | explicit `power`, clock-ceiling experiments, `linuxpower`, and `wifi --wifi-power on` | Persistence trades a small idle cost for lower repeated initialisation latency. Fixed clocks can increase idle power; power caps do not necessarily bind during memory-bound decode. Measure watts and tokens/s together. |
+| Generic AMD/Intel Linux | `linuxpower`, AMD power/cap controls, and Intel xe power cap when hardware interfaces exist | `amdpower auto` is dynamic idle behaviour, `low` can sharply reduce inference speed, and high performance modes increase idle power. Kernel/platform ownership varies, so no universal frequency or ASPM policy is applied. |
+| Apple Silicon macOS | `macpower low` can reduce charger energy/heat/noise; `macheadless` is availability, not power saving | Low Power can substantially reduce sustained throughput. Battery policy is unchanged, and unsupported models may reject explicit modes. |
+| Windows | Unsupported; no target | Vendor power/memory behaviour is OS/driver-managed and outside this utility's supported evidence boundary. |
+
+Not automated: powertop auto-tune, PCIe ASPM/boot flags, USB autosuspend, disk spindown, fan control, or forcibly removing a cabled ConnectX-7 adapter. Those can break input devices, links, storage latency, thermal safety, or cluster connectivity without enough cross-system evidence. Use `bench`/`apply --benchmark` and wall-power or vendor telemetry before keeping any energy preference.
+
 ### Evidence-limited diagnostics and still-deferred candidates
 
 | Area | Current v0.4 behaviour | Why it is not a blind mutation | Evidence and credit trace |
@@ -463,7 +478,7 @@ Higher-risk research leads are still **not automated**: alternative 64 KiB kerne
 
 ## 🎛️ Tuning reference
 
-Platform gating is deliberate: `time`, `cpu`, `memory`, `oom`, `display`, `driver`, and `cppc` are GB10/UMA-specific and are refused elsewhere. PCIe RTX systems use `storage`, `persistence`, `headless`, and `services` as the stable plan; `gpu` clock ceilings and `power` remain explicit experiments there. Generic Linux receives only `storage` as a stable default plus clearly generic experiments/capabilities such as `linuxpower` when supported. Apple Silicon accepts only optional `macheadless` and explicit `macgpu`/`macpower`; AMD systems expose `amdpower` and `amdpowercap` only when the relevant AMD sysfs capabilities exist; `amdpower` additionally requires positive integrated-memory topology unless `--force` is explicit, and `amdmem` requires detected unified-memory integrated-GPU topology plus established RDNA3.5 kernel support unless forced.
+Platform gating is deliberate: `time`, `cpu`, `memory`, `oom`, `display`, `driver`, `cppc`, and `cppcepp` are GB10/UMA-specific and are refused elsewhere. PCIe RTX systems use `storage`, `persistence`, `headless`, and `services` as the stable plan; `gpu` clock ceilings and `power` remain explicit experiments there. Generic Linux receives only `storage` as a stable default plus clearly generic experiments/capabilities such as `linuxpower` when supported. Apple Silicon accepts only optional `macheadless` and explicit `macgpu`/`macpower`; AMD systems expose `amdpower` and `amdpowercap` only when the relevant AMD sysfs capabilities exist; `amdpower` additionally requires positive integrated-memory topology unless `--force` is explicit, and `amdmem` requires detected unified-memory integrated-GPU topology plus established RDNA3.5 kernel support unless forced.
 
 | Tweak | Setup choice | Default | What it does | Customise / restore |
 | --- | --- | --- | --- | --- |
@@ -487,12 +502,13 @@ Platform gating is deliberate: `time`, `cpu`, `memory`, `oom`, `display`, `drive
 | `headless` | asked | `multi-user.target` | Boots without starting the desktop; packages remain installed. | `--keep-desktop`; `reset headless` + reboot |
 | `services` | asked | `standard` | Disables unused desktop/background services and schedules firmware metadata refresh. | `--services basic\|standard\|extended`; `reset services` |
 | `docker` | explicit target | NVIDIA runtime, bounded logs, high nofile, unlimited memlock | Merges missing Docker defaults without overwriting existing daemon settings; restarts Docker when needed. | `sudo systemoptimiser apply docker`; `reset docker` |
-| `wifi` | explicit target | NetworkManager power-save off | Disables Wi-Fi power saving when a NetworkManager Wi-Fi interface is present. | `sudo systemoptimiser apply wifi`; `reset wifi` |
+| `wifi` | explicit target | NetworkManager power-save off | Configures NetworkManager Wi-Fi power saving when a NetworkManager Wi-Fi interface is present. Legacy/default `off` favours latency/throughput; explicit `--wifi-power on` saves idle power with a possible latency/throughput cost. | `sudo systemoptimiser apply wifi --wifi-power on`; `reset wifi` |
 | `persistence` | explicit target | `nvidia-persistenced` enabled | Reduces repeated GPU initialisation latency at a small idle cost. | `sudo systemoptimiser apply persistence`; `reset persistence` |
 | `kdump` | explicit target | crashkernel/kdump disabled | Reclaims crashkernel memory after reboot, at the cost of kernel crash dumps. | `sudo systemoptimiser apply kdump`; `reset kdump` + reboot |
 | `protect` | explicit target | memory/CPU/IO weighting | Protects the SSH listener, journald, and user slice with weighting only. It deliberately avoids strong SSH OOM-score protection because SSH-launched workloads can inherit it. | `sudo systemoptimiser apply protect`; `reset protect` |
 | `driver` | explicit target | coherent memory mode | Optionally sets NVIDIA `NVreg_CoherentGPUMemoryMode=numa`, or returns to the driver default. Reboot/initramfs-dependent and workload-specific. | `sudo systemoptimiser apply driver --coherent-mode numa`; `reset driver` |
 | `cppc` | explicit target | `auto_sel_mode=1` | Enables CPPC auto-selection only when the kernel exposes the parameter and it is currently disabled. Reboot/initramfs-dependent. | `sudo systemoptimiser apply cppc`; `reset cppc` |
+| `cppcepp` | experimental GB10 target | `1` conservative near-performance starting point | Writes a 0–255 ACPI CPPC energy preference immediately when autonomous CPPC and per-CPU `energy_perf` controls are detected. Runtime-only; rollback restores exact per-CPU values. | `sudo systemoptimiser apply cppcepp --cppc-epp 128`; `reset cppcepp` |
 | `firmware` | manual only, GB10 only | manual | Runs `fwupdmgr refresh` and `fwupdmgr upgrade`. | no rollback |
 | `clean` | manual only | manual | Drops caches and compacts memory once before a large load. | no persistent change |
 
@@ -513,6 +529,10 @@ TUI ←/→ presets:
 | OOM policy | backstop / ram-only | backstop | off unless `oom` is selected |
 | Display memory | Auto / 0.5 / 1 / 2 / 4 GB | 0.5 GB headless / Auto desktop | Auto |
 | Service reduction | basic / standard / extended | standard | basic |
+| Linux power profile | power-saver / balanced / performance | hardware/workload-dependent | distribution/desktop default |
+| Mac charger power mode | automatic / low / high | hardware/workload-dependent | automatic |
+| AMD GPU performance level | auto / low / high | hardware/workload-dependent | auto |
+| GB10 CPPC energy preference | 0 / 1 / 32 / 128 / 255 | 1 conservative experimental starting point | kernel/firmware default |
 
 CLI safety bounds:
 
@@ -531,6 +551,7 @@ CLI safety bounds:
 | Watchdog soft/hard floors | 2–64 GiB / 1 GiB to below soft |
 | Firmware refresh time | HH:MM, or `vendor` |
 | Display | `auto`, `0.5`, `1`, `2`, or `4` GB |
+| CPPC energy preference | integer `0`–`255`, `performance`, `balanced`, or `efficiency` |
 
 The highest MHz entries are still caps. `uncapped` is the true stock clock-ceiling removal; firmware, power, and thermal limits still apply.
 
@@ -588,6 +609,7 @@ systemoptimiser reset cpu gpu --host user@spark
 | `protect` | `sudo systemoptimiser reset protect` | Removes managed SSH/journald/user-slice weighting drop-ins; units are not restarted. |
 | `driver` | `sudo systemoptimiser reset driver` | Restores the prior coherent-memory module configuration and regenerates initramfs; reboot required. |
 | `cppc` | `sudo systemoptimiser reset cppc` | Restores the prior CPPC module configuration and regenerates initramfs; reboot required. |
+| `cppcepp` | `sudo systemoptimiser reset cppcepp` | Restores exact recorded per-CPU CPPC energy-preference values; reboot also resets this runtime-only setting. |
 
 ## 🧰 Common customisations
 
@@ -620,6 +642,8 @@ sudo systemoptimiser apply gpu --gpu 2200
 
 # Optional advanced hardening targets; each is reversible but none is in the default setup.
 sudo systemoptimiser apply docker persistence wifi
+# Explicit idle-power Wi-Fi trade-off: saves power but may add latency or reduce throughput.
+sudo systemoptimiser apply wifi --wifi-power on
 sudo systemoptimiser apply kdump     # explicit memory-over-crash-diagnostics choice; reboot required
 
 # Optional memory-pressure guard. The default policy is the safer swap-aware backstop.
@@ -638,6 +662,8 @@ systemoptimiser doctor
 # Optional GB10 experimental hardware workarounds; validate on your workload first.
 sudo systemoptimiser apply driver --coherent-mode numa
 sudo systemoptimiser apply cppc
+# After autonomous CPPC is active, optionally test a runtime energy preference.
+sudo systemoptimiser apply cppcepp --cppc-epp 128 --benchmark --benchmark-command 'your-inference-benchmark-command'
 sudo systemoptimiser apply protect
 
 # GB10: apply the same explicit plan to trusted SSH-discovered Sparks, one at a time.
