@@ -10829,7 +10829,14 @@ def tui_experimental_menu(stdscr, args, enabled, confirmed):
             selected = (selected + 1) % len(specs)
         elif key in (curses.KEY_LEFT, curses.KEY_RIGHT, ord("h"), ord("l")):
             direction = -1 if key in (curses.KEY_LEFT, ord("h")) else 1
-            adjust_setting(args, specs[selected]["key"], direction)
+            key_name = specs[selected]["key"]
+            attr = TUI_ADJUST_STEPS.get(key_name, (None, []))[0]
+            old_value = getattr(args, attr, None) if attr else None
+            if adjust_setting(args, key_name, direction) and enabled.get(key_name, False):
+                if tui_confirm_experimental(stdscr, dynamic_spec_copy(specs[selected], args), attrs, short_value(specs[selected], args)):
+                    confirmed.add(key_name)
+                elif attr:
+                    setattr(args, attr, old_value)
         elif key == ord(" "):
             key_name = specs[selected]["key"]
             if key_name in skipped:
@@ -10858,6 +10865,7 @@ def tui_loop(stdscr, args, specs, ssh_targets, scan_status=None):
     enabled = {spec["key"]: spec["enabled"] for spec in specs}
     for spec in experimental_choice_specs(args):
         enabled.setdefault(spec["key"], False)
+    selection_memory = dict(enabled)
     confirmed_experimental = set()
     target_options = [None] + list(ssh_targets)
     if args.host and args.host not in target_options:
@@ -10876,14 +10884,20 @@ def tui_loop(stdscr, args, specs, ssh_targets, scan_status=None):
 
     def rebuild_platform_choices():
         nonlocal specs, enabled, selected
-        previous = dict(enabled)
-        if not previous.get("headless", False):
+        selection_memory.update(enabled)
+        if not enabled.get("headless", False):
             align_guided_display_default(args)
         skipped_names = set(split_names(args.skip))
         specs = tui_choice_specs(args, skipped_names)
-        enabled = {spec["key"]: previous.get(spec["key"], spec["enabled"]) if spec["key"] in previous else spec["enabled"] for spec in specs}
-        for spec in experimental_choice_specs(args):
-            enabled.setdefault(spec["key"], previous.get(spec["key"], False))
+        enabled = {spec["key"]: selection_memory.get(spec["key"], spec["enabled"]) for spec in specs}
+        experimental_keys = {spec["key"] for spec in experimental_choice_specs(args)}
+        for key in set(EXPERIMENTAL_TARGETS) | {"oom", "gpu"}:
+            if key in experimental_keys:
+                enabled[key] = False
+                selection_memory[key] = False
+            elif key != "gpu":
+                enabled.pop(key, None)
+                selection_memory[key] = False
         selected = min(selected, len(specs) - 1)
         confirmed_experimental.clear()
 
@@ -14477,18 +14491,18 @@ def add_benchmark_options(parser, include_enable=False):
 
 
 def add_tune_options(parser):
-    parser.add_argument("--dry-run", action="store_true")
+    parser.add_argument("--dry-run", action="store_true", help="preview the planned actions without writing changes")
     parser.add_argument("--yes", "-y", action="store_true", help="accept recommended answers without prompting")
     parser.add_argument("--no-tui", action="store_true", help="use plain yes/no prompts instead of the TUI")
     parser.add_argument("--no-update-check", action="store_true", help="skip the interactive GitHub update check")
     parser.add_argument("--skip", action="append", help="skip tweak names, comma-separated or repeated")
     parser.add_argument("--keep-desktop", action="store_true", help="do not switch to headless boot")
     parser.add_argument("--keep-dashboard", action="store_true", help="do not disable DGX Dashboard")
-    parser.add_argument("--allow-non-gb10", action="store_true")
+    parser.add_argument("--allow-non-gb10", action="store_true", help="proceed when supported local-AI hardware is not detected")
     parser.add_argument("--force", action="store_true", help="allow unusually low CPU caps, above-default NVIDIA power limits, headless without detected SSH recovery, or explicitly forced AMD topology/kernel experiments")
     parser.add_argument("--gpu", "--gpu-max-mhz", default="2200", help="GPU ceiling in MHz, or uncapped (default: 2200)")
     parser.add_argument("--cpu", "--cpu-mhz", default="3000", help="P-core ceiling in MHz, or uncapped (default: 3000)")
-    parser.add_argument("--governor", default="schedutil", help="CPU governor (default: schedutil)")
+    parser.add_argument("--governor", choices=["schedutil", "performance", "powersave", "conservative", "ondemand", "userspace"], default="schedutil", help="CPU governor (default: schedutil)")
     parser.add_argument("--disk", "--readahead-device", help="disk for readahead, such as nvme0n1")
     parser.add_argument("--readahead", "--readahead-kb", type=int, default=8192, help="disk readahead in KiB, 128-32768 (default: 8192)")
     parser.add_argument("--min-free-mb", type=int, default=512, help="kernel free-memory floor in MiB (default: 512)")
@@ -14505,7 +14519,7 @@ def add_tune_options(parser):
     parser.add_argument("--memguard-soft-gib", type=int, default=8, help="watchdog soft memory floor in GiB (default: 8)")
     parser.add_argument("--memguard-hard-gib", type=int, default=3, help="watchdog hard memory floor in GiB (default: 3)")
     parser.add_argument("--display", default=None, help="display reservation: auto, 0.5, 1, 2, or 4 GB (default: 0.5 headless, auto desktop)")
-    parser.add_argument("--services", default="standard", help="basic, standard, or extended (default: standard)")
+    parser.add_argument("--services", choices=["basic", "standard", "extended"], default="standard", help="service reduction level (default: standard)")
     parser.add_argument("--firmware-refresh-time", default="06:00", help="fwupd metadata refresh time: HH:MM or vendor (default: 06:00)")
     parser.add_argument("--coherent-mode", choices=["numa", "driver"], default=None, help="coherent-memory mode for apply driver: numa, or driver to return to the stock driver default")
     parser.add_argument("--power-limit", default="90%", help="GPU power limit for apply power: watts or percent of the board default (default: 90%%)")
@@ -14559,7 +14573,7 @@ def build_parser():
     bench_p.set_defaults(func=bench)
 
     doctor_p = sub.add_parser("doctor", help="read-only GPU, firmware, memory, fan, and network diagnostics")
-    doctor_p.add_argument("--allow-non-gb10", action="store_true")
+    doctor_p.add_argument("--allow-non-gb10", action="store_true", help="proceed when supported local-AI hardware is not detected")
     doctor_p.set_defaults(func=doctor)
 
     cluster_p = sub.add_parser("cluster", help="read-only local fabric topology and trusted SSH peer detection")
@@ -14567,25 +14581,25 @@ def build_parser():
 
     for name in ("clean", "maintain"):
         clean_p = sub.add_parser(name, help="drop caches and compact memory once")
-        clean_p.add_argument("--dry-run", action="store_true")
+        clean_p.add_argument("--dry-run", action="store_true", help="preview the planned actions without writing changes")
         clean_p.set_defaults(func=clean)
 
     firmware_p = sub.add_parser("firmware", help="refresh and apply LVFS firmware updates")
-    firmware_p.add_argument("--dry-run", action="store_true")
-    firmware_p.add_argument("--allow-non-gb10", action="store_true")
+    firmware_p.add_argument("--dry-run", action="store_true", help="preview the planned actions without writing changes")
+    firmware_p.add_argument("--allow-non-gb10", action="store_true", help="proceed when supported local-AI hardware is not detected")
     firmware_p.add_argument("--yes", action="store_true", help="confirm the irreversible firmware update without an interactive prompt")
     firmware_p.set_defaults(func=firmware_command)
 
     for name in ("undo", "revert", "reset"):
         undo_p = sub.add_parser(name, help="best-effort rollback of managed changes")
         undo_p.add_argument("targets", nargs="*", help="tweak names; comma-separated lists accepted; default is the recorded applied-target history")
-        undo_p.add_argument("--dry-run", action="store_true")
+        undo_p.add_argument("--dry-run", action="store_true", help="preview the planned actions without writing changes")
         undo_p.add_argument("--host", help="SSH target, user@host or a bare IP")
         undo_p.add_argument("--ssh-user", help="SSH username when --host is a bare IP address")
         undo_p.add_argument("--ssh-via", "--via", dest="ssh_via", help="SSH relay/bastion host used with OpenSSH ProxyJump")
         undo_p.add_argument("--ssh-password", dest="ssh_password_auth", action="store_true", help="prompt for an SSH password (requires sshpass)")
         undo_p.add_argument("--sudo-password", dest="sudo_password_auth", action="store_true", help="prompt for a remote sudo password")
-        undo_p.add_argument("--allow-non-gb10", action="store_true")
+        undo_p.add_argument("--allow-non-gb10", action="store_true", help="proceed when supported local-AI hardware is not detected")
         undo_p.add_argument("--interrupted-rollback", action="store_true", help="rollback the recorded interrupted apply journal")
         undo_p.set_defaults(func=undo)
     return parser

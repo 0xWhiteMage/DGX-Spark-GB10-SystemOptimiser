@@ -1708,6 +1708,19 @@ class UtilityTests(unittest.TestCase):
             mod.apply_memory_watchdog(False, {})
         self.assertIn(["systemctl", "enable", "--now", mod.MEMORY_WATCHDOG_UNIT.name], commands)
 
+    def test_memory_watchdog_process_info_turns_cmdline_nul_separators_into_spaces(self):
+        namespace = {}
+        exec(mod.memory_watchdog_text(), namespace)  # nosec B102 - intentionally executes the generated watchdog for regression coverage  # noqa: S102
+        child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(5)", "watchdog-marker"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        try:
+            info = namespace["process_info"](child.pid)
+        finally:
+            child.terminate()
+            child.wait(timeout=5)
+        self.assertIsNotNone(info)
+        self.assertNotIn(b"\0", info["cmdline_bytes"])
+        self.assertIn(b"watchdog-marker", info["cmdline_bytes"])
+
     def test_watchdog_fallback_protect_list_matches_managed_default(self):
         script = mod.memory_watchdog_text()
         compile_lines = [line.strip() for line in script.splitlines() if line.strip().startswith("PROTECT = re.compile(")]
@@ -5382,6 +5395,127 @@ yes
         args = self.wizard_args()
         self.assertEqual(mod.tui_experimental_menu(Screen(), args, {}, set()), "fallback")
 
+    def test_enabled_experimental_value_change_requires_confirmation_or_reverts(self):
+        import curses
+
+        class Screen:
+            def __init__(self, keys):
+                self.keys = iter(keys)
+
+            def erase(self):
+                pass
+
+            def refresh(self):
+                pass
+
+            def getmaxyx(self):
+                return (34, 110)
+
+            def addnstr(self, *args):
+                pass
+
+            def getch(self):
+                return next(self.keys)
+
+        for approved, expected in ((False, "never"), (True, "madvise")):
+            with self.subTest(approved=approved):
+                args = self.wizard_args(thp_mode="never")
+                enabled = {"thp": True}
+                confirmed = {"thp"}
+                screen = Screen([curses.KEY_RIGHT, 27])
+                attrs = {name: 0 for name in ("primary", "secondary", "muted", "inverse", "accent", "good", "warn", "error", "bold")}
+                with mock.patch.object(mod, "init_tui_colors", return_value=attrs), mock.patch.object(mod, "tui_confirm_experimental", return_value=approved) as confirm:
+                    self.assertIsNone(mod.tui_experimental_menu(screen, args, enabled, confirmed))
+                self.assertEqual(args.thp_mode, expected)
+                confirm.assert_called_once()
+
+    def test_target_switch_disables_confirmed_experiments_until_reselected(self):
+        class Screen:
+            def __init__(self):
+                self.keys = iter([ord("x"), ord("t"), ord("x"), ord("q")])
+
+            def erase(self):
+                pass
+
+            def keypad(self, _value):
+                pass
+
+            def timeout(self, _value):
+                pass
+
+            def getmaxyx(self):
+                return (32, 110)
+
+            def addnstr(self, *args):
+                pass
+
+            def refresh(self):
+                pass
+
+            def getch(self):
+                return next(self.keys)
+
+        args = self.wizard_args(remote_hardware_kind="gb10")
+        scan_status = {"done": True, "merged": False, "infos": {"user@linux": {"host": "user@linux", "linux": True, "detected": True, "gb10": False, "nvidia": False, "apple_silicon": False, "description": "generic Linux", "error": ""}}}
+        specs = mod.tui_choice_specs(args, set())
+        attrs = {name: 0 for name in ("primary", "secondary", "muted", "inverse", "accent", "good", "warn", "error", "bold")}
+        menu_enabled = []
+
+        def experimental_menu(_screen, _args, enabled, confirmed):
+            menu_enabled.append(dict(enabled))
+            if len(menu_enabled) == 1:
+                enabled["driver"] = True
+                confirmed.add("driver")
+
+        with mock.patch.object(mod, "set_tui_cursor"), mock.patch.object(mod, "init_tui_colors", return_value=attrs), mock.patch.object(mod, "ansi_color_attrs", return_value={}), mock.patch.object(mod, "tui_experimental_menu", side_effect=experimental_menu):
+            self.assertIsNone(mod.tui_loop(Screen(), args, specs, ["user@linux"], scan_status))
+        self.assertEqual(len(menu_enabled), 2)
+        self.assertFalse(menu_enabled[0].get("driver", False))
+        self.assertFalse(menu_enabled[1].get("driver", False))
+
+    def test_target_switch_round_trip_preserves_stable_toggle_choices(self):
+        import curses
+
+        class Screen:
+            def __init__(self):
+                self.keys = iter([curses.KEY_DOWN, curses.KEY_DOWN, curses.KEY_DOWN, curses.KEY_DOWN, ord(" "), ord("t"), ord("t"), ord("\n"), ord("q")])
+
+            def erase(self):
+                pass
+
+            def keypad(self, _value):
+                pass
+
+            def timeout(self, _value):
+                pass
+
+            def getmaxyx(self):
+                return (32, 110)
+
+            def addnstr(self, *args):
+                pass
+
+            def refresh(self):
+                pass
+
+            def getch(self):
+                return next(self.keys)
+
+        args = self.wizard_args(remote_hardware_kind="gb10")
+        scan_status = {"done": True, "merged": False, "infos": {"user@linux": {"host": "user@linux", "linux": True, "detected": True, "gb10": False, "nvidia": False, "apple_silicon": False, "description": "generic Linux", "error": ""}}}
+        specs = mod.tui_choice_specs(args, set())
+        attrs = {name: 0 for name in ("primary", "secondary", "muted", "inverse", "accent", "good", "warn", "error", "bold")}
+        reviewed = []
+
+        def confirm(_screen, _args, targets, _ssh_targets, _scan_status=None):
+            reviewed.append(list(targets))
+            return False
+
+        with mock.patch.object(mod, "set_tui_cursor"), mock.patch.object(mod, "init_tui_colors", return_value=attrs), mock.patch.object(mod, "ansi_color_attrs", return_value={}), mock.patch.object(mod, "tui_confirm_apply", side_effect=confirm):
+            self.assertIsNone(mod.tui_loop(Screen(), args, specs, ["user@linux"], scan_status))
+        self.assertEqual(len(reviewed), 1)
+        self.assertNotIn("display", reviewed[0])
+
     def test_main_tui_propagates_experimental_small_screen_fallback(self):
         class Screen:
             def erase(self):
@@ -6111,6 +6245,25 @@ yes
             found, errors = mod.discover_ssh_target_details_with_errors()
         self.assertEqual(found, [])
         self.assertEqual(errors, [])
+
+    def test_public_help_describes_dry_run_and_non_gb10_override(self):
+        parser = mod.build_parser()
+        subparsers = next(action for action in parser._actions if action.dest == "command")
+        missing = []
+        for command in ("setup", "apply", "doctor", "clean", "maintain", "firmware", "undo", "revert", "reset"):
+            help_text = " ".join(subparsers.choices[command].format_help().split())
+            if "--dry-run" in help_text and "preview the planned actions without writing changes" not in help_text:
+                missing.append(command + " dry-run")
+            if "--allow-non-gb10" in help_text and "proceed when supported local-AI hardware is not detected" not in help_text:
+                missing.append(command + " allow-non-gb10")
+        self.assertEqual(missing, [])
+
+    def test_setup_help_exposes_fixed_governor_and_service_choices(self):
+        parser = mod.build_parser()
+        subparsers = next(action for action in parser._actions if action.dest == "command")
+        help_text = " ".join(subparsers.choices["setup"].format_help().split())
+        self.assertIn("--governor {schedutil,performance,powersave,conservative,ondemand,userspace}", help_text)
+        self.assertIn("--services {basic,standard,extended}", help_text)
 
     def test_copy_remote_script_parses_temp_path(self):
         remote_path = str(Path(tempfile.gettempdir()) / "sparktuner.abc123")
