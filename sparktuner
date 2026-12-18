@@ -1935,7 +1935,7 @@ SSH_PROBE_SCRIPT = (
     "cppcauto=$(cat /sys/module/cppc_cpufreq/parameters/auto_sel_mode 2>/dev/null); case \"$cppcauto\" in Y|y|1|2|3|true|enabled|performance|balance_performance|balance-performance|default_epp) eppok=no; eppbad=no; for f in /sys/devices/system/cpu/cpu[0-9]*/acpi_cppc/energy_perf; do if [ -e \"$f\" ]; then eppok=yes; if [ ! -r \"$f\" ]; then eppbad=yes; fi; fi; done; if [ \"$eppok\" = yes ] && [ \"$eppbad\" = no ]; then echo cppc-epp:yes; fi;; esac; "
     'for d in /sys/class/drm/card[0-9]*/device; do if [ -r "$d/vendor" ] && [ "$(cat "$d/vendor" 2>/dev/null)" = 0x1002 ]; then for f in "$d"/hwmon/hwmon*/power1_cap; do if [ -r "$f" ] && [ -r "${f}_default" ] && [ -r "${f}_min" ] && [ -r "${f}_max" ]; then cap=$(cat "$f" 2>/dev/null); def=$(cat "${f}_default" 2>/dev/null); min=$(cat "${f}_min" 2>/dev/null); max=$(cat "${f}_max" 2>/dev/null); case "$cap" in ""|*[!0-9]*) continue;; esac; case "$def" in ""|*[!0-9]*) continue;; esac; case "$min" in ""|*[!0-9]*) continue;; esac; case "$max" in ""|*[!0-9]*) continue;; esac; if [ "$def" -gt 0 ] && [ "$max" -gt 0 ]; then echo "amd-cap:$f"; fi; fi; done; fi; done; if [ -e /sys/module/ttm/parameters/pages_limit ]; then echo ttm-pages:yes; fi; '
     "if command -v omarchy >/dev/null 2>&1 || [ -x \"$HOME/.local/share/omarchy/bin/omarchy\" ] || [ -x \"$HOME/.local/share/omarchy/omarchy\" ]; then echo omarchy:yes; fi; if command -v powerprofilesctl >/dev/null 2>&1; then pp=$(powerprofilesctl get 2>/dev/null); case \"$pp\" in performance|balanced|power-saver) echo powerprofiles:yes;; esac; fi; if command -v nmcli >/dev/null 2>&1; then nmcli -t -f TYPE device 2>/dev/null | while read -r type; do if [ \"$type\" = wifi ]; then echo wifi:yes; break; fi; done; fi; if command -v systemctl >/dev/null 2>&1; then for unit in tuned.service auto-cpufreq.service tlp.service; do if systemctl is-active --quiet \"$unit\" 2>/dev/null; then echo \"power-policy-conflict:$unit\"; fi; done; nvunit=$(systemctl list-unit-files nvidia-persistenced.service --no-legend 2>/dev/null); case \"$nvunit\" in *nvidia-persistenced.service*) echo nvidia-persistence:yes;; esac; fi; "
-    "if [ \"$(uname -s)\" = Darwin ]; then if sysctl -n iogpu.wired_limit_mb >/dev/null 2>&1; then echo iogpu-wired:yes; fi; if command -v pmset >/dev/null 2>&1; then echo pmset:yes; pmset -g cap 2>/dev/null | while read -r cap rest; do case \"$cap $rest\" in \"Capabilities for AC Power:\") echo mac-cap-source:ac;; \"Capabilities for Battery Power:\") echo mac-cap-source:battery;; esac; case \"$cap\" in sleep|lowpowermode|highpowermode) echo \"mac-cap-$cap:yes\";; esac; done; fi; fi; "
+    "if [ \"$(uname -s)\" = Darwin ]; then if sysctl -n iogpu.wired_limit_mb >/dev/null 2>&1; then echo iogpu-wired:yes; fi; if command -v pmset >/dev/null 2>&1; then echo pmset:yes; pmset -g cap 2>/dev/null | while read -r cap rest; do case \"$cap $rest\" in \"Capabilities for AC Power:\") echo mac-cap-source:ac;; \"Capabilities for Battery Power:\") echo mac-cap-source:battery;; \"Capabilities for \"*) echo mac-cap-source:other;; esac; case \"$cap\" in sleep|lowpowermode|highpowermode) echo \"mac-cap-$cap:yes\";; esac; done; fi; fi; "
     "printf \"\\n--SUDO--\\n\"; if sudo -n true 2>/dev/null; then echo yes; else echo no; fi; "
     "printf \"\\n--PYTHON--\\n\"; if python3 -c \"import sys; raise SystemExit(sys.version_info < (3, 9))\" >/dev/null 2>&1; then echo yes; else echo no; fi; printf \"\\n--UID--\\n\"; id -u 2>/dev/null || echo unknown'"
 )
@@ -2038,7 +2038,7 @@ def ssh_probe_host(host, connect_timeout=4, password=None, strict_known=False, j
     mac_headless = "mac-cap-sleep:yes" in raw_lower
     mac_low_power = "mac-cap-lowpowermode:yes" in raw_lower
     mac_high_power = "mac-cap-highpowermode:yes" in raw_lower
-    mac_capability_source = "battery" if "mac-cap-source:battery" in raw_lower else "ac" if "mac-cap-source:ac" in raw_lower else ""
+    mac_capability_source = "battery" if "mac-cap-source:battery" in raw_lower else "ac" if "mac-cap-source:ac" in raw_lower else "other" if "mac-cap-source:other" in raw_lower else ""
     omarchy = "omarchy:yes" in raw_lower
     powerprofiles = "powerprofiles:yes" in raw_lower
     power_policy_conflicts = [line.strip().split(":", 1)[1] for line in hardware_lines if line.strip().startswith("power-policy-conflict:")]
@@ -3005,8 +3005,8 @@ def cluster_greenlight(infos, args, require_sudo_nopasswd=False, targets=None):
         if "macheadless" in (targets or []) and not info.get("mac_headless"):
             reasons.append("macOS sleep pmset capability not detected")
         mac_power_requested = "macpower" in (targets or []) and parse_mac_power(getattr(args, "mac_power", "high")) in {1, 2}
-        if (mac_power_requested or "macheadless" in (targets or [])) and info.get("mac_capability_source") == "battery":
-            reasons.append("pmset capabilities were probed on battery power; connect the charger before verifying charger-only support")
+        if (mac_power_requested or "macheadless" in (targets or [])) and info.get("mac_capability_source") in {"battery", "other"}:
+            reasons.append("pmset capabilities were not probed on AC charger power; connect the charger before verifying charger-only support")
         if not info.get("python", False):
             reasons.append("python3 unavailable")
         if reasons:
@@ -3220,6 +3220,12 @@ def perform_cluster_apply(targets, args, line_callback=None):
                 apply_targets(targets, args)
             else:
                 args.host = current
+                if not args.dry_run:
+                    # Cluster preflight and remote-plan validation can finish long
+                    # before a later peer is reached; refresh capability/sudo state
+                    # immediately before that peer mutates.
+                    validate_remote_target(args)
+                    info = getattr(args, "remote_probe_info", None) or info
                 args.remote_probe_info = info
                 args.benchmark_report_id = None
                 clear_remote_passwords(args, preserve_sudo=True)
@@ -3557,8 +3563,8 @@ def apply_macpower(dry_run, state, args):
     required_capability = {1: "lowpowermode", 2: "highpowermode"}.get(mode)
     capabilities = mac_pmset_capabilities(pmset) if pmset else set()
     capability_source = mac_pmset_capability_source(pmset) if pmset else None
-    if required_capability and capability_source == "battery power":
-        raise SystemExit("error: pmset capabilities were read while on battery power; connect the charger and retry so charger support can be verified")
+    if required_capability and capability_source and capability_source != "ac power":
+        raise SystemExit(f"error: pmset capabilities were read while on {capability_source}; connect the charger and retry so charger support can be verified")
     if required_capability and capabilities and required_capability not in capabilities:
         raise SystemExit(f"error: this Mac does not report {required_capability} support in pmset capabilities")
     remember(state, "mac_power_mode_charger", 0 if current is None else current)
@@ -3639,6 +3645,9 @@ def mac_pmset_capability_source(pmset=None):
 
 
 def mac_headless_supported(pmset=None):
+    source = mac_pmset_capability_source(pmset)
+    if source and source != "ac power":
+        return False
     return "sleep" in mac_pmset_capabilities(pmset)
 
 
@@ -3673,8 +3682,9 @@ def validate_macheadless_available(dry_run=False):
     if not pmset:
         raise SystemExit("error: pmset is unavailable; macheadless requires macOS power management support")
     capabilities = mac_pmset_capabilities(pmset)
-    if mac_pmset_capability_source(pmset) == "battery power":
-        raise SystemExit("error: pmset capabilities were read while on battery power; connect the charger and retry so charger support can be verified")
+    capability_source = mac_pmset_capability_source(pmset)
+    if capability_source and capability_source != "ac power":
+        raise SystemExit(f"error: pmset capabilities were read while on {capability_source}; connect the charger and retry so charger support can be verified")
     missing = sorted({"sleep"} - capabilities)
     if missing:
         raise SystemExit("error: this Mac does not report the required pmset capabilities for macheadless: " + ", ".join(missing))
@@ -8029,7 +8039,8 @@ def apply_kdump(dry_run, state):
 
 
 def canonical_name(name):
-    return ALIASES.get(name, name)
+    text = str(name).strip().lower()
+    return ALIASES.get(text, text)
 
 
 def core_targets(args=None):

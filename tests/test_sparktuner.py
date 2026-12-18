@@ -183,6 +183,7 @@ class UtilityTests(unittest.TestCase):
         args = types.SimpleNamespace(remote_hardware_kind="gb10")
         self.assertEqual(mod.expand_targets(["cpu,gpu", "memory"], args), ["cpu", "gpu", "memory"])
         self.assertEqual(mod.expand_targets(["cpu, gpu"], args), ["cpu", "gpu"])
+        self.assertEqual(mod.expand_targets(["CPU,Gpu-Clock-Cap"], args), ["cpu", "gpu"])
         with self.assertRaisesRegex(SystemExit, "empty entries"):
             mod.expand_targets(["cpu,"], args)
         driver_args = mod.build_parser().parse_args(["apply", "driver,cppc"])
@@ -1228,7 +1229,7 @@ class UtilityTests(unittest.TestCase):
             seen.append(apply_args.benchmark_report_id)
             apply_args.benchmark_report_id = host + "-report"
 
-        with mock.patch.object(mod, "cluster_candidates", return_value=entries), mock.patch.object(mod, "probe_cluster_candidates", return_value=infos), mock.patch.object(mod, "cluster_greenlight"), mock.patch.object(mod, "validate_remote_plans"), mock.patch.object(mod, "confirm_cluster_apply"), mock.patch.object(mod, "ensure_sudo_password"), mock.patch.object(mod, "clear_remote_passwords"), mock.patch.object(mod, "remote_apply", side_effect=fake_remote_apply), mock.patch.object(mod, "validate_cluster_request"), mock.patch.object(mod, "validate_ssh_via"):
+        with mock.patch.object(mod, "cluster_candidates", return_value=entries), mock.patch.object(mod, "probe_cluster_candidates", return_value=infos), mock.patch.object(mod, "cluster_greenlight"), mock.patch.object(mod, "validate_remote_plans"), mock.patch.object(mod, "confirm_cluster_apply"), mock.patch.object(mod, "ensure_sudo_password"), mock.patch.object(mod, "clear_remote_passwords"), mock.patch.object(mod, "validate_remote_target"), mock.patch.object(mod, "remote_apply", side_effect=fake_remote_apply), mock.patch.object(mod, "validate_cluster_request"), mock.patch.object(mod, "validate_ssh_via"):
             mod.perform_cluster_apply(["storage"], args)
         self.assertEqual(seen, [None, None])
         self.assertIsNone(args.remote_hardware_kind)
@@ -2751,9 +2752,10 @@ AC Power:
 
     def test_macpower_refuses_battery_power_capability_probe_for_charger_modes(self):
         args = types.SimpleNamespace(mac_power="high")
-        with mock.patch.object(mod.shutil, "which", return_value="/usr/sbin/pmset"), mock.patch.object(mod, "mac_charger_power_mode", return_value=0), mock.patch.object(mod, "mac_pmset_capabilities", return_value={"highpowermode"}), mock.patch.object(mod, "mac_pmset_capability_source", return_value="battery power"), mock.patch.object(mod, "run_change") as run, self.assertRaisesRegex(SystemExit, "connect the charger"):
-            mod.apply_macpower(False, {"originals": {}}, args)
-        run.assert_not_called()
+        for source in ("battery power", "ups power"):
+            with self.subTest(source=source), mock.patch.object(mod.shutil, "which", return_value="/usr/sbin/pmset"), mock.patch.object(mod, "mac_charger_power_mode", return_value=0), mock.patch.object(mod, "mac_pmset_capabilities", return_value={"highpowermode"}), mock.patch.object(mod, "mac_pmset_capability_source", return_value=source), mock.patch.object(mod, "run_change") as run, self.assertRaisesRegex(SystemExit, "connect the charger"):
+                mod.apply_macpower(False, {"originals": {}}, args)
+            run.assert_not_called()
 
     def test_macpower_apply_and_undo_restore_charger_mode(self):
         state = {"originals": {}}
@@ -2811,6 +2813,9 @@ autorestartatconnect
             self.assertTrue(mod.mac_headless_supported())
             caps = mod.mac_pmset_capabilities()
             self.assertEqual(mod.mac_pmset_capability_source(), "ac power")
+        battery_capabilities = capabilities.replace("Capabilities for AC Power:", "Capabilities for Battery Power:")
+        with mock.patch.object(mod.shutil, "which", return_value="/usr/sbin/pmset"), mock.patch.object(mod, "probe", return_value=types.SimpleNamespace(returncode=0, stdout=battery_capabilities)):
+            self.assertFalse(mod.mac_headless_supported())
         self.assertEqual(mod.mac_headless_restart_key(caps), "autorestartatconnect")
         self.assertEqual(mod.mac_headless_plan(caps), {"sleep": 0, "womp": 1, "autorestartatconnect": 1})
         self.assertEqual(mod.mac_headless_plan({"sleep", "womp", "autorestart"}), {"sleep": 0, "womp": 1, "autorestart": 1})
@@ -2896,8 +2901,9 @@ autorestartatconnect
             mod.validate_macheadless_available(False)
 
     def test_macheadless_validation_refuses_battery_power_capability_probe(self):
-        with mock.patch.object(mod.shutil, "which", return_value="/usr/sbin/pmset"), mock.patch.object(mod, "mac_pmset_capabilities", return_value={"sleep", "womp"}), mock.patch.object(mod, "mac_pmset_capability_source", return_value="battery power"), self.assertRaisesRegex(SystemExit, "connect the charger"):
-            mod.validate_macheadless_available(False)
+        for source in ("battery power", "ups power"):
+            with self.subTest(source=source), mock.patch.object(mod.shutil, "which", return_value="/usr/sbin/pmset"), mock.patch.object(mod, "mac_pmset_capabilities", return_value={"sleep", "womp"}), mock.patch.object(mod, "mac_pmset_capability_source", return_value=source), self.assertRaisesRegex(SystemExit, "connect the charger"):
+                mod.validate_macheadless_available(False)
 
     def test_apple_headless_choice_is_optional_and_capability_gated(self):
         args = self.wizard_args(remote_hardware_kind="apple-silicon")
@@ -3932,6 +3938,25 @@ yes
         self.assertEqual(info["mac_capability_source"], "ac")
         self.assertNotIn("mac-cap", info["description"])
 
+    def test_ssh_probe_marks_non_ac_non_battery_pmset_capability_source(self):
+        output = """__SPARKTUNER_UNAME__Darwin
+--HARDWARE--
+15.2
+arm64
+Apple M4 Max
+pmset:yes
+mac-cap-source:other
+mac-cap-sleep:yes
+--SUDO--
+yes
+--PYTHON--
+yes
+"""
+        result = types.SimpleNamespace(returncode=0, stdout=output, stderr="")
+        with mock.patch.object(mod, "run_ssh_isolated", return_value=result):
+            info = mod.ssh_probe_host("mac.example")
+        self.assertEqual(info["mac_capability_source"], "other")
+
     def test_ssh_probe_detects_supported_generic_linux(self):
         output = """__SPARKTUNER_UNAME__Linux
 --HARDWARE--
@@ -4244,6 +4269,9 @@ yes
         with mock.patch.object(mod, "sudo_password_value", return_value=None), contextlib.redirect_stdout(io.StringIO()), self.assertRaisesRegex(SystemExit, "connect the charger"):
             mod.cluster_greenlight([info], args, require_sudo_nopasswd=True, targets=["macpower"])
         info["mac_headless"] = True
+        with mock.patch.object(mod, "sudo_password_value", return_value=None), contextlib.redirect_stdout(io.StringIO()), self.assertRaisesRegex(SystemExit, "connect the charger"):
+            mod.cluster_greenlight([info], args, require_sudo_nopasswd=True, targets=["macheadless"])
+        info["mac_capability_source"] = "other"
         with mock.patch.object(mod, "sudo_password_value", return_value=None), contextlib.redirect_stdout(io.StringIO()), self.assertRaisesRegex(SystemExit, "connect the charger"):
             mod.cluster_greenlight([info], args, require_sudo_nopasswd=True, targets=["macheadless"])
 
@@ -5220,7 +5248,7 @@ yes
         args = self.wizard_args(hosts="user@spark-b", host=None, yes=True, ssh_password_auth=False, dry_run=False)
         args.sudo_password_text = TEST_ONLY_CREDENTIAL
         infos = [{"host": "user@spark-b", "linux": True, "detected": True, "description": "DGX Spark", "sudo_nopasswd": True, "python": True, "error": "", "source": "manual"}]
-        with mock.patch.object(mod, "probe_cluster_candidates", return_value=infos), mock.patch.object(mod, "copy_remote_script", return_value=REMOTE_TEST_PATH), mock.patch.object(mod, "validate_remote_plan"), mock.patch.object(mod, "cleanup_remote_script"), mock.patch.object(mod, "remote_apply", side_effect=KeyboardInterrupt), self.assertRaises(KeyboardInterrupt), contextlib.redirect_stdout(io.StringIO()):
+        with mock.patch.object(mod, "probe_cluster_candidates", return_value=infos), mock.patch.object(mod, "copy_remote_script", return_value=REMOTE_TEST_PATH), mock.patch.object(mod, "validate_remote_plan"), mock.patch.object(mod, "validate_remote_target"), mock.patch.object(mod, "cleanup_remote_script"), mock.patch.object(mod, "remote_apply", side_effect=KeyboardInterrupt), self.assertRaises(KeyboardInterrupt), contextlib.redirect_stdout(io.StringIO()):
             mod.perform_cluster_apply(["cpu"], args)
         self.assertEqual(args.sudo_password_text, TEST_ONLY_CREDENTIAL)
 
@@ -5278,9 +5306,11 @@ yes
             events.append("validate:" + host)
         def apply(host, *args, **kwargs):
             events.append("apply:" + host)
-        with mock.patch.object(mod, "probe_cluster_candidates", return_value=infos), mock.patch.object(mod, "copy_remote_script", return_value=REMOTE_TEST_PATH), mock.patch.object(mod, "validate_remote_plan", side_effect=validate), mock.patch.object(mod, "cleanup_remote_script"), mock.patch.object(mod, "remote_apply", side_effect=apply), contextlib.redirect_stdout(io.StringIO()):
+        def refresh_target(refresh_args):
+            events.append("refresh:" + refresh_args.host)
+        with mock.patch.object(mod, "probe_cluster_candidates", return_value=infos), mock.patch.object(mod, "copy_remote_script", return_value=REMOTE_TEST_PATH), mock.patch.object(mod, "validate_remote_plan", side_effect=validate), mock.patch.object(mod, "validate_remote_target", side_effect=refresh_target), mock.patch.object(mod, "cleanup_remote_script"), mock.patch.object(mod, "remote_apply", side_effect=apply), contextlib.redirect_stdout(io.StringIO()):
             mod.perform_cluster_apply(["storage"], args)
-        self.assertEqual(events, ["validate:user@one", "validate:user@two", "apply:user@one", "apply:user@two"])
+        self.assertEqual(events, ["validate:user@one", "validate:user@two", "refresh:user@one", "apply:user@one", "refresh:user@two", "apply:user@two"])
 
     def test_cluster_preflight_failure_happens_before_any_remote_apply(self):
         args = self.wizard_args(hosts="bad-host", host=None, yes=True, ssh_password_auth=False, allow_non_gb10=False)
@@ -8730,7 +8760,7 @@ class PlatformCorrectnessRegressionTests(unittest.TestCase):
         def remote_undo(host, targets, args, **kwargs):
             calls.append((host, targets))
 
-        with mock.patch.object(mod, "probe_cluster_candidates", return_value=infos), mock.patch.object(mod, "copy_remote_script", return_value=REMOTE_TEST_PATH), mock.patch.object(mod, "validate_remote_plan"), mock.patch.object(mod, "cleanup_remote_script"), mock.patch.object(mod, "remote_apply", side_effect=remote_apply), mock.patch.object(mod, "remote_undo", side_effect=remote_undo), self.assertRaises(KeyboardInterrupt):
+        with mock.patch.object(mod, "probe_cluster_candidates", return_value=infos), mock.patch.object(mod, "copy_remote_script", return_value=REMOTE_TEST_PATH), mock.patch.object(mod, "validate_remote_plan"), mock.patch.object(mod, "validate_remote_target"), mock.patch.object(mod, "cleanup_remote_script"), mock.patch.object(mod, "remote_apply", side_effect=remote_apply), mock.patch.object(mod, "remote_undo", side_effect=remote_undo), self.assertRaises(KeyboardInterrupt):
             mod.perform_cluster_apply(["storage"], args)
         self.assertEqual(calls, [("user@one", ["storage"])])
 
@@ -8749,7 +8779,7 @@ class PlatformCorrectnessRegressionTests(unittest.TestCase):
         def remote_undo(host, targets, args, **kwargs):
             calls.append((host, targets))
 
-        with mock.patch.object(mod, "probe_cluster_candidates", return_value=infos), mock.patch.object(mod, "copy_remote_script", return_value=REMOTE_TEST_PATH), mock.patch.object(mod, "validate_remote_plan"), mock.patch.object(mod, "cleanup_remote_script"), mock.patch.object(mod, "remote_apply", side_effect=remote_apply), mock.patch.object(mod, "remote_undo", side_effect=remote_undo), self.assertRaisesRegex(RuntimeError, "rolled back best-effort"):
+        with mock.patch.object(mod, "probe_cluster_candidates", return_value=infos), mock.patch.object(mod, "copy_remote_script", return_value=REMOTE_TEST_PATH), mock.patch.object(mod, "validate_remote_plan"), mock.patch.object(mod, "validate_remote_target"), mock.patch.object(mod, "cleanup_remote_script"), mock.patch.object(mod, "remote_apply", side_effect=remote_apply), mock.patch.object(mod, "remote_undo", side_effect=remote_undo), self.assertRaisesRegex(RuntimeError, "rolled back best-effort"):
             mod.perform_cluster_apply(["storage"], args)
         self.assertEqual(calls, [("user@one", ["storage"])])
 
