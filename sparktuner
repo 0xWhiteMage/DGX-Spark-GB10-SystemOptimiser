@@ -130,7 +130,7 @@ MANAGED_UNITS = {
 SETUP = ["time", "cpu", "gpu", "memory", "storage", "display", "headless", "services"]
 INTERACTIVE_SETUP = ["time", "cpu", "gpu", "memory", "oom", "storage", "display", "headless", "services"]
 EXPERIMENTAL_TARGETS = ["thp", "driver", "cppc", "cppcepp", "power", "macgpu", "macpower", "amdpower", "amdpowercap", "amdmem", "linuxpower", "intelpowercap"]
-TUI_TARGET_ORDER = ["time", "cpu", "gpu", "memory", "thp", "oom", "storage", "display", "headless", "services", "persistence", "driver", "cppc", "cppcepp", "power", "macgpu", "macpower", "macheadless", "amdpower", "amdpowercap", "amdmem", "linuxpower", "intelpowercap"]
+TUI_TARGET_ORDER = ["time", "cpu", "gpu", "memory", "thp", "oom", "storage", "display", "headless", "services", "wifi", "persistence", "driver", "cppc", "cppcepp", "power", "macgpu", "macpower", "macheadless", "amdpower", "amdpowercap", "amdmem", "linuxpower", "intelpowercap"]
 CORE = ["time", "cpu", "gpu", "memory", "storage", "display"]
 SIMPLE_TWEAKS = {"time", "cpu", "gpu", "memory", "thp", "oom", "storage", "display", "headless", "services", "firmware", "docker", "wifi", "persistence", "kdump", "protect", "driver", "cppc", "cppcepp", "power", "macgpu", "macpower", "macheadless", "amdpower", "amdpowercap", "amdmem", "linuxpower", "intelpowercap"}
 ALIASES = {
@@ -1934,7 +1934,7 @@ SSH_PROBE_SCRIPT = (
     "for d in /sys/bus/pci/devices/*; do if [ -r \"$d/vendor\" ] && [ \"$(cat \"$d/vendor\" 2>/dev/null)\" = 0x8086 ]; then for f in \"$d\"/hwmon/hwmon*/power1_max; do if [ -r \"$f\" ] && [ -r \"${f%power1_max}power1_rated_max\" ]; then echo intel-powercap:yes; fi; done; fi; done; "
     "cppcauto=$(cat /sys/module/cppc_cpufreq/parameters/auto_sel_mode 2>/dev/null); case \"$cppcauto\" in Y|y|1|2|3|true|enabled|performance|balance_performance|balance-performance|default_epp) eppok=no; eppbad=no; for f in /sys/devices/system/cpu/cpu[0-9]*/acpi_cppc/energy_perf; do if [ -e \"$f\" ]; then eppok=yes; if [ ! -r \"$f\" ]; then eppbad=yes; fi; fi; done; if [ \"$eppok\" = yes ] && [ \"$eppbad\" = no ]; then echo cppc-epp:yes; fi;; esac; "
     'for d in /sys/class/drm/card[0-9]*/device; do if [ -r "$d/vendor" ] && [ "$(cat "$d/vendor" 2>/dev/null)" = 0x1002 ]; then for f in "$d"/hwmon/hwmon*/power1_cap; do if [ -r "$f" ] && [ -r "${f}_default" ] && [ -r "${f}_min" ] && [ -r "${f}_max" ]; then cap=$(cat "$f" 2>/dev/null); def=$(cat "${f}_default" 2>/dev/null); min=$(cat "${f}_min" 2>/dev/null); max=$(cat "${f}_max" 2>/dev/null); case "$cap" in ""|*[!0-9]*) continue;; esac; case "$def" in ""|*[!0-9]*) continue;; esac; case "$min" in ""|*[!0-9]*) continue;; esac; case "$max" in ""|*[!0-9]*) continue;; esac; if [ "$def" -gt 0 ] && [ "$max" -gt 0 ]; then echo "amd-cap:$f"; fi; fi; done; fi; done; if [ -e /sys/module/ttm/parameters/pages_limit ]; then echo ttm-pages:yes; fi; '
-    "if command -v omarchy >/dev/null 2>&1 || [ -x \"$HOME/.local/share/omarchy/bin/omarchy\" ] || [ -x \"$HOME/.local/share/omarchy/omarchy\" ]; then echo omarchy:yes; fi; if command -v powerprofilesctl >/dev/null 2>&1; then pp=$(powerprofilesctl get 2>/dev/null); case \"$pp\" in performance|balanced|power-saver) echo powerprofiles:yes;; esac; fi; if command -v systemctl >/dev/null 2>&1; then for unit in tuned.service auto-cpufreq.service tlp.service; do if systemctl is-active --quiet \"$unit\" 2>/dev/null; then echo \"power-policy-conflict:$unit\"; fi; done; nvunit=$(systemctl list-unit-files nvidia-persistenced.service --no-legend 2>/dev/null); case \"$nvunit\" in *nvidia-persistenced.service*) echo nvidia-persistence:yes;; esac; fi; "
+    "if command -v omarchy >/dev/null 2>&1 || [ -x \"$HOME/.local/share/omarchy/bin/omarchy\" ] || [ -x \"$HOME/.local/share/omarchy/omarchy\" ]; then echo omarchy:yes; fi; if command -v powerprofilesctl >/dev/null 2>&1; then pp=$(powerprofilesctl get 2>/dev/null); case \"$pp\" in performance|balanced|power-saver) echo powerprofiles:yes;; esac; fi; if command -v nmcli >/dev/null 2>&1; then nmcli -t -f TYPE device 2>/dev/null | while read -r type; do if [ \"$type\" = wifi ]; then echo wifi:yes; break; fi; done; fi; if command -v systemctl >/dev/null 2>&1; then for unit in tuned.service auto-cpufreq.service tlp.service; do if systemctl is-active --quiet \"$unit\" 2>/dev/null; then echo \"power-policy-conflict:$unit\"; fi; done; nvunit=$(systemctl list-unit-files nvidia-persistenced.service --no-legend 2>/dev/null); case \"$nvunit\" in *nvidia-persistenced.service*) echo nvidia-persistence:yes;; esac; fi; "
     "if [ \"$(uname -s)\" = Darwin ]; then if sysctl -n iogpu.wired_limit_mb >/dev/null 2>&1; then echo iogpu-wired:yes; fi; if command -v pmset >/dev/null 2>&1; then echo pmset:yes; pmset -g cap 2>/dev/null | while read -r cap rest; do case \"$cap\" in sleep|lowpowermode|highpowermode) echo \"mac-cap-$cap:yes\";; esac; done; fi; fi; "
     "printf \"\\n--SUDO--\\n\"; if sudo -n true 2>/dev/null; then echo yes; else echo no; fi; "
     "printf \"\\n--PYTHON--\\n\"; if python3 -c \"import sys; raise SystemExit(sys.version_info < (3, 9))\" >/dev/null 2>&1; then echo yes; else echo no; fi; printf \"\\n--UID--\\n\"; id -u 2>/dev/null || echo unknown'"
@@ -1993,7 +1993,7 @@ def ssh_probe_host(host, connect_timeout=4, password=None, strict_known=False, j
     raw_hardware = " ".join(line.strip() for line in hardware_lines if line.strip())
     raw_lower = raw_hardware.lower()
     hardware_parts = []
-    capability_prefixes = ("memtotal-kib:", "boot-id:", "amd-dpm:", "amd-cap:", "amd-gpu:", "amd-device:", "ttm-pages:", "nv-powercap:", "nv-powercap-row:", "nv-clock:", "nv-clock-row:", "iogpu-wired:", "pmset:", "omarchy:", "powerprofiles:", "power-policy-conflict:", "nvidia-persistence:", "intel-powercap:", "cppc-epp:", "mac-cap-")
+    capability_prefixes = ("memtotal-kib:", "boot-id:", "amd-dpm:", "amd-cap:", "amd-gpu:", "amd-device:", "ttm-pages:", "nv-powercap:", "nv-powercap-row:", "nv-clock:", "nv-clock-row:", "iogpu-wired:", "pmset:", "omarchy:", "powerprofiles:", "power-policy-conflict:", "nvidia-persistence:", "intel-powercap:", "cppc-epp:", "wifi:", "mac-cap-")
     for line in hardware_lines:
         stripped = line.strip()
         if not stripped or stripped == "--HARDWARE--" or stripped.startswith(capability_prefixes):
@@ -2044,6 +2044,7 @@ def ssh_probe_host(host, connect_timeout=4, password=None, strict_known=False, j
     nv_persistence = "nvidia-persistence:yes" in raw_lower
     intel_powercap = "intel-powercap:yes" in raw_lower
     cppc_epp = "cppc-epp:yes" in raw_lower
+    wifi = "wifi:yes" in raw_lower
     powercap_rows = [line.strip().split(":", 1)[1] for line in hardware_lines if line.strip().lower().startswith("nv-powercap-row:")]
     clock_rows = [line.strip().split(":", 1)[1] for line in hardware_lines if line.strip().lower().startswith("nv-clock-row:")]
     nvidia_gpu_count = sum(1 for line in hardware_lines if line.strip().lower().startswith("nvidia-gpu:"))
@@ -2082,6 +2083,7 @@ def ssh_probe_host(host, connect_timeout=4, password=None, strict_known=False, j
         "power_policy_conflicts": power_policy_conflicts,
         "intel_powercap": intel_powercap,
         "cppc_epp": cppc_epp,
+        "wifi": wifi,
         "memtotal_kib": memtotal_kib,
         "error": "",
     }
@@ -2986,6 +2988,8 @@ def cluster_greenlight(infos, args, require_sudo_nopasswd=False, targets=None):
             reasons.append("Intel xe power1_max/power1_rated_max interface not detected")
         if "cppcepp" in (targets or []) and not info.get("cppc_epp"):
             reasons.append("active CPPC autonomous energy_perf interface not detected")
+        if "wifi" in (targets or []) and not info.get("wifi"):
+            reasons.append("NetworkManager Wi-Fi interface not detected")
         if "macgpu" in (targets or []) and not info.get("mac_wired"):
             reasons.append("macOS GPU wired-memory sysctl not detected")
         if "macpower" in (targets or []) and not info.get("mac_pmset"):
@@ -3046,7 +3050,7 @@ def cluster_greenlight(infos, args, require_sudo_nopasswd=False, targets=None):
     if mixed:
         linux_kinds = {"gb10", "nvidia-pcie", "linux-generic"}
         linux_pair = kinds == {"gb10", "nvidia-pcie"}
-        generic_safe = {"storage", "headless", "services"} if kinds <= linux_kinds else {"storage"}
+        generic_safe = {"storage", "headless", "services", "wifi"} if kinds <= linux_kinds else {"storage"}
         if linux_pair:
             generic_safe.add("persistence")
         incompatible = [target for target in (targets or []) if target not in generic_safe]
@@ -3089,6 +3093,7 @@ def local_cluster_info(args):
         "power_policy_conflicts": active_power_policy_conflicts(),
         "intel_powercap": bool(intel_power_cap_rows(intel_gpu_inventory())),
         "cppc_epp": cppc_epp_available() if platform.system() == "Linux" else False,
+        "wifi": bool(wifi_interfaces()),
         "memtotal_kib": total_memory_kib(),
         "boot_id": local_boot_id(),
         "description": description,
@@ -6205,8 +6210,7 @@ def memory_watchdog_unit_text():
     python_path = root_owned_python3()
     if any(char.isspace() for char in python_path):
         raise RuntimeError(f"python3 path {python_path!r} contains whitespace and cannot be used safely in the watchdog service")
-    if any(not char.isprintable() for char in python_path) or "%" in python_path:
-        raise RuntimeError(f"python3 path {python_path!r} cannot be represented safely in the watchdog service")
+    python_path = validate_systemd_executable_path(python_path, "python3")
     return f"""[Unit]
 Description=DGX Spark/GB10 memory fragmentation and pressure watchdog
 Documentation=https://github.com/{REPO_SLUG}
@@ -6751,7 +6755,7 @@ def oom_protection_dropin_text(unit):
 
 
 def systemd_environment_line(name, value):
-    escaped = str(value).replace("\\", "\\\\").replace('"', '\\"')
+    escaped = str(value).replace("%", "%%").replace("\\", "\\\\").replace('"', '\\"')
     return f'Environment="{name}={escaped}"'
 
 
@@ -7723,7 +7727,7 @@ def apply_docker(dry_run, state):
 def wifi_interfaces():
     if not shutil.which("nmcli"):
         return []
-    result = probe(["nmcli", "-t", "-f", "DEVICE,TYPE", "device"])
+    result = probe(["nmcli", "-t", "-f", "DEVICE,TYPE", "device"], timeout=3)
     interfaces = []
     for line in result.stdout.splitlines():
         parts = line.split(":")
@@ -9155,6 +9159,26 @@ def nvidia_persistence_available(args):
     return available
 
 
+def wifi_power_copy(mode):
+    if mode == "on":
+        return "Saves Wi-Fi idle energy", "Can increase latency or reduce throughput; driver support varies", "Enable Wi-Fi power saving?"
+    return "Favours Wi-Fi latency and throughput", "Can increase idle power use", "Keep Wi-Fi power saving disabled?"
+
+
+def wifi_tuning_available(args):
+    remote_info = getattr(args, "remote_probe_info", {}) if getattr(args, "host", None) else {}
+    cache_key = (getattr(args, "host", None) or "", bool(remote_info), bool(remote_info.get("wifi")))
+    cached = getattr(args, "_wifi_capability", None)
+    if cached and cached[0] == cache_key:
+        return cached[1]
+    if getattr(args, "host", None):
+        available = bool(remote_info.get("wifi", True))
+    else:
+        available = platform.system() == "Linux" and bool(wifi_interfaces())
+    args._wifi_capability = (cache_key, available)
+    return available
+
+
 def choice_specs(args):
     specs = [
         {
@@ -9225,7 +9249,20 @@ def choice_specs(args):
             "value": args.services,
             "default": False,
         },
+        {
+            "key": "wifi",
+            "title": "Wi-Fi Power Policy",
+            "tier": "Optional efficiency",
+            "tier_icon": "○",
+            "why": "latency versus idle energy",
+            "benefit": wifi_power_copy(parse_wifi_power(getattr(args, "wifi_power", "off")))[0],
+            "tradeoff": wifi_power_copy(parse_wifi_power(getattr(args, "wifi_power", "off")))[1],
+            "question": wifi_power_copy(parse_wifi_power(getattr(args, "wifi_power", "off")))[2],
+            "value": "Power-save on" if parse_wifi_power(getattr(args, "wifi_power", "off")) == "on" else "Power-save off",
+            "default": False,
+        },
     ]
+    specs = [spec for spec in specs if spec["key"] != "wifi" or wifi_tuning_available(args)]
     kind = planned_hardware_kind(args)
     if kind == "nvidia-pcie":
         pcie_specs = [
@@ -9243,10 +9280,10 @@ def choice_specs(args):
         ]
         if not nvidia_persistence_available(args):
             pcie_specs = []
-        pcie_specs.extend(spec for spec in specs if spec["key"] in {"headless", "services"})
+        pcie_specs.extend(spec for spec in specs if spec["key"] in {"headless", "services", "wifi"})
         return pcie_specs
     if kind == "linux-generic":
-        return [spec for spec in specs if spec["key"] in {"headless", "services"}]
+        return [spec for spec in specs if spec["key"] in {"headless", "services", "wifi"}]
     if kind == "apple-silicon":
         remote_info = getattr(args, "remote_probe_info", {}) if getattr(args, "host", None) else {}
         available = bool(remote_info.get("mac_headless")) if getattr(args, "host", None) else mac_headless_supported()
@@ -9639,6 +9676,7 @@ def wizard_customise_value(args, key):
         "oom": (f"OOM policy[,term MiB,kill MiB] [{getattr(args, 'oom_policy', 'backstop')}]", getattr(args, "oom_policy", "backstop")),
         "display": (f"display memory auto/0.5/1/2/4 [{args.display}]", str(args.display)),
         "services": (f"service level basic/standard/extended [{args.services}]", args.services),
+        "wifi": (f"Wi-Fi power saving on/off [{getattr(args, 'wifi_power', 'off')}]", str(getattr(args, "wifi_power", "off"))),
         "power": (f"GPU power watts or percent [{getattr(args, 'power_limit', '90%')}]", str(getattr(args, "power_limit", "90%"))),
         "thp": (f"THP mode never/madvise/always [{getattr(args, 'thp_mode', 'never')}]", str(getattr(args, "thp_mode", "never"))),
         "storage": (f"disk readahead KiB [{getattr(args, 'readahead', 8192)}]", str(getattr(args, "readahead", 8192))),
@@ -9700,6 +9738,8 @@ def wizard_customise_value(args, key):
             if service_level not in {"basic", "standard", "extended"}:
                 raise ValueError("unsupported service level")
             args.services = service_level
+        elif key == "wifi":
+            args.wifi_power = parse_wifi_power(entered)
         elif key == "thp":
             args.thp_mode = parse_thp_mode(entered)
         elif key == "power":
@@ -10094,6 +10134,7 @@ TUI_ADJUST_STEPS = {
     "storage": ("readahead", [1024, 2048, 4096, 8192, 16384, 32768]),
     "display": ("display", ["auto", "0.5", "1", "2", "4"]),
     "services": ("services", ["basic", "standard", "extended"]),
+    "wifi": ("wifi_power", ["off", "on"]),
     "power": ("power_limit", ["60%", "65%", "70%", "75%", "80%", "85%", "90%", "95%"]),
     "macgpu": ("mac_gpu_limit", ["70%", "75%", "80%", "85%", "90%", "default"]),
     "macpower": ("mac_power", ["automatic", "low", "high"]),

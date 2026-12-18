@@ -9550,6 +9550,103 @@ class PlatformCorrectnessRegressionTests(unittest.TestCase):
         with mock.patch.object(mod.subprocess, "Popen", return_value=process), mock.patch.object(mod, "terminate_process_group"), self.assertRaisesRegex(RuntimeError, "remote command timed out"):
             mod.stream_ssh_lines("user@example-host", "true", None, lambda line: None, timeout=1)
 
+    def test_wifi_choice_is_capability_gated_and_mode_specific(self):
+        args = gauntlet_setup_args()
+        with mock.patch.object(mod, "wifi_interfaces", return_value=["wlan0"]):
+            specs = {spec["key"]: spec for spec in mod.choice_specs(args)}
+        self.assertIn("wifi", specs)
+        self.assertIn("latency", specs["wifi"]["benefit"].lower())
+        args = gauntlet_setup_args(wifi_power="on")
+        with mock.patch.object(mod, "wifi_interfaces", return_value=["wlan0"]):
+            specs = {spec["key"]: spec for spec in mod.choice_specs(args)}
+        self.assertIn("idle energy", specs["wifi"]["benefit"].lower())
+        args = gauntlet_setup_args()
+        with mock.patch.object(mod, "wifi_interfaces", return_value=[]):
+            self.assertNotIn("wifi", [spec["key"] for spec in mod.choice_specs(args)])
+
+    def test_tui_adjust_cycles_wifi_power_mode(self):
+        args = gauntlet_setup_args(wifi_power="off")
+        self.assertTrue(mod.adjust_setting(args, "wifi", 1))
+        self.assertEqual(args.wifi_power, "on")
+        self.assertTrue(mod.adjust_setting(args, "wifi", 1))
+        self.assertEqual(args.wifi_power, "off")
+
+    def test_plain_wizard_wifi_customiser_canonicalises_case(self):
+        args = gauntlet_setup_args(wifi_power="off")
+        with mock.patch("builtins.input", return_value="ON"), contextlib.redirect_stdout(io.StringIO()):
+            mod.wizard_customise_value(args, "wifi")
+        self.assertEqual(args.wifi_power, "on")
+
+    def test_ssh_probe_detects_wifi_capability_without_description_pollution(self):
+        output = """__SPARKTUNER_UNAME__Linux
+--HARDWARE--
+Laptop
+wifi:yes
+--SUDO--
+yes
+--PYTHON--
+yes
+"""
+        result = types.SimpleNamespace(returncode=0, stdout=output, stderr="")
+        with mock.patch.object(mod, "run_ssh_isolated", return_value=result):
+            info = mod.ssh_probe_host("linux.example")
+        self.assertTrue(info["wifi"])
+        self.assertNotIn("wifi:yes", info["description"])
+        output = output.replace("wifi:yes\n", "")
+        result = types.SimpleNamespace(returncode=0, stdout=output, stderr="")
+        with mock.patch.object(mod, "run_ssh_isolated", return_value=result):
+            self.assertFalse(mod.ssh_probe_host("linux.example")["wifi"])
+
+    def test_cluster_greenlight_requires_remote_wifi_interface(self):
+        info = {"host": "linux", "source": "manual", "linux": True, "detected": True, "gb10": False, "nvidia": False, "python": True, "sudo_nopasswd": True, "uid": 1000, "description": "Linux", "wifi": False}
+        args = types.SimpleNamespace(dry_run=True, allow_non_gb10=True)
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output), self.assertRaisesRegex(SystemExit, "cluster preflight failed"):
+            mod.cluster_greenlight([info], args, targets=["wifi"])
+        self.assertIn("NetworkManager Wi-Fi interface not detected", output.getvalue())
+        with contextlib.redirect_stdout(io.StringIO()):
+            mod.cluster_greenlight([dict(info, wifi=True)], args, targets=["wifi"])
+
+    def test_memory_watchdog_python_path_rejects_systemd_expansion_characters(self):
+        with mock.patch.object(mod, "root_owned_python3", return_value="/opt/python$bad/bin/python3"), self.assertRaisesRegex(RuntimeError, "cannot be represented safely"):
+            mod.memory_watchdog_unit_text()
+
+    def test_systemd_environment_line_escapes_percent_specifiers(self):
+        line = mod.systemd_environment_line("SPARKTUNER_MEMGUARD_PREFER", "worker%i|100%")
+        self.assertIn("worker%%i|100%%", line)
+        self.assertNotIn("worker%i", line)
+
+    def test_wifi_interface_probe_is_bounded_for_tui_startup(self):
+        result = subprocess.CompletedProcess(["nmcli"], 0, "wlan0:wifi\n", "")
+        with mock.patch.object(mod.shutil, "which", return_value="/usr/bin/nmcli"), mock.patch.object(mod, "probe", return_value=result) as probe_call:
+            self.assertEqual(mod.wifi_interfaces(), ["wlan0"])
+        self.assertEqual(probe_call.call_args.kwargs["timeout"], 3)
+
+    def test_local_cluster_info_reports_wifi_capability(self):
+        args = types.SimpleNamespace()
+        with mock.patch.object(mod, "detect_hardware", return_value=("Linux", "", False)), mock.patch.object(mod, "hardware_kind", return_value="linux-generic"), mock.patch.object(mod, "amd_gpu_inventory", return_value=[]), mock.patch.object(mod, "wifi_interfaces", return_value=["wlan0"]):
+            self.assertTrue(mod.local_cluster_info(args)["wifi"])
+        with mock.patch.object(mod, "detect_hardware", return_value=("Linux", "", False)), mock.patch.object(mod, "hardware_kind", return_value="linux-generic"), mock.patch.object(mod, "amd_gpu_inventory", return_value=[]), mock.patch.object(mod, "wifi_interfaces", return_value=[]):
+            self.assertFalse(mod.local_cluster_info(args)["wifi"])
+
+    def test_mixed_linux_cluster_accepts_generic_wifi_target_when_capable(self):
+        base = {"source": "manual", "linux": True, "detected": True, "python": True, "sudo_nopasswd": True, "uid": 1000, "wifi": True, "error": ""}
+        infos = [
+            dict(base, host="spark", gb10=True, nvidia=True, description="DGX Spark"),
+            dict(base, host="rtx", gb10=False, nvidia=True, description="RTX Linux"),
+        ]
+        args = types.SimpleNamespace(dry_run=True, allow_non_gb10=True)
+        with contextlib.redirect_stdout(io.StringIO()):
+            mod.cluster_greenlight(infos, args, targets=["wifi"])
+
+
+def gauntlet_setup_args(**overrides):
+    args = mod.build_parser().parse_args(["setup", "--dry-run"])
+    args.remote_hardware_kind = "gb10"
+    for key, value in overrides.items():
+        setattr(args, key, value)
+    return args
+
 
 if __name__ == "__main__":
     unittest.main()
