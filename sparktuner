@@ -320,7 +320,12 @@ def restore_existing_file_xattrs(path, xattrs):
 def write_change(path, content, dry_run=False, mode=0o644):
     print(f"+ write {path}")
     if dry_run:
-        print(f"  ({len(content.splitlines())} lines)")
+        lines = content.splitlines()
+        preview = lines[:40]
+        for line in preview:
+            print("  | " + line)
+        if len(lines) > len(preview):
+            print(f"  | ... ({len(lines) - len(preview)} more lines)")
         return
     if str(path).startswith("/sys/"):
         Path(path).write_text(content)

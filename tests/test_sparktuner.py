@@ -8800,6 +8800,19 @@ class PlatformCorrectnessRegressionTests(unittest.TestCase):
             text = mod.applied_targets_status_text()
         self.assertIn("unreadable rollback state", text)
 
+    def test_dry_run_write_change_shows_exact_content_preview(self):
+        with contextlib.redirect_stdout(io.StringIO()) as output:
+            mod.write_change(Path("/etc/example.conf"), "alpha=1\nbeta=2\n", dry_run=True)
+        text = output.getvalue()
+        self.assertIn("| alpha=1", text)
+        self.assertIn("| beta=2", text)
+        long_content = "\n".join(f"line{n}" for n in range(45)) + "\n"
+        with contextlib.redirect_stdout(io.StringIO()) as truncated:
+            mod.write_change(Path("/etc/big.conf"), long_content, dry_run=True)
+        self.assertIn("more lines", truncated.getvalue())
+        self.assertNotIn("| line44", truncated.getvalue())
+        self.assertIn("| line39", truncated.getvalue())
+
     def test_non_root_reset_reports_root_requirement_before_lock_error(self):
         args = mod.parse_cli_args(["reset"])
         with mock.patch.object(mod.os, "geteuid", return_value=1000, create=True), self.assertRaises(SystemExit) as raised:
