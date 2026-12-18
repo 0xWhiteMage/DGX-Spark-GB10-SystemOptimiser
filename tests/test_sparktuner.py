@@ -3715,8 +3715,9 @@ autorestartatconnect
         self.assertIn("sparktuner-thp.conf", details["thp"])
         self.assertIn("runtime only", details["intelpowercap"])
         self.assertIn("irreversible firmware update", details["firmware"])
-        for target in ("wifi", "memory", "linuxpower"):
+        for target in ("memory", "linuxpower"):
             self.assertIn("applies now", details[target])
+        self.assertIn("reconnect/reboot may be needed", details["wifi"])
         self.assertIn("starts now", details["persistence"])
 
     def test_nvidia_power_fan_metrics_parse_optional_fields(self):
@@ -8604,6 +8605,11 @@ class PlatformCorrectnessRegressionTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temp, mock.patch.object(mod, "EARLYOOM_DEFAULT", Path(temp) / "earlyoom"):
             mod.EARLYOOM_DEFAULT.write_text(original)
             self.assertEqual(mod.configured_earlyoom_args(), "-r 60 -M 3145728,1572864 -s 10,5 --prefer python\\b")
+
+    def test_wifi_effect_tag_is_truthful_about_reapply(self):
+        tag = mod.target_effect_tag("wifi")
+        self.assertNotIn("applies now", tag)
+        self.assertIn("reconnect/reboot", tag)
 
     def test_earlyoom_combined_refresh_flag_is_rewritten_once(self):
         parts = mod.earlyoom_arg_parts(types.SimpleNamespace(), "EARLYOOM_ARGS=\"-r60 --prefer 'vllm'\"\n")
