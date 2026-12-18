@@ -9198,7 +9198,7 @@ def choice_specs(args):
             "tier_icon": "○",
             "why": "saves memory/idle power",
             "benefit": {"basic": "Lowest risk; least savings", "standard": "Balanced debloat; firmware checks stay", "extended": "Maximum debloat; more breakage"}.get(args.services, "Balanced debloat; firmware checks stay"),
-            "tradeoff": "Bluetooth, printing, snaps stop; firmware metadata refresh stays enabled",
+            "tradeoff": services_affected_text(args) + " stop; firmware metadata refresh stays enabled",
             "question": "Disable idle services?",
             "value": args.services,
             "default": False,
@@ -10325,7 +10325,7 @@ def dynamic_spec_copy(spec, args):
             copy["benefit"] = "Maximum debloat; more breakage"
         else:
             copy["benefit"] = "Balanced debloat; firmware checks stay"
-        copy["tradeoff"] = "Bluetooth, printing, snaps stop; firmware metadata refresh stays enabled"
+        copy["tradeoff"] = services_affected_text(args) + " stop; firmware metadata refresh stays enabled"
     elif key == "thp":
         copy["benefit"], copy["tradeoff"] = thp_mode_copy(parse_thp_mode(getattr(args, "thp_mode", "never")))
     elif key == "linuxpower":
@@ -10759,6 +10759,8 @@ def tui_help_screen(stdscr):
 
 
 def tui_confirm_experimental(stdscr, spec, attrs, value=None):
+    import curses
+
     while True:
         stdscr.erase()
         height, width = stdscr.getmaxyx()
@@ -10786,8 +10788,10 @@ def tui_confirm_experimental(stdscr, spec, attrs, value=None):
         stdscr.refresh()
         while True:
             key = stdscr.getch()
-            if key != -1:
-                return key in (ord("y"), ord("Y"))
+            if key in (ord("y"), ord("Y")):
+                return True
+            if key in (27, ord("n"), ord("N"), ord("q"), ord("Q"), curses.KEY_BACKSPACE):
+                return False
 
 
 def tui_experimental_menu(stdscr, args, enabled, confirmed):

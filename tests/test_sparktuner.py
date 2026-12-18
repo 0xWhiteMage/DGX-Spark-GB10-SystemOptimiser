@@ -3970,6 +3970,16 @@ yes
             mod.wizard_customise_value(args, "macgpu")
         self.assertEqual(args.mac_gpu_limit, "85%")
 
+    def test_remote_wizard_macgpu_uses_probed_memory_for_validation(self):
+        args = self.wizard_args(host="user@mac", remote_probe_info={"memtotal_kib": 64 * 1024 * 1024}, mac_gpu_limit="80%")
+        with mock.patch.object(mod, "mac_total_memory_mb", return_value=None), mock.patch("builtins.input", return_value="96%"), contextlib.redirect_stdout(io.StringIO()) as output:
+            mod.wizard_customise_value(args, "macgpu")
+        self.assertEqual(args.mac_gpu_limit, "80%")
+        self.assertIn("invalid value", output.getvalue())
+        with mock.patch.object(mod, "mac_total_memory_mb", return_value=None), mock.patch("builtins.input", return_value="85%"):
+            mod.wizard_customise_value(args, "macgpu")
+        self.assertEqual(args.mac_gpu_limit, "85%")
+
     def test_remote_argv_passes_amd_tuning_values(self):
         args = self.wizard_args(host="user@amd", amd_power_cap="272", amd_device="card1", amd_memory_limit="70%")
         argv = mod.remote_argv(REMOTE_TEST_PATH, ["amdpowercap", "amdmem"], args)
@@ -4235,9 +4245,11 @@ yes
         self.assertEqual(mod.targets_from_tui_enabled(args, enabled), ["time", "storage", "driver", "cppc"])
 
     def test_experimental_confirmation_ignores_timeout_before_keypress(self):
+        import curses
+
         class FakeScreen:
             def __init__(self):
-                self.keys = iter([-1, ord("y")])
+                self.keys = iter([-1, curses.KEY_LEFT, curses.KEY_RIGHT, ord("y")])
 
             def erase(self):
                 pass
@@ -6079,6 +6091,19 @@ yes
         auto_copy = mod.dynamic_spec_copy(amd_spec, amd_args)
         self.assertIn("driver-managed", auto_copy["benefit"])
         self.assertIn("low fabric-clock slowdown", auto_copy["tradeoff"])
+
+    def test_services_tui_copy_discloses_the_selected_reduction_level(self):
+        args = self.wizard_args(services="standard")
+        spec = {"key": "services", "benefit": "old", "tradeoff": "old"}
+        standard = mod.dynamic_spec_copy(spec, args)
+        self.assertIn("DGX Dashboard", standard["tradeoff"])
+        self.assertNotIn("ModemManager", standard["tradeoff"])
+        args.services = "extended"
+        extended = mod.dynamic_spec_copy(spec, args)
+        self.assertIn("ModemManager", extended["tradeoff"])
+        self.assertIn("GNOME Remote Desktop", extended["tradeoff"])
+        static = next(item for item in mod.choice_specs(args) if item["key"] == "services")
+        self.assertIn("ModemManager", static["tradeoff"])
 
     def test_reset_alias_supports_remote_undo_flags(self):
         args = mod.build_parser().parse_args(["reset", "cpu", "--host", "user@spark", "--ssh-password"])
