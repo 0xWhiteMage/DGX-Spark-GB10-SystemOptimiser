@@ -8800,6 +8800,15 @@ class PlatformCorrectnessRegressionTests(unittest.TestCase):
             text = mod.applied_targets_status_text()
         self.assertIn("unreadable rollback state", text)
 
+    def test_next_step_hint_only_appears_when_nothing_applied(self):
+        with mock.patch.object(mod, "load_state", return_value={}):
+            with contextlib.redirect_stdout(io.StringIO()) as empty_output:
+                mod.print_next_step_hint()
+            with contextlib.redirect_stdout(io.StringIO()) as applied_output, mock.patch.object(mod, "applied_targets_status_text", return_value="cpu,gpu"):
+                mod.print_next_step_hint()
+        self.assertIn("sudo systemoptimiser setup", empty_output.getvalue())
+        self.assertEqual(applied_output.getvalue(), "")
+
     def test_power_and_linux_tui_steps_increase_to_the_right(self):
         power = mod.TUI_ADJUST_STEPS["power"][1]
         self.assertLess(power.index("60%"), power.index("95%"))

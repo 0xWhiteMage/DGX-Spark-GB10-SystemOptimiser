@@ -12749,6 +12749,11 @@ def applied_targets_status_text():
     return ",".join(state.get("applied_targets", [])) or "none"
 
 
+def print_next_step_hint():
+    if applied_targets_status_text() == "none":
+        print("next step: run `sudo systemoptimiser setup` for guided recommendations")
+
+
 def print_linux_generic_status():
     available = meminfo_value("MemAvailable")
     if available:
@@ -12794,6 +12799,7 @@ def print_linux_generic_status():
             percent = f" ({gib / (total_mb / 1024) * 100:.0f}% of RAM)" if total_mb else ""
             print(f"amd ttm: pages_limit={pages} pages, about {gib:.1f} GiB{percent}; config={'present' if path_lexists(AMD_TTM_CONF) else 'absent'}")
     print(f"applied targets: {applied_targets_status_text()}")
+    print_next_step_hint()
 
 
 def print_status():
@@ -12814,6 +12820,7 @@ def print_status():
         print("headless power: " + mac_headless_status_text(mac_headless_status()))
         print("mac persistence: macgpu is runtime-only until reboot; macpower/macheadless are persistent macOS power preferences")
         print(f"applied targets: {applied_targets_status_text()}")
+        print_next_step_hint()
         return
     sta_unsync, raw = rtc_status()
     rtc_note = "unknown"
@@ -12947,6 +12954,7 @@ def print_status():
         conservative = mem_available - meminfo_value("KReclaimable") + meminfo_value("SReclaimable")
         print(f"memory: MemAvailable={mem_available // 1024} MiB; conservative estimate={max(conservative, 0) // 1024} MiB")
     print(f"applied targets: {applied_targets_status_text()}")
+    print_next_step_hint()
     print("\nchecks: chronyc tracking | grep 'Leap status'; nvidia-smi")
 
 
