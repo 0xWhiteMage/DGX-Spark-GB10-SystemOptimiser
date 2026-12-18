@@ -4313,6 +4313,15 @@ yes
         mod.remember_original_mapping(state, "gpu_power_limits", {"0": 300.0, "1": 250.0})
         self.assertEqual(state["originals"]["gpu_power_limits"], {"0": 350.0, "1": 250.0})
 
+    def test_linux_guidance_does_not_duplicate_generic_status_memory_policy(self):
+        snapshot = {"distro": "ubuntu", "power_profile": None, "platform_profile": None, "cpu_governors": [], "energy_preferences": [], "amd_power": {}}
+        with mock.patch.object(mod, "linux_power_snapshot", return_value=snapshot), mock.patch.object(mod, "linux_memory_policy_summary", return_value="swappiness=60"):
+            for kind, expected in (("linux-generic", False), ("gb10", True)):
+                output = io.StringIO()
+                with mock.patch.object(mod, "hardware_kind", return_value=kind), contextlib.redirect_stdout(output):
+                    mod.print_linux_ai_guidance()
+                self.assertEqual(("memory policy: swappiness=60" in output.getvalue()), expected, kind)
+
         state = {"originals": {}, "active_apply": {"targets": ["power"], "originals": {}}}
         with mock.patch.object(mod, "save_state") as save:
             mod.remember_original_mapping(state, "gpu_power_limits", {"0": 350.0})

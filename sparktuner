@@ -13225,7 +13225,7 @@ def print_linux_ai_guidance():
             print(f"  amd gpu: {name}={mode}")
         print("  amd igpu: reproducible Strix Point llama.cpp evidence shows `high` can roughly double generation throughput when auto keeps fabric clocks low; test thermals and power")
     memory_policy = linux_memory_policy_summary()
-    if memory_policy:
+    if memory_policy and hardware_kind() != "linux-generic":
         print("  memory policy: " + memory_policy)
     print("  memory opportunities:")
     for line in linux_memory_opportunity_lines():
