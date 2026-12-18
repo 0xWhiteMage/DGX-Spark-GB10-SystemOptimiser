@@ -1608,7 +1608,7 @@ class UtilityTests(unittest.TestCase):
             self.assertIsNotNone(victim)
             self.assertEqual(victim[1], 11)
             self.assertEqual(victim[4], "nvml")
-            fixture.PREFER = fixture.re.compile("vllm")
+            fixture.PREFER = fixture.re.compile(b"vllm")
             with mock.patch.object(fixture, "process_info", side_effect=info):
                 victim = fixture.select_victim({10: 20 * 1024**3, 11: 8 * 1024**3, 12: 4 * 1024**3}, 0.5)
             self.assertEqual(victim[1], 12)
@@ -1711,7 +1711,7 @@ class UtilityTests(unittest.TestCase):
     def test_watchdog_fallback_protect_list_matches_managed_default(self):
         script = mod.memory_watchdog_text()
         compile_lines = [line.strip() for line in script.splitlines() if line.strip().startswith("PROTECT = re.compile(")]
-        self.assertEqual(compile_lines[-1], 'PROTECT = re.compile("' + mod.DEFAULT_GUARD_PROTECT + '")')
+        self.assertEqual(compile_lines[-1], 'PROTECT = re.compile(b"' + mod.DEFAULT_GUARD_PROTECT + '")')
         self.assertNotIn("dgxgb10-memory|java", script)
 
     def test_apply_oom_enables_memory_guard_kill_mode(self):
@@ -2885,6 +2885,21 @@ autorestartatconnect
         with self.assertRaisesRegex(SystemExit, "zero"):
             mod.intel_power_cap_plan("80%", [row])
 
+    def test_nonstrict_power_cap_dry_run_validation_allows_missing_hardware_but_strict_refuses(self):
+        args = self.wizard_args(remote_hardware_kind="linux-generic", amd_power_cap="90%", intel_power_cap="90%", amd_device="all", intel_device="all")
+        with mock.patch.object(mod, "amd_gpu_inventory", return_value=[]), mock.patch.object(mod, "intel_gpu_inventory", return_value=[]):
+            mod.validate_experiment_values(["amdpowercap", "intelpowercap"], args)
+            args.strict_validation = True
+            with self.assertRaisesRegex(SystemExit, "AMD power1_cap"):
+                mod.validate_experiment_values(["amdpowercap", "intelpowercap"], args)
+
+    def test_intel_power_cap_dry_run_illustrates_without_detected_hardware(self):
+        args = types.SimpleNamespace(intel_power_cap="80%", intel_device="all")
+        with mock.patch.object(mod, "intel_gpu_inventory", return_value=[]), contextlib.redirect_stdout(io.StringIO()) as output:
+            self.assertTrue(mod.apply_intel_power_cap(True, {}, args))
+        self.assertIn("80 W", output.getvalue())
+        self.assertIn("illustrating with placeholder constraints", output.getvalue())
+
     def test_intel_power_cap_apply_records_original_and_writes_sysfs_value(self):
         with tempfile.TemporaryDirectory() as directory:
             row = self.intel_cap_row(directory)
@@ -3023,6 +3038,13 @@ autorestartatconnect
         paths = {"/sys/class/drm/card0/device/power_dpm_force_performance_level": "auto"}
         with mock.patch.object(mod, "amd_power_states", return_value=paths), mock.patch.object(mod, "sysfs_text", return_value="auto"), mock.patch.object(mod, "write_change"), contextlib.redirect_stdout(io.StringIO()), self.assertRaisesRegex(RuntimeError, "did not verify"):
             mod.apply_amd_power(False, state, types.SimpleNamespace(amd_power="high"))
+
+    def test_amd_power_cap_dry_run_illustrates_without_detected_hardware(self):
+        args = types.SimpleNamespace(amd_power_cap="90%", amd_device="all")
+        with mock.patch.object(mod, "amd_gpu_inventory", return_value=[]), mock.patch.object(mod, "active_lactd_owner_warning", return_value=None), contextlib.redirect_stdout(io.StringIO()) as output:
+            self.assertTrue(mod.apply_amd_power_cap(True, {}, args))
+        self.assertIn("270 W", output.getvalue())
+        self.assertIn("illustrating with placeholder constraints", output.getvalue())
 
     def test_amd_power_cap_apply_and_undo_restore_recorded_sysfs_values(self):
         row = self.amd_cap_row()
@@ -3394,6 +3416,8 @@ autorestartatconnect
         self.assertEqual(optional_keys, ["headless", "services"])
         self.assertTrue(all(not spec.get("default", True) for spec in mod.choice_specs(args)))
         self.assertTrue(all(spec.get("tier", "").startswith("Optional") for spec in mod.choice_specs(args)))
+        headless = next(spec for spec in mod.choice_specs(args) if spec["key"] == "headless")
+        self.assertEqual(headless["benefit"], "Frees memory and reduces idle power")
         self.assertEqual([spec["key"] for spec in mod.experimental_choice_specs(args)], ["thp"])
         self.assertNotIn("dashboard", [spec["key"] for spec in mod.tui_choice_specs(args, set())])
 
@@ -4442,6 +4466,13 @@ yes
         self.assertIn("wifi.powersave = 3", write.call_args.args[1])
         reapply.assert_called_once_with(False)
         self.assertIn("latency or reduce throughput", output.getvalue())
+
+    def test_apply_wifi_dry_run_skips_when_no_wifi_interface_exists(self):
+        with mock.patch.object(mod, "wifi_interfaces", return_value=[]), mock.patch.object(mod, "write_change") as write, mock.patch.object(mod, "reapply_wifi_interfaces") as reapply, contextlib.redirect_stdout(io.StringIO()) as output:
+            self.assertFalse(mod.apply_wifi(True, {}))
+        write.assert_not_called()
+        reapply.assert_not_called()
+        self.assertIn("no NetworkManager Wi-Fi interface", output.getvalue())
 
     def test_apply_persistence_enables_nvidia_persistenced(self):
         state = {}
@@ -7251,15 +7282,17 @@ yes
         namespace = {}
         with mock.patch.dict(mod.os.environ, {"SPARKTUNER_MEMGUARD_PREFER": "python$"}):
             exec(mod.memory_watchdog_text(), namespace)  # nosec B102 - intentionally executes the generated watchdog for regression coverage  # noqa: S102
-        self.assertTrue(namespace["PREFER"].search("python"))
-        self.assertFalse(namespace["PREFER"].search("python\n"))
+        self.assertTrue(namespace["PREFER"].search(b"python"))
+        self.assertFalse(namespace["PREFER"].search(b"python\n"))
         dotall = namespace["re"].compile(namespace["posix_ere_python_pattern"]("py.thon"), namespace["re"].DOTALL)
         self.assertTrue(dotall.search("py\nthon"))
         self.assertFalse(mod.re.search(mod.posix_ere_python_pattern("python$"), "python\n"))
         self.assertTrue(mod.re.search(mod.posix_ere_python_pattern("python$"), "python"))
-        ascii_boundary = namespace["re"].compile(namespace["posix_ere_python_pattern"](r"x\b"), namespace["re"].DOTALL | namespace["re"].ASCII)
-        self.assertTrue(ascii_boundary.search("xé"))
-        self.assertFalse(ascii_boundary.search("xy"))
+        ascii_boundary = namespace["re"].compile(namespace["posix_ere_python_bytes"](r"x\b"), namespace["re"].DOTALL | namespace["re"].ASCII)
+        self.assertTrue(ascii_boundary.search("xé".encode()))
+        self.assertFalse(ascii_boundary.search(b"xy"))
+        byte_width = namespace["re"].compile(namespace["posix_ere_python_bytes"]("[^a]{2}"), namespace["re"].DOTALL | namespace["re"].ASCII)
+        self.assertTrue(byte_width.search("é".encode()))
         with mock.patch.dict(mod.os.environ, {"SPARKTUNER_MEMGUARD_PREFER": "python$"}):
             anchored = {}
             exec(mod.memory_watchdog_text(), anchored)  # nosec B102 - intentionally executes the generated watchdog for regression coverage  # noqa: S102
@@ -7485,6 +7518,14 @@ yes
             mod.wizard_customise_value(args, "oom")
         self.assertEqual(args.oom_policy, "backstop")
         self.assertIn("invalid value", output.getvalue())
+
+    def test_wizard_rejects_empty_oom_csv_segments_without_reordering_policy(self):
+        args = self.wizard_args(oom_policy="backstop", oom_term_mib=None, oom_kill_mib=None)
+        for entered in (",backstop", "backstop,", "backstop,,6144"):
+            with self.subTest(entered=entered), mock.patch("builtins.input", return_value=entered), contextlib.redirect_stdout(io.StringIO()) as output:
+                mod.wizard_customise_value(args, "oom")
+            self.assertEqual((args.oom_policy, args.oom_term_mib, args.oom_kill_mib), ("backstop", None, None))
+            self.assertIn("invalid value", output.getvalue())
 
     def test_zero_watt_amd_power_cap_is_rejected(self):
         with self.assertRaisesRegex(SystemExit, "positive"):

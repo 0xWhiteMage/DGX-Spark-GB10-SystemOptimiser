@@ -4298,6 +4298,10 @@ def apply_amd_power_cap(dry_run, state, args):
     selected = select_amd_rows(rows, getattr(args, "amd_device", "all"))
     if not selected and not dry_run:
         raise SystemExit("error: no verifiable AMD power1_cap sysfs interface was detected")
+    if not selected:
+        illustrative_path = Path("/sys/class/drm/card0/device/hwmon/hwmon0/power1_cap")
+        selected = [{"card": "card0", "pci": "dry-run AMD GPU", "power_cap_path": illustrative_path, "power_cap": 300.0, "power_cap_micro": 300000000, "power_cap_min": 50.0, "power_cap_max": 300.0, "power_cap_default": 300.0, "integrated_hint": False}]
+        print("note: no AMD power-cap interface was detected; illustrating with placeholder constraints because this is a dry run")
     plan = amd_power_cap_plan(getattr(args, "amd_power_cap", "90%"), selected or [])
     originals = {}
     for row in selected:
@@ -4448,6 +4452,10 @@ def apply_intel_power_cap(dry_run, state, args):
     selected = select_intel_rows(rows, getattr(args, "intel_device", "all"))
     if not selected and not dry_run:
         raise SystemExit("error: no verifiable Intel xe power1_max/power1_rated_max sysfs interface was detected")
+    if not selected:
+        illustrative_path = Path("/sys/bus/pci/devices/0000:00:02.0/hwmon/hwmon0/power1_max")
+        selected = [{"pci": "0000:00:02.0", "power_max_path": illustrative_path, "power_max_micro": 100000000, "power_rated_max_micro": 100000000}]
+        print("note: no Intel xe power interface was detected; illustrating with placeholder constraints because this is a dry run")
     plan = intel_power_cap_plan(getattr(args, "intel_power_cap", "90%"), selected or [])
     originals = {}
     for row in selected:
@@ -5609,14 +5617,18 @@ def posix_ere_python_pattern(pattern):
     return "".join(output)
 
 
+def posix_ere_python_bytes(pattern):
+    return os.fsencode(posix_ere_python_pattern(pattern))
+
+
 try:
-    PREFER = re.compile(posix_ere_python_pattern(PREFER_TEXT), re.DOTALL | re.ASCII) if PREFER_TEXT else None
+    PREFER = re.compile(posix_ere_python_bytes(PREFER_TEXT), re.DOTALL | re.ASCII) if PREFER_TEXT else None
 except re.error:
     PREFER = None
 try:
-    PROTECT = re.compile(posix_ere_python_pattern(PROTECT_TEXT), re.DOTALL | re.ASCII)
+    PROTECT = re.compile(posix_ere_python_bytes(PROTECT_TEXT), re.DOTALL | re.ASCII)
 except re.error:
-    PROTECT = re.compile("systemd|sshd|dockerd|containerd|dbus|NetworkManager|pipewire|wireplumber|Xorg|Xwayland|gnome-shell|dgxgb10-memory")
+    PROTECT = re.compile(b"systemd|sshd|dockerd|containerd|dbus|NetworkManager|pipewire|wireplumber|Xorg|Xwayland|gnome-shell|dgxgb10-memory")
 
 
 def log(message):
@@ -5860,13 +5872,15 @@ class Reclaimer:
 
 def process_info(pid):
     try:
-        comm = Path(f"/proc/{pid}/comm").read_bytes().decode("utf-8", "replace").strip()
+        comm_bytes = Path(f"/proc/{pid}/comm").read_bytes().strip()
     except OSError:
         return None
+    comm = comm_bytes.decode("utf-8", "replace")
     try:
-        cmdline = Path(f"/proc/{pid}/cmdline").read_bytes()[:4096].replace(b"\\0", b" ").decode("utf-8", "replace").strip()
+        cmdline_bytes = Path(f"/proc/{pid}/cmdline").read_bytes()[:4096].replace(b"\\0", b" ").strip()
     except OSError:
-        cmdline = ""
+        cmdline_bytes = b""
+    cmdline = cmdline_bytes.decode("utf-8", "replace")
     values = {"VmRSS": 0, "VmSize": 0}
     try:
         for line in Path(f"/proc/{pid}/status").read_bytes().decode("utf-8", "replace").splitlines():
@@ -5879,7 +5893,7 @@ def process_info(pid):
         oom_adj = int(Path(f"/proc/{pid}/oom_score_adj").read_text().strip())
     except (OSError, ValueError):
         oom_adj = 0
-    return {"pid": pid, "comm": comm, "cmdline": cmdline, "rss": values["VmRSS"] * 1024, "vmsize": values["VmSize"] * 1024, "oom_adj": oom_adj, "start": process_start_time(pid)}
+    return {"pid": pid, "comm": comm, "cmdline": cmdline, "comm_bytes": comm_bytes, "cmdline_bytes": cmdline_bytes, "rss": values["VmRSS"] * 1024, "vmsize": values["VmSize"] * 1024, "oom_adj": oom_adj, "start": process_start_time(pid)}
 
 
 def process_start_time(pid):
@@ -5890,7 +5904,14 @@ def process_start_time(pid):
 
 
 def process_match_texts(info):
-    return tuple(text for text in (info.get("comm", ""), info.get("cmdline", "")) if text)
+    texts = []
+    for bytes_key, text_key in (("comm_bytes", "comm"), ("cmdline_bytes", "cmdline")):
+        value = info.get(bytes_key)
+        if value is None:
+            value = os.fsencode(info.get(text_key, ""))
+        if value:
+            texts.append(value)
+    return tuple(texts)
 
 
 def process_regex_matches(pattern, info):
@@ -6360,6 +6381,10 @@ def posix_ere_python_pattern(pattern):
     return "".join(output)
 
 
+def posix_ere_python_bytes(pattern):
+    return os.fsencode(posix_ere_python_pattern(pattern))
+
+
 def regex_interval_problem(pattern):
     in_class = False
     first = False
@@ -6492,7 +6517,7 @@ def validate_oom_regex(value, option):
     try:
         with warnings.catch_warnings():
             warnings.simplefilter("ignore", FutureWarning)
-            re.compile(posix_ere_python_pattern(text), re.DOTALL | re.ASCII)
+            re.compile(posix_ere_python_bytes(text), re.DOTALL | re.ASCII)
     except re.error as exc:
         raise SystemExit(f"error: invalid {option} regex: {exc}") from exc
     return text
@@ -7708,7 +7733,7 @@ def reapply_wifi_interfaces(dry_run):
 def apply_wifi(dry_run, state, args=None):
     mode = parse_wifi_power(getattr(args, "wifi_power", "off"))
     interfaces = wifi_interfaces()
-    if not interfaces and not dry_run:
+    if not interfaces:
         print("skip Wi-Fi power-save tuning: no NetworkManager Wi-Fi interface detected")
         return False
     desired = wifi_powersave_text(mode)
@@ -9136,7 +9161,7 @@ def choice_specs(args):
             "tier": "Optional access",
             "tier_icon": "○",
             "why": "server/SSH only",
-            "benefit": "Frees memory and idle power",
+            "benefit": "Frees memory and reduces idle power",
             "tradeoff": "No graphical desktop; local terminal/SSH remain available",
             "question": "Run headless?",
             "value": "multi-user.target",
@@ -9617,8 +9642,8 @@ def wizard_customise_value(args, key):
             args.min_free_mb = min_free_mb
             args.watermark = watermark
         elif key == "oom":
-            parts = [part.strip() for part in entered.split(",") if part.strip()]
-            if not parts or parts[0] not in {"backstop", "ram-only"} or len(parts) not in {1, 3}:
+            parts = [part.strip() for part in entered.split(",")]
+            if any(not part for part in parts) or parts[0] not in {"backstop", "ram-only"} or len(parts) not in {1, 3}:
                 raise ValueError("expected backstop or ram-only, optionally with term/kill MiB")
             args.oom_policy = parts[0]
             if len(parts) == 3:
@@ -11549,7 +11574,8 @@ def validate_experiment_values(targets, args):
         selected = select_amd_rows(rows, getattr(args, "amd_device", "all"))
         if not selected and (not args.dry_run or getattr(args, "strict_validation", False)):
             raise SystemExit("error: no verifiable AMD power1_cap sysfs interface was detected")
-        amd_power_cap_plan(getattr(args, "amd_power_cap", "90%"), selected or [])
+        if selected:
+            amd_power_cap_plan(getattr(args, "amd_power_cap", "90%"), selected)
     if "amdmem" in targets:
         _amd_gib, amd_pages = parse_amd_memory_limit(getattr(args, "amd_memory_limit", "65%"), meminfo_value("MemTotal") // 1024, system_page_size())
         amd_rows = amd_gpu_inventory()
@@ -11631,7 +11657,8 @@ def validate_experiment_values(targets, args):
         selected = select_intel_rows(rows, getattr(args, "intel_device", "all"))
         if not selected and (not args.dry_run or getattr(args, "strict_validation", False)):
             raise SystemExit("error: no verifiable Intel xe power1_max/power1_rated_max sysfs interface was detected")
-        intel_power_cap_plan(getattr(args, "intel_power_cap", "90%"), selected or [])
+        if selected:
+            intel_power_cap_plan(getattr(args, "intel_power_cap", "90%"), selected)
     if "linuxpower" in targets:
         parse_linux_power(getattr(args, "linux_power", "performance"))
         if omarchy_detected() and (not args.dry_run or getattr(args, "strict_validation", False)):
