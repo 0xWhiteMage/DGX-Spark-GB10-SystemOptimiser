@@ -5827,6 +5827,14 @@ yes
         self.assertEqual(args.sudo_password_text, "samepassword")
         self.assertEqual(mod.sudo_password_value(args), "samepassword")
 
+    def test_clear_remote_passwords_clears_stale_sudo_opt_in_when_switching_targets(self):
+        args = self.wizard_args()
+        args.sudo_password_text = "secret"
+        args.sudo_password_auth = True
+        mod.clear_remote_passwords(args)
+        self.assertIsNone(args.sudo_password_text)
+        self.assertFalse(args.sudo_password_auth)
+
     def test_sudo_password_flag_is_available_for_apply_and_undo(self):
         apply_args = mod.parse_cli_args(["apply", "cpu", "--sudo-password"])
         self.assertTrue(apply_args.sudo_password_auth)
@@ -6301,6 +6309,22 @@ yes
         self.assertEqual(args.amd_power, "high")
         self.assertEqual(args.linux_power, "power-saver")
 
+    def test_tui_single_host_entry_clears_prior_credentials_before_password_prompt(self):
+        source = Path("sparktuner").read_text()
+        branch = source.index('            elif entered:\n                args.cluster = False')
+        prompt = source.index('                password = tui_text_input(stdscr, "SSH password (blank = keys/agent)", echo=False)', branch)
+        clear = source.index('                clear_remote_passwords(args)', prompt)
+        assign = source.index('                args.ssh_password_text = password or None', prompt)
+        self.assertLess(prompt, clear)
+        self.assertLess(clear, assign)
+
+    def test_include_local_requires_a_cluster_or_manual_hosts(self):
+        args = types.SimpleNamespace(ssh_user=None, ssh_via=None, ssh_password_auth=False, host=None, hosts=None, cluster=False, include_local=True)
+        with self.assertRaisesRegex(SystemExit, "--include-local is only valid"):
+            mod.validate_cluster_request(args)
+        args.hosts = "user@example"
+        mod.validate_cluster_request(args)
+
     def test_remote_only_status_and_undo_options_require_a_host(self):
         for option in ("--ssh-user", "--ssh-via", "--ssh-password", "--sudo-password"):
             with self.subTest(option=option):
@@ -6316,6 +6340,12 @@ yes
                 with self.assertRaisesRegex(SystemExit, "requires? --host"):
                     mod.validate_host_option_use(types.SimpleNamespace(**kwargs))
                 kwargs["host"] = "user@example"
+                mod.validate_host_option_use(types.SimpleNamespace(**kwargs))
+                kwargs["host"] = None
+                kwargs["hosts"] = "user@example"
+                mod.validate_host_option_use(types.SimpleNamespace(**kwargs))
+                kwargs["hosts"] = None
+                kwargs["cluster"] = True
                 mod.validate_host_option_use(types.SimpleNamespace(**kwargs))
 
     def test_remote_status_uses_sudo_only_when_available_or_explicit(self):

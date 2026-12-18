@@ -1824,6 +1824,8 @@ def clear_remote_passwords(args, preserve_sudo=False):
     args.ssh_password_text = None
     args.ssh_password_auth = False
     args.sudo_password_text = sudo_password
+    if not preserve_sudo:
+        args.sudo_password_auth = False
 
 
 def ensure_ssh_password(args):
@@ -2831,6 +2833,8 @@ def validate_cluster_request(args):
         raise SystemExit("error: --ssh-user is only valid with --host or manual --hosts targets")
     if getattr(args, "ssh_via", None) and not getattr(args, "host", None) and not cluster_batch_requested(args):
         raise SystemExit("error: --ssh-via is only valid for SSH remote or multi-host targets")
+    if getattr(args, "include_local", False) and not cluster_batch_requested(args):
+        raise SystemExit("error: --include-local is only valid with --cluster or --hosts")
     if not cluster_batch_requested(args):
         return
     if getattr(args, "host", None):
@@ -11246,6 +11250,7 @@ def tui_loop(stdscr, args, specs, ssh_targets, scan_status=None):
                 if password is None:
                     set_notice("target unchanged")
                     continue
+                clear_remote_passwords(args)
                 args.ssh_password_text = password or None
                 args.ssh_password_auth = bool(password)
                 if entered not in target_options:
@@ -14628,7 +14633,7 @@ def build_parser():
 
 
 def validate_host_option_use(args):
-    if getattr(args, "host", None):
+    if getattr(args, "host", None) or getattr(args, "hosts", None) or getattr(args, "cluster", False):
         return
     options = []
     for attr, label in (("ssh_user", "--ssh-user"), ("ssh_via", "--ssh-via"), ("ssh_password_auth", "--ssh-password"), ("sudo_password_auth", "--sudo-password")):
@@ -14636,7 +14641,7 @@ def validate_host_option_use(args):
             options.append(label)
     if options:
         verb = "requires" if len(options) == 1 else "require"
-        raise SystemExit("error: " + ", ".join(options) + f" {verb} --host")
+        raise SystemExit("error: " + ", ".join(options) + f" {verb} --host, --hosts, or --cluster")
 
 
 def parse_cli_args(argv=None):
@@ -14650,7 +14655,7 @@ def main():
     if platform.system() not in {"Linux", "Darwin"} and not getattr(args, "host", None) and not cluster_batch_requested(args):
         raise SystemExit("error: local tuning currently supports Linux and Apple Silicon macOS; use --host user@machine or --hosts for supported targets over SSH")
     try:
-        if args.command in {"status", "undo", "revert", "reset"}:
+        if args.command in {"setup", "apply", "status", "undo", "revert", "reset"}:
             validate_host_option_use(args)
         if args.command == "status":
             if args.host:
