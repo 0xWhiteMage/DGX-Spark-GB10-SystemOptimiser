@@ -56,7 +56,7 @@
 | You want | This utility gives you |
 | --- | --- |
 | 🚀 A faster path to a tuned local-AI machine | Hardware detection plus one guided setup instead of copying commands from scattered posts. |
-| 🎛️ Hardware-aware recommendations | GB10/DGX Spark keeps its UMA-specific memory, display, thermal, and firmware logic; PCIe NVIDIA systems get RTX-safe persistence, storage, headless/service, clock, and power choices; generic Linux receives a storage-only automatic baseline plus clearly optional headless/service choices; Apple Silicon, AMD Radeon/Ryzen, and Intel graphics receive only their own explicit experimental controls plus read-only diagnostics. |
+| 🎛️ Hardware-aware recommendations | GB10/DGX Spark keeps its UMA-specific memory, display, thermal, and firmware logic; PCIe NVIDIA systems get RTX-safe persistence, storage, headless/service, clock, and power choices; generic Linux receives a storage-only automatic baseline plus clearly optional headless/service choices; Apple Silicon receives an optional vendor-documented always-on headless power choice plus explicit experimental controls; AMD Radeon/Ryzen and Intel graphics receive only their own explicit experimental controls plus read-only diagnostics. |
 | 🧠 More memory headroom on GB10 | Headless boot and a 0.5 GB display reservation; a production eight-Spark baseline measured about +2.0 GiB versus the stock desktop setup, with steadier memory watermarks on top. |
 | 🌡️ Lower heat and wasted power | Balanced GB10 GPU/CPU caps plus explicit, reversible RTX power-limit and clock experiments — never a claim that one wattage fits every card. |
 | 📦 Easier large-model loading | Persistent storage read-ahead, NVIDIA persistence mode where available, PCIe link diagnostics, and application-level datatype/NUMA guidance. |
@@ -84,7 +84,7 @@ Evidence, measurements, exclusions, and source links live in [docs/research.md](
 | 🧷 RTX-safe default setup | PCIe NVIDIA systems use `storage`, `persistence`, `headless`, and `services`; GB10-only UMA memory, display, CPPC, coherent-driver, and timing tweaks are refused rather than misapplied. | Generic does not mean careless: platform-specific mutation stays platform-specific. |
 | 🩺 PCIe AI doctor | Read-only guidance covers persistence, evidence-labelled power/clock experiments, PCIe link degradation, datatype capability, memory temperature/clock behaviour, NUMA placement, batching, KV-cache/flash-attention, speculative-decoding, multi-GPU topology/split mode, memory-clock/P-state diagnosis, kernel-stability warnings, and MoE offload considerations, plus techniques deliberately not automated. | Users get practical next steps without unsafe firmware, driver, vBIOS, or kernel-module mutation. |
 | 🧪 Experimental UX retained | v0.3's separate default-off experimental menu, evidence/risk acknowledgement, final-review warnings, and rollback-first design remain intact. | Newer techniques are easy to try without being mistaken for stable defaults. |
-| 🍎 Apple Silicon support | macOS is detected as a unified-memory platform. Explicit experimental `macgpu` can raise the Apple GPU wired-memory ceiling until reboot, while `macpower` can set High/Low/Automatic charger power mode with rollback. | Larger models can remain GPU-resident and supported Macs can avoid severe Low Power throughput losses without pretending those controls are stable universal defaults. |
+| 🍎 Apple Silicon support | macOS is detected as a unified-memory platform. Optional `macheadless` configures vendor `pmset` sleep/network-wake/power-return behaviour where the Mac reports support; explicit experimental `macgpu` can raise the Apple GPU wired-memory ceiling until reboot, while `macpower` can set High/Low/Automatic charger power mode with rollback. | Larger models can remain GPU-resident and supported Macs can avoid severe Low Power throughput losses without pretending those controls are stable universal defaults. |
 | 🐧 Generic Linux, AMD Radeon/Ryzen, and Omarchy awareness | Unknown non-NVIDIA Linux no longer receives GB10 defaults. `doctor` reports distribution, CPU/platform power profile, AMD DRM/ROCm inventory, VRAM/GTT, power cap, temperature, PCIe link, and Omarchy ownership; explicit experimental `amdpower`, `amdpowercap`, and `amdmem` support affected AMD systems. | Users get useful measurement guidance and safe reversible controls without copying GB10/NVIDIA mutations onto the wrong machine. |
 
 <a id="rtx-support"></a>
@@ -111,7 +111,7 @@ The detailed evidence labels, measurements, conflicting results, and excluded te
 
 | Platform | What v0.4 detects | What it can change | Evidence posture |
 | --- | --- | --- | --- |
-| Apple Silicon macOS | macOS version, ARM64 model/CPU, unified-memory size, `iogpu.wired_limit_mb`, charger power mode, Low Power Mode, and swap pressure | Explicit experimental `macgpu` and `macpower` only; no invisible stable baseline | Apple documents High Power Mode and MLX documents the wired-limit sysctl, but the sysctl is still implementation-detail-like and resets at reboot. |
+| Apple Silicon macOS | macOS version, ARM64 model/CPU, unified-memory size, `iogpu.wired_limit_mb`, charger power mode, `pmset` sleep/network-wake/power-return capabilities and values, Low Power Mode, and swap pressure | Optional capability-gated `macheadless`; explicit experimental `macgpu` and `macpower`; no invisible stable baseline | Apple documents Energy settings, power-return behaviour, High Power Mode, and `pmset`; MLX documents the wired-limit sysctl, but that sysctl is still implementation-detail-like and resets at reboot. |
 | AMD Radeon/Ryzen Linux | AMD DRM devices, driver-positive APU `vddnb` topology where exposed, PCI identity including unbound AMD display devices, VRAM/GTT use, `power_dpm_force_performance_level`, `power1_cap` limits/default, power/temperature, PCIe link, ROCm tools, RDNA3.5 kernel compatibility, IOMMU/PerfOpt state, deprecated `gttsize`, TTM `pages_limit`, and TTM `page_pool_size` | Explicit experimental `amdpower`, `amdpowercap`, and `amdmem`; no automatic power, clock, voltage, fan, runtime, or driver mutation | Kernel/AMD documentation plus reproducible RDNA3/RDNA3.5 measurements; power, thermal, memory-pressure, mixed-GPU, and hardware-specific risks are explicit. |
 | Intel graphics Linux | Intel PCI display devices, xe/i915 driver binding, PCIe link, kernel PCI Resizable BAR exposure, and xe hwmon power limits where present | Read-only diagnostics plus explicit experimental `intelpowercap` when xe exposes `power1_max`/`power1_rated_max`; no boot flags, firmware changes, force-probe flags, fan control, or runtime selection | Intel documents topology/power/kernel checklist items and xe hwmon interfaces. xe-versus-i915 measurements are promising but version/stability-dependent, so force-probe boot flags remain non-automated. |
 | Generic Linux | Distribution, CPU governor/energy preference, power-profiles-daemon, ACPI platform profile, block-device read-ahead, memory pressure | Stable `storage`; explicit experimental `linuxpower` where power-profiles-daemon is available; experimental `thp` where appropriate; no GB10/NVIDIA mutation | Safe baseline only. Platform-specific controls are refused when the hardware is absent. |
@@ -121,16 +121,21 @@ Apple examples:
 
 ```bash
 # Inspect first; nothing is written.
-sudo systemoptimiser apply macgpu macpower --dry-run --yes
+sudo systemoptimiser apply macheadless macgpu macpower --dry-run --yes
 
-# Explicitly test the experimental settings. They remain separate from stable setup.
+# Configure only the vendor-supported always-on behaviour.
+sudo systemoptimiser apply macheadless --yes
+
+# Separately test the experimental performance/memory settings.
 sudo systemoptimiser apply macgpu macpower --yes
 
-# Restore the first-recorded wired-limit and charger power mode.
-sudo systemoptimiser reset macgpu macpower
+# Restore the recorded headless power values, wired limit, and charger power mode.
+sudo systemoptimiser reset macheadless macgpu macpower
 ```
 
-`macgpu` accepts MiB, a percentage such as `--mac-gpu-limit 80%`, or `default`. It must leave at least 2 GiB for macOS/applications, warns below 4 GiB, and now also warns below the independent-guidance 8–16 GiB headroom band. `doctor` explains that it is a capacity unlock rather than a speed tweak and reports Low Power Mode plus active swap use. It resets at reboot. `macpower` changes only the charger power mode (`automatic`, `low`, or `high`); battery policy is unchanged, and unsupported Macs are refused when the power mode cannot be read.
+`macheadless` is the Mac Studio/Mac mini-style always-on option. macOS has no separate supported “headless version” or supported way to remove its graphical stack, but a Mac can run without a display; the target uses only vendor `pmset` controls: charger system sleep `0`, network wake when the Mac reports `womp`, and power-return when the Mac reports `autorestart`, or always-on-power-connect behaviour when it reports newer `autorestartatconnect`. Capability detection uses `pmset -g cap` rather than hard-coded model identifiers; Apple's newer “start up when power is connected: Always” behaviour is limited to Mac mini or iMac models introduced in 2024 or later and Mac Studio models introduced in 2025 or later on macOS 26.5 or later. Battery policy is unchanged, rollback restores the recorded values, and SSH/Remote Login plus FileVault/login unlock remain separate user-owned security decisions.
+
+`macgpu` accepts MiB, a percentage such as `--mac-gpu-limit 80%`, or `default`. It must leave at least 2 GiB for macOS/applications, warns below 4 GiB, and now also warns below the independent-guidance 8–16 GiB headroom band. `doctor` explains that it is a capacity unlock rather than a speed tweak and reports Low Power Mode plus active swap use. It resets at reboot. `macpower` changes only the charger power mode (`automatic`, `low`, or `high`); battery policy is unchanged, and unsupported Macs are refused when the power mode cannot be read or when `pmset -g cap` omits the requested Low/High Power capability.
 
 AMD/Linux examples:
 
@@ -180,7 +185,7 @@ It changes the current daemon profile and records the original profile for rollb
 
 ## 🚀 Quick start
 
-> **Target machine:** Linux with a supported NVIDIA GB10/DGX Spark or RTX GPU, generic Linux for safe baseline/storage guidance, AMD Radeon/Ryzen Linux for explicit `amdpower`/`amdpowercap`/`amdmem`, or Apple Silicon macOS for explicit `macgpu`/`macpower`. Windows and Intel Macs are not tuning targets.
+> **Target machine:** Linux with a supported NVIDIA GB10/DGX Spark or RTX GPU, generic Linux for safe baseline/storage guidance, AMD Radeon/Ryzen Linux for explicit `amdpower`/`amdpowercap`/`amdmem`, or Apple Silicon macOS for optional `macheadless` and explicit `macgpu`/`macpower`. Windows and Intel Macs are not tuning targets.
 
 ```bash
 git clone --branch v0.4 https://github.com/0xWhiteMage/DGX-Spark-GB10-SystemOptimiser.git
@@ -215,7 +220,7 @@ This utility is designed to tune, not damage. The guardrails are:
 | Guardrail | What it means |
 | --- | --- |
 | ✅ Dry run first | `--dry-run` prints the plan without writing changes. |
-| ✅ Hardware-adaptive choices | GB10 exposes UMA memory/display/firmware choices; PCIe RTX systems expose persistence, storage, headless/services, clock, and power choices; generic Linux receives safe storage baseline plus clearly optional headless/service choices; Apple Silicon exposes only explicit Mac experiments. Only low-impact baseline items are automatic. |
+| ✅ Hardware-adaptive choices | GB10 exposes UMA memory/display/firmware choices; PCIe RTX systems expose persistence, storage, headless/services, clock, and power choices; generic Linux receives safe storage baseline plus clearly optional headless/service choices; Apple Silicon exposes optional `macheadless` plus explicit Mac experiments. Only low-impact baseline items are automatic. |
 | ✅ Bounded values | CPU, GPU, memory, watermark, read-ahead, display, service modes, GPU indices, power limits/caps, shared-memory ceilings, and PCIe clock ceilings are validated before any mutation; NVIDIA power is checked against each VBIOS-reported range, AMD power caps against driver/vBIOS limits, and clock ceilings against driver-reported maxima where available. |
 | ✅ No package purges | Services are disabled, not masked; desktop packages are never removed. |
 | ✅ Access-loss choices explicit | Guided setup leaves `headless` and service reduction off until you enable them; `headless` refuses machines without detected SSH recovery unless `--force` is explicit. |
@@ -266,7 +271,7 @@ The guided interface uses a heavy visual hierarchy rather than one undifferentia
 | GB10 / DGX Spark | `time` + 8192 KiB storage read-ahead | CPU 3000 MHz, GPU 2200 MHz, memory reserve 512 MiB/watermark 100, display Auto for desktop or 0.5 GiB when headless is chosen | Headless boot, idle-service reduction, DGX Dashboard removal | THP, UMA memory guard, coherent NUMA driver mode, CPPC, Linux power profile |
 | PCIe NVIDIA / RTX Linux | 8192 KiB storage read-ahead | NVIDIA persistence daemon when that driver unit is detected | Headless boot, idle-service reduction | Power limit, clock ceiling, THP, Linux power profile |
 | Generic Linux, including AMD/Intel systems | 8192 KiB storage read-ahead | No additional universal recommendation | Headless boot, idle-service reduction | THP, Linux power profile, AMD power/cap/shared memory, Intel xe power cap only when the hardware interface is detected |
-| Apple Silicon macOS | None | No automatic recommendation | None | `macpower` charger mode and `macgpu` wired-memory ceiling only when supported |
+| Apple Silicon macOS | None | No automatic recommendation | `macheadless` always-on power behaviour only when `pmset` reports support | `macpower` charger mode and `macgpu` wired-memory ceiling only when supported |
 | Unknown or unsupported | None | No mutation recommended until identified | None | None |
 
 The same profile appears in the TUI, fallback wizard, final review, and noninteractive dry-run/apply plan. Experimental values are labelled as starting points rather than universal presets.
@@ -290,7 +295,7 @@ systemoptimiser setup --host 192.168.1.20 --ssh-user nvidia --ssh-password
 
 Password mode requires `sshpass` on the controller only (`sudo apt install sshpass` on Ubuntu). The password is not written to disk, shell history, logs, or the remote copy. Blank password uses keys/agent. Bare-IP detection honours explicit `[host]:port` targets and SSH-config custom ports, warns when SSH is not reachable, and otherwise uses the standard port 22. All systemoptimiser SSH paths use strict host-key checking: for a new target, first run normal `ssh user@host`, verify its fingerprint, and then rerun systemoptimiser.
 
-Remote targets may be supported GB10 or PCIe NVIDIA/RTX Linux machines, generic Linux machines for compatible generic targets, or Apple Silicon Macs for explicit `macgpu`/`macpower`. The remote probe detects the platform and capabilities before mutation; the copied payload then applies the same hardware gating as a local run. Automatic SSH discovery includes only positively identified local-AI platforms (GB10/NVIDIA, Apple Silicon, AMD GPU, or Intel xe power-capability hosts) and never plain unknown/generic Linux machines; typed `--hosts` entries can additionally be generic Linux machines for compatible generic targets.
+Remote targets may be supported GB10 or PCIe NVIDIA/RTX Linux machines, generic Linux machines for compatible generic targets, or Apple Silicon Macs for optional `macheadless` or explicit `macgpu`/`macpower`. The remote probe detects the platform and capabilities before mutation; the copied payload then applies the same hardware gating as a local run. Automatic SSH discovery includes only positively identified local-AI platforms (GB10/NVIDIA, Apple Silicon, AMD GPU, or Intel xe power-capability hosts) and never plain unknown/generic Linux machines; typed `--hosts` entries can additionally be generic Linux machines for compatible generic targets.
 
 Remote mode copies `systemoptimiser` to a temporary file, runs the selected command there with root privileges (`sudo` for ordinary users, directly for a root SSH login), then deletes the copy. In the TUI it uses non-interactive sudo for key auth, or the entered SSH password as the sudo password. If those differ, press `p` in the TUI or pass `--sudo-password` to enter a separate remote sudo password; otherwise run a normal non-TUI apply so sudo can prompt.
 
@@ -443,7 +448,7 @@ Higher-risk research leads are still **not automated**: alternative 64 KiB kerne
 
 ## 🎛️ Tuning reference
 
-Platform gating is deliberate: `time`, `cpu`, `memory`, `oom`, `display`, `driver`, and `cppc` are GB10/UMA-specific and are refused elsewhere. PCIe RTX systems use `storage`, `persistence`, `headless`, and `services` as the stable plan; `gpu` clock ceilings and `power` remain explicit experiments there. Generic Linux receives only `storage` as a stable default plus clearly generic experiments/capabilities such as `linuxpower` when supported. Apple Silicon accepts only explicit `macgpu`/`macpower`; AMD systems expose `amdpower` and `amdpowercap` only when the relevant AMD sysfs capabilities exist; `amdpower` additionally requires positive integrated-memory topology unless `--force` is explicit, and `amdmem` requires detected unified-memory integrated-GPU topology plus established RDNA3.5 kernel support unless forced.
+Platform gating is deliberate: `time`, `cpu`, `memory`, `oom`, `display`, `driver`, and `cppc` are GB10/UMA-specific and are refused elsewhere. PCIe RTX systems use `storage`, `persistence`, `headless`, and `services` as the stable plan; `gpu` clock ceilings and `power` remain explicit experiments there. Generic Linux receives only `storage` as a stable default plus clearly generic experiments/capabilities such as `linuxpower` when supported. Apple Silicon accepts only optional `macheadless` and explicit `macgpu`/`macpower`; AMD systems expose `amdpower` and `amdpowercap` only when the relevant AMD sysfs capabilities exist; `amdpower` additionally requires positive integrated-memory topology unless `--force` is explicit, and `amdmem` requires detected unified-memory integrated-GPU topology plus established RDNA3.5 kernel support unless forced.
 
 | Tweak | Setup choice | Default | What it does | Customise / restore |
 | --- | --- | --- | --- | --- |
@@ -454,6 +459,7 @@ Platform gating is deliberate: `time`, `cpu`, `memory`, `oom`, `display`, `drive
 | `power` | experimental on PCIe NVIDIA, off by default | user-selected watts/percent, TUI starting point 90% | Validates against each VBIOS-reported power range, applies per-GPU limits immediately, and persists them through systemd. | `sudo systemoptimiser apply power --power-limit 280` or `--power-limit 85%`; `reset power` |
 | `macgpu` | experimental on Apple Silicon, off by default | `80%` wired-memory ceiling | Raises the macOS `iogpu.wired_limit_mb` ceiling immediately after validating memory headroom; resets at reboot. | `sudo systemoptimiser apply macgpu --mac-gpu-limit 80%`; `reset macgpu` |
 | `macpower` | experimental on supported Apple Silicon, off by default | `high` charger mode | Sets macOS charger power mode to automatic/low/high through `pmset`; battery policy is unchanged and the original charger mode is restored on rollback. | `sudo systemoptimiser apply macpower --mac-power high`; `reset macpower` |
+| `macheadless` | optional on supported Apple Silicon, off by default | charger sleep never + network wake/power return where supported | Uses vendor `pmset` capabilities to keep a Mac available for headless/server use. It does not create a true headless macOS mode, enable SSH, or change battery policy; power-return support is model/macOS-dependent. Exact recorded values are restored on rollback. | `sudo systemoptimiser apply macheadless`; `reset macheadless` |
 | `amdpower` | experimental on AMD DRM GPUs, off by default | `high` | Forces the AMD sysfs performance level immediately for affected iGPU/local-AI workloads; normally resets at reboot and restores the first recorded value on rollback. | `sudo systemoptimiser apply amdpower --amd-power high`; `reset amdpower` |
 | `amdpowercap` | experimental on AMD GPUs exposing `power1_cap`, off by default | `90%` of factory default | Writes the AMD power cap within driver/vBIOS limits, refuses cards without verifiable factory/current caps, refuses increases above factory default, and records/restores original microWatt values. Immediate and normally reset at reboot. | `sudo systemoptimiser apply amdpowercap --amd-power-cap 272` or `--amd-power-cap 90%`; `--amd-device card0`; `reset amdpowercap` |
 | `amdmem` | experimental on unified-memory AMD Ryzen/RDNA3.5 systems, off by default | `65%` of RAM | Raises the TTM/GTT shared-memory ceiling through managed modprobe configuration for large-model use. Requires initramfs regeneration/reboot and validates memory headroom. | `sudo systemoptimiser apply amdmem --amd-memory-limit 65%` or `--amd-memory-limit 96`; `reset amdmem` + reboot |
@@ -548,6 +554,7 @@ systemoptimiser reset cpu gpu --host user@spark
 | `power` | `sudo systemoptimiser reset power` | Disables/removes the managed power-limit unit and restores first-observed per-GPU power limits where recorded. |
 | `macgpu` | `sudo systemoptimiser reset macgpu` | Restores the first recorded Apple wired-memory ceiling. |
 | `macpower` | `sudo systemoptimiser reset macpower` | Restores the recorded charger power mode. |
+| `macheadless` | `sudo systemoptimiser reset macheadless` | Restores each recorded charger sleep, network-wake, and power-return `pmset` value. |
 | `amdpower` | `sudo systemoptimiser reset amdpower` | Restores exact per-card AMD performance-level modes. |
 | `amdpowercap` | `sudo systemoptimiser reset amdpowercap` | Restores exact per-card AMD microWatt power caps. |
 | `amdmem` | `sudo systemoptimiser reset amdmem` | Restores the prior managed TTM configuration and regenerates initramfs where required; reboot required. |
