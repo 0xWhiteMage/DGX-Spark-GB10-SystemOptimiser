@@ -14702,7 +14702,7 @@ def main():
                     args.host,
                     password_value(args),
                     jump=effective_ssh_jump(args, args.host),
-                    sudo_password=sudo_password_value(args),
+                    sudo_password=getattr(args, "sudo_password_text", None),
                     sudo_nopasswd=bool(getattr(args, "remote_probe_info", {}).get("sudo_nopasswd", False)),
                     remote_root=remote_probe_is_root(getattr(args, "remote_probe_info", {})),
                 )
