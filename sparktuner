@@ -6923,7 +6923,8 @@ def apply_storage(kb, device, dry_run, state, strict=False):
     if not conf_changed and not runtime_changed:
         print(f"skip storage: {name} readahead is already {kb} KiB and persistent")
         return False
-    print(f"+ set {sysfs} to {kb} KiB")
+    if runtime_changed:
+        print(f"+ set {sysfs} to {kb} KiB")
     if runtime_changed and not dry_run:
         if not sysfs.exists():
             raise RuntimeError(f"{sysfs} does not exist")
@@ -7390,7 +7391,7 @@ def apply_driver(mode, dry_run, state):
     if conflicts and not dry_run:
         raise SystemExit("error: conflicting NVIDIA coherent-memory configuration exists in " + ", ".join(str(path) for path in conflicts))
     if mode == "driver":
-        if not path_lexists(COHERENT_CONF) and not dry_run and file_original_key(COHERENT_CONF) not in (state or {}).get("originals", {}):
+        if not path_lexists(COHERENT_CONF) and file_original_key(COHERENT_CONF) not in (state or {}).get("originals", {}):
             print("coherent memory mode is already the driver default; no managed file to remove")
             return False
         if not initramfs_regen_command() and not dry_run:

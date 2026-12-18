@@ -425,6 +425,19 @@ class UtilityTests(unittest.TestCase):
             mod.apply_storage(256, "sda", False, state)
         self.assertIn("kernel reported 64 KiB", out.getvalue())
 
+    def test_storage_does_not_claim_runtime_write_when_only_persistence_is_missing(self):
+        original_read_text = mod.Path.read_text
+
+        def fake_read_text(path, *args, **kwargs):
+            if str(path) == "/sys/block/sda/queue/read_ahead_kb":
+                return "8192\n"
+            return original_read_text(path, *args, **kwargs)
+
+        with mock.patch.object(mod.Path, "read_text", fake_read_text), mock.patch.object(mod, "remember_file_original"), mock.patch.object(mod, "managed_text_file_matches", return_value=False), mock.patch.object(mod, "write_change") as write, mock.patch.object(mod, "run_change"), contextlib.redirect_stdout(io.StringIO()) as out:
+            mod.apply_storage(8192, "sda", True, {})
+        self.assertNotIn("+ set /sys/block/sda/queue/read_ahead_kb", out.getvalue())
+        write.assert_called_once()
+
     def test_benchmark_shell_drains_large_output_before_timeout(self):
         command = "python3 -c 'import sys; sys.stdout.write(\"x\" * 200000); print(\"tokens_per_second=3\")'"
         completed = mod.run_benchmark_shell(command, 5)
@@ -9097,6 +9110,12 @@ class PlatformCorrectnessRegressionTests(unittest.TestCase):
             conf.exists.return_value = False
             mod.validate_experiment_values(["amdmem"], args)
 
+
+    def test_driver_default_absent_config_is_truthful_noop_even_in_dry_run(self):
+        with mock.patch.object(mod, "module_builtin_in_kernel", return_value=False), mock.patch.object(mod, "conflicting_module_option_configs", return_value=[]), mock.patch.object(mod, "path_lexists", return_value=False), mock.patch.object(mod, "remove_path") as remove, contextlib.redirect_stdout(io.StringIO()) as out:
+            self.assertFalse(mod.apply_driver("driver", True, {}))
+        self.assertIn("already the driver default", out.getvalue())
+        remove.assert_not_called()
 
     def test_apply_cpu_and_gpu_propagate_uncapped_truthful_noop(self):
         with mock.patch.object(mod, "apply_cpu_uncapped", return_value=False):
