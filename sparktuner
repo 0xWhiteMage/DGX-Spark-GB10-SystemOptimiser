@@ -814,14 +814,8 @@ def write_captured_content(path, content, dry_run, meta=None):
         raise RuntimeError(f"recorded content for {path} is invalid")  # noqa: TRY004 - rollback state shape error
     restoring_symlink = isinstance(content, dict) and content.get("kind") == "symlink"
     preexisting_xattrs = None
-    preexisting_xattr_error = None
     if not dry_run and "xattrs" not in meta and not restoring_symlink:
-        try:
-            preexisting_xattrs = {name: os.getxattr(path, name, follow_symlinks=False) for name in os.listxattr(path, follow_symlinks=False)}
-        except FileNotFoundError:
-            preexisting_xattrs = {}
-        except (AttributeError, PermissionError, OSError) as exc:
-            preexisting_xattr_error = exc
+        preexisting_xattrs = existing_file_xattrs(path)
     if restoring_symlink:
         if not isinstance(content.get("target"), str):
             raise RuntimeError(f"recorded symlink target for {path} is invalid")
@@ -853,10 +847,6 @@ def write_captured_content(path, content, dry_run, meta=None):
     if dry_run:
         return
     metadata_errors = []
-    if preexisting_xattr_error is not None:
-        print(f"warning: could not preserve existing xattrs on {path} before replacement: {preexisting_xattr_error}", file=sys.stderr)
-        metadata_errors.append(f"could not preserve existing xattrs: {preexisting_xattr_error}")
-
     def restore_xattrs_after_owner_and_mode():
         if "xattrs" not in meta:
             # Legacy snapshots predate xattr capture; preserve the pre-replacement

@@ -6984,6 +6984,14 @@ yes
                 mod.write_captured_content(path, "restored\n", False, {"mode": 0o644, "xattrs": {"user.test": "eWVz"}})
             self.assertEqual(path.read_text(), "restored\n")
 
+    def test_legacy_xattr_snapshot_refuses_to_replace_when_xattrs_are_unlistable(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "managed.conf"
+            path.write_text("new\n")
+            with mock.patch.object(mod.os, "listxattr", side_effect=OSError("denied")), self.assertRaisesRegex(RuntimeError, "refusing to replace it and drop metadata"):
+                mod.write_captured_content(path, "restored\n", False, {"mode": 0o644})
+            self.assertEqual(path.read_text(), "new\n")
+
     def test_undo_gpu_restores_recorded_locked_clock(self):
         originals = {"gpu_locked_clock": 2000}
         args = types.SimpleNamespace(targets=["gpu"], host=None, dry_run=True)
