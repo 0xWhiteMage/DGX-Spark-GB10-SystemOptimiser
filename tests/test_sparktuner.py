@@ -8859,6 +8859,17 @@ class PlatformCorrectnessRegressionTests(unittest.TestCase):
             mod._undo_unlocked(args)
         self.assertIn("== undo cpu ==", output.getvalue())
 
+    def test_wizard_review_skips_apply_confirmation_in_dry_run(self):
+        args = mod.parse_cli_args(["setup", "--dry-run"])
+        confirm_inputs = []
+        def fake_yes_no(question, default):
+            confirm_inputs.append(question)
+            return default
+        with mock.patch.object(mod, "ask_yes_no", side_effect=fake_yes_no), mock.patch.object(mod, "wizard_choice", return_value=False), mock.patch.object(mod, "configure_interactive_target"), mock.patch.object(mod, "wizard_target_line"), mock.patch.object(mod, "wizard_intro"), mock.patch.object(mod, "baseline_choice_keys", return_value={"storage"}), mock.patch.object(mod, "choice_specs", return_value=[]), mock.patch.object(mod, "experimental_choice_specs", return_value=[]), mock.patch.object(mod, "local_root_error", return_value=None), contextlib.redirect_stdout(io.StringIO()):
+            targets = mod.interactive_setup(args)
+        self.assertEqual(sorted(targets), ["storage"])
+        self.assertNotIn("Apply this setup now?", confirm_inputs)
+
     def test_status_distinguishes_permission_denied_from_corrupt_state(self):
         cause = PermissionError(13, "Permission denied")
         error = RuntimeError("could not read rollback state")

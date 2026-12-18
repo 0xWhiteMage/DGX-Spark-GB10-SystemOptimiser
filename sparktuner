@@ -9953,7 +9953,7 @@ def interactive_setup(args):
         print_wrapped(f"  {kind.capitalize()}: {message}")
     if not targets:
         raise SystemExit("aborted: nothing selected")
-    if not ask_yes_no("Apply this setup now?", False):
+    if not getattr(args, "dry_run", False) and not ask_yes_no("Apply this setup now?", False):
         raise SystemExit("aborted")
     return targets
 
