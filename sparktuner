@@ -10842,8 +10842,8 @@ def tui_help_screen(stdscr):
 
     attrs = init_tui_colors(curses)
     rows = [
-        ("↑↓ / KJ", "move through recommendations"),
-        ("←→ / HL", "adjust values where the highlighted target offers them"),
+        ("↑↓ / kj", "move through recommendations"),
+        ("←→ / hl", "adjust values where the highlighted target offers them"),
         ("Space", "toggle the highlighted recommendation or open Experimental"),
         ("● / ○", "filled rows are default-on recommendations; hollow rows are optional access/convenience trade-offs"),
         ("X", "open evidence-labelled experimental optimisations"),
