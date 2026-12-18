@@ -8800,6 +8800,13 @@ class PlatformCorrectnessRegressionTests(unittest.TestCase):
             text = mod.applied_targets_status_text()
         self.assertIn("unreadable rollback state", text)
 
+    def test_small_terminal_fallback_explains_why_tui_is_skipped(self):
+        args = mod.parse_cli_args(["setup", "--dry-run"])
+        with mock.patch.object(mod.shutil, "get_terminal_size", return_value=os.terminal_size((60, 20))), mock.patch.object(mod, "fallback_interactive_setup", return_value=(["storage"], False)) as fallback, contextlib.redirect_stdout(io.StringIO()) as output:
+            mod.tui_setup(args)
+        self.assertIn("needs at least 76x24", output.getvalue())
+        fallback.assert_called_once()
+
     def test_clean_reports_memory_delta_only_for_real_runs(self):
         args = types.SimpleNamespace(dry_run=False)
         values = iter([100 * 1024, 232 * 1024])

@@ -11665,6 +11665,7 @@ def tui_setup(args):
         return fallback_interactive_setup(args)
     size = shutil.get_terminal_size((80, 24))
     if size.columns < 76 or size.lines < 24:
+        print(f"note: terminal is {size.columns}x{size.lines}; the guided interface needs at least 76x24, using the plain wizard instead")
         return fallback_interactive_setup(args)
     align_guided_display_default(args)
     skipped = set(split_names(args.skip))
