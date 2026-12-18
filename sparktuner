@@ -728,6 +728,9 @@ def file_meta_key(path):
     return f"filemeta.{path}"
 
 
+MANAGED_FILE_CAPTURE_LIMIT = 16 * 1024 * 1024
+
+
 def capture_file_original(path):
     flags = os.O_RDONLY | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NOFOLLOW", 0)
     try:
@@ -752,11 +755,16 @@ def capture_file_original(path):
         if stat_result.st_nlink > 1:
             raise RuntimeError(f"managed file {path} is hard-linked; rollback cannot preserve the shared link identity")
         chunks = []
+        captured = 0
         while True:
-            chunk = os.read(fd, 1024 * 1024)
+            remaining = MANAGED_FILE_CAPTURE_LIMIT + 1 - captured
+            chunk = os.read(fd, min(1024 * 1024, remaining))
             if not chunk:
                 break
             chunks.append(chunk)
+            captured += len(chunk)
+            if captured > MANAGED_FILE_CAPTURE_LIMIT:
+                raise RuntimeError(f"managed file {path} exceeds the {MANAGED_FILE_CAPTURE_LIMIT // (1024 * 1024)} MiB rollback capture limit; refusing unsafe in-memory capture")
         data = b"".join(chunks)
         meta = {"mode": stat_result.st_mode & 0o7777, "uid": stat_result.st_uid, "gid": stat_result.st_gid}
         try:
@@ -2706,9 +2714,12 @@ def remote_undo_argv(remote_path, targets, args, interrupted=False, sudo_passwor
         argv.append("--dry-run")
     if getattr(args, "allow_non_gb10", False):
         argv.append("--allow-non-gb10")
-    if not args.dry_run and not remote_probe_is_root(getattr(args, "remote_probe_info", {})):
+    probe_info = getattr(args, "remote_probe_info", {})
+    if not args.dry_run and not remote_probe_is_root(probe_info):
         if sudo_password:
             argv = ["sudo", "-S", "-p", ""] + argv
+        elif probe_info.get("sudo_nopasswd", False):
+            argv = ["sudo", "-n"] + argv
         else:
             argv.insert(0, "sudo")
     return argv
@@ -7128,7 +7139,7 @@ def headless_fan_check(dry_run, force, strict_validation=False):
 def apply_headless(dry_run, state, force=False, strict_validation=False):
     current_result = probe(["systemctl", "get-default"])
     current = current_result.stdout.strip()
-    if not dry_run and (current_result.returncode or not current):
+    if (not dry_run or strict_validation) and (current_result.returncode or not current):
         raise RuntimeError("could not read the current systemd default target; rollback would be incomplete")
     if current == "multi-user.target":
         print("skip headless: systemd already boots to multi-user.target")
@@ -12635,10 +12646,15 @@ def print_preflight(targets, args=None):
 
 def configured_earlyoom_args():
     try:
-        matches = [match for line in EARLYOOM_DEFAULT.read_text().splitlines() if (match := re.match(r'^\s*EARLYOOM_ARGS=["\']?(.*?)["\']?\s*$', line))]
+        original = EARLYOOM_DEFAULT.read_text()
     except OSError:
-        matches = []
-    return matches[-1].group(1) if matches else "not configured"
+        return "not configured"
+    try:
+        tokens = earlyoom_existing_tokens(original)
+    except SystemExit:
+        matches = [match for line in original.splitlines() if (match := re.match(r'^\s*EARLYOOM_ARGS=["\']?(.*?)["\']?\s*$', line))]
+        return matches[-1].group(1) if matches else "not configured"
+    return " ".join(tokens) if tokens else "not configured"
 
 
 def running_earlyoom_args():

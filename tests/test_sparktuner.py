@@ -2900,6 +2900,19 @@ autorestartatconnect
         with mock.patch.object(mod.shutil, "which", return_value="/usr/sbin/pmset"), mock.patch.object(mod, "mac_pmset_capabilities", return_value={"sleep"}), mock.patch.object(mod, "mac_pmset_values", return_value={}), self.assertRaisesRegex(SystemExit, "rollback"):
             mod.validate_macheadless_available(False)
 
+    def test_capture_file_original_refuses_oversized_managed_file(self):
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "huge.conf"
+            with path.open("wb") as handle:
+                handle.truncate(mod.MANAGED_FILE_CAPTURE_LIMIT + 1)
+            with self.assertRaisesRegex(RuntimeError, "rollback capture limit"):
+                mod.capture_file_original(path)
+
+    def test_headless_strict_validation_requires_default_target_probe(self):
+        failed = subprocess.CompletedProcess(["systemctl", "get-default"], 1, stdout="", stderr="unavailable")
+        with mock.patch.object(mod, "probe", return_value=failed), self.assertRaisesRegex(RuntimeError, "current systemd default target"):
+            mod.apply_headless(True, {}, strict_validation=True)
+
     def test_macheadless_validation_refuses_battery_power_capability_probe(self):
         for source in ("battery power", "ups power"):
             with self.subTest(source=source), mock.patch.object(mod.shutil, "which", return_value="/usr/sbin/pmset"), mock.patch.object(mod, "mac_pmset_capabilities", return_value={"sleep", "womp"}), mock.patch.object(mod, "mac_pmset_capability_source", return_value=source), self.assertRaisesRegex(SystemExit, "connect the charger"):
@@ -6277,6 +6290,9 @@ yes
         args.remote_probe_info = {"uid": 0}
         argv = mod.remote_undo_argv(REMOTE_TEST_PATH, ["gpu"], args)
         self.assertEqual(argv, ["python3", REMOTE_TEST_PATH, "undo", "gpu", "--allow-non-gb10"])
+        args.remote_probe_info = {"uid": 1000, "sudo_nopasswd": True}
+        argv = mod.remote_undo_argv(REMOTE_TEST_PATH, ["gpu"], args)
+        self.assertEqual(argv, ["sudo", "-n", "python3", REMOTE_TEST_PATH, "undo", "gpu", "--allow-non-gb10"])
 
     def test_cpu_tui_copy_tracks_the_selected_clock(self):
         args = self.wizard_args(cpu=2808)
@@ -8516,6 +8532,14 @@ class PlatformCorrectnessRegressionTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temp, mock.patch.object(mod, "EARLYOOM_DEFAULT", Path(temp) / "earlyoom"):
             mod.EARLYOOM_DEFAULT.write_text(original)
             self.assertEqual(mod.configured_earlyoom_args(), "-r 5 --prefer python")
+
+    def test_configured_earlyoom_args_show_effective_regex_escapes(self):
+        args = types.SimpleNamespace(oom_policy="backstop", oom_term_mib=None, oom_kill_mib=None, oom_prefer=r"python\b", oom_avoid="", oom_kill_group=False, memguard_soft_gib=8, memguard_hard_gib=3)
+        original = mod.earlyoom_config_text("", args)
+        self.assertIn("python\\\\\\\\b", original)
+        with tempfile.TemporaryDirectory() as temp, mock.patch.object(mod, "EARLYOOM_DEFAULT", Path(temp) / "earlyoom"):
+            mod.EARLYOOM_DEFAULT.write_text(original)
+            self.assertEqual(mod.configured_earlyoom_args(), "-r 60 -M 3145728,1572864 -s 10,5 --prefer python\\b")
 
     def test_earlyoom_combined_refresh_flag_is_rewritten_once(self):
         parts = mod.earlyoom_arg_parts(types.SimpleNamespace(), "EARLYOOM_ARGS=\"-r60 --prefer 'vllm'\"\n")
