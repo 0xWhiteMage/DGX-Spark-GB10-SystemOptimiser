@@ -17,18 +17,18 @@
     "mode": "docker (--network none, read-only)",
     "profile": "balanced",
     "files": 20,
-    "seconds": 15.3,
-    "scanned_at": "2026-12-18T18:07:26Z",
+    "seconds": 16.8,
+    "scanned_at": "2026-12-18T18:09:23Z",
     "tools": {
       "gitleaks": {
         "findings": 0,
-        "seconds": 1.1,
+        "seconds": 0.9,
         "ok": true,
         "version": "8.30.1"
       },
       "semgrep": {
         "findings": 0,
-        "seconds": 3.5,
+        "seconds": 2.9,
         "ok": true,
         "version": "1.188.0"
       },
@@ -40,13 +40,13 @@
       },
       "bandit": {
         "findings": 34,
-        "seconds": 2.9,
+        "seconds": 2.6,
         "ok": true,
         "version": "1.9.4"
       },
       "agent-checks": {
         "findings": 16,
-        "seconds": 8.0,
+        "seconds": 5.9,
         "ok": true,
         "files": 20
       },
@@ -775,7 +775,7 @@
     "coverage": {
       "files_total": 20,
       "files_scanned": 11,
-      "bytes_total": 2327175,
+      "bytes_total": 2327176,
       "bytes_scanned": 969065,
       "bytes_scanned_pct": 41.6,
       "skipped": {
@@ -941,9 +941,9 @@
     "image_ref": "ghcr.io/javierbits/repobeagle:v1.205.0",
     "image_digest": "ghcr.io/javierbits/repobeagle@sha256:3c8d2d88be8508a71d4c941e9fcf4b911150b5bd13423e9f95b361ec6f0528f2",
     "toolchain_ref": "04f272460f6c36b5debb90ce8a03b927800a9bae",
-    "run_url": "https://github.com/0xWhiteMage/DGX-Spark-GB10-SystemOptimiser/actions/runs/50356772170",
+    "run_url": "https://github.com/0xWhiteMage/DGX-Spark-GB10-SystemOptimiser/actions/runs/50357117931",
     "scanned_repo": "0xWhiteMage/DGX-Spark-GB10-SystemOptimiser",
-    "scanned_sha": "61ce08e1c33981073e5b3cd6e2804c86d2b47785"
+    "scanned_sha": "52a5c32fccecf026440b6cb3fbe218d207031678"
   },
   "privacy_summary": {
     "pii": [
