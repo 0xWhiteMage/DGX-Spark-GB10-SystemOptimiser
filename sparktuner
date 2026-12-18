@@ -292,6 +292,39 @@ def atomic_write_bytes(path, content, mode=0o644):
         temporary.unlink(missing_ok=True)
 
 
+def existing_file_xattrs(path):
+    try:
+        names = os.listxattr(path, follow_symlinks=False)
+    except FileNotFoundError:
+        return {}
+    except AttributeError:
+        return {}
+    except OSError as exc:
+        if exc.errno in {errno.ENOSYS, getattr(errno, "ENOTSUP", errno.ENOSYS)}:
+            return {}
+        raise RuntimeError(f"could not list extended attributes on {path}; refusing to replace it and drop metadata: {exc}") from exc
+    xattrs = {}
+    for name in names:
+        try:
+            xattrs[name] = os.getxattr(path, name, follow_symlinks=False)
+        except OSError as exc:
+            if exc.errno == getattr(errno, "ENODATA", None):
+                continue
+            raise RuntimeError(f"could not read extended attribute {name} on {path}; refusing to replace it and drop metadata: {exc}") from exc
+    return xattrs
+
+
+def restore_existing_file_xattrs(path, xattrs):
+    errors = []
+    for name, value in xattrs.items():
+        try:
+            os.setxattr(path, name, value, follow_symlinks=False)
+        except OSError as exc:
+            errors.append(f"{name}: {exc}")
+    if errors:
+        raise RuntimeError(f"could not preserve extended attributes on {path}: " + "; ".join(errors[:4]))
+
+
 def write_change(path, content, dry_run=False, mode=0o644):
     print(f"+ write {path}")
     if dry_run:
@@ -301,13 +334,16 @@ def write_change(path, content, dry_run=False, mode=0o644):
         Path(path).write_text(content)
         return
     write_mode = mode
+    xattrs = {}
     try:
         existing_mode = path.lstat().st_mode
         if stat.S_ISREG(existing_mode):
             write_mode &= existing_mode & 0o7777
+            xattrs = existing_file_xattrs(path)
     except OSError:
         pass
     atomic_write_bytes(path, content.encode(), write_mode)
+    restore_existing_file_xattrs(path, xattrs)
 
 
 def write_bytes_change(path, content, dry_run=False):
@@ -6153,7 +6189,8 @@ def managed_text_file_matches(path, content, mode=0o644):
         stat_result = path.stat()
         if hasattr(os, "geteuid") and stat_result.st_uid not in {0, os.geteuid()}:
             return False
-        return stat_result.st_mode & 0o7777 == mode
+        actual_mode = stat_result.st_mode & 0o7777
+        return actual_mode & ~mode == 0
     except OSError:
         return False
 

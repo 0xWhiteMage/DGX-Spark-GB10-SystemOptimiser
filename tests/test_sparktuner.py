@@ -1487,6 +1487,9 @@ class UtilityTests(unittest.TestCase):
             missing = Path(directory) / "missing.conf"
             mod.write_change(missing, "created\n")
             self.assertEqual(stat.S_IMODE(missing.stat().st_mode), 0o644)
+            os.setxattr(target, "user.systemoptimiser-test", b"preserved")
+            mod.write_change(target, "with xattr\n")
+            self.assertEqual(os.getxattr(target, "user.systemoptimiser-test"), b"preserved")
 
     def test_memory_watchdog_unit_uses_root_owned_python_interpreter(self):
         python_path = Path(mod.root_owned_python3())
@@ -8409,6 +8412,8 @@ class PlatformCorrectnessRegressionTests(unittest.TestCase):
             self.assertTrue(mod.managed_text_file_matches(path, "exact\n"))
             self.assertFalse(mod.managed_text_file_matches(path, "exact\n", 0o600))
             path.chmod(0o600)
+            self.assertTrue(mod.managed_text_file_matches(path, "exact\n"))
+            path.chmod(0o666)
             self.assertFalse(mod.managed_text_file_matches(path, "exact\n"))
             link = Path(directory) / "link"
             link.symlink_to(path)
