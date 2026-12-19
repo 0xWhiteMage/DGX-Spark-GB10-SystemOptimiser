@@ -76,7 +76,12 @@ Evidence, measurements, exclusions, and source links live in [docs/research.md](
 - 🔬 **Per-change evidence** — apply measures before/after every target and stores the deltas; `doctor` shows them in plain numbers
 - ⚖️ **Honest by design** — it warns that sequential measurements are noisy rather than overselling causation
 - 🧰 **Engine-agnostic** — works with llama.cpp, Ollama, vLLM, MLX, or anything that prints tokens/s; the optimiser never touches your engine, only the OS and hardware underneath it
-- 🧭 **Detects your harness for you** — press `B` in the guided interface and it finds Ollama, llama.cpp, vLLM, or MLX on your system, constructs the measurement command for you to review and edit, and measures through your real workload. `--benchmark-harness auto` does the same non-interactively
+<p align="center">
+  <img src="docs/screenshots/bench-process.gif" alt="Guided benchmark process: detect the harness, review the command, watch each change measured live" width="720"><br>
+  <sub>The full loop: detect what is running, pick the harness and model, review the exact command, then watch every change measured live — kept or reverted in plain numbers.</sub>
+</p>
+
+- 🧭 **Detects your harness for you** — press `B` in the guided interface and it detects inference engines **serving right now** (Ollama, llama.cpp server, LM Studio, vLLM on their default ports) and measures through the engine's own API when it reports server-side tokens/s, plus installed Ollama, llama.cpp, vLLM, MLX, LM Studio, and exo harnesses — constructs the command for you to review and edit, and measures through your real workload. `--benchmark-harness auto` does the same non-interactively
 - 🔄 **Automatic rollback of unproven changes** — pass `--rollback-unproven PCT` and any target whose tokens/s regresses beyond your threshold is reverted on the spot, before the next one applies: the optimiser keeps only what earned its place
 - 🙋 **Community-driven promotion** — experimental tweaks graduate to recommended only when real hardware measurements prove them (see *Validate on your hardware* below)
 

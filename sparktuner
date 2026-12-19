@@ -8371,6 +8371,70 @@ def detect_inference_harnesses(probe_models=True):
     return found
 
 
+def probe_json_endpoint(url, timeout=1.2):
+    import urllib.request
+
+    try:
+        with urllib.request.urlopen(url, timeout=timeout) as response:
+            if response.status == 200:
+                return json.loads(response.read().decode("utf-8", "replace"))
+    except (OSError, ValueError, json.JSONDecodeError):
+        return None
+    return None
+
+
+RUNNING_ENGINE_PORTS = (
+    ("ollama", "Ollama", 11434, "/api/tags"),
+    ("llama-server", "llama.cpp server", 8080, "/v1/models"),
+    ("lmstudio", "LM Studio", 1234, "/v1/models"),
+    ("vllm", "vLLM", 8000, "/v1/models"),
+)
+
+
+def detect_running_engines(timeout=1.2):
+    """Read-only detection of inference engines serving right now on default ports."""
+    engines_found = []
+    for engine_id, label, port, path in RUNNING_ENGINE_PORTS:
+        payload = probe_json_endpoint(f"http://127.0.0.1:{port}{path}", timeout=timeout)
+        if payload is None:
+            continue
+        models = []
+        if engine_id == "ollama":
+            models = [m.get("name", "") for m in payload.get("models", []) if isinstance(m, dict) and m.get("name")]
+        elif isinstance(payload.get("data"), list):
+            models = [m.get("id", "") for m in payload["data"] if isinstance(m, dict) and m.get("id")]
+        engines_found.append({
+            "id": engine_id,
+            "label": label,
+            "port": port,
+            "models": models,
+            "running": True,
+            "detail": f"serving on port {port}" + (f" — {len(models)} model(s)" if models else ""),
+        })
+    return engines_found
+
+
+def engine_benchmark_command(engine):
+    """Measurement command through the running engine's own API.
+
+    Only engines whose responses carry server-side tokens/s are constructible;
+    timing a curl externally would measure network and parsing noise, not decode.
+    """
+    model = (engine.get("models") or [""])[0]
+    if not model:
+        return None
+    prompt = HARNESS_BENCHMARK_PROMPT
+    if engine["id"] == "ollama":
+        extractor = "import sys,json;r=json.load(sys.stdin);d=r.get('eval_duration',0);c=r.get('eval_count',0);print(str(round(c/(d/1e9),2))+' tokens/s' if d else '0')"
+        body = json.dumps({"model": model, "prompt": prompt, "stream": False, "options": {"num_predict": 128}})
+        return "curl -s http://127.0.0.1:{}/api/generate -d {} | python3 -c '{}'".format(engine["port"], shlex.quote(body), extractor)
+    if engine["id"] == "llama-server":
+        extractor = "import sys,json;print(str(round(json.load(sys.stdin).get('timings',{}).get('predicted_per_second',0),2))+' tokens/s')"
+        body = json.dumps({"prompt": prompt, "n_predict": 128})
+        return "curl -s http://127.0.0.1:{}/completion -d {} | python3 -c '{}'".format(engine["port"], shlex.quote(body), extractor)
+    return None
+
+
 HARNESS_BENCHMARK_PROMPT = "Write one short paragraph about the ocean."
 
 
@@ -8872,7 +8936,18 @@ def resolve_benchmark_harness(args):
     if not requested:
         return
     harnesses = detect_inference_harnesses()
+    engines = detect_running_engines()
     if requested.strip().lower() == "auto":
+        engine_ready = [e for e in engines if engine_benchmark_command(e)]
+        if engine_ready:
+            engine = engine_ready[0]
+            if getattr(args, "benchmark_command", None):
+                print("note: --benchmark-command takes precedence over --benchmark-harness auto")
+                return
+            args.benchmark_command = engine_benchmark_command(engine)
+            args.benchmark = True
+            print(f"benchmark engine: {engine['label']} running on port {engine['port']} — measuring through its API")
+            return
         ready = [h for h in harnesses if harness_benchmark_command(h)]
         if not ready:
             installed = ", ".join(h["label"] for h in harnesses) or "none"
@@ -11768,13 +11843,17 @@ def tui_loop(stdscr, args, specs, ssh_targets, scan_status=None):
                 set_notice("benchmarks and auto-rollback off")
             else:
                 harnesses = detect_inference_harnesses()
+                running = detect_running_engines()
+                for engine in running:
+                    engine["engine"] = True
+                harnesses = running + harnesses
                 initial = getattr(args, "benchmark_command", None) or ""
                 if harnesses:
                     lines = []
                     ready_ids = []
                     for index, harness in enumerate(harnesses, 1):
-                        command_hint = harness_benchmark_command(harness)
-                        ready = "ready" if command_hint else harness.get("detail", "")
+                        command_hint = engine_benchmark_command(harness) if harness.get("engine") else harness_benchmark_command(harness)
+                        ready = "running now" if command_hint and harness.get("engine") else ("ready" if command_hint else harness.get("detail", ""))
                         lines.append(f"{index}) {harness['label']} — {ready}")
                         if command_hint:
                             ready_ids.append(index)
@@ -11793,10 +11872,11 @@ def tui_loop(stdscr, args, specs, ssh_targets, scan_status=None):
                                 picked = int(model_choice.strip())
                                 if 1 <= picked <= len(harness["models"]):
                                     harness = dict(harness, models=[harness["models"][picked - 1]])
-                        generated = harness_benchmark_command(harness)
+                        generated = engine_benchmark_command(harness) if harness.get("engine") else harness_benchmark_command(harness)
                         if generated:
                             initial = generated
-                            set_notice(f"using {harness['label']}; review the command next", seconds=3.0)
+                            tag = "running engine" if harness.get("engine") else harness['label']
+                            set_notice(f"using {tag}; review the command next", seconds=3.0)
                         else:
                             template = harness_command_template(harness)
                             if template:

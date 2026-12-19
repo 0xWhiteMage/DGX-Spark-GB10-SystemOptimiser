@@ -969,6 +969,34 @@ class UtilityTests(unittest.TestCase):
         llama_sample = "eval time = 2210 ms / 127 runs (17.4 ms per token, 57.47 tokens per second)"
         self.assertAlmostEqual(mod.parse_explicit_tokens_per_second(llama_sample), 57.47)
 
+    def test_running_engine_detection_parses_openai_and_ollama_model_lists(self):
+        def fake_probe(url, timeout=1.2):
+            if ":11434" in url:
+                return {"models": [{"name": "llama3.1:latest"}]}
+            if ":8080" in url:
+                return {"data": [{"id": "local-model"}]}
+            return None
+        with mock.patch.object(mod, "probe_json_endpoint", side_effect=fake_probe):
+            engines = mod.detect_running_engines()
+        ids = {e["id"] for e in engines}
+        self.assertEqual(ids, {"ollama", "llama-server"})
+        self.assertEqual(engines[0]["models"], ["llama3.1:latest"])
+
+    def test_engine_commands_extract_server_side_tokens_per_second(self):
+        ollama_cmd = mod.engine_benchmark_command({"id": "ollama", "port": 11434, "models": ["m:1"]})
+        self.assertIn("/api/generate", ollama_cmd)
+        llama_cmd = mod.engine_benchmark_command({"id": "llama-server", "port": 8080, "models": ["m"]})
+        self.assertIn("/completion", llama_cmd)
+        self.assertIsNone(mod.engine_benchmark_command({"id": "vllm", "port": 8000, "models": ["m"]}))
+        self.assertIsNone(mod.engine_benchmark_command({"id": "ollama", "port": 11434, "models": []}))
+
+    def test_auto_harness_prefers_a_running_engine(self):
+        args = types.SimpleNamespace(benchmark_harness="auto", benchmark_command=None, benchmark=False)
+        engine = {"id": "ollama", "label": "Ollama", "port": 11434, "models": ["m:1"]}
+        with mock.patch.object(mod, "detect_running_engines", return_value=[engine]), mock.patch.object(mod, "detect_inference_harnesses", return_value=[]):
+            mod.resolve_benchmark_harness(args)
+        self.assertIn("/api/generate", args.benchmark_command)
+
     def test_remote_benchmark_report_continues_instead_of_replacing_prior_targets(self):
         with tempfile.TemporaryDirectory() as td:
             path = Path(td) / "benchmarks.json"
