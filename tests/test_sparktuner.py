@@ -150,14 +150,14 @@ class UtilityTests(unittest.TestCase):
         self.assertIn("clean git provenance was unavailable", result.stderr)
         self.assertFalse(state_dir.exists())
 
-    def test_release_documentation_treats_v03_as_current_stable_main(self):
+    def test_release_documentation_treats_v04_as_current_stable_main(self):
         readme = (MODULE_PATH.parent / "README.md").read_text()
         changelog = (MODULE_PATH.parent / "CHANGELOG.md").read_text()
-        self.assertIn("| v0.3 | Stable release on `main` |", readme)
-        self.assertIn("| v0.2 | Previous stable release |", readme)
-        self.assertIn("Current `main` is v0.3.0", readme)
-        self.assertNotIn("| v0.2 | Current `main` |", readme)
-        self.assertNotIn("before v0.3 is promoted", changelog)
+        self.assertIn("| v0.4 | Stable release on `main` |", readme)
+        self.assertIn("| v0.3 | Previous stable release |", readme)
+        self.assertIn("v0.4.0 is the current stable release on `main`", readme)
+        self.assertIn("## [0.4.0]", changelog)
+        self.assertNotIn("| v0.4 | Development branch |", readme)
         self.assertNotIn("reset linuxpower --yes", readme)
 
     def test_bare_invocation_defaults_to_interactive_setup(self):
@@ -6434,7 +6434,8 @@ yes
 
     def test_development_build_skips_main_update_prompt(self):
         args = self.wizard_args(dry_run=False, yes=False, no_update_check=False, remote_payload=False)
-        self.assertFalse(mod.should_check_updates(args))
+        with mock.patch.object(mod, "VERSION", "0.5-dev"):
+            self.assertFalse(mod.should_check_updates(args))
 
     def test_sudo_controller_uses_invoking_users_ssh_config_and_known_hosts(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -7240,7 +7241,8 @@ yes
         args.remote_payload = False
         self.assertFalse(mod.should_check_updates(args))
         args.yes = False
-        self.assertFalse(mod.should_check_updates(args))
+        with mock.patch.object(mod, "VERSION", "0.5-dev"):
+            self.assertFalse(mod.should_check_updates(args))
         with mock.patch.object(mod, "VERSION", "0.3"):
             self.assertTrue(mod.should_check_updates(args))
             args.no_update_check = True
@@ -8191,7 +8193,7 @@ yes
         self.assertEqual(mod.X_URL, "https://x.com/0xWhiteMage")
         self.assertEqual(mod.COMPANY_URL, "https://kearugalabs.com")
         self.assertEqual(mod.CONTACT_EMAIL, "mage@kearugalabs.com")
-        self.assertEqual(mod.VERSION, "0.4-dev")
+        self.assertEqual(mod.VERSION, "0.4")
         for art in (mod.WHITEMAGE_ART_MINI, mod.WHITEMAGE_ART_MEDIUM):
             self.assertGreaterEqual(len(art), 10)
             self.assertTrue(any(color is not None for row in art for _, color in row))

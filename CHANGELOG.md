@@ -4,9 +4,9 @@ All notable changes to Local AI System Optimiser (formerly DGX Spark / GB10 Syst
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project intends to follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html). Dates use UTC.
 
-## [Unreleased]
+## [0.4.0] - 2026-12-19
 
-> **Status:** development branch. v0.4 contains the generic local-AI/RTX generalisation on top of the released v0.3 GB10 work; it is not yet promoted to `main` or tagged as a stable release.
+> **Status:** stable v0.4 release on `main`; builds report `v0.4`. v0.4.0 contains the generic local-AI/RTX generalisation on top of the released v0.3 GB10 work. Physical GB10, RTX, AMD, and Apple Silicon validation remains limited as documented in the detailed notes below.
 
 ### Added
 
@@ -180,7 +180,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Changed
 
-- v0.4 branding/versioning now identifies the utility as Local AI System Optimiser `0.4-dev`; internal compatibility names and rollback-state paths remain unchanged so existing v0.2/v0.3 installations continue to work.
+- v0.4 branding/versioning now identifies the utility as Local AI System Optimiser `0.4`; internal compatibility names and rollback-state paths remain unchanged so existing v0.2/v0.3 installations continue to work.
 - PCIe NVIDIA stable choices hide GB10 dashboard/display/memory concepts; the TUI baseline line, fallback wizard, target validation, and experimental menu adapt to the detected platform.
 - PCIe clock tuning accepts a broader 300–4000 MHz validation range and offers broader TUI presets, while GB10 keeps the 1800–3003 MHz bounds and 2200 MHz maintainer-directed default.
 
@@ -328,6 +328,6 @@ The following physical GB10 validation gaps remain even though v0.3.0 has been r
 - One-shot cache drop and memory compaction.
 - Initial best-effort rollback state.
 
-[Unreleased]: https://github.com/0xWhiteMage/DGX-Spark-GB10-SystemOptimiser/compare/main...v0.4
+[0.4.0]: https://github.com/0xWhiteMage/DGX-Spark-GB10-SystemOptimiser/tree/v0.4.0
 [0.2.0]: https://github.com/0xWhiteMage/DGX-Spark-GB10-SystemOptimiser/tree/main
 [0.1.0]: https://github.com/0xWhiteMage/DGX-Spark-GB10-SystemOptimiser/tree/76155f5
