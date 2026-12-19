@@ -1184,6 +1184,16 @@ python3 -m unittest discover -s tests -v
 
 Evidence, measurements, exclusions, and source links: [GB10 research](docs/research.md) and the [v0.4 local-AI evidence matrix](docs/v0.4-local-ai-evidence.md).
 
+## 🧬 Validate on your hardware
+
+The most valuable contribution this project accepts is **measured evidence from real hardware**. Experimental targets are validation-limited by design — if you own a GB10, RTX, AMD Radeon/Ryzen, Intel-graphics, or Apple Silicon system, your measurements decide what gets promoted:
+
+1. Run the target with `systemoptimiser bench` before and after (memory bandwidth plus `--benchmark-command` for real tokens-per-second).
+2. Verify `reset` restores exact original values.
+3. Open a [hardware validation report](../../issues/new?template=hardware-validation.md) with the evidence — contradicting results are just as welcome as confirmations.
+
+Promotion follows a fixed ladder — experimental → recommended opt-in → default-on — documented in [CONTRIBUTING.md](CONTRIBUTING.md#hardware-validation-and-the-promotion-pathway). Targets only become default-on when the downside is bounded at zero for users who never touch the workload. This project tunes the OS and hardware only; engine-level tuning (llama.cpp, Ollama, vLLM, MLX, ROCm internals) stays out of scope.
+
 ---
 
 <div align="center">
