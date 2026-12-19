@@ -925,6 +925,50 @@ class UtilityTests(unittest.TestCase):
         undo.assert_not_called()
         self.assertIn("not rolled back automatically", output.getvalue())
 
+    def test_ollama_model_listing_parses_names(self):
+        sample = "NAME                            ID              SIZE    MODIFIED\nllama3.1:latest                 abc123          4.9 GB  2 days ago\nqwen3:8b                        def456          5.2 GB  3 days ago\n"
+        completed = types.SimpleNamespace(returncode=0, stdout=sample, stderr="")
+        with mock.patch.object(mod.shutil, "which", return_value="/usr/bin/ollama"), mock.patch.object(mod.subprocess, "run", return_value=completed):
+            self.assertEqual(mod.ollama_installed_models(), ["llama3.1:latest", "qwen3:8b"])
+
+    def test_ollama_harness_command_quotes_model_and_prompt(self):
+        command = mod.harness_benchmark_command({"id": "ollama", "models": ["llama3.1:latest"]})
+        self.assertIn("ollama run llama3.1:latest", command)
+        self.assertIn("--verbose", command)
+        self.assertIsNone(mod.harness_benchmark_command({"id": "ollama", "models": []}))
+        self.assertIsNone(mod.harness_benchmark_command({"id": "llama.cpp", "models": []}))
+
+    def test_detected_harnesses_are_read_only_and_reported(self):
+        def fake_which(name):
+            return "/usr/bin/ollama" if name == "ollama" else None
+        with mock.patch.object(mod.shutil, "which", side_effect=fake_which), mock.patch.object(mod, "ollama_installed_models", return_value=["m:1"]):
+            found = mod.detect_inference_harnesses()
+        self.assertEqual([h["id"] for h in found], ["ollama"])
+        self.assertTrue(found[0]["ready"])
+
+    def test_resolve_benchmark_harness_constructs_ready_command(self):
+        args = types.SimpleNamespace(benchmark_harness="ollama", benchmark_command=None, benchmark=False)
+        detected = [{"id": "ollama", "label": "Ollama", "models": ["llama3.1:latest"], "ready": True}]
+        with mock.patch.object(mod, "detect_inference_harnesses", return_value=detected):
+            mod.resolve_benchmark_harness(args)
+        self.assertTrue(args.benchmark)
+        self.assertIn("ollama run llama3.1:latest", args.benchmark_command)
+
+    def test_resolve_benchmark_harness_refuses_missing_or_unready(self):
+        with mock.patch.object(mod, "detect_inference_harnesses", return_value=[]):
+            with self.assertRaisesRegex(SystemExit, "no ready-to-measure harness"):
+                mod.resolve_benchmark_harness(types.SimpleNamespace(benchmark_harness="auto", benchmark_command=None))
+        unready = [{"id": "llama.cpp", "label": "llama.cpp", "models": [], "ready": False}]
+        with mock.patch.object(mod, "detect_inference_harnesses", return_value=unready):
+            with self.assertRaisesRegex(SystemExit, "needs your model"):
+                mod.resolve_benchmark_harness(types.SimpleNamespace(benchmark_harness="llama.cpp", benchmark_command=None))
+
+    def test_ollama_verbose_output_parses_eval_rate(self):
+        sample = "some generation text\ntotal duration: 3.2s\neval rate: 20.66 tokens/s\n"
+        self.assertAlmostEqual(mod.parse_explicit_tokens_per_second(sample), 20.66)
+        llama_sample = "eval time = 2210 ms / 127 runs (17.4 ms per token, 57.47 tokens per second)"
+        self.assertAlmostEqual(mod.parse_explicit_tokens_per_second(llama_sample), 57.47)
+
     def test_remote_benchmark_report_continues_instead_of_replacing_prior_targets(self):
         with tempfile.TemporaryDirectory() as td:
             path = Path(td) / "benchmarks.json"

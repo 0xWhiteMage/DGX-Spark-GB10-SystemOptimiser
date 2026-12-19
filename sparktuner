@@ -8286,6 +8286,94 @@ def token_rate_numeric_field(value):
     return numeric_field(str(value).replace(",", ""))
 
 
+def ollama_installed_models(timeout=5):
+    if not shutil.which("ollama"):
+        return []
+    try:
+        completed = subprocess.run(["ollama", "list"], text=True, capture_output=True, timeout=timeout, check=False)
+    except (OSError, subprocess.TimeoutExpired):
+        return []
+    if completed.returncode != 0:
+        return []
+    models = []
+    for line in (completed.stdout or "").splitlines()[1:]:
+        parts = line.split()
+        if parts and parts[0] and ":" in parts[0] + ":":
+            models.append(parts[0])
+    return models
+
+
+def detect_inference_harnesses(probe_models=True):
+    """Read-only detection of installed inference harnesses for benchmark measurement.
+
+    Detection never downloads models, never starts servers, and never tunes the
+    harness: it only constructs a measurement command the user can edit.
+    """
+    found = []
+    ollama = shutil.which("ollama")
+    if ollama:
+        models = ollama_installed_models() if probe_models else []
+        found.append({
+            "id": "ollama",
+            "label": "Ollama",
+            "binary": ollama,
+            "models": models,
+            "ready": bool(models),
+            "detail": f"{len(models)} model(s) installed" if models else "installed; no local models found",
+        })
+    llama_cli = shutil.which("llama-cli") or shutil.which("llama-bench")
+    if llama_cli:
+        found.append({
+            "id": "llama.cpp",
+            "label": "llama.cpp",
+            "binary": llama_cli,
+            "models": [],
+            "ready": False,
+            "detail": "installed; needs a model path in the command",
+        })
+    if shutil.which("vllm"):
+        found.append({
+            "id": "vllm",
+            "label": "vLLM",
+            "binary": shutil.which("vllm"),
+            "models": [],
+            "ready": False,
+            "detail": "installed; needs a model in the command",
+        })
+    mlx = shutil.which("mlx_lm.generate") or shutil.which("mlx_lm")
+    if mlx:
+        found.append({
+            "id": "mlx",
+            "label": "MLX (Apple Silicon)",
+            "binary": mlx,
+            "models": [],
+            "ready": False,
+            "detail": "installed; needs a model in the command",
+        })
+    return found
+
+
+HARNESS_BENCHMARK_PROMPT = "Write one short paragraph about the ocean."
+
+
+def harness_benchmark_command(harness):
+    """Construct a measurement command for a detected harness, or None when the
+    harness needs information only the user has (a model path/name)."""
+    if harness.get("id") == "ollama" and harness.get("models"):
+        model = harness["models"][0]
+        return f"ollama run {shlex.quote(model)} --verbose {shlex.quote(HARNESS_BENCHMARK_PROMPT)}"
+    return None
+
+
+def harness_command_template(harness):
+    templates = {
+        "llama.cpp": f"llama-cli -m /path/to/model.gguf -p '{HARNESS_BENCHMARK_PROMPT}' -n 128 --no-display-prompt",
+        "vllm": "vllm serve is long-running; prefer a custom command that prints tokens/s",
+        "mlx": f"mlx_lm.generate --model MODEL --prompt '{HARNESS_BENCHMARK_PROMPT}' --max-tokens 128",
+    }
+    return templates.get(harness.get("id"), "")
+
+
 def parse_explicit_tokens_per_second(text):
     lines = [line.strip() for line in str(text or "").splitlines() if line.strip()]
     for line in reversed(lines):
@@ -8753,7 +8841,37 @@ def benchmark_requested(args):
     return bool(getattr(args, "benchmark", False) or getattr(args, "benchmark_command", None))
 
 
+def resolve_benchmark_harness(args):
+    requested = getattr(args, "benchmark_harness", None)
+    if not requested:
+        return
+    harnesses = detect_inference_harnesses()
+    if requested.strip().lower() == "auto":
+        ready = [h for h in harnesses if harness_benchmark_command(h)]
+        if not ready:
+            installed = ", ".join(h["label"] for h in harnesses) or "none"
+            raise SystemExit(f"error: --benchmark-harness auto found no ready-to-measure harness (detected: {installed}); install one or pass --benchmark-command")
+        harness = ready[0]
+    else:
+        harness = next((h for h in harnesses if h["id"].lower() == requested.strip().lower()), None)
+        if harness is None:
+            installed = ", ".join(h["id"] for h in harnesses) or "none"
+            raise SystemExit(f"error: harness '{requested}' was not detected on this machine (detected: {installed})")
+    generated = harness_benchmark_command(harness)
+    if not generated:
+        template = harness_command_template(harness)
+        hint = f"; a starting point is: {template}" if template else ""
+        raise SystemExit(f"error: {harness['label']} needs your model in the command — pass --benchmark-command directly{hint}")
+    if getattr(args, "benchmark_command", None):
+        print(f"note: --benchmark-command takes precedence over --benchmark-harness {harness['id']}")
+        return
+    args.benchmark_command = generated
+    args.benchmark = True
+    print(f"benchmark harness: {harness['label']} — measuring with: {generated}")
+
+
 def validate_benchmark_options(args):
+    resolve_benchmark_harness(args)
     if not (1 <= int(getattr(args, "benchmark_runs", 1)) <= 5):
         raise SystemExit("error: --benchmark-runs must be between 1 and 5")
     if not (10 <= int(getattr(args, "benchmark_timeout", 180)) <= 900):
@@ -10499,14 +10617,14 @@ def set_tui_cursor(curses, visible):
         pass
 
 
-def tui_text_input(stdscr, prompt, echo=True):
+def tui_text_input(stdscr, prompt, echo=True, initial=""):
     import curses
 
     attrs = init_tui_colors(curses)
     row, column, max_length = draw_input_panel(stdscr, prompt, attrs)
     set_tui_cursor(curses, True)
     stdscr.timeout(-1)
-    text = ""
+    text = str(initial or "")
     try:
         if echo:
             curses.echo()
@@ -11610,15 +11728,66 @@ def tui_loop(stdscr, args, specs, ssh_targets, scan_status=None):
             if benchmark_requested(args):
                 args.benchmark = False
                 args.benchmark_command = None
-                set_notice("benchmarks off")
+                args.rollback_unproven = None
+                set_notice("benchmarks and auto-rollback off")
             else:
-                command = tui_text_input(stdscr, "Inference benchmark command; no secrets (blank = memory/telemetry only)")
+                harnesses = detect_inference_harnesses()
+                initial = getattr(args, "benchmark_command", None) or ""
+                if harnesses:
+                    lines = []
+                    ready_ids = []
+                    for index, harness in enumerate(harnesses, 1):
+                        command_hint = harness_benchmark_command(harness)
+                        ready = "ready" if command_hint else harness.get("detail", "")
+                        lines.append(f"{index}) {harness['label']} — {ready}")
+                        if command_hint:
+                            ready_ids.append(index)
+                    chooser_prompt = (
+                        "Detected inference harnesses: " + " · ".join(lines)
+                        + " — enter a number to use it, or blank for a custom command"
+                    )
+                    choice = tui_text_input(stdscr, chooser_prompt)
+                    if choice is None:
+                        set_notice("benchmarks unchanged")
+                        continue
+                    choice = choice.strip()
+                    if choice.isdigit() and 1 <= int(choice) <= len(harnesses):
+                        harness = harnesses[int(choice) - 1]
+                        generated = harness_benchmark_command(harness)
+                        if generated:
+                            initial = generated
+                            set_notice(f"using {harness['label']}; review the command next", seconds=3.0)
+                        else:
+                            template = harness_command_template(harness)
+                            initial = template or initial
+                            set_notice(f"{harness['label']} needs your model in the command; edit it next", seconds=3.0)
+                command = tui_text_input(stdscr, "Inference benchmark command; no secrets (blank = memory/telemetry only)", initial=initial)
                 if command is None:
                     set_notice("benchmarks unchanged")
                 else:
                     args.benchmark = True
                     args.benchmark_command = command or None
-                    set_notice("benchmarks on with inference command" if command else "benchmarks on: memory/telemetry only")
+                    if command:
+                        threshold = tui_text_input(stdscr, "Auto-rollback threshold % (blank = measure only, keep everything)", initial=str(getattr(args, "rollback_unproven", None) or ""))
+                        if threshold is not None:
+                            threshold = threshold.strip()
+                            if not threshold:
+                                args.rollback_unproven = None
+                            else:
+                                try:
+                                    value = float(threshold)
+                                    if 0 < value <= 100:
+                                        args.rollback_unproven = value
+                                    else:
+                                        set_notice("threshold must be a positive percentage up to 100; auto-rollback off", error=True, seconds=4.0)
+                                        args.rollback_unproven = None
+                                except ValueError:
+                                    set_notice("threshold must be a number; auto-rollback off", error=True, seconds=4.0)
+                                    args.rollback_unproven = None
+                    parts = "benchmarks on with inference command" if command else "benchmarks on: memory/telemetry only"
+                    if command and getattr(args, "rollback_unproven", None):
+                        parts += f"; auto-rollback beyond {args.rollback_unproven}% tokens/s regression"
+                    set_notice(parts)
         elif key in (ord("x"), ord("X")):
             if experimental_choice_specs(args):
                 before_experimental = dict(enabled)
@@ -15097,6 +15266,7 @@ def add_benchmark_options(parser, include_enable=False):
     parser.add_argument("--benchmark-runs", type=int, default=1, help="inference benchmark repetitions per measurement, 1-5 (default: 1)")
     parser.add_argument("--benchmark-timeout", type=int, default=180, help="inference benchmark timeout in seconds, 10-900 (default: 180)")
     parser.add_argument("--benchmark-memory-mib", type=int, default=64, help="built-in memory-copy benchmark size in MiB, 16-512 (default: 64)")
+    parser.add_argument("--benchmark-harness", metavar="NAME", help="use a detected inference harness for measurement: auto, ollama, llama.cpp, vllm, or mlx; the constructed command is printed before use")
     parser.add_argument("--rollback-unproven", type=float, metavar="PCT", help="after measuring, automatically undo any target whose tokens/s regresses by more than PCT percent versus before it applied")
     parser.add_argument("--benchmark-report-id", default=None, help=argparse.SUPPRESS)
     parser.add_argument("--benchmark-final", action="store_true", help=argparse.SUPPRESS)
