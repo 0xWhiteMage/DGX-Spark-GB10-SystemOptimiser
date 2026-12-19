@@ -5936,7 +5936,7 @@ yes
         self.assertLessEqual(width, 72)
         colors = {color for row in mod.KEARUGA_LABS_ART for _char, color in row if color is not None}
         self.assertTrue(any(foreground == 255 for foreground, _background in colors))
-        self.assertTrue({foreground for foreground, _background in colors if foreground is not None}.issubset({235, 241, 245, 250, 255}))
+        self.assertTrue({foreground for foreground, _background in colors if foreground is not None}.issubset({0, 235, 241, 245, 250, 255}))  # 0 is the deep-shadow end of the grayscale ramp
         self.assertTrue({background for _foreground, background in colors if background is not None}.issubset({235, 241, 245, 250, 255}))
         self.assertIn("KEARUGA_LABS_ART", mod.draw_update_screen.__code__.co_names)
         self.assertNotIn("WHITEMAGE_ART_MINI", mod.draw_update_screen.__code__.co_names)
