@@ -1166,7 +1166,7 @@ def nvidia_gpu_inventory(smi=None):
         if len(parts) != len(keys):
             continue
         row = {}
-        for key, part in zip(keys, parts, strict=True):
+        for key, part in zip(keys, parts):  # length equality enforced above; strict= needs Python 3.10
             row[canonical.get(key, key)] = part.strip()
         index = numeric_field(row.get("index"))
         if index is None:
