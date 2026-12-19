@@ -1577,7 +1577,7 @@ def recommendation_profile(args=None):
         return {
             "label": "Apple Silicon",
             "compact": "No automatic tuning\nOptional headless; rec GPU ceiling; macpower experiment",
-            "detail": "Vendor-documented always-on headless power behaviour is optional and capability-gated; charger power and GPU wired-memory controls remain explicit validation-limited experiments.",
+            "detail": "Vendor-documented always-on headless power behaviour is optional and capability-gated; the Apple-MLX-documented GPU wired-memory ceiling is a recommended explicit opt-in, and charger power remains a validation-limited experiment.",
         }
     return {
         "label": "Unrecognised / unsupported",
@@ -15138,7 +15138,7 @@ def build_parser():
     setup_p.set_defaults(func=setup)
 
     apply_p = sub.add_parser("apply", help="apply selected tweaks (default: same as setup)")
-    apply_p.add_argument("targets", nargs="*", help="tweak names: time cpu gpu memory thp oom storage display headless services firmware docker wifi persistence power kdump protect driver cppc cppcepp macgpu macpower macheadless amdpower amdpowercap amdmem linuxpower intelpowercap; aliases: setup recommended core; comma-separated lists accepted")
+    apply_p.add_argument("targets", nargs="*", help="tweak names: time cpu gpu memory memmap thp oom storage display headless services firmware docker wifi persistence power kdump protect driver cppc cppcepp macgpu macpower macheadless amdpower amdpowercap amdmem linuxpower intelpowercap; aliases: setup recommended core; comma-separated lists accepted")
     add_tune_options(apply_p)
     apply_p.add_argument("--remote-payload", action="store_true", help=argparse.SUPPRESS)
     apply_p.add_argument("--strict-validation", action="store_true", help=argparse.SUPPRESS)

@@ -20,7 +20,7 @@ None of this is a substitute for NVIDIA support or OEM guidance.
 | CPU clock ceiling | Community measurements and GB10 P/E-core topology | Default P-core cap 3000 MHz with `schedutil`; E-cores untouched; `uncapped`/`reset` restore paths | CPU-heavy work can slow; below 2808 MHz hot threads can migrate to E-cores |
 | GPU clock ceiling | Multiple independent community measurements | Default cap 2200 MHz, persistent across boot; `uncapped`/`reset` restore paths | Costs some compute-bound prefill; use 1800-2000 MHz for maximum efficiency or `uncapped` for maximum throughput |
 | Unified-memory pressure | NVIDIA confirms UMA architecture; community shows accounting gaps | Conservative memory watermarks, watermark boost disabled, a non-lethal pressure/fragmentation watchdog, and an optional guarded OOM target with configurable earlyoom backstop | Watermarks reserve memory; kernel/RSS victim selection can still be wrong for NVIDIA driver allocations; watchdog kill mode is optional and hardware-validation-dependent; compaction can briefly stall |
-| Model-load storage behavior | Multiple community benchmarks | Raise read-ahead on the root disk | Read-ahead does not fix slow mmap fault behavior; model disk may not be the root disk |
+| Model-load storage behaviour | Multiple community benchmarks | Raise read-ahead on the root disk | Read-ahead does not fix slow mmap fault behaviour; model disk may not be the root disk |
 | Display memory reservation | NVIDIA UEFI documentation plus production-cluster measurements | Request 0.5 GB for headless setup or Auto when keeping the desktop | Applies only at next boot; older firmware may ignore it |
 | Headless boot | Community measurements, low technical risk when desired | Explicit interactive/TUI choice using `multi-user.target` | Do not purge desktop packages; display access will not return until the target is changed back |
 | Idle services | Community operational experience | Conservative service modes, with dashboard as an explicit choice | DGX Dashboard is NVIDIA's preferred update interface |
@@ -29,7 +29,7 @@ None of this is a substitute for NVIDIA support or OEM guidance.
 | Networking | Cluster measurements favour MTU/rail correctness over generic sysctls | Read-only ConnectX-7 MTU/rail diagnostics | No automatic network mutation because remote lockout risk is high |
 | Wi-Fi/persistence | Community operational tuning | Explicit small opt-in targets | Small idle cost/behaviour change; not part of baseline |
 | kdump/crashkernel | Community measurement of reserved memory | Explicit memory-over-crash-diagnostics target | Reboot required; kernel crash dumps are sacrificed |
-| CLI/TUI behavior | Established CLI guidelines | Interactive TUI by default, plain-prompt fallback, complete noninteractive flags | Prompts are never the only way to automate a decision |
+| CLI/TUI behaviour | Established CLI guidelines | Interactive TUI by default, plain-prompt fallback, complete noninteractive flags | Prompts are never the only way to automate a decision |
 
 ## 1. EFI RTC writes and the GB10 clock latch
 
@@ -120,7 +120,7 @@ The project default follows the maintainer's recommended balance of throughput, 
 | Stock | 90 °C | 63.1 W | 73.3 tok/s | 17.96 s |
 | 2200 MHz cap | 78 °C | 40.1 W | 72.5 tok/s | 18.66 s |
 
-In that test, decode was memory-bandwidth-bound and changed little, while compute-bound prefill became about 4% slower. A broader community synthesis found similar results: 2100-2200 MHz often removes most thermal throttling and reduces power substantially, with small single-stream decode cost but measurable prefill/compute cost. A newer NVIDIA forum optimization thread reports that 1800 MHz is the top of the GPU energy sweet spot: decode remains near stock in memory-bandwidth-bound serving, while wall power and watt-hours per token improve further. Because compute-bound prefill still scales with clock, the utility treats 1800-2000 MHz as maximum-efficiency options rather than the default; operators optimizing diffusion, video, long-context prefill, or other compute-heavy work can tune upward, use `uncapped`, or benchmark their own workload.
+In that test, decode was memory-bandwidth-bound and changed little, while compute-bound prefill became about 4% slower. A broader community synthesis found similar results: 2100-2200 MHz often removes most thermal throttling and reduces power substantially, with small single-stream decode cost but measurable prefill/compute cost. A newer NVIDIA forum optimisation thread reports that 1800 MHz is the top of the GPU energy sweet spot: decode remains near stock in memory-bandwidth-bound serving, while wall power and watt-hours per token improve further. Because compute-bound prefill still scales with clock, the utility treats 1800-2000 MHz as maximum-efficiency options rather than the default; operators optimising diffusion, video, long-context prefill, or other compute-heavy work can tune upward, use `uncapped`, or benchmark their own workload.
 
 Important context:
 
@@ -326,9 +326,9 @@ Caveats:
 - The disk containing `/` is not necessarily the disk containing model files. Use `lsblk` and pass `--disk`.
 - The correct value depends on queue depth, filesystem layout, compression, encryption, and whether the model loader uses mmap.
 
-### mmap behavior is a separate issue
+### mmap behaviour is a separate issue
 
-Community benchmarks show very poor mmap-mediated model-load behavior on some GB10 kernel/software combinations. One widely referenced report measured approximately:
+Community benchmarks show very poor mmap-mediated model-load behaviour on some GB10 kernel/software combinations. One widely referenced report measured approximately:
 
 | Loader/kernel | mmap | no-mmap / eager |
 | --- | ---: | ---: |
@@ -497,11 +497,11 @@ The `gb10-hardening` work suggests protecting critical login/service infrastruct
 
 ### Masking update-related services
 
-Masking packagekit, fwupd, telemetry, or udisks2 can reduce background activity but also changes update and support behavior. Masking is stronger than disabling and easier to forget. The conservative utility does not do it.
+Masking packagekit, fwupd, telemetry, or udisks2 can reduce background activity but also changes update and support behaviour. Masking is stronger than disabling and easier to forget. The conservative utility does not do it.
 
 ### Zswap/zram/swap/page-cluster design
 
-Swap behavior on a UMA GPU box is complicated. More swap can delay failure but increase thrashing; too little can make allocation failure sharper. Chiron Courseworks' swap-tuning project proposes a coherent experimental design: persistent 48 GiB swap, `vm.page-cluster=0` to avoid one-page-at-a-time readahead, zswap enabled with zstd and a small bounded pool, and cgroup `memory.reclaim` using `swappiness=max` for user-session anonymous memory. It is useful evidence that the community is converging on controlled reclaim rather than blind cache dropping, but it remains a single-project configuration with workload and latency trade-offs. NVIDIA has not published recommended values.
+Swap behaviour on a UMA GPU box is complicated. More swap can delay failure but increase thrashing; too little can make allocation failure sharper. Chiron Courseworks' swap-tuning project proposes a coherent experimental design: persistent 48 GiB swap, `vm.page-cluster=0` to avoid one-page-at-a-time readahead, zswap enabled with zstd and a small bounded pool, and cgroup `memory.reclaim` using `swappiness=max` for user-session anonymous memory. It is useful evidence that the community is converging on controlled reclaim rather than blind cache dropping, but it remains a single-project configuration with workload and latency trade-offs. NVIDIA has not published recommended values.
 
 The utility exposes current swappiness, page-cluster, swap, and zswap state as read-only diagnostics. It does not resize swap, change page-cluster, redesign zswap, or apply user-cgroup reclaim policy automatically. Those are promising experimental/fleet-policy candidates, not universal one-click defaults.
 
@@ -522,7 +522,7 @@ CPU isolation and IRQ affinity evidence conflicts: one guide favours keeping OS/
 The interface follows these practical rules from established CLI guidance:
 
 - Human-first defaults: common recommendations are preselected, but consequential choices state the trade-off before application.
-- Prompt only for real choices: low-impact `time` and `storage` are baseline; clock caps, memory policy, EFI display memory, headless boot, services, and dashboard behavior are explicit. Experimental techniques are progressively disclosed behind a separate clearly labelled menu instead of being mixed into stable recommendations.
+- Prompt only for real choices: low-impact `time` and `storage` are baseline; clock caps, memory policy, EFI display memory, headless boot, services, and dashboard behaviour are explicit. Experimental techniques are progressively disclosed behind a separate clearly labelled menu instead of being mixed into stable recommendations.
 - Never require prompting: `--yes`, `--skip`, `--keep-desktop`, `--keep-dashboard`, and the tuning value flags provide a complete noninteractive path.
 - Detect interactivity: the TUI is used only when stdin/stdout are terminals; small terminals fall back to plain yes/no prompts; non-TTY use fails safely unless `--yes` is supplied. Application progress stays inside the TUI with indeterminate braille spinners, semantic step states, current cluster-host context, and bounded live output rather than dropping the user into raw command output.
 - Make the irreversible point explicit: Enter opens a review of exact target hosts, selected steps, and principal warnings before mutation. During apply, the footer explains that Ctrl+C stops after the current step and invokes rollback handling.
