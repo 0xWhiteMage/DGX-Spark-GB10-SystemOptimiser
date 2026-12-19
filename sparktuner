@@ -10873,7 +10873,7 @@ def tui_help_screen(stdscr):
         ("P", "set or clear a remote sudo password for key-authenticated SSH"),
         ("Enter", "review exact targets, warnings, and steps"),
         ("Ctrl+C", "during apply: stop before the next step and roll back; pressing it again abandons rollback"),
-        ("Q / Esc", "quit before mutation or go back from review"),
+        ("Q / Esc", "quit before mutation or go back from review; tuned choices ask for a confirming second press"),
     ]
     offset = 0
     while True:
