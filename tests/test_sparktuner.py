@@ -531,6 +531,29 @@ class UtilityTests(unittest.TestCase):
         self.assertEqual(written, [str(mod.MEMORY_SYSCTL)])
 
 
+    def test_memmap_undo_cleanup_does_not_discard_watchdog_state(self):
+        state = {
+            "originals": {
+                "memmap_sysctl": "65530",
+                "service.dgxgb10-memory-watchdog.service": {"active": True},
+            },
+            "applied_targets": ["memory", "memmap"],
+        }
+        mod.clear_completed_undo_originals(state, "memmap")
+        self.assertNotIn("memmap_sysctl", state["originals"])
+        self.assertIn("service.dgxgb10-memory-watchdog.service", state["originals"])
+
+    def test_memory_undo_cleanup_clears_watchdog_state_when_oom_absent(self):
+        state = {
+            "originals": {
+                "memory_sysctls": {"vm.min_free_kbytes": "1024"},
+                "service.dgxgb10-memory-watchdog.service": {"active": True},
+            },
+            "applied_targets": ["memory"],
+        }
+        mod.clear_completed_undo_originals(state, "memory")
+        self.assertNotIn("service.dgxgb10-memory-watchdog.service", state["originals"])
+
     def test_memmap_apply_never_pins_below_higher_existing_value(self):
         state = {"originals": {}}
         written = []
