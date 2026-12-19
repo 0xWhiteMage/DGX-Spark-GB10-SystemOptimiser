@@ -67,6 +67,7 @@ CPU_UNIT = Path("/etc/systemd/system/dgxgb10-cpu.service")
 MEMORY_SYSCTL = Path("/etc/sysctl.d/99-dgxgb10-memory.conf")
 MEMMAP_SYSCTL = Path("/etc/sysctl.d/99-systemoptimiser-memmap.conf")
 MEMMAP_CEILING = 1048576
+MACGPU_LAUNCHD = Path("/Library/LaunchDaemons/com.systemoptimiser.macgpu-wired-limit.plist")
 MEMORY_WATCHDOG = Path("/usr/local/libexec/dgxgb10-memory-watchdog")
 MEMORY_WATCHDOG_UNIT = Path("/etc/systemd/system/dgxgb10-memory-watchdog.service")
 MEMORY_WATCHDOG_GUARD_DROPIN = Path("/etc/systemd/system/dgxgb10-memory-watchdog.service.d/10-sparktuner-guard.conf")
@@ -113,6 +114,7 @@ MANAGED_FILES = {
     "oom": (EARLYOOM_DEFAULT, MEMORY_WATCHDOG, MEMORY_WATCHDOG_UNIT, MEMORY_WATCHDOG_GUARD_DROPIN, *OOM_PROTECT_DROPINS.values()),
     "storage": (READAHEAD_RULE,),
     "memmap": (MEMMAP_SYSCTL,),
+    "macgpu": (MACGPU_LAUNCHD,),
     "services": (FWUPD_REFRESH_DROPIN,),
     "docker": (DOCKER_DAEMON_JSON,),
     "wifi": (WIFI_POWERSAVE_CONF,),
@@ -133,7 +135,7 @@ MANAGED_UNITS = {
 
 SETUP = ["time", "cpu", "gpu", "memory", "memmap", "storage", "display", "headless", "services"]
 INTERACTIVE_SETUP = ["time", "cpu", "gpu", "memory", "memmap", "oom", "storage", "display", "headless", "services"]
-EXPERIMENTAL_TARGETS = ["thp", "driver", "cppc", "cppcepp", "power", "macgpu", "macpower", "amdpower", "amdpowercap", "amdmem", "linuxpower", "intelpowercap"]
+EXPERIMENTAL_TARGETS = ["thp", "driver", "cppc", "cppcepp", "power", "macpower", "amdpower", "amdpowercap", "amdmem", "linuxpower", "intelpowercap"]
 TUI_TARGET_ORDER = ["time", "cpu", "gpu", "memory", "memmap", "thp", "oom", "storage", "display", "headless", "services", "wifi", "persistence", "driver", "cppc", "cppcepp", "power", "macgpu", "macpower", "macheadless", "amdpower", "amdpowercap", "amdmem", "linuxpower", "intelpowercap"]
 CORE = ["time", "cpu", "gpu", "memory", "storage", "display"]
 SIMPLE_TWEAKS = {"time", "cpu", "gpu", "memory", "memmap", "thp", "oom", "storage", "display", "headless", "services", "firmware", "docker", "wifi", "persistence", "kdump", "protect", "driver", "cppc", "cppcepp", "power", "macgpu", "macpower", "macheadless", "amdpower", "amdpowercap", "amdmem", "linuxpower", "intelpowercap"}
@@ -1574,7 +1576,7 @@ def recommendation_profile(args=None):
     if kind == "apple-silicon":
         return {
             "label": "Apple Silicon",
-            "compact": "No automatic tuning\nOptional headless; macpower/macgpu experiments",
+            "compact": "No automatic tuning\nOptional headless; rec GPU ceiling; macpower experiment",
             "detail": "Vendor-documented always-on headless power behaviour is optional and capability-gated; charger power and GPU wired-memory controls remain explicit validation-limited experiments.",
         }
     return {
@@ -3461,6 +3463,23 @@ def validate_macgpu_available(dry_run=False):
         raise SystemExit("error: macOS iogpu.wired_limit_mb is unavailable; macgpu supports Apple Silicon macOS systems exposing that sysctl")
 
 
+def macgpu_launchd_text(mb):
+    return (
+        '<?xml version="1.0" encoding="UTF-8"?>\n'
+        '<!-- Managed by systemoptimiser. Remove with: systemoptimiser undo macgpu -->\n'
+        '<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">\n'
+        '<plist version="1.0">\n<dict>\n'
+        "\t<key>Label</key>\n\t<string>com.systemoptimiser.macgpu-wired-limit</string>\n"
+        "\t<key>ProgramArguments</key>\n\t<array>\n"
+        "\t\t<string>/usr/sbin/sysctl</string>\n"
+        "\t\t<string>-w</string>\n"
+        f"\t\t<string>iogpu.wired_limit_mb={mb}</string>\n"
+        "\t</array>\n"
+        "\t<key>RunAtLoad</key>\n\t<true/>\n"
+        "</dict>\n</plist>\n"
+    )
+
+
 def apply_macgpu(dry_run, state, args):
     total = mac_total_memory_mb()
     validate_macgpu_available(dry_run)
@@ -3468,17 +3487,34 @@ def apply_macgpu(dry_run, state, args):
     current = mac_wired_limit_mb()
     if current is None and not dry_run:
         raise SystemExit("error: could not record the current macOS GPU wired-memory limit")
+    remember_file_original(state, MACGPU_LAUNCHD)
+    try:
+        existing_plist = MACGPU_LAUNCHD.read_text(errors="replace") if MACGPU_LAUNCHD.exists() else ""
+    except OSError:
+        existing_plist = ""
+    plist_managed = managed_by_optimiser(existing_plist)
+    persistence_changed = False
+    if mb:
+        desired_plist = macgpu_launchd_text(mb)
+        if MACGPU_LAUNCHD.exists() and not plist_managed and not managed_text_file_matches(MACGPU_LAUNCHD, desired_plist):
+            raise SystemExit(f"error: {MACGPU_LAUNCHD} exists and is not managed by systemoptimiser; refusing to overwrite it")
+        if not managed_text_file_matches(MACGPU_LAUNCHD, desired_plist):
+            write_change(MACGPU_LAUNCHD, desired_plist, dry_run)
+            persistence_changed = True
+    elif MACGPU_LAUNCHD.exists() and plist_managed:
+        remove_path(MACGPU_LAUNCHD, dry_run)
+        persistence_changed = True
     if current == mb:
-        print(f"skip macgpu: GPU wired-memory limit is already {mb} MiB")
-        return False
+        print(f"skip macgpu: GPU wired-memory limit is already {mb} MiB" + ("; boot persistence updated" if persistence_changed else ""))
+        return persistence_changed
     remember(state, "mac_gpu_wired_limit", 0 if current is None else current)
     run_change(["sysctl", "-w", f"iogpu.wired_limit_mb={mb}"], dry_run)
     if not dry_run and mac_wired_limit_mb() != mb:
         raise RuntimeError(f"macOS did not apply the requested GPU wired-memory limit {mb} MiB")
     if mb:
-        print(f"note: GPU wired-memory limit is {mb} MiB until reboot; macOS resets it to the automatic default")
+        print(f"note: GPU wired-memory limit is {mb} MiB and re-applies at boot through {MACGPU_LAUNCHD}")
     else:
-        print("note: GPU wired-memory limit returned to the automatic macOS default until reboot")
+        print("note: GPU wired-memory limit returned to the automatic macOS default")
     return True
 
 
@@ -8937,9 +8973,9 @@ def review_messages(targets, args, cluster_mode=False):
     if "macgpu" in targets:
         mac_gpu_value = str(getattr(args, "mac_gpu_limit", "80%")).strip().lower()
         if mac_gpu_value in {"default", "automatic", "0"}:
-            warning("macgpu default returns the GPU wired-memory limit to automatic macOS management until reboot")
+            warning("macgpu default returns the GPU wired-memory limit to automatic macOS management and removes boot persistence")
         else:
-            warning("macgpu can starve macOS/applications of memory if set too high; it resets at reboot")
+            warning("macgpu can starve macOS/applications of memory if set too high; the limit re-applies at boot until reset")
     if "macpower" in targets:
         mac_mode = parse_mac_power(getattr(args, "mac_power", "high"))
         if mac_mode == 2:
@@ -9410,23 +9446,42 @@ def choice_specs(args):
         return [memmap_choice_spec()] + [spec for spec in specs if spec["key"] in {"headless", "services", "wifi"}]
     if kind == "apple-silicon":
         remote_info = getattr(args, "remote_probe_info", {}) if getattr(args, "host", None) else {}
+        rows = []
+        wired_available = bool(remote_info.get("mac_wired")) if getattr(args, "host", None) else platform.system() == "Darwin" and mac_wired_limit_mb() is not None
+        if wired_available:
+            mac_gpu_value = str(getattr(args, "mac_gpu_limit", "80%"))
+            mac_gpu_default = mac_gpu_value.strip().lower() in {"default", "automatic", "0"}
+            rows.append(
+                {
+                    "key": "macgpu",
+                    "title": "Apple GPU Memory Ceiling",
+                    "tier": "Recommended",
+                    "tier_icon": "●",
+                    "why": "Apple MLX-documented capacity unlock; opt-in",
+                    "benefit": "Restores automatic macOS GPU memory management" if mac_gpu_default else "Can let larger models stay GPU-resident instead of splitting or failing to load",
+                    "tradeoff": "May reduce maximum model residency compared with a raised limit" if mac_gpu_default else "Takes memory from macOS/applications when used; wired memory bypasses jetsam protection, so bound KV-cache growth in the inference software",
+                    "question": "Return the Apple GPU wired-memory ceiling to the automatic default and remove boot persistence?" if mac_gpu_default else f"Raise the Apple GPU wired-memory ceiling to {mac_gpu_value}, re-applied at boot?",
+                    "value": mac_gpu_value,
+                    "default": False,
+                }
+            )
         available = bool(remote_info.get("mac_headless")) if getattr(args, "host", None) else mac_headless_supported()
-        if not available:
-            return []
-        return [
-            {
-                "key": "macheadless",
-                "title": "Mac Always-On Headless",
-                "tier": "Optional access",
-                "tier_icon": "○",
-                "why": "server/SSH use",
-                "benefit": "Stays awake on charger; network wake and power return are enabled where supported",
-                "tradeoff": "Uses more idle power; power-connect startup can be automatic, and FileVault/login or SSH access remains user-owned",
-                "question": "Configure vendor-supported always-on headless power behaviour?",
-                "value": "Awake on charger",
-                "default": False,
-            }
-        ]
+        if available:
+            rows.append(
+                {
+                    "key": "macheadless",
+                    "title": "Mac Always-On Headless",
+                    "tier": "Optional access",
+                    "tier_icon": "○",
+                    "why": "server/SSH use",
+                    "benefit": "Stays awake on charger; network wake and power return are enabled where supported",
+                    "tradeoff": "Uses more idle power; power-connect startup can be automatic, and FileVault/login or SSH access remains user-owned",
+                    "question": "Configure vendor-supported always-on headless power behaviour?",
+                    "value": "Awake on charger",
+                    "default": False,
+                }
+            )
+        return rows
     if kind != "gb10":
         return []
     return specs + [memmap_choice_spec()]
@@ -9602,28 +9657,9 @@ def experimental_choice_specs(args):
     amd_power_available = capabilities["amd_power"]
     amd_powercap_available = capabilities["amd_powercap"]
     amdmem_available = capabilities["amdmem"]
-    macgpu_available = capabilities["macgpu"]
     macpower_available = capabilities["macpower"]
     if kind == "apple-silicon":
         apple_specs = []
-        if macgpu_available:
-            mac_gpu_value = str(getattr(args, "mac_gpu_limit", "80%"))
-            mac_gpu_default = mac_gpu_value.strip().lower() in {"default", "automatic", "0"}
-            apple_specs.append(
-                {
-                    "key": "macgpu",
-                    "title": "Apple GPU Memory Limit",
-                    "benefit": "Restores automatic macOS GPU memory management" if mac_gpu_default else "Can let larger models stay GPU-resident instead of splitting to slower CPU memory",
-                    "tradeoff": "May reduce maximum model residency compared with a raised limit" if mac_gpu_default else "Takes memory from macOS/applications; too high can cause pressure, swap, slow loads, or instability",
-                    "question": "Return the Apple GPU wired-memory limit to the automatic default until reboot?" if mac_gpu_default else f"Raise the Apple GPU wired-memory limit to {mac_gpu_value} until reboot?",
-                    "value": mac_gpu_value,
-                    "default": False,
-                    "experimental": True,
-                    "evidence": "Apple MLX documents the sysctl; Ollama/llama.cpp measurements show model residency improves, but it is undocumented macOS behaviour",
-                    "short_evidence": "measured, undocumented",
-                    "risk": "Immediate memory-pressure change; resets at reboot" if not mac_gpu_default else "Immediate restoration of automatic memory management; reboot also resets it",
-                }
-            )
         if macpower_available:
             mac_mode = parse_mac_power(getattr(args, "mac_power", "high"))
             mac_benefit, mac_tradeoff = mac_power_mode_copy(mac_mode)
@@ -10782,7 +10818,7 @@ TARGET_EFFECT_TAGS = {
     "power": "applies now + persists /etc/systemd/system/systemoptimiser-gpu-power.service at boot",
     "thp": "applies now + persists /etc/tmpfiles.d/sparktuner-thp.conf at boot",
     "oom": "applies now + persists /etc/default/earlyoom + memory watchdog/drop-in policy",
-    "macgpu": "runtime only; resets at reboot",
+    "macgpu": "applies now + persists /Library/LaunchDaemons/com.systemoptimiser.macgpu-wired-limit.plist at boot",
     "macpower": "applies now + persists charger power preference",
     "macheadless": "applies now + persists charger wake/power-return preferences",
     "amdpower": "runtime only; resets at reboot",
@@ -13628,7 +13664,7 @@ def print_apple_ai_guidance():
         reserve = 8192 if total <= 65536 else 16384
         print(f"  memory headroom guidance: leave roughly {reserve // 1024} GiB or more for macOS/applications; measured default GPU ceilings vary from about 74% of 24 GB systems to about 90% of 512 GB systems")
     print("  power: independent local-LLM measurements show large throughput losses in Low Power mode and major gains in High Power mode on supported Macs; explicit macpower low can reduce charger energy/heat/noise but can cost substantial throughput, so measure plugged-in sustained runs")
-    print("  memory: raising iogpu.wired_limit_mb is a capacity unlock, not a speed tweak. It can keep larger models GPU-resident, but it takes memory from macOS/applications and resets at reboot; leave headroom and reload the inference server")
+    print("  memory: raising iogpu.wired_limit_mb is a capacity unlock, not a speed tweak. It can keep larger models GPU-resident, but it takes memory from macOS/applications when used; macgpu re-applies it at boot until reset; leave headroom and reload the inference server")
     print("  memory caution: GPU-wired memory bypasses macOS jetsam/memory-pressure protection, so an unbounded inference process can panic the kernel regardless of the ceiling; bound KV-cache growth in the inference software itself")
     metal_debug = sorted(key for key in ("MTL_DEBUG_LAYER", "MTL_SHADER_VALIDATION", "MTL_SHADER_VALIDATION_DEFAULT_STATE", "MTL_CAPTURE_ENABLED", "MTL_HUD_ENABLED") if os.environ.get(key))
     if metal_debug:
@@ -14093,6 +14129,7 @@ def clear_completed_undo_originals(state, target):
         exact.update(file_keys(GPU_POWER_UNIT))
     elif target == "macgpu":
         exact.add("mac_gpu_wired_limit")
+        exact.update(file_keys(MACGPU_LAUNCHD))
     elif target == "macpower":
         exact.add("mac_power_mode_charger")
     elif target == "macheadless":
@@ -14443,6 +14480,11 @@ def _undo_unlocked(args):
                 if power_failures:
                     raise RuntimeError("GPU power undo incomplete: " + "; ".join(power_failures))
             elif target == "macgpu":
+                plist_key = file_original_key(MACGPU_LAUNCHD)
+                if plist_key in originals:
+                    restore_file_original(originals, MACGPU_LAUNCHD, args.dry_run)
+                elif MACGPU_LAUNCHD.exists():
+                    remove_path(MACGPU_LAUNCHD, args.dry_run)
                 if "mac_gpu_wired_limit" not in originals:
                     raise RuntimeError("no recorded macgpu wired-memory limit; refusing to guess the rollback value")
                 limit = originals["mac_gpu_wired_limit"]

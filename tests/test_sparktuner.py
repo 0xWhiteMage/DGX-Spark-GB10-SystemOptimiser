@@ -2837,11 +2837,72 @@ AC Power:
 """
         self.assertEqual(mod.pmset_power_modes(text), {"battery power": 1, "ac power": 2})
 
+    def test_macgpu_apply_persists_launchdaemon_with_exact_limit(self):
+        state = {"originals": {}}
+        args = types.SimpleNamespace(mac_gpu_limit="80%")
+        written = []
+
+        def fake_write(path, content, dry, **kwargs):
+            written.append((str(path), content))
+
+        with mock.patch.object(mod, "mac_total_memory_mb", return_value=65536), mock.patch.object(mod, "mac_wired_limit_mb", side_effect=[0, 52428]), mock.patch.object(mod, "run_change"), mock.patch.object(mod, "write_change", side_effect=fake_write), mock.patch.object(mod, "remember_file_original"), mock.patch.object(mod, "managed_text_file_matches", return_value=False), contextlib.redirect_stdout(io.StringIO()):
+            self.assertTrue(mod.apply_macgpu(False, state, args))
+        self.assertEqual(len(written), 1)
+        path, content = written[0]
+        self.assertEqual(path, str(mod.MACGPU_LAUNCHD))
+        self.assertIn("iogpu.wired_limit_mb=52428", content)
+        self.assertIn("RunAtLoad", content)
+        self.assertIn("Managed by systemoptimiser", content)
+
+    def test_macgpu_apply_refuses_user_owned_launchdaemon(self):
+        state = {"originals": {}}
+        args = types.SimpleNamespace(mac_gpu_limit="80%")
+        original_exists = mod.Path.exists
+        original_read_text = mod.Path.read_text
+
+        def fake_exists(path):
+            return True if str(path) == str(mod.MACGPU_LAUNCHD) else original_exists(path)
+
+        def fake_read_text(path, *a, **k):
+            if str(path) == str(mod.MACGPU_LAUNCHD):
+                return "<plist>user owned</plist>"
+            return original_read_text(path, *a, **k)
+
+        with mock.patch.object(mod, "mac_total_memory_mb", return_value=65536), mock.patch.object(mod, "mac_wired_limit_mb", return_value=0), mock.patch.object(mod.Path, "exists", fake_exists), mock.patch.object(mod.Path, "read_text", fake_read_text), mock.patch.object(mod, "write_change"), mock.patch.object(mod, "remember_file_original"), mock.patch.object(mod, "managed_text_file_matches", return_value=False), self.assertRaisesRegex(SystemExit, "refusing to overwrite"):
+            mod.apply_macgpu(False, state, args)
+
+    def test_macgpu_default_removes_managed_launchdaemon(self):
+        state = {"originals": {}}
+        args = types.SimpleNamespace(mac_gpu_limit="default")
+        removed = []
+        original_exists = mod.Path.exists
+        original_read_text = mod.Path.read_text
+
+        def fake_exists(path):
+            return True if str(path) == str(mod.MACGPU_LAUNCHD) else original_exists(path)
+
+        def fake_read_text(path, *a, **k):
+            if str(path) == str(mod.MACGPU_LAUNCHD):
+                return "<!-- Managed by systemoptimiser. Remove with: systemoptimiser undo macgpu --><plist/>"
+            return original_read_text(path, *a, **k)
+
+        with mock.patch.object(mod, "mac_total_memory_mb", return_value=65536), mock.patch.object(mod, "mac_wired_limit_mb", side_effect=[52428, 0]), mock.patch.object(mod.Path, "exists", fake_exists), mock.patch.object(mod.Path, "read_text", fake_read_text), mock.patch.object(mod, "run_change"), mock.patch.object(mod, "remove_path", side_effect=lambda path, dry: removed.append(str(path))), mock.patch.object(mod, "remember_file_original"), contextlib.redirect_stdout(io.StringIO()):
+            self.assertTrue(mod.apply_macgpu(False, state, args))
+        self.assertEqual(removed, [str(mod.MACGPU_LAUNCHD)])
+
+    def test_macgpu_launchd_text_is_valid_plist_xml(self):
+        import plistlib
+        parsed = plistlib.loads(mod.macgpu_launchd_text(52428).encode())
+        self.assertEqual(parsed["Label"], "com.systemoptimiser.macgpu-wired-limit")
+        self.assertEqual(parsed["ProgramArguments"], ["/usr/sbin/sysctl", "-w", "iogpu.wired_limit_mb=52428"])
+        self.assertTrue(parsed["RunAtLoad"])
+
+
     def test_macgpu_apply_and_undo_use_recorded_limit(self):
         state = {"originals": {}}
         args = types.SimpleNamespace(mac_gpu_limit="80%")
         commands = []
-        with mock.patch.object(mod, "mac_total_memory_mb", return_value=65536), mock.patch.object(mod, "mac_wired_limit_mb", side_effect=[0, 0, 52428]), mock.patch.object(mod, "run_change", side_effect=lambda cmd, dry, **kwargs: commands.append(cmd)):
+        with mock.patch.object(mod, "mac_total_memory_mb", return_value=65536), mock.patch.object(mod, "mac_wired_limit_mb", side_effect=[0, 0, 52428]), mock.patch.object(mod, "run_change", side_effect=lambda cmd, dry, **kwargs: commands.append(cmd)), mock.patch.object(mod, "write_change"), mock.patch.object(mod, "remember_file_original"), mock.patch.object(mod, "managed_text_file_matches", return_value=False):
             mod.apply_macgpu(False, state, args)
         self.assertEqual(state["originals"]["mac_gpu_wired_limit"], 0)
         self.assertEqual(commands, [["sysctl", "-w", "iogpu.wired_limit_mb=52428"]])
@@ -2855,7 +2916,7 @@ AC Power:
 
     def test_macgpu_and_macpower_reject_writes_that_do_not_take_effect(self):
         args = types.SimpleNamespace(mac_gpu_limit="80%")
-        with mock.patch.object(mod, "mac_total_memory_mb", return_value=65536), mock.patch.object(mod, "mac_wired_limit_mb", return_value=0), mock.patch.object(mod, "run_change"), self.assertRaisesRegex(RuntimeError, "did not apply"):
+        with mock.patch.object(mod, "mac_total_memory_mb", return_value=65536), mock.patch.object(mod, "mac_wired_limit_mb", return_value=0), mock.patch.object(mod, "run_change"), mock.patch.object(mod, "write_change"), mock.patch.object(mod, "remember_file_original"), mock.patch.object(mod, "managed_text_file_matches", return_value=False), self.assertRaisesRegex(RuntimeError, "did not apply"):
             mod.apply_macgpu(False, {"originals": {}}, args)
         args = types.SimpleNamespace(mac_power="high")
         with mock.patch.object(mod.shutil, "which", return_value="/usr/sbin/pmset"), mock.patch.object(mod, "mac_charger_power_mode", return_value=0), mock.patch.object(mod, "run_change"), self.assertRaisesRegex(RuntimeError, "did not apply"):
@@ -3537,9 +3598,10 @@ autorestartatconnect
 
     def test_macgpu_and_macpower_exact_state_are_truthful_noops(self):
         macgpu_args = types.SimpleNamespace(mac_gpu_limit="80%")
-        with mock.patch.object(mod, "mac_total_memory_mb", return_value=32768), mock.patch.object(mod, "mac_wired_limit_mb", return_value=26214), mock.patch.object(mod, "run_change") as run, contextlib.redirect_stdout(io.StringIO()):
+        with mock.patch.object(mod, "mac_total_memory_mb", return_value=32768), mock.patch.object(mod, "mac_wired_limit_mb", return_value=26214), mock.patch.object(mod, "run_change") as run, mock.patch.object(mod, "write_change") as write, mock.patch.object(mod, "remember_file_original"), mock.patch.object(mod, "managed_text_file_matches", return_value=True), contextlib.redirect_stdout(io.StringIO()):
             self.assertFalse(mod.apply_macgpu(False, {"originals": {}}, macgpu_args))
         run.assert_not_called()
+        write.assert_not_called()
 
         macpower_args = types.SimpleNamespace(mac_power="high")
         with mock.patch.object(mod.shutil, "which", return_value="/usr/sbin/pmset"), mock.patch.object(mod, "mac_charger_power_mode", return_value=2), mock.patch.object(mod, "run_change") as run, contextlib.redirect_stdout(io.StringIO()):
@@ -3669,7 +3731,7 @@ autorestartatconnect
         self.assertIn("NVIDIA persistence", pcie["compact"])
         self.assertIn("no universal", generic["compact"])
         self.assertIn("No automatic tuning", apple["compact"])
-        self.assertIn("experiments", apple["compact"])
+        self.assertIn("experiment", apple["compact"])
         self.assertNotIn("proven across", gb10["compact"])
         self.assertNotIn("\n", mod.recommendation_profile_text(self.wizard_args(remote_hardware_kind="gb10")))
 
@@ -3880,15 +3942,22 @@ autorestartatconnect
         self.assertIsNone(mod.cppc_delivered_perf(first, first, 400))
 
     def test_apple_platform_accepts_only_mac_experimental_targets(self):
-        args = types.SimpleNamespace(remote_hardware_kind="apple-silicon", mac_gpu_limit="80%", mac_power="high")
+        args = self.wizard_args(remote_hardware_kind="apple-silicon", mac_gpu_limit="80%", mac_power="high")
         with mock.patch.object(mod.platform, "system", return_value="Darwin"):
             mod.validate_targets_for_platform(["macgpu", "macpower"], args)
             with self.assertRaisesRegex(SystemExit, "Linux-specific"):
                 mod.validate_targets_for_platform(["storage"], args)
         with mock.patch.object(mod.platform, "system", return_value="Darwin"), mock.patch.object(mod, "mac_wired_limit_mb", return_value=0), mock.patch.object(mod.shutil, "which", return_value="/usr/bin/pmset"):
             specs = mod.experimental_choice_specs(args)
-        self.assertEqual([spec["key"] for spec in specs], ["macgpu", "macpower"])
+        self.assertEqual([spec["key"] for spec in specs], ["macpower"])
         self.assertTrue(all(spec["experimental"] for spec in specs))
+        with mock.patch.object(mod.platform, "system", return_value="Darwin"), mock.patch.object(mod, "mac_wired_limit_mb", return_value=0):
+            choice_keys = [spec["key"] for spec in mod.choice_specs(args)]
+        self.assertIn("macgpu", choice_keys)
+        with mock.patch.object(mod.platform, "system", return_value="Darwin"), mock.patch.object(mod, "mac_wired_limit_mb", return_value=0):
+            macgpu_spec = next(spec for spec in mod.choice_specs(args) if spec["key"] == "macgpu")
+        self.assertEqual(macgpu_spec["tier"], "Recommended")
+        self.assertFalse(macgpu_spec.get("default", True))
 
     def test_remote_apple_probe_capabilities_shape_experimental_choices(self):
         args = self.wizard_args(host="user@mac", remote_hardware_kind="apple-silicon")
@@ -4495,10 +4564,11 @@ yes
         self.assertIn("increase heat", specs["gpu"]["tradeoff"])
         mac_args = self.wizard_args(host="user@mac", remote_hardware_kind="apple-silicon", mac_gpu_limit="default")
         mac_args.remote_probe_info = {"mac_wired": True, "mac_pmset": False}
-        specs = {spec["key"]: spec for spec in mod.experimental_choice_specs(mac_args)}
+        specs = {spec["key"]: spec for spec in mod.choice_specs(mac_args)}
         self.assertIn("automatic macOS GPU memory", specs["macgpu"]["benefit"])
         self.assertIn("automatic default", specs["macgpu"]["question"])
         self.assertNotIn("Takes memory from macOS", specs["macgpu"]["tradeoff"])
+        self.assertNotIn("macgpu", {spec["key"] for spec in mod.experimental_choice_specs(mac_args)})
 
     def test_gb10_cppc_epp_spec_is_capability_gated(self):
         args = self.wizard_args()
