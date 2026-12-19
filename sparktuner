@@ -638,7 +638,8 @@ def load_state():
     except FileNotFoundError:
         return {}
     except OSError as exc:
-        raise RuntimeError(f"could not read rollback state {STATE_PATH}: {exc}") from exc
+        hint = "; rerun with sudo to view or roll back managed state" if isinstance(exc, PermissionError) else ""
+        raise RuntimeError(f"could not read rollback state {STATE_PATH}: {exc}{hint}") from exc
     try:
         state = json.loads(text)
     except json.JSONDecodeError as exc:
@@ -1601,7 +1602,7 @@ def check_platform(args):
         return
     if not args.allow_non_gb10:
         raise SystemExit("error: no supported local-AI platform was detected; rerun with --allow-non-gb10 if you are certain")
-    print("warning: proceeding on unrecognized hardware because --allow-non-gb10 was supplied")
+    print("warning: proceeding on unrecognised hardware because --allow-non-gb10 was supplied")
 
 
 def uses_password_auth(password):
@@ -8091,7 +8092,7 @@ def expand_targets(targets, args=None):
             else:
                 choices = sorted(SIMPLE_TWEAKS | {"setup", "core", "recommended"})
                 close = difflib.get_close_matches(name.lower(), choices, n=1, cutoff=0.6)
-                hint = f"; did you mean {close[0]!r}?" if close else ""
+                hint = f" (did you mean {close[0]!r}?)" if close else ""
                 raise SystemExit(f"error: unknown tweak {part!r}{hint}; choices: {', '.join(choices)}")
     return list(dict.fromkeys(expanded))
 
@@ -8579,7 +8580,7 @@ def run_inference_once(command, timeout, cancel=None):
     if completed.returncode:
         row["error"] = f"benchmark command exited {completed.returncode}"
     elif tokens is None:
-        row["error"] = "could not parse tokens/s; print tokens_per_second=NUMBER, NUMBER tokens/sec, JSON, or a bare positive number"
+        row["error"] = "could not parse a positive tokens/s value; print tokens_per_second=NUMBER, NUMBER tokens/sec, JSON, or a bare positive number"
     row["ok"] = not row.get("error")
     return row
 
@@ -9032,7 +9033,7 @@ def wizard_intro(args):
         byline = f"{BRAND_BYLINE} · x.com/0xWhiteMage · kearugalabs.com"
     print(byline)
     wizard_rule()
-    print_wrapped("Enter accepts the capitalized answer. Flags can skip or override every choice.")
+    print_wrapped("Enter accepts the capitalised answer. Flags can skip or override every choice.")
     if args.skip:
         print("Already skipped: " + ", ".join(split_names(args.skip)))
 
@@ -9953,7 +9954,7 @@ def interactive_setup(args):
         print_wrapped(f"  {kind.capitalize()}: {message}")
     if not targets:
         raise SystemExit("aborted: nothing selected")
-    if not ask_yes_no("Apply this setup now?", False):
+    if not getattr(args, "dry_run", False) and not ask_yes_no("Apply this setup now?", False):
         raise SystemExit("aborted")
     return targets
 
@@ -10842,8 +10843,8 @@ def tui_help_screen(stdscr):
 
     attrs = init_tui_colors(curses)
     rows = [
-        ("↑↓ / KJ", "move through recommendations"),
-        ("←→ / HL", "adjust values where the highlighted target offers them"),
+        ("↑↓ / kj", "move through recommendations"),
+        ("←→ / hl", "adjust values where the highlighted target offers them"),
         ("Space", "toggle the highlighted recommendation or open Experimental"),
         ("● / ○", "filled rows are default-on recommendations; hollow rows are optional access/convenience trade-offs"),
         ("X", "open evidence-labelled experimental optimisations"),
@@ -11092,7 +11093,7 @@ def tui_loop(stdscr, args, specs, ssh_targets, scan_status=None):
         body_y = top + header_height
 
         tui_center(stdscr, top, f"{BRAND_NAME}  v{VERSION}", curses.A_BOLD | accent)
-        tui_center(stdscr, top + 1, f"{BRAND_BYLINE}  ·  x.com/0xWhiteMage  ·  KearugaLabs", secondary)
+        tui_center(stdscr, top + 1, f"{BRAND_BYLINE}  ·  x.com/0xWhiteMage  ·  Kearuga Labs", secondary)
         rule_width = min(width - 8, 72)
         tui_center(stdscr, top + 2, "─" * rule_width, muted)
 
@@ -11665,6 +11666,7 @@ def tui_setup(args):
         return fallback_interactive_setup(args)
     size = shutil.get_terminal_size((80, 24))
     if size.columns < 76 or size.lines < 24:
+        print(f"note: terminal is {size.columns}x{size.lines}; the guided interface needs at least 76x24, using the plain wizard instead")
         return fallback_interactive_setup(args)
     align_guided_display_default(args)
     skipped = set(split_names(args.skip))
@@ -12754,6 +12756,8 @@ def applied_targets_status_text():
     try:
         state = load_state()
     except RuntimeError as exc:
+        if isinstance(exc.__cause__, PermissionError):
+            return "root-only (rerun with sudo to view rollback state)"
         return "unreadable rollback state (" + exception_text(exc) + ")"
     return ",".join(state.get("applied_targets", [])) or "none"
 
@@ -13673,6 +13677,7 @@ def clean(args):
     if platform.system() != "Linux":
         raise SystemExit("error: clean/maintain requires Linux /proc memory controls")
     require_root(args.dry_run)
+    before = meminfo_value("MemAvailable") if not args.dry_run else None
     run_change(["sync"], args.dry_run)
     failures = []
     for path, value in ((Path("/proc/sys/vm/drop_caches"), "3"), (Path("/proc/sys/vm/compact_memory"), "1")):
@@ -13686,6 +13691,10 @@ def clean(args):
     if failures:
         raise RuntimeError("clean incomplete: " + "; ".join(failures))
     print("Dry run: would request cache drop and memory compaction" if args.dry_run else "cache drop and memory compaction requested")
+    after = meminfo_value("MemAvailable") if before else None
+    if before and after:
+        delta = (after - before) // 1024
+        print(f"memory available: {before // 1024} MiB before, {after // 1024} MiB after ({delta:+d} MiB)")
 
 
 def remove_path(path, dry_run):
@@ -14750,7 +14759,7 @@ def add_tune_options(parser):
 
 def build_parser():
     parser = argparse.ArgumentParser(description=f"{BRAND_NAME} {BRAND_BYLINE}: tune supported NVIDIA, AMD Radeon/Ryzen, Linux, and Apple Silicon local-AI systems with one simple command.", epilog="Safest first: systemoptimiser doctor; preview: systemoptimiser setup --dry-run --yes; apply interactively: sudo systemoptimiser setup")
-    parser.add_argument("--version", action="version", version=VERSION)
+    parser.add_argument("--version", action="version", version=f"systemoptimiser {VERSION}")
     sub = parser.add_subparsers(dest="command", required=True)
 
     status_p = sub.add_parser("status", help="read-only current tuning status")
@@ -14783,7 +14792,8 @@ def build_parser():
     cluster_p.set_defaults(func=cluster)
 
     for name in ("clean", "maintain"):
-        clean_p = sub.add_parser(name, help="drop caches and compact memory once")
+        clean_help = "drop caches and compact memory once" if name == "clean" else "drop caches and compact memory once (alias of clean)"
+        clean_p = sub.add_parser(name, help=clean_help)
         clean_p.add_argument("--dry-run", action="store_true", help="preview the planned actions without writing changes")
         clean_p.set_defaults(func=clean)
 
@@ -14794,7 +14804,8 @@ def build_parser():
     firmware_p.set_defaults(func=firmware_command)
 
     for name in ("undo", "revert", "reset"):
-        undo_p = sub.add_parser(name, help="best-effort rollback of managed changes")
+        undo_help = "best-effort rollback of managed changes" if name == "reset" else "best-effort rollback of managed changes (alias of reset)"
+        undo_p = sub.add_parser(name, help=undo_help)
         undo_p.add_argument("targets", nargs="*", help="tweak names; comma-separated lists accepted; default is the recorded applied-target history")
         undo_p.add_argument("--dry-run", action="store_true", help="preview the planned actions without writing changes")
         undo_p.add_argument("--host", help="SSH target, user@host or a bare IP")

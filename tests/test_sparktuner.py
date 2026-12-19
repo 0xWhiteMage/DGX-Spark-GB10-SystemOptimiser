@@ -5869,8 +5869,8 @@ yes
         source = Path("sparktuner").read_text()
         help_start = source.index("def tui_help_screen(")
         help_body = source[help_start:source.index("def tui_confirm_experimental", help_start)]
-        self.assertIn('("↑↓ / KJ"', help_body)
-        self.assertIn('("←→ / HL"', help_body)
+        self.assertIn('("↑↓ / kj"', help_body)
+        self.assertIn('("←→ / hl"', help_body)
 
     def test_square_art_aspect_matches_terminal_cells(self):
         for art in (mod.WHITEMAGE_ART_MINI, mod.WHITEMAGE_ART_MEDIUM):
@@ -8800,6 +8800,24 @@ class PlatformCorrectnessRegressionTests(unittest.TestCase):
             text = mod.applied_targets_status_text()
         self.assertIn("unreadable rollback state", text)
 
+    def test_small_terminal_fallback_explains_why_tui_is_skipped(self):
+        args = mod.parse_cli_args(["setup", "--dry-run"])
+        with mock.patch.object(mod.shutil, "get_terminal_size", return_value=os.terminal_size((60, 20))), mock.patch.object(mod, "fallback_interactive_setup", return_value=(["storage"], False)) as fallback, contextlib.redirect_stdout(io.StringIO()) as output:
+            mod.tui_setup(args)
+        self.assertIn("needs at least 76x24", output.getvalue())
+        fallback.assert_called_once()
+
+    def test_clean_reports_memory_delta_only_for_real_runs(self):
+        args = types.SimpleNamespace(dry_run=False)
+        values = iter([100 * 1024, 232 * 1024])
+        with mock.patch.object(mod, "meminfo_value", side_effect=lambda key: next(values) if key == "MemAvailable" else 0), mock.patch.object(mod, "run_change"), mock.patch.object(mod.os, "geteuid", return_value=0, create=True), mock.patch.object(mod.Path, "write_text"), contextlib.redirect_stdout(io.StringIO()) as output:
+            mod.clean(args)
+        self.assertIn("+132 MiB", output.getvalue())
+        dry_args = types.SimpleNamespace(dry_run=True)
+        with mock.patch.object(mod, "run_change"), contextlib.redirect_stdout(io.StringIO()) as dry_output:
+            mod.clean(dry_args)
+        self.assertNotIn("memory available:", dry_output.getvalue())
+
     def test_unknown_skip_names_suggest_closest_valid_target(self):
         with self.assertRaisesRegex(SystemExit, "did you mean 'gpu'"):
             mod.apply_skips(["cpu"], ["gup"])
@@ -8840,6 +8858,26 @@ class PlatformCorrectnessRegressionTests(unittest.TestCase):
         with mock.patch.object(mod, "load_state", return_value={}), contextlib.redirect_stdout(io.StringIO()) as output:
             mod._undo_unlocked(args)
         self.assertIn("== undo cpu ==", output.getvalue())
+
+    def test_wizard_review_skips_apply_confirmation_in_dry_run(self):
+        args = mod.parse_cli_args(["setup", "--dry-run"])
+        confirm_inputs = []
+        def fake_yes_no(question, default):
+            confirm_inputs.append(question)
+            return default
+        with mock.patch.object(mod, "ask_yes_no", side_effect=fake_yes_no), mock.patch.object(mod, "wizard_choice", return_value=False), mock.patch.object(mod, "configure_interactive_target"), mock.patch.object(mod, "wizard_target_line"), mock.patch.object(mod, "wizard_intro"), mock.patch.object(mod, "baseline_choice_keys", return_value={"storage"}), mock.patch.object(mod, "choice_specs", return_value=[]), mock.patch.object(mod, "experimental_choice_specs", return_value=[]), mock.patch.object(mod, "local_root_error", return_value=None), contextlib.redirect_stdout(io.StringIO()):
+            targets = mod.interactive_setup(args)
+        self.assertEqual(sorted(targets), ["storage"])
+        self.assertNotIn("Apply this setup now?", confirm_inputs)
+
+    def test_status_distinguishes_permission_denied_from_corrupt_state(self):
+        cause = PermissionError(13, "Permission denied")
+        error = RuntimeError("could not read rollback state")
+        error.__cause__ = cause
+        with mock.patch.object(mod, "load_state", side_effect=error):
+            text = mod.applied_targets_status_text()
+        self.assertIn("root-only", text)
+        self.assertNotIn("unreadable", text)
 
     def test_next_step_hint_only_appears_when_nothing_applied(self):
         with mock.patch.object(mod, "load_state", return_value={}):

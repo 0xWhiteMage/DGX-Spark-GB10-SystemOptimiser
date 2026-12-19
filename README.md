@@ -813,6 +813,6 @@ Evidence, measurements, exclusions, and source links: [GB10 research](docs/resea
 ---
 
 <div align="center">
-<strong>Local AI System Optimiser</strong> · <a href="https://x.com/0xWhiteMage">@0xWhiteMage</a> · <a href="https://kearugalabs.com">KearugaLabs</a> · <a href="mailto:mage@kearugalabs.com">mage@kearugalabs.com</a><br>
+<strong>Local AI System Optimiser</strong> · <a href="https://x.com/0xWhiteMage">@0xWhiteMage</a> · <a href="https://kearugalabs.com">Kearuga Labs</a> · <a href="mailto:mage@kearugalabs.com">mage@kearugalabs.com</a><br>
 Community tooling, not an NVIDIA-supported product.
 </div>
