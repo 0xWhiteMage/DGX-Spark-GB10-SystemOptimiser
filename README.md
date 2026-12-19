@@ -293,6 +293,10 @@ systemoptimiser setup --host 192.168.1.20 --ssh-user nvidia
 systemoptimiser setup --host 192.168.1.20 --ssh-user nvidia --ssh-password
 ```
 
+<p align="center">
+  <img src="docs/screenshots/tui-remote.gif" width="76%" alt="typed SSH host entry and adaptive target review">
+</p>
+
 Password mode requires `sshpass` on the controller only (`sudo apt install sshpass` on Ubuntu). The password is not written to disk, shell history, logs, or the remote copy. Blank password uses keys/agent. Bare-IP detection honours explicit `[host]:port` targets and SSH-config custom ports, warns when SSH is not reachable, and otherwise uses the standard port 22. All systemoptimiser SSH paths use strict host-key checking: for a new target, first run normal `ssh user@host`, verify its fingerprint, and then rerun systemoptimiser.
 
 Remote targets may be supported GB10 or PCIe NVIDIA/RTX Linux machines, generic Linux machines for compatible generic targets, or Apple Silicon Macs for optional `macheadless` or explicit `macgpu`/`macpower`. The remote probe detects the platform and capabilities before mutation; the copied payload then applies the same hardware gating as a local run. Automatic SSH discovery includes only positively identified local-AI platforms (GB10/NVIDIA, Apple Silicon, AMD GPU, or Intel xe power-capability hosts) and never plain unknown/generic Linux machines; typed `--hosts` entries can additionally be generic Linux machines for compatible generic targets.
@@ -394,11 +398,19 @@ systemoptimiser doctor
 
 Use `--benchmark-runs 3` when the inference command is short enough; noisy single runs should not decide rollback. Benchmarking adds load. A command supplied to `bench` or `apply` runs as the sudo-invoking user when available and otherwise inherits the optimiser's privileges, so use a trusted command and do not embed secrets; the command may be visible in process lists while running. sudo may use a restricted `PATH`; if your benchmark tool lives in a user-local directory, use its absolute path or prefix the command with `PATH="$HOME/.local/bin:$PATH"`. Only the command hash and measurements are saved. Completed target measurements are saved incrementally so an interrupted apply still leaves usable evidence; evidence is historical and is not automatically invalidated by later rollback or manual changes. Boot-, power-cycle-, or service-restart-dependent targets such as RTC/time-latch prevention, display memory, headless boot, coherent-memory mode, CPPC, AMD memory, kdump, service protection, and firmware are marked honestly rather than given a misleading immediate after-measurement. Sequential before/after numbers are evidence, not proof: thermals, memory pressure, runtime state, and previous targets can confound attribution. On SSH/multi-host applies, evidence is stored on each target rather than aggregated on the controller; remote targets are applied in separate safety invocations, but stable report identifiers combine those invocations into one per-host before/after report.
 
+<p align="center">
+  <img src="docs/screenshots/doctor-evidence.png" width="76%" alt="doctor showing saved before-and-after benchmark evidence">
+</p>
+
 ## 🧪 Experimental optimisations
 
 Experimental techniques are **separated from the stable setup** and are always off by default. In the TUI, open them with `X` or the `Experimental…` row; each selection shows its evidence level and risk before it is added, and the final review repeats the warning before anything is applied. Small-terminal fallback mode first asks whether you want to review experiments rather than forcing you through them.
 
 The evidence rule is explicit: vendor documentation or reproducible cross-system evidence can support a normal recommendation; weaker, single-system, version-sensitive, or incomplete evidence stays experimental; read-only diagnosis may arrive earlier because it does not mutate the machine.
+
+<p align="center">
+  <img src="docs/screenshots/tui-experimental.gif" width="76%" alt="experimental optimisation evidence and acknowledgement flow">
+</p>
 
 ### Implemented experimental toggles
 
@@ -476,41 +488,392 @@ Higher-risk research leads are still **not automated**: alternative 64 KiB kerne
 
 <a id="tuning-reference"></a>
 
-## 🎛️ Tuning reference
+## 🎛️ Optimisation breakdown
 
 Platform gating is deliberate: `time`, `cpu`, `memory`, `oom`, `display`, `driver`, `cppc`, and `cppcepp` are GB10/UMA-specific and are refused elsewhere. PCIe RTX systems use `storage`, `persistence`, `headless`, and `services` as the stable plan; `gpu` clock ceilings and `power` remain explicit experiments there. Generic Linux receives only `storage` as a stable default plus clearly generic experiments/capabilities such as `linuxpower` when supported. Apple Silicon accepts only optional `macheadless` and explicit `macgpu`/`macpower`; AMD systems expose `amdpower` and `amdpowercap` only when the relevant AMD sysfs capabilities exist; `amdpower` additionally requires positive integrated-memory topology unless `--force` is explicit, and `amdmem` requires detected unified-memory integrated-GPU topology plus established RDNA3.5 kernel support unless forced.
 
-| Tweak | Setup choice | Default | What it does | Customise / restore |
-| --- | --- | --- | --- | --- |
-| `time` | automatic baseline | chrony, no `rtcsync` | Keeps NTP time but stops the kernel's periodic EFI RTC write associated with the GB10 clock-latch investigation. | `reset time` |
-| `storage` | automatic baseline | root disk, 8192 KiB | Raises sequential read-ahead and persists it through udev. | `--disk nvme0n1 --readahead 8192`; `reset storage` |
-| `cpu` | asked | `3000` MHz, `schedutil` | Caps only Cortex-X925 P-core policies; E-cores are not capped. | `--cpu 3000`, `--cpu uncapped`, `--governor performance`; `reset cpu` |
-| `gpu` | asked on GB10; experimental on PCIe | `2200` MHz GB10 starting point | Applies a locked graphics-clock ceiling now and at boot; PCIe mode can target `--gpu-index` and records per-GPU originals. | `--gpu 1800`, `--gpu uncapped`, `--gpu-index 0,1`; `reset gpu` |
-| `power` | experimental on PCIe NVIDIA, off by default | user-selected watts/percent, TUI starting point 90% | Validates against each VBIOS-reported power range, applies per-GPU limits immediately, and persists them through systemd. | `sudo systemoptimiser apply power --power-limit 280` or `--power-limit 85%`; `reset power` |
-| `macgpu` | experimental on Apple Silicon, off by default | `80%` wired-memory ceiling | Raises the macOS `iogpu.wired_limit_mb` ceiling immediately after validating memory headroom; resets at reboot. | `sudo systemoptimiser apply macgpu --mac-gpu-limit 80%`; `reset macgpu` |
-| `macpower` | experimental on supported Apple Silicon, off by default | `high` charger mode | Sets macOS charger power mode to automatic/low/high through `pmset`; battery policy is unchanged and the original charger mode is restored on rollback. | `sudo systemoptimiser apply macpower --mac-power high`; `reset macpower` |
-| `macheadless` | optional on supported Apple Silicon, off by default | charger sleep never + network wake/power return where supported | Uses vendor `pmset` capabilities to keep a Mac available for headless/server use. It does not create a true headless macOS mode, enable SSH, or change battery policy; power-return support is model/macOS-dependent. Exact recorded values are restored on rollback. | `sudo systemoptimiser apply macheadless`; `reset macheadless` |
-| `amdpower` | experimental on AMD DRM GPUs, off by default | `high` | Forces the AMD sysfs performance level immediately for affected iGPU/local-AI workloads; normally resets at reboot and restores the first recorded value on rollback. | `sudo systemoptimiser apply amdpower --amd-power high`; `reset amdpower` |
-| `amdpowercap` | experimental on AMD GPUs exposing `power1_cap`, off by default | `90%` of factory default | Writes the AMD power cap within driver/vBIOS limits, refuses cards without verifiable factory/current caps, refuses increases above factory default, and records/restores original microWatt values. Immediate and normally reset at reboot. | `sudo systemoptimiser apply amdpowercap --amd-power-cap 272` or `--amd-power-cap 90%`; `--amd-device card0`; `reset amdpowercap` |
-| `amdmem` | experimental on unified-memory AMD Ryzen/RDNA3.5 systems, off by default | `65%` of RAM | Raises the TTM/GTT shared-memory ceiling through managed modprobe configuration for large-model use. Requires initramfs regeneration/reboot and validates memory headroom. | `sudo systemoptimiser apply amdmem --amd-memory-limit 65%` or `--amd-memory-limit 96`; `reset amdmem` + reboot |
-| `linuxpower` | experimental on non-Omarchy Linux with power-profiles-daemon, off by default | `performance` | Sets the current power-profiles-daemon profile and restores the first recorded profile on rollback. Refused on Omarchy and when TuneD, auto-cpufreq, or TLP actively owns policy. | `sudo systemoptimiser apply linuxpower --linux-power performance`; `reset linuxpower` |
-| `intelpowercap` | experimental on Intel xe GPUs exposing `power1_max`/`power1_rated_max`, off by default | `90%` of rated sustained limit | Writes the xe PL1 sustained power cap without exceeding the rated limit, supports PCI targeting, refuses `0` because that disables protection, and records/restores exact microWatt values. Immediate and normally reset at reboot/driver reload. | `sudo systemoptimiser apply intelpowercap --intel-power-cap 80%`; `--intel-device 03:00.0`; `reset intelpowercap` |
-| `memory` | asked | 512 MiB floor, watermark 100, boost off | Gives kswapd a larger, steadier free-memory reserve for sudden unified-memory GPU allocations and runs a non-lethal pressure/fragmentation watchdog that reclaims file cache, compacts memory, and logs what it would kill. | `--min-free-mb 512 --watermark 100`; `reset memory` |
-| `thp` | experimental, off by default | transparent hugepages `never` | Supports explicit `never`, application-opt-in `madvise`, or high-risk `always` test modes. Uses `defer+madvise` defrag outside `never`; applies immediately, persists through tmpfiles, and can regress bandwidth/latency/fragmentation depending on workload. | `sudo systemoptimiser apply thp --thp-mode madvise`; `reset thp` |
-| `oom` | optional, off by default | swap-aware 3 GiB TERM / 1.5 GiB KILL backstop | Enables the watchdog's UMA-aware kill mode and installs earlyoom only as a conventional-memory backstop with critical-service `--avoid` protection; workload `--prefer` patterns stay explicit user policy rather than a harness-specific default. NetworkManager, systemd-resolved, journald, logind, dbus, and earlyoom receive OOM protection. SSH is deliberately not OOM-protected because child inference processes would inherit that protection. | `sudo systemoptimiser apply oom`; `--oom-policy ram-only`; `reset oom` |
-| `display` | asked | `0.5` GB headless / `auto` desktop | Requests the UEFI display reservation. Headless servers use 0.5 GB by default; desktop/keep-desktop setups use Auto. Applies at next boot. | `--display auto` or `--display 0.5`; `reset display` + reboot |
-| `headless` | asked | `multi-user.target` | Boots without starting the desktop; packages remain installed. | `--keep-desktop`; `reset headless` + reboot |
-| `services` | asked | `standard` | Disables unused desktop/background services and schedules firmware metadata refresh. | `--services basic\|standard\|extended`; `reset services` |
-| `docker` | explicit target | NVIDIA runtime, bounded logs, high nofile, unlimited memlock | Merges missing Docker defaults without overwriting existing daemon settings; restarts Docker when needed. | `sudo systemoptimiser apply docker`; `reset docker` |
-| `wifi` | explicit target | NetworkManager power-save off | Configures NetworkManager Wi-Fi power saving when a NetworkManager Wi-Fi interface is present. Legacy/default `off` favours latency/throughput; explicit `--wifi-power on` saves idle power with a possible latency/throughput cost. | `sudo systemoptimiser apply wifi --wifi-power on`; `reset wifi` |
-| `persistence` | explicit target | `nvidia-persistenced` enabled | Reduces repeated GPU initialisation latency at a small idle cost. | `sudo systemoptimiser apply persistence`; `reset persistence` |
-| `kdump` | explicit target | crashkernel/kdump disabled | Reclaims crashkernel memory after reboot, at the cost of kernel crash dumps. | `sudo systemoptimiser apply kdump`; `reset kdump` + reboot |
-| `protect` | explicit target | memory/CPU/IO weighting | Protects the SSH listener, journald, and user slice with weighting only. It deliberately avoids strong SSH OOM-score protection because SSH-launched workloads can inherit it. | `sudo systemoptimiser apply protect`; `reset protect` |
-| `driver` | explicit target | coherent memory mode | Optionally sets NVIDIA `NVreg_CoherentGPUMemoryMode=numa`, or returns to the driver default. Reboot/initramfs-dependent and workload-specific. | `sudo systemoptimiser apply driver --coherent-mode numa`; `reset driver` |
-| `cppc` | explicit target | `auto_sel_mode=1` | Enables CPPC auto-selection only when the kernel exposes the parameter and it is currently disabled. Reboot/initramfs-dependent. | `sudo systemoptimiser apply cppc`; `reset cppc` |
-| `cppcepp` | experimental GB10 target | `1` conservative near-performance starting point | Writes a 0–255 ACPI CPPC energy preference immediately when autonomous CPPC and per-CPU `energy_perf` controls are detected. Runtime-only; rollback restores exact per-CPU values. | `sudo systemoptimiser apply cppcepp --cppc-epp 128`; `reset cppcepp` |
-| `firmware` | manual only, GB10 only | manual | Runs `fwupdmgr refresh` and `fwupdmgr upgrade`. | no rollback |
-| `clean` | manual only | manual | Drops caches and compacts memory once before a large load. | no persistent change |
+Expand your platform, then the individual optimisation. Every entry names its benefit, trade-offs, customisation, and exact restore command.
+
+<details open>
+<summary><strong>🟢 GB10 / DGX Spark — unified-memory core</strong></summary>
+
+<details>
+<summary><strong>`time` — RTC write-latch prevention (automatic baseline)</strong></summary>
+
+- **What it does:** Keeps NTP time through chrony but stops the kernel's periodic EFI RTC write associated with the GB10 clock-latch investigation.
+- **Benefit:** Avoids a firmware write path implicated in GB10 clock-latch reports, without losing network time.
+- **Trade-offs:** Low impact; automatic in every Linux setup.
+- **Customise:** No user-facing values.
+- **Restore:** `sudo systemoptimiser reset time` restores chrony config and prior time-service state.
+
+</details>
+
+<details>
+<summary><strong>`storage` — persistent read-ahead (automatic baseline)</strong></summary>
+
+- **What it does:** Raises sequential read-ahead to 8192 KiB on the root disk and persists it through a managed udev rule.
+- **Benefit:** Large-model files load faster from disk; a production eight-Spark baseline and RTX evidence both support larger read-ahead for sequential model loads.
+- **Trade-offs:** Slightly more aggressive read-ahead for small random reads; bounded and reversible.
+- **Customise:** `--disk nvme0n1 --readahead 8192`
+- **Restore:** `sudo systemoptimiser reset storage` restores the prior udev rule or removes the managed one, and restores recorded read-ahead.
+
+</details>
+
+<details>
+<summary><strong>`cpu` — P-core clock cap</strong></summary>
+
+- **What it does:** Caps only Cortex-X925 P-core scaling maximums at a recommended 3000 MHz with `schedutil`; E-cores are not capped.
+- **Benefit:** Lower heat and steadier sustained throughput; below 2808 MHz threads migrate to E-cores, so the bound is deliberate.
+- **Trade-offs:** Small peak-speed cost for CPU-bound work; requires `--force` below 2808 MHz.
+- **Customise:** `--cpu 3000`, `--cpu uncapped`, `--governor performance`
+- **Restore:** `sudo systemoptimiser reset cpu` restores recorded scaling min/max/governor values.
+
+</details>
+
+<details>
+<summary><strong>`gpu` — locked clock ceiling</strong></summary>
+
+- **What it does:** Applies a locked graphics-clock ceiling immediately and at boot; GB10 starting point 2200 MHz. On PCIe systems it can target `--gpu-index` and records per-GPU originals.
+- **Benefit:** Lower heat/power with bounded frequency loss; benchmark consistency.
+- **Trade-offs:** Removes burst boost unconditionally; can cost more decode speed than a power cap. Experimental on PCIe NVIDIA.
+- **Customise:** `--gpu 1800`, `--gpu uncapped`, `--gpu-index 0,1`
+- **Restore:** `sudo systemoptimiser reset gpu` restores recorded locked clocks or unlocks them, and restores/removes persistent units per the recorded originals.
+
+</details>
+
+<details>
+<summary><strong>`memory` — watermark reserve and pressure watchdog</strong></summary>
+
+- **What it does:** Gives kswapd a larger, steadier free-memory reserve (512 MiB floor, watermark scale 100, boost off) for sudden unified-memory GPU allocations, and runs a non-lethal pressure/fragmentation watchdog that reclaims file cache, compacts memory, and logs what it would kill.
+- **Benefit:** About +2.0 GiB steadier headroom versus stock in the production eight-Spark baseline when combined with headless/display choices; reduces allocation-stall risk.
+- **Trade-offs:** A larger reserve is memory no longer used for cache; bounds are validated.
+- **Customise:** `--min-free-mb 512 --watermark 100`
+- **Restore:** `sudo systemoptimiser reset memory` restores or removes recorded sysctl and watchdog files.
+
+</details>
+
+<details>
+<summary><strong>`display` — UEFI display reservation</strong></summary>
+
+- **What it does:** Requests the UEFI display-framebuffer reservation: 0.5 GB for headless servers, Auto for desktops. Applies at next boot.
+- **Benefit:** Frees unified memory for models on headless servers.
+- **Trade-offs:** Desktop use needs the Auto reservation; requires reboot to apply or undo; some firmware does not expose the variables.
+- **Customise:** `--display auto` or `--display 0.5`
+- **Restore:** `sudo systemoptimiser reset display` + reboot.
+
+</details>
+
+<details>
+<summary><strong>`headless` — multi-user boot target</strong></summary>
+
+- **What it does:** Boots without starting the graphical desktop; packages remain installed.
+- **Benefit:** Frees memory and reduces idle power and background interruptions.
+- **Trade-offs:** Local graphical login is gone after reboot — SSH or Ctrl+Alt+F2 terminal remains; refused without detected SSH recovery unless `--force` is explicit.
+- **Customise:** `--keep-desktop` to opt out
+- **Restore:** `sudo systemoptimiser reset headless` + reboot.
+
+</details>
+
+<details>
+<summary><strong>`services` — idle service reduction</strong></summary>
+
+- **What it does:** Disables unused desktop/background services (bluetooth, printing, snapd, dashboard, and similar) without purging packages, and schedules the daily firmware-metadata refresh.
+- **Benefit:** Fewer background interruptions and a little memory/idle power back.
+- **Trade-offs:** Those services stop working until re-enabled; extended mode disables more.
+- **Customise:** `--services basic|standard|extended`
+- **Restore:** `sudo systemoptimiser reset services` re-enables/starts previously enabled services and restores the fwupd schedule.
+
+</details>
+
+<details>
+<summary><strong>`oom` — memory-pressure guard (optional, experimental)</strong></summary>
+
+- **What it does:** Enables the watchdog's UMA-aware kill mode (swap-aware 3 GiB TERM / 1.5 GiB KILL backstop) and installs earlyoom only as a conventional-memory backstop with critical-service protection. NetworkManager, systemd-resolved, journald, logind, dbus, and earlyoom receive OOM protection; SSH deliberately does not, because child inference processes would inherit it.
+- **Benefit:** A memory-exhausted GB10 otherwise dies silently — one documented incident required a power cycle; this terminates the guilty workload instead.
+- **Trade-offs:** May terminate the selected GPU workload; physically unvalidated here; `--prefer` victim patterns stay explicit user policy.
+- **Customise:** `sudo systemoptimiser apply oom`, `--oom-policy ram-only`
+- **Restore:** `sudo systemoptimiser reset oom` restores prior earlyoom/watchdog state; the package remains installed.
+
+</details>
+
+<details>
+<summary><strong>`driver` — coherent NUMA memory mode (experimental)</strong></summary>
+
+- **What it does:** Optionally sets NVIDIA `NVreg_CoherentGPUMemoryMode=numa` or returns to the driver default.
+- **Benefit:** May avoid specific CUDA weight-loading stalls reported on affected GB10 systems.
+- **Trade-offs:** Initramfs change plus reboot; rollback needs another reboot; workload-specific community workaround.
+- **Customise:** `sudo systemoptimiser apply driver --coherent-mode numa`
+- **Restore:** `sudo systemoptimiser reset driver` + reboot.
+
+</details>
+
+<details>
+<summary><strong>`cppc` — CPPC frequency fix (experimental)</strong></summary>
+
+- **What it does:** Enables CPPC auto-selection (`auto_sel_mode=1`) only when the kernel exposes the parameter and it is currently disabled.
+- **Benefit:** May correct CPU frequency-floor behaviour on affected GB10 kernels.
+- **Trade-offs:** Initramfs change plus reboot; unsupported kernels are skipped.
+- **Customise:** `sudo systemoptimiser apply cppc`
+- **Restore:** `sudo systemoptimiser reset cppc` + reboot.
+
+</details>
+
+<details>
+<summary><strong>`cppcepp` — CPPC energy preference (experimental, runtime-only)</strong></summary>
+
+- **What it does:** Writes a 0–255 ACPI CPPC energy-preference value immediately when autonomous CPPC and per-CPU `energy_perf` controls are detected. Starting point `1` (conservative, near-performance).
+- **Benefit:** Can prefer energy-efficient CPU frequencies at idle/light load.
+- **Trade-offs:** Higher values can reduce CPU/inference responsiveness; runtime-only, resets at reboot.
+- **Customise:** `sudo systemoptimiser apply cppcepp --cppc-epp 128`
+- **Restore:** `sudo systemoptimiser reset cppcepp` restores exact per-CPU values.
+
+</details>
+
+<details>
+<summary><strong>`firmware` — LVFS updates (manual only, no rollback)</strong></summary>
+
+- **What it does:** Runs `fwupdmgr refresh` and `fwupdmgr upgrade` on supported GB10 systems.
+- **Benefit:** Vendor firmware fixes, including thermal/fan behaviour.
+- **Trade-offs:** Irreversible; never part of `setup`; requires its own deliberate confirmation.
+- **Customise:** Interactive confirmation or explicit `--yes` at the firmware command.
+- **Restore:** No rollback — firmware cannot be downgraded by this utility.
+
+</details>
+
+<details>
+<summary><strong>`clean` — one-shot cache drop and compaction</strong></summary>
+
+- **What it does:** Drops caches and compacts memory once before a large load.
+- **Benefit:** A clean memory slate before loading a very large model.
+- **Trade-offs:** Transient; caches rebuild. No persistent change.
+- **Customise:** `sudo systemoptimiser clean` (`maintain` is an alias).
+- **Restore:** Nothing to restore.
+
+</details>
+
+
+</details>
+
+<details>
+<summary><strong>🎮 PCIe NVIDIA / RTX — persistence, power, and clocks</strong></summary>
+
+<details>
+<summary><strong>`persistence` — NVIDIA persistence daemon</strong></summary>
+
+- **What it does:** Enables `nvidia-persistenced` when that driver unit is detected.
+- **Benefit:** Lower repeated GPU initialisation latency for inference servers.
+- **Trade-offs:** A small idle-power cost — the GPU never fully uninitialises.
+- **Customise:** `sudo systemoptimiser apply persistence`
+- **Restore:** `sudo systemoptimiser reset persistence` restores the recorded service state.
+
+</details>
+
+<details>
+<summary><strong>`power` — per-GPU power limit (experimental)</strong></summary>
+
+- **What it does:** Validates user-selected watts or percentage against each GPU's VBIOS-reported power range, applies per-GPU limits immediately, and persists them through systemd using stable UUID/PCI selectors.
+- **Benefit:** Performance-per-watt, thermal, acoustic, and sustained-throughput tuning — measured RTX studies found single-digit-percent decode cost for ~10% power saving in some configurations.
+- **Trade-offs:** Too low can severely reduce inference speed; decode and prefill respond differently; board/cooling/workload-specific.
+- **Customise:** `sudo systemoptimiser apply power --power-limit 280` or `--power-limit 85%`
+- **Restore:** `sudo systemoptimiser reset power` restores first-recorded per-GPU limits.
+
+</details>
+
+<details>
+<summary><strong>`gpu` clock ceilings on PCIe (experimental)</strong></summary>
+
+- **What it does:** Per-GPU locked graphics-clock ceilings with `--gpu-index` targeting and boot persistence.
+- **Benefit:** Efficiency or benchmark-consistency experiments on multi-GPU workstations.
+- **Trade-offs:** Removes burst boost unconditionally; can cost more decode speed than an equivalent power cap — test power and clocks separately.
+- **Customise:** `sudo systemoptimiser apply gpu --gpu 1800 --gpu-index 0`
+- **Restore:** `sudo systemoptimiser reset gpu` restores recorded clocks where the driver exposes them.
+
+</details>
+
+
+</details>
+
+<details>
+<summary><strong>🍎 Apple Silicon macOS — headless power, wired memory, charger mode</strong></summary>
+
+<details>
+<summary><strong>`macheadless` — always-on headless power behaviour (optional)</strong></summary>
+
+- **What it does:** Uses vendor `pmset` capabilities only: charger system sleep `0`, network wake where the Mac reports `womp`, and power-return where it reports `autorestart`/`autorestartatconnect`. Capability detection uses `pmset -g cap`, not hard-coded model identifiers.
+- **Benefit:** A Mac Studio/Mac mini can act as an always-available inference server without a display attached.
+- **Trade-offs:** Not a true headless macOS mode — no GUI-free edition exists; does not enable SSH/Remote Login; FileVault/login unlock remain your security decisions; power-return support is model/macOS-dependent; battery policy unchanged. Does not save memory.
+- **Customise:** `sudo systemoptimiser apply macheadless`
+- **Restore:** `sudo systemoptimiser reset macheadless` restores each recorded `pmset` value exactly.
+
+</details>
+
+<details>
+<summary><strong>`macgpu` — wired-memory ceiling (experimental)</strong></summary>
+
+- **What it does:** Raises the macOS `iogpu.wired_limit_mb` ceiling immediately after validating memory headroom: MiB, percentage, or `default`; refuses values leaving under 2 GiB and warns below the 8–16 GiB guidance band.
+- **Benefit:** Larger models can stay GPU-resident under MLX instead of spilling.
+- **Trade-offs:** Can starve macOS/applications and increases memory pressure; resets at reboot; a capacity unlock, not a speed tweak.
+- **Customise:** `sudo systemoptimiser apply macgpu --mac-gpu-limit 80%`
+- **Restore:** `sudo systemoptimiser reset macgpu` restores the first recorded value.
+
+</details>
+
+<details>
+<summary><strong>`macpower` — charger power mode (experimental)</strong></summary>
+
+- **What it does:** Sets the charger power mode (`automatic`/`low`/`high`) through `pmset`; battery policy is never touched and unsupported Macs are refused.
+- **Benefit:** High Power can improve sustained throughput on supported Macs; Low Power cuts charger energy/heat/noise.
+- **Trade-offs:** High Power uses more energy; Low Power can substantially reduce throughput — measure first.
+- **Customise:** `sudo systemoptimiser apply macpower --mac-power high`
+- **Restore:** `sudo systemoptimiser reset macpower` restores the recorded charger mode.
+
+</details>
+
+
+</details>
+
+<details>
+<summary><strong>🔴 AMD Radeon / Ryzen — iGPU level, power cap, shared memory</strong></summary>
+
+<details>
+<summary><strong>`amdpower` — iGPU performance level (experimental)</strong></summary>
+
+- **What it does:** Forces the AMD sysfs `power_dpm_force_performance_level` immediately for affected iGPU/local-AI workloads; requires positive integrated-memory topology unless `--force` is explicit.
+- **Benefit:** `high` can roughly double generation throughput on affected Strix Point iGPU systems (reproducible Radeon 890M measurement).
+- **Trade-offs:** `high` increases heat/noise/idle power/battery drain; `low` can sharply reduce inference speed; normally resets at reboot.
+- **Customise:** `sudo systemoptimiser apply amdpower --amd-power high`; `--amd-device card0,card1`
+- **Restore:** `sudo systemoptimiser reset amdpower` restores exact per-card modes.
+
+</details>
+
+<details>
+<summary><strong>`amdpowercap` — board power cap (experimental)</strong></summary>
+
+- **What it does:** Writes `power1_cap` within the driver/vBIOS-reported range; refuses cards without verifiable factory/current caps and never raises a card above its factory default. Accepts watts, percent, `minimum`, or `default`.
+- **Benefit:** Tokens-per-watt, temperature, and acoustic tuning — one RX 7900 XTX log found ~2.2% decode cost for ~9.9% power saving at 272 W vs 303 W.
+- **Trade-offs:** Too low can sharply reduce prompt processing; card/cooling/model/phase-specific; immediate, normally resets at reboot.
+- **Customise:** `sudo systemoptimiser apply amdpowercap --amd-power-cap 90%`
+- **Restore:** `sudo systemoptimiser reset amdpowercap` restores exact microWatt caps.
+
+</details>
+
+<details>
+<summary><strong>`amdmem` — unified-memory TTM ceiling (experimental)</strong></summary>
+
+- **What it does:** Writes a managed `/etc/modprobe.d/ttm.conf` TTM `pages_limit` for unified-memory Ryzen/RDNA3.5 systems, regenerating initramfs only when needed. Refuses mixed discrete/integrated topology, values above 90% of RAM or under 4 GiB left for the OS, and kernels without established RDNA3.5 support unless forced.
+- **Benefit:** Exposes much more shared memory to large models — AMD documents this as preferable to permanent firmware carve-outs.
+- **Trade-offs:** Boot configuration plus reboot; raises memory-pressure risk; global TTM side effects — an erroneous global raise measured a 25–30% multi-GPU ROCm slowdown on a discrete-card workstation.
+- **Customise:** `sudo systemoptimiser apply amdmem --amd-memory-limit 65%`
+- **Restore:** `sudo systemoptimiser reset amdmem` + reboot.
+
+</details>
+
+
+</details>
+
+<details>
+<summary><strong>🔵 Intel graphics — xe power cap</strong></summary>
+
+<details>
+<summary><strong>`intelpowercap` — xe sustained power limit (experimental)</strong></summary>
+
+- **What it does:** Writes the xe PL1 sustained power cap through hwmon without exceeding the rated limit, supports PCI targeting, and refuses `0` because that disables the protection limit. Only when `power1_max`/`power1_rated_max` exist.
+- **Benefit:** May improve tokens per watt, temperatures, and acoustics on supported Intel GPUs.
+- **Trade-offs:** Too low can sharply reduce prompt/generation speed; firmware may clamp arbitrary values; support exists only on particular xe platforms; Intel-specific AI benefit evidence remains limited.
+- **Customise:** `sudo systemoptimiser apply intelpowercap --intel-power-cap 80%`
+- **Restore:** `sudo systemoptimiser reset intelpowercap` restores exact microWatt values.
+
+</details>
+
+
+</details>
+
+<details>
+<summary><strong>🐧 Cross-platform Linux — power profile, hugepages, access, hardening</strong></summary>
+
+<details>
+<summary><strong>`linuxpower` — power-profiles-daemon profile (experimental)</strong></summary>
+
+- **What it does:** Sets the current power-profiles-daemon profile (`performance`/`balanced`/`power-saver`) and restores the first recorded profile on rollback. Refused on Omarchy and when TuneD, auto-cpufreq, or TLP actively owns policy.
+- **Benefit:** `performance` avoids severe power-saver prompt/generation slowdowns measured on Ryzen AI platforms.
+- **Trade-offs:** `performance` costs more power/heat/noise/battery; power-saver can severely reduce inference speed; desktop policy may retake ownership.
+- **Customise:** `sudo systemoptimiser apply linuxpower --linux-power performance`
+- **Restore:** `sudo systemoptimiser reset linuxpower`.
+
+</details>
+
+<details>
+<summary><strong>`thp` — transparent hugepage mode (experimental)</strong></summary>
+
+- **What it does:** Sets kernel THP to `never`, application-opt-in `madvise`, or high-risk `always`; uses `defer+madvise` defrag outside `never`; applies immediately and persists through tmpfiles.
+- **Benefit:** `never` may reduce fragmentation/allocation stalls; llama.cpp community measurements motivated application-level hugepage use.
+- **Trade-offs:** Can regress bandwidth, increase allocation latency, fragmentation, or memory pressure; `always` is especially risky.
+- **Customise:** `sudo systemoptimiser apply thp --thp-mode madvise`
+- **Restore:** `sudo systemoptimiser reset thp` restores exact recorded enabled/defrag modes.
+
+</details>
+
+<details>
+<summary><strong>`headless` / `services` — same optional access/idle-service choices as GB10</strong></summary>
+
+- **What it does:** Boot without the desktop, and disable unused desktop/background services without purging packages.
+- **Benefit:** The highest-confidence memory/idle-power levers on any Linux system.
+- **Trade-offs:** Access-loss trade-offs are explicit; `headless` refuses machines without detected SSH recovery unless forced.
+- **Customise:** Asked in guided setup; `--keep-desktop` opts out.
+- **Restore:** `reset headless` / `reset services` (+ reboot for headless).
+
+</details>
+
+<details>
+<summary><strong>`wifi` — NetworkManager power saving (explicit)</strong></summary>
+
+- **What it does:** Configures NetworkManager Wi-Fi power saving when a NetworkManager Wi-Fi interface is present. Default `off` favours latency/throughput.
+- **Benefit:** `--wifi-power on` saves idle power on battery-conscious systems.
+- **Trade-offs:** Power saving can add latency or reduce throughput — never silently enabled in setup.
+- **Customise:** `sudo systemoptimiser apply wifi --wifi-power on`
+- **Restore:** `sudo systemoptimiser reset wifi` restores or removes the drop-in.
+
+</details>
+
+<details>
+<summary><strong>`docker` — inference-ready Docker defaults (explicit)</strong></summary>
+
+- **What it does:** Merges missing Docker defaults — NVIDIA runtime, bounded logs, high nofile, unlimited memlock — without overwriting existing daemon settings; restarts Docker when needed.
+- **Benefit:** Containers inherit correct GPU runtime and memlock limits without manual daemon.json editing.
+- **Trade-offs:** Restarting Docker disrupts running containers — explicit-only for that reason.
+- **Customise:** `sudo systemoptimiser apply docker`
+- **Restore:** `sudo systemoptimiser reset docker` restores or removes the recorded daemon.json.
+
+</details>
+
+<details>
+<summary><strong>`kdump` — crashkernel memory reclaim (explicit)</strong></summary>
+
+- **What it does:** Disables crashkernel/kdump after reboot.
+- **Benefit:** Reclaims the reserved crash-dump memory — hundreds of MiB on typical configurations.
+- **Trade-offs:** Kernel crash dumps are gone — an explicit memory-over-crash-diagnostics choice; reboot required both ways.
+- **Customise:** `sudo systemoptimiser apply kdump`
+- **Restore:** `sudo systemoptimiser reset kdump` + reboot.
+
+</details>
+
+<details>
+<summary><strong>`protect` — critical-service weighting (explicit)</strong></summary>
+
+- **What it does:** Protects the SSH listener, journald, and user slice with memory/CPU/IO weighting only — deliberately avoiding strong SSH OOM-score protection because SSH-launched workloads can inherit it.
+- **Benefit:** Keeps remote access and logging responsive under memory pressure.
+- **Trade-offs:** Weighting is soft protection, not a guarantee.
+- **Customise:** `sudo systemoptimiser apply protect`
+- **Restore:** `sudo systemoptimiser reset protect` removes the drop-ins; units are not restarted.
+
+</details>
+
+
+</details>
+
+
+Read-only `doctor` diagnostics cover everything above plus PCIe Resizable BAR exposure, driver/kernel-module consistency, swappiness/zswap/zram memory policy, GPU NUMA topology, AMD/Intel topology safeguards, power-policy daemon conflicts, cgroup `dmem` device-memory registration, core-dump readiness, ConnectX-7 hotplug power state, and GB10 CPPC delivered-frequency samples — none of it mutates the machine.
+
 
 ## ↔️ Value presets and safe ranges
 
