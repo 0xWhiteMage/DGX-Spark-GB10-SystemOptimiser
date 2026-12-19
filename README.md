@@ -71,7 +71,7 @@ Evidence, measurements, exclusions, and source links live in [docs/research.md](
 
 ## 📏 Prove it on your own machine
 
-**No vibes — every change is measured before and after, on your hardware, with your own inference workload.** Give the optimiser one benchmark command and it becomes a testing harness: each optimisation is applied, measured, and the delta is recorded — tokens per second, memory bandwidth, and power behaviour — so you can see exactly which tweaks earned their place and roll back the ones that did not.
+**No vibes — every change is measured before and after, on your hardware, with your own inference workload.** Give the optimiser one benchmark command and it becomes a testing harness: each optimisation is applied, measured, and the delta is recorded — tokens per second, memory bandwidth, and minimum free memory — so you can see exactly which tweaks earned their place and roll back the ones that did not.
 
 - 🔬 **Per-change evidence** — apply measures before/after every target and stores the deltas; `doctor` shows them in plain numbers
 - ⚖️ **Honest by design** — it warns that sequential measurements are noisy rather than overselling causation
