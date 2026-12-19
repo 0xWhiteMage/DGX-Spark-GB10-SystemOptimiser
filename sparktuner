@@ -8427,11 +8427,11 @@ def engine_benchmark_command(engine):
     if engine["id"] == "ollama":
         extractor = "import sys,json;r=json.load(sys.stdin);d=r.get('eval_duration',0);c=r.get('eval_count',0);print(str(round(c/(d/1e9),2))+' tokens/s' if d else '0')"
         body = json.dumps({"model": model, "prompt": prompt, "stream": False, "options": {"num_predict": 128}})
-        return "curl -s http://127.0.0.1:{}/api/generate -d {} | python3 -c '{}'".format(engine["port"], shlex.quote(body), extractor)
+        return "curl -s http://127.0.0.1:{}/api/generate -d {} | python3 -c {}".format(engine["port"], shlex.quote(body), shlex.quote(extractor))
     if engine["id"] == "llama-server":
         extractor = "import sys,json;print(str(round(json.load(sys.stdin).get('timings',{}).get('predicted_per_second',0),2))+' tokens/s')"
         body = json.dumps({"prompt": prompt, "n_predict": 128})
-        return "curl -s http://127.0.0.1:{}/completion -d {} | python3 -c '{}'".format(engine["port"], shlex.quote(body), extractor)
+        return "curl -s http://127.0.0.1:{}/completion -d {} | python3 -c {}".format(engine["port"], shlex.quote(body), shlex.quote(extractor))
     return None
 
 
@@ -11846,6 +11846,7 @@ def tui_loop(stdscr, args, specs, ssh_targets, scan_status=None):
                 running = detect_running_engines()
                 for engine in running:
                     engine["engine"] = True
+                    engine["label"] = engine["label"] + " (running)"
                 harnesses = running + harnesses
                 initial = getattr(args, "benchmark_command", None) or ""
                 if harnesses:

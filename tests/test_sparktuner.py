@@ -990,6 +990,24 @@ class UtilityTests(unittest.TestCase):
         self.assertIsNone(mod.engine_benchmark_command({"id": "vllm", "port": 8000, "models": ["m"]}))
         self.assertIsNone(mod.engine_benchmark_command({"id": "ollama", "port": 11434, "models": []}))
 
+    def test_engine_commands_survive_real_shell_execution(self):
+        import shutil as real_shutil
+        import stat as real_stat
+        with tempfile.TemporaryDirectory() as td:
+            curl = Path(td) / "curl"
+            curl.write_text("#!/bin/sh\nprintf '%s' '{\"eval_count\":100,\"eval_duration\":5000000000,\"timings\":{\"predicted_per_second\":42.5}}'\n")
+            curl.chmod(curl.stat().st_mode | real_stat.S_IXUSR)
+            env = dict(os.environ, PATH=td + os.pathsep + os.environ.get("PATH", ""))
+            cases = (
+                ("ollama", 11434, 20.0),
+                ("llama-server", 8080, 42.5),
+            )
+            for engine_id, port, expected in cases:
+                command = mod.engine_benchmark_command({"id": engine_id, "port": port, "models": ["m"]})
+                completed = subprocess.run(["bash", "-c", command], capture_output=True, text=True, env=env, timeout=15)
+                parsed = mod.parse_explicit_tokens_per_second(completed.stdout)
+                self.assertAlmostEqual(parsed, expected, places=1, msg=f"{engine_id} shell pipeline broken: {completed.stderr[:120]}")
+
     def test_auto_harness_prefers_a_running_engine(self):
         args = types.SimpleNamespace(benchmark_harness="auto", benchmark_command=None, benchmark=False)
         engine = {"id": "ollama", "label": "Ollama", "port": 11434, "models": ["m:1"]}
