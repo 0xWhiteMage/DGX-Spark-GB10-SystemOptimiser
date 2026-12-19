@@ -1571,7 +1571,7 @@ def recommendation_profile(args=None):
         return {
             "label": "Generic Linux",
             "compact": "Auto storage+memmap · no universal preset\nKernel/power evidence is system-specific",
-            "detail": "Only the generic reversible storage baseline is automatic. AMD, Intel, THP, and power-profile choices appear separately as hardware-gated experiments.",
+            "detail": "Only the generic reversible storage and memory-map baselines are automatic. AMD, Intel, THP, and power-profile choices appear separately as hardware-gated experiments.",
         }
     if kind == "apple-silicon":
         return {
@@ -6320,6 +6320,19 @@ WantedBy=multi-user.target
 """
 
 
+def refuse_unmanaged_existing_file(path, dry_run=False):
+    """Refuse to overwrite a pre-existing non-empty file we did not write.
+
+    module configuration, fwupd drop-ins, Docker daemon.json, amdmem, and macgpu
+    already enforce this; sysctl/udev targets must behave consistently.
+    """
+    if dry_run or not path_lexists(path):
+        return
+    existing = require_text_capture(capture_file_original(path)[0], path) or ""
+    if existing.strip() and not managed_by_optimiser(existing):
+        raise SystemExit(f"error: {path} already exists and is not managed by this utility; refusing to overwrite user configuration")
+
+
 def managed_text_file_matches(path, content, mode=0o644):
     try:
         if path.is_symlink() or not path.is_file():
@@ -6410,6 +6423,7 @@ def apply_memory(min_free_mb, watermark, dry_run, state, strict_validation=False
     if originals:
         remember(state, "memory_sysctls", originals)
     remember_file_original(state, MEMORY_SYSCTL)
+    refuse_unmanaged_existing_file(MEMORY_SYSCTL, dry_run)
     desired_conf = memory_sysctl_text(min_free_mb, watermark)
     conf_changed = not managed_text_file_matches(MEMORY_SYSCTL, desired_conf)
     sysctls_changed = any(originals.get(key) != value for key, value in settings.items())
@@ -6459,8 +6473,14 @@ def apply_memmap(dry_run, state):
     desired = str(MEMMAP_CEILING)
     remember(state, "memmap_sysctl", current)
     remember_file_original(state, MEMMAP_SYSCTL)
+    refuse_unmanaged_existing_file(MEMMAP_SYSCTL, dry_run)
     conf_changed = not managed_text_file_matches(MEMMAP_SYSCTL, memmap_sysctl_text())
     runtime_changed = int(float(current)) < MEMMAP_CEILING
+    if int(float(current)) > MEMMAP_CEILING:
+        # Never pin a ceiling below the existing higher value: the sysctl.d file is
+        # applied at boot and would silently lower a deliberately raised ceiling.
+        print(f"skip memmap: {key} is already {current}, above {desired}; leaving it unmanaged")
+        return False
     if not conf_changed and not runtime_changed:
         print(f"skip memmap: {key} already at least {desired} and persistent")
         return False
@@ -7054,6 +7074,7 @@ def apply_storage(kb, device, dry_run, state, strict=False):
         f'ACTION=="add|change", SUBSYSTEM=="block", KERNEL=="{name}", ATTR{{queue/read_ahead_kb}}="{kb}"\n'
     )
     remember_file_original(state, READAHEAD_RULE)
+    refuse_unmanaged_existing_file(READAHEAD_RULE, dry_run)
     conf_changed = not managed_text_file_matches(READAHEAD_RULE, content)
     runtime_changed = current != kb
     if not conf_changed and not runtime_changed:
@@ -11878,6 +11899,9 @@ def tui_detection_splash(stdscr, args, specs, attrs):
         return
     reveal = 0
     total = len(lines)
+    # Reveal pacing starts when the detection lines are ready; anchoring it to the
+    # probe start would fast-forward the staggered reveal whenever probing is slow.
+    lines_ready = time.monotonic()
     dwell_until = None
     while True:
         stdscr.erase()
@@ -11916,7 +11940,7 @@ def tui_detection_splash(stdscr, args, specs, attrs):
             return
         now = time.monotonic()
         if reveal < total:
-            if now - started > 0.35 + reveal * 0.16:
+            if now - lines_ready > 0.35 + reveal * 0.16:
                 reveal += 1
         elif dwell_until is None:
             dwell_until = now + 1.15
@@ -12257,9 +12281,9 @@ def _apply_targets_unlocked(targets, args):
                     result = apply_linux_power(args.dry_run, state, args)
                 elif target == "memory":
                     result = apply_memory(args.min_free_mb, args.watermark, args.dry_run, state, getattr(args, "strict_validation", False))
+                    watchdog_planned = True
                 elif target == "memmap":
                     result = apply_memmap(args.dry_run, state)
-                    watchdog_planned = True
                 elif target == "thp":
                     result = apply_thp(args.dry_run, state, args)
                 elif target == "oom":
@@ -13554,6 +13578,13 @@ def print_linux_ai_guidance():
     memory_policy = linux_memory_policy_summary()
     if memory_policy and hardware_kind() != "linux-generic":
         print("  memory policy: " + memory_policy)
+    map_count_text = sysfs_text(Path("/proc/sys/vm/max_map_count"))
+    map_count = numeric_field(map_count_text or "")
+    if map_count is not None:
+        line = f"  vm.max_map_count: {int(map_count)}"
+        if map_count < MEMMAP_CEILING:
+            line += f" — below the upstream-endorsed {MEMMAP_CEILING} ceiling; the default memmap recommendation raises it at zero cost"
+        print(line)
     print("  memory opportunities:")
     for line in linux_memory_opportunity_lines():
         print("    - " + line)
@@ -13645,6 +13676,7 @@ def print_apple_ai_guidance():
         print("  gpu wired limit: iogpu.wired_limit_mb unavailable on this macOS release")
     else:
         print(f"  gpu wired limit: {wired} MiB" if wired else "  gpu wired limit: automatic macOS default")
+    print("  gpu wired persistence: managed LaunchDaemon installed" if path_lexists(MACGPU_LAUNCHD) else "  gpu wired persistence: none; the limit resets at reboot")
     if mode is not None:
         print("  charger power mode: " + {0: "automatic", 1: "low", 2: "high"}.get(mode, str(mode)))
     print("  headless power: " + mac_headless_status_text(mac_headless_status()))
@@ -14153,9 +14185,6 @@ def clear_completed_undo_originals(state, target):
     elif target == "memory":
         exact.add("memory_sysctls")
         exact.update(file_keys(MEMORY_SYSCTL))
-    elif target == "memmap":
-        exact.add("memmap_sysctl")
-        exact.update(file_keys(MEMMAP_SYSCTL))
         oom_still_applied = (
             "earlyoom_default" in originals
             or file_original_key(MEMORY_WATCHDOG_GUARD_DROPIN) in originals
@@ -14164,6 +14193,9 @@ def clear_completed_undo_originals(state, target):
         if not oom_still_applied:
             exact.add(f"service.{MEMORY_WATCHDOG_UNIT.name}")
             exact.update(file_keys(MEMORY_WATCHDOG, MEMORY_WATCHDOG_UNIT))
+    elif target == "memmap":
+        exact.add("memmap_sysctl")
+        exact.update(file_keys(MEMMAP_SYSCTL))
     elif target == "oom":
         exact.update({"earlyoom_default", "earlyoom_default_meta", "service.earlyoom.service"})
         exact.update(file_keys(EARLYOOM_DEFAULT, MEMORY_WATCHDOG_GUARD_DROPIN))
@@ -14718,14 +14750,17 @@ def _undo_unlocked(args):
                 else:
                     print(f"no recorded memmap apply for {MEMMAP_SYSCTL}; leaving current file unchanged")
                 recorded = originals.get("memmap_sysctl")
-                if recorded is None or numeric_field(recorded) is None or float(recorded) < 0:
+                if recorded is None:
+                    print("no recorded memmap sysctl value; nothing to restore")
+                elif numeric_field(recorded) is None or float(recorded) < 0:
                     raise RuntimeError("invalid recorded memmap sysctl value")
-                desired = str(int(float(recorded)))
-                run_change(["sysctl", "-w", f"vm.max_map_count={desired}"], args.dry_run)
-                if not args.dry_run:
-                    verify = probe(["sysctl", "-n", "vm.max_map_count"])
-                    if verify.returncode or verify.stdout.strip() != desired:
-                        raise RuntimeError(f"memmap undo incomplete: kernel reported {verify.stdout.strip()!r} after restoring {desired}")
+                else:
+                    desired = str(int(float(recorded)))
+                    run_change(["sysctl", "-w", f"vm.max_map_count={desired}"], args.dry_run)
+                    if not args.dry_run:
+                        verify = probe(["sysctl", "-n", "vm.max_map_count"])
+                        if verify.returncode or verify.stdout.strip() != desired:
+                            raise RuntimeError(f"memmap undo incomplete: kernel reported {verify.stdout.strip()!r} after restoring {desired}")
             elif target == "oom":
                 oom_recorded = (
                     "earlyoom_default" in originals

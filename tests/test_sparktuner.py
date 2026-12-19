@@ -460,6 +460,114 @@ class UtilityTests(unittest.TestCase):
         self.assertNotIn("MTL_DEBUG_LAYER", clean.getvalue())
 
 
+    def test_memmap_apply_refuses_user_owned_sysctl_conf(self):
+        state = {}
+        original_lexists = mod.path_lexists
+        original_capture = mod.capture_file_original
+
+        def fake_lexists(path):
+            return True if str(path) == str(mod.MEMMAP_SYSCTL) else original_lexists(path)
+
+        def fake_capture(path):
+            if str(path) == str(mod.MEMMAP_SYSCTL):
+                return ("vm.max_map_count=999999\n", None)
+            return original_capture(path)
+
+        with mock.patch.object(mod, "probe", return_value=subprocess.CompletedProcess(["sysctl"], 0, "65530\n", "")), mock.patch.object(mod, "path_lexists", fake_lexists), mock.patch.object(mod, "capture_file_original", fake_capture), mock.patch.object(mod, "remember_file_original"), self.assertRaisesRegex(SystemExit, "refusing to overwrite"):
+            mod.apply_memmap(False, state)
+
+    def test_memory_apply_refuses_user_owned_sysctl_conf(self):
+        state = {}
+
+        def fake_probe(command, **kwargs):
+            return subprocess.CompletedProcess(command, 0, "1024\n", "")
+
+        original_lexists = mod.path_lexists
+        original_capture = mod.capture_file_original
+
+        def fake_lexists(path):
+            return True if str(path) == str(mod.MEMORY_SYSCTL) else original_lexists(path)
+
+        def fake_capture(path):
+            if str(path) == str(mod.MEMORY_SYSCTL):
+                return ("vm.min_free_kbytes=1\n", None)
+            return original_capture(path)
+
+        with mock.patch.object(mod, "probe", fake_probe), mock.patch.object(mod, "path_lexists", fake_lexists), mock.patch.object(mod, "capture_file_original", fake_capture), mock.patch.object(mod, "remember_file_original"), mock.patch.object(mod, "memory_watermark_estimate", return_value=None), self.assertRaisesRegex(SystemExit, "refusing to overwrite"):
+            mod.apply_memory(512, 100, False, state)
+
+    def test_memory_apply_allows_utility_managed_sysctl_conf(self):
+        state = {}
+        written = []
+
+        def fake_probe(command, **kwargs):
+            return subprocess.CompletedProcess(command, 0, "1024\n", "")
+
+        original_lexists = mod.path_lexists
+        original_capture = mod.capture_file_original
+
+        def fake_lexists(path):
+            return True if str(path) == str(mod.MEMORY_SYSCTL) else original_lexists(path)
+
+        def fake_capture(path):
+            if str(path) == str(mod.MEMORY_SYSCTL):
+                return ("# Managed by systemoptimiser. Remove with: systemoptimiser undo memory\nvm.min_free_kbytes=1\n", None)
+            return original_capture(path)
+
+        sysctls = {"vm.min_free_kbytes": "1024", "vm.watermark_scale_factor": "1024", "vm.watermark_boost_factor": "1024"}
+
+        def tracking_probe(command, **kwargs):
+            if command[:2] == ["sysctl", "-n"]:
+                return subprocess.CompletedProcess(command, 0, sysctls.get(command[2], "1024") + "\n", "")
+            return subprocess.CompletedProcess(command, 0, "1024\n", "")
+
+        def fake_run(command, dry, **kwargs):
+            if command[:2] == ["sysctl", "-w"]:
+                key, _, value = command[2].partition("=")
+                sysctls[key] = value
+
+        with mock.patch.object(mod, "probe", tracking_probe), mock.patch.object(mod, "path_lexists", fake_lexists), mock.patch.object(mod, "capture_file_original", fake_capture), mock.patch.object(mod, "remember_file_original"), mock.patch.object(mod, "write_change", side_effect=lambda path, content, dry: written.append(str(path))), mock.patch.object(mod, "run_change", side_effect=fake_run), mock.patch.object(mod, "memory_watermark_estimate", return_value=None), mock.patch.object(mod, "apply_memory_watchdog"), contextlib.redirect_stdout(io.StringIO()):
+            mod.apply_memory(512, 100, False, state)
+        self.assertEqual(written, [str(mod.MEMORY_SYSCTL)])
+
+
+    def test_memmap_undo_cleanup_does_not_discard_watchdog_state(self):
+        state = {
+            "originals": {
+                "memmap_sysctl": "65530",
+                "service.dgxgb10-memory-watchdog.service": {"active": True},
+            },
+            "applied_targets": ["memory", "memmap"],
+        }
+        mod.clear_completed_undo_originals(state, "memmap")
+        self.assertNotIn("memmap_sysctl", state["originals"])
+        self.assertIn("service.dgxgb10-memory-watchdog.service", state["originals"])
+
+    def test_memory_undo_cleanup_clears_watchdog_state_when_oom_absent(self):
+        state = {
+            "originals": {
+                "memory_sysctls": {"vm.min_free_kbytes": "1024"},
+                "service.dgxgb10-memory-watchdog.service": {"active": True},
+            },
+            "applied_targets": ["memory"],
+        }
+        mod.clear_completed_undo_originals(state, "memory")
+        self.assertNotIn("service.dgxgb10-memory-watchdog.service", state["originals"])
+
+    def test_memmap_apply_never_pins_below_higher_existing_value(self):
+        state = {"originals": {}}
+        written = []
+
+        def fake_probe(command, **kwargs):
+            return subprocess.CompletedProcess(command, 0, "2097152\n", "")
+
+        with mock.patch.object(mod, "probe", side_effect=fake_probe), mock.patch.object(mod, "remember_file_original"), mock.patch.object(mod, "write_change", side_effect=lambda path, content, dry: written.append(str(path))), mock.patch.object(mod, "run_change") as run, mock.patch.object(mod, "managed_text_file_matches", return_value=False), contextlib.redirect_stdout(io.StringIO()) as buf:
+            changed = mod.apply_memmap(False, state)
+        self.assertFalse(changed)
+        self.assertEqual(written, [])
+        run.assert_not_called()
+        self.assertIn("above", buf.getvalue())
+
     def test_memmap_apply_writes_ceiling_and_records_original(self):
         state = {}
         calls = []
