@@ -905,6 +905,26 @@ class UtilityTests(unittest.TestCase):
         undo.assert_not_called()
         self.assertNotIn("auto-rollback", output.getvalue())
 
+    def test_auto_rollback_does_not_revert_when_tokens_not_measured(self):
+        args = self.wizard_args(dry_run=False, benchmark=True, rollback_unproven=1.0)
+        before = {"memory_copy": {"copy_mib_s": 100.0, "ok": True}, "inference": {}, "telemetry": {}}
+        after = {"memory_copy": {"copy_mib_s": 50.0, "ok": True}, "inference": {}, "telemetry": {}}
+        measurements = iter([before, after])
+        with mock.patch.object(mod, "validate_targets_for_platform"), mock.patch.object(mod, "validate_experiment_values"), mock.patch.object(mod, "print_preflight"), mock.patch.object(mod, "load_state", return_value={}), mock.patch.object(mod, "save_state"), mock.patch.object(mod, "validate_benchmark_options"), mock.patch.object(mod, "save_benchmark_report"), mock.patch.object(mod, "execute_benchmark", side_effect=lambda a: next(measurements)), mock.patch.object(mod, "apply_storage", return_value=True), mock.patch.object(mod, "_undo_unlocked") as undo, contextlib.redirect_stdout(io.StringIO()):
+            mod._apply_targets_unlocked(["storage"], args)
+        undo.assert_not_called()
+
+    def test_auto_rollback_reports_ssh_targets_without_reverting(self):
+        args = self.wizard_args(dry_run=False, benchmark=True, benchmark_command="echo 1", rollback_unproven=1.0, host="peer")
+        before = {"memory_copy": {"copy_mib_s": 100.0, "ok": True}, "inference": {"tokens_per_second": 10.0}, "telemetry": {}}
+        after = {"memory_copy": {"copy_mib_s": 100.0, "ok": True}, "inference": {"tokens_per_second": 5.0}, "telemetry": {}}
+        measurements = iter([before, after])
+        output = io.StringIO()
+        with mock.patch.object(mod, "validate_targets_for_platform"), mock.patch.object(mod, "validate_experiment_values"), mock.patch.object(mod, "print_preflight"), mock.patch.object(mod, "load_state", return_value={}), mock.patch.object(mod, "save_state"), mock.patch.object(mod, "validate_benchmark_options"), mock.patch.object(mod, "save_benchmark_report"), mock.patch.object(mod, "execute_benchmark", side_effect=lambda a: next(measurements)), mock.patch.object(mod, "apply_storage", return_value=True), mock.patch.object(mod, "_undo_unlocked") as undo, contextlib.redirect_stdout(output):
+            mod._apply_targets_unlocked(["storage"], args)
+        undo.assert_not_called()
+        self.assertIn("not rolled back automatically", output.getvalue())
+
     def test_remote_benchmark_report_continues_instead_of_replacing_prior_targets(self):
         with tempfile.TemporaryDirectory() as td:
             path = Path(td) / "benchmarks.json"
