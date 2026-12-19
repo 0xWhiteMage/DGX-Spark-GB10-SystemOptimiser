@@ -1,5 +1,7 @@
 # Research notes: DGX Spark / GB10 system tuning
 
+> v0.4 generalises the utility beyond GB10. RTX/local-AI hardware capability, power/clock evidence, advisory-only decisions, and non-automation exclusions are documented separately in [v0.4-local-ai-evidence.md](v0.4-local-ai-evidence.md).
+
 Research date: 2026-12-09
 
 These notes explain why the utility makes each choice. Evidence is separated into:
@@ -18,7 +20,7 @@ None of this is a substitute for NVIDIA support or OEM guidance.
 | CPU clock ceiling | Community measurements and GB10 P/E-core topology | Default P-core cap 3000 MHz with `schedutil`; E-cores untouched; `uncapped`/`reset` restore paths | CPU-heavy work can slow; below 2808 MHz hot threads can migrate to E-cores |
 | GPU clock ceiling | Multiple independent community measurements | Default cap 2200 MHz, persistent across boot; `uncapped`/`reset` restore paths | Costs some compute-bound prefill; use 1800-2000 MHz for maximum efficiency or `uncapped` for maximum throughput |
 | Unified-memory pressure | NVIDIA confirms UMA architecture; community shows accounting gaps | Conservative memory watermarks, watermark boost disabled, a non-lethal pressure/fragmentation watchdog, and an optional guarded OOM target with configurable earlyoom backstop | Watermarks reserve memory; kernel/RSS victim selection can still be wrong for NVIDIA driver allocations; watchdog kill mode is optional and hardware-validation-dependent; compaction can briefly stall |
-| Model-load storage behavior | Multiple community benchmarks | Raise read-ahead on the root disk | Read-ahead does not fix slow mmap fault behavior; model disk may not be the root disk |
+| Model-load storage behaviour | Multiple community benchmarks | Raise read-ahead on the root disk | Read-ahead does not fix slow mmap fault behaviour; model disk may not be the root disk |
 | Display memory reservation | NVIDIA UEFI documentation plus production-cluster measurements | Request 0.5 GB for headless setup or Auto when keeping the desktop | Applies only at next boot; older firmware may ignore it |
 | Headless boot | Community measurements, low technical risk when desired | Explicit interactive/TUI choice using `multi-user.target` | Do not purge desktop packages; display access will not return until the target is changed back |
 | Idle services | Community operational experience | Conservative service modes, with dashboard as an explicit choice | DGX Dashboard is NVIDIA's preferred update interface |
@@ -27,7 +29,7 @@ None of this is a substitute for NVIDIA support or OEM guidance.
 | Networking | Cluster measurements favour MTU/rail correctness over generic sysctls | Read-only ConnectX-7 MTU/rail diagnostics | No automatic network mutation because remote lockout risk is high |
 | Wi-Fi/persistence | Community operational tuning | Explicit small opt-in targets | Small idle cost/behaviour change; not part of baseline |
 | kdump/crashkernel | Community measurement of reserved memory | Explicit memory-over-crash-diagnostics target | Reboot required; kernel crash dumps are sacrificed |
-| CLI/TUI behavior | Established CLI guidelines | Interactive TUI by default, plain-prompt fallback, complete noninteractive flags | Prompts are never the only way to automate a decision |
+| CLI/TUI behaviour | Established CLI guidelines | Interactive TUI by default, plain-prompt fallback, complete noninteractive flags | Prompts are never the only way to automate a decision |
 
 ## 1. EFI RTC writes and the GB10 clock latch
 
@@ -118,7 +120,7 @@ The project default follows the maintainer's recommended balance of throughput, 
 | Stock | 90 °C | 63.1 W | 73.3 tok/s | 17.96 s |
 | 2200 MHz cap | 78 °C | 40.1 W | 72.5 tok/s | 18.66 s |
 
-In that test, decode was memory-bandwidth-bound and changed little, while compute-bound prefill became about 4% slower. A broader community synthesis found similar results: 2100-2200 MHz often removes most thermal throttling and reduces power substantially, with small single-stream decode cost but measurable prefill/compute cost. A newer NVIDIA forum optimization thread reports that 1800 MHz is the top of the GPU energy sweet spot: decode remains near stock in memory-bandwidth-bound serving, while wall power and watt-hours per token improve further. Because compute-bound prefill still scales with clock, the utility treats 1800-2000 MHz as maximum-efficiency options rather than the default; operators optimizing diffusion, video, long-context prefill, or other compute-heavy work can tune upward, use `uncapped`, or benchmark their own workload.
+In that test, decode was memory-bandwidth-bound and changed little, while compute-bound prefill became about 4% slower. A broader community synthesis found similar results: 2100-2200 MHz often removes most thermal throttling and reduces power substantially, with small single-stream decode cost but measurable prefill/compute cost. A newer NVIDIA forum optimisation thread reports that 1800 MHz is the top of the GPU energy sweet spot: decode remains near stock in memory-bandwidth-bound serving, while wall power and watt-hours per token improve further. Because compute-bound prefill still scales with clock, the utility treats 1800-2000 MHz as maximum-efficiency options rather than the default; operators optimising diffusion, video, long-context prefill, or other compute-heavy work can tune upward, use `uncapped`, or benchmark their own workload.
 
 Important context:
 
@@ -179,7 +181,7 @@ The `gb10-hardening` project uses this conservative estimate:
 TrueAvailable = MemAvailable - KReclaimable + SReclaimable
 ```
 
-The utility displays that estimate in `sparktuner status`. It is a heuristic, not a kernel ABI or NVIDIA-supported memory measurement.
+The utility displays that estimate in `systemoptimiser status`. It is a heuristic, not a kernel ABI or NVIDIA-supported memory measurement.
 
 ### Memory watermarks
 
@@ -208,7 +210,7 @@ uses upstream earlyoom's two-stage syntax: SIGTERM at 5% available memory, SIGKI
 The utility now separates two roles:
 
 1. **Memory watchdog:** installed by `memory`, non-lethal by default. It watches `MemAvailable`, `MemFree`, the conservative GB10 estimate, PSI memory pressure, allocation rate, swap-drain rate, and order-10 fragmentation. Under pressure it first uses root cgroup `memory.reclaim` with `swappiness=0` to evict file cache without swapping, compacts only when fragmentation gates are safe, and logs the victim it would select.
-2. **Optional guarded OOM target:** `sparktuner apply oom` enables watchdog kill mode and installs earlyoom as a secondary conventional-memory backstop. The default backstop is swap-aware and uses absolute thresholds (3 GiB TERM / 1.5 GiB KILL) rather than fixed percentages. Expert `--oom-policy ram-only` restores the swap-ignoring trigger shape, but remains explicitly experimental.
+2. **Optional guarded OOM target:** `systemoptimiser apply oom` enables watchdog kill mode and installs earlyoom as a secondary conventional-memory backstop. The default backstop is swap-aware and uses absolute thresholds (3 GiB TERM / 1.5 GiB KILL) rather than fixed percentages. Expert `--oom-policy ram-only` restores the swap-ignoring trigger shape, but remains explicitly experimental.
 
 earlyoom is configured with workload `--prefer` and critical-service `--avoid` regexes. Those patterns matter, but they are not a complete fix on Ubuntu 24.04: earlyoom 1.7 lacks upstream's newer `--ignore` and cannot understand NVIDIA UMA ownership. The utility therefore treats earlyoom as a fallback for ordinary processes, not the primary UMA guard. `--oom-prefer`, `--oom-avoid`, `--oom-term-mib`, `--oom-kill-mib`, optional `--oom-kill-group`, and the watchdog `--memguard-soft-gib`/`--memguard-hard-gib` floors are exposed because workload names, headroom, and blast radius are machine-specific.
 
@@ -289,7 +291,7 @@ Three experimental hardware workarounds are explicit targets, not part of the de
 
 The display target refuses to write EFI variables when neither NvidiaDispFrm request nor status variables are exposed. The headless target warns or refuses when a loaded fan-control module has no active fan daemon, because headless boot must not create an unmanaged thermal path.
 
-`sparktuner cluster` implements the cross-Spark idea conservatively: it detects trusted GB10 SSH peers from SSH config/known_hosts, requires existing key/agent trust, never accepts new host keys during discovery, and applies only an explicit target plan sequentially through temporary remote payloads. `--hosts` adds explicit comma-separated targets, `--include-local` can make the controller Spark the first target, and `--ssh-via` uses standard OpenSSH ProxyJump when peers are reachable only through one bastion Spark. Every target is probed and green-lit before any mutation, including passwordless sudo when the selected UI/noninteractive path cannot answer sudo prompts. It is not a cluster orchestrator, does not scan arbitrary networks, does not install the utility permanently on peers or the relay, and stops after the first host failure.
+`systemoptimiser cluster` implements the cross-Spark idea conservatively: it detects trusted GB10 SSH peers from SSH config/known_hosts, requires existing key/agent trust, never accepts new host keys during discovery, and applies only an explicit target plan sequentially through temporary remote payloads. `--hosts` adds explicit comma-separated targets, `--include-local` can make the controller Spark the first target, and `--ssh-via` uses standard OpenSSH ProxyJump when peers are reachable only through one bastion Spark. Every target is probed and green-lit before any mutation, including passwordless sudo when the selected UI/noninteractive path cannot answer sudo prompts. It is not a cluster orchestrator, does not scan arbitrary networks, does not install the utility permanently on peers or the relay, and stops after the first host failure.
 
 ## 5. Display Reserved Memory Auto mode
 
@@ -324,9 +326,9 @@ Caveats:
 - The disk containing `/` is not necessarily the disk containing model files. Use `lsblk` and pass `--disk`.
 - The correct value depends on queue depth, filesystem layout, compression, encryption, and whether the model loader uses mmap.
 
-### mmap behavior is a separate issue
+### mmap behaviour is a separate issue
 
-Community benchmarks show very poor mmap-mediated model-load behavior on some GB10 kernel/software combinations. One widely referenced report measured approximately:
+Community benchmarks show very poor mmap-mediated model-load behaviour on some GB10 kernel/software combinations. One widely referenced report measured approximately:
 
 | Loader/kernel | mmap | no-mmap / eager |
 | --- | ---: | ---: |
@@ -376,7 +378,7 @@ DGX Dashboard is a separate interactive/TUI choice because NVIDIA explicitly rec
 
 Other services mentioned in community debloat lists—packagekit, telemetry, udisks2, PipeWire, multipathd, and rsyslog—are intentionally not in any built-in mode. Some are D-Bus activated, some have update, boot/storage, logging, or support implications, PipeWire is per-user, and masking units is more intrusive than disabling them. Advanced users can make that decision explicitly after checking their own use of printing, local discovery, crash reporting, audio, removable media, multipath storage, firmware metadata, and system logs.
 
-Firmware and OTA updates may re-enable services. Re-run `sparktuner status` or the desired `apply` command after major updates.
+Firmware and OTA updates may re-enable services. Re-run `systemoptimiser status` or the desired `apply` command after major updates.
 
 Sources:
 
@@ -387,7 +389,7 @@ Sources:
 
 ## 8. Optional runtime hardening and network diagnostics
 
-These targets are deliberately outside `setup` and the low-impact baseline. They are applied only when named explicitly, for example `sudo sparktuner apply docker persistence wifi`.
+These targets are deliberately outside `setup` and the low-impact baseline. They are applied only when named explicitly, for example `sudo systemoptimiser apply docker persistence wifi`.
 
 ### Docker runtime hardening
 
@@ -425,7 +427,7 @@ Changing MTU, netplan, routes, or rail subnets automatically can lock out SSH us
 
 Newer adjacent evidence is intentionally not turned into automatic boot or driver policy. Christopher Owen's multi-node networking repository reports kernel `7.0.0-1019-nvidia` with `kho=off` as a prerequisite because `ibv_reg_mr` otherwise failed with ENOMEM under memory pressure in its test architecture. A separate production recipe reports avoiding the `610.43.02`/`7.0.0-1019-nvidia` combination and instead using `580.178.04`/`7.0.0-1025-nvidia`. Those statements are not necessarily contradictory — they concern different kernel handover, driver, topology, and workload combinations — but they are not a safe universal rule. `doctor` therefore surfaces a narrowly scoped validation note only when the machine is on the named 1019 kernel and RDMA devices exist; it never edits kernel command lines, installs kernels, or upgrades drivers.
 
-`sparktuner` also classifies passive evidence as `standalone-or-unlinked`, `switchless-likely`, `switchless-possible`, `switched-likely`, or `unknown`. The heuristic uses link state, neighbour count, and point-to-point-sized subnets; it is deliberately conservative because a quiet switch can look like a direct cable. The result is surfaced in preflight and diagnostics, but it does not automatically rewrite MTU, routes, or netplan.
+`systemoptimiser` also classifies passive evidence as `standalone-or-unlinked`, `switchless-likely`, `switchless-possible`, `switched-likely`, or `unknown`. The heuristic uses link state, neighbour count, and point-to-point-sized subnets; it is deliberately conservative because a quiet switch can look like a direct cable. The result is surfaced in preflight and diagnostics, but it does not automatically rewrite MTU, routes, or netplan.
 
 Sources:
 
@@ -469,7 +471,7 @@ As of the release notes checked during this research, NVIDIA listed these curren
 
 Those versions apply to DGX Spark Founders Edition; NVIDIA explicitly warns that partner GB10 systems may not receive updates at the same time. Do not assume an ASUS, Dell, Lenovo, or other GB10 machine uses the same cadence or payload.
 
-The utility keeps fwupd installed and exposes `fwupdmgr refresh` and `fwupdmgr upgrade` through `sudo sparktuner firmware`. It does not include firmware in `all`, because "apply every tuning" should not silently perform a firmware update.
+The utility keeps fwupd installed and exposes `fwupdmgr refresh` and `fwupdmgr upgrade` through `sudo systemoptimiser firmware`. It does not include firmware in `all`, because "apply every tuning" should not silently perform a firmware update.
 
 Sources:
 
@@ -495,11 +497,11 @@ The `gb10-hardening` work suggests protecting critical login/service infrastruct
 
 ### Masking update-related services
 
-Masking packagekit, fwupd, telemetry, or udisks2 can reduce background activity but also changes update and support behavior. Masking is stronger than disabling and easier to forget. The conservative utility does not do it.
+Masking packagekit, fwupd, telemetry, or udisks2 can reduce background activity but also changes update and support behaviour. Masking is stronger than disabling and easier to forget. The conservative utility does not do it.
 
 ### Zswap/zram/swap/page-cluster design
 
-Swap behavior on a UMA GPU box is complicated. More swap can delay failure but increase thrashing; too little can make allocation failure sharper. Chiron Courseworks' swap-tuning project proposes a coherent experimental design: persistent 48 GiB swap, `vm.page-cluster=0` to avoid one-page-at-a-time readahead, zswap enabled with zstd and a small bounded pool, and cgroup `memory.reclaim` using `swappiness=max` for user-session anonymous memory. It is useful evidence that the community is converging on controlled reclaim rather than blind cache dropping, but it remains a single-project configuration with workload and latency trade-offs. NVIDIA has not published recommended values.
+Swap behaviour on a UMA GPU box is complicated. More swap can delay failure but increase thrashing; too little can make allocation failure sharper. Chiron Courseworks' swap-tuning project proposes a coherent experimental design: persistent 48 GiB swap, `vm.page-cluster=0` to avoid one-page-at-a-time readahead, zswap enabled with zstd and a small bounded pool, and cgroup `memory.reclaim` using `swappiness=max` for user-session anonymous memory. It is useful evidence that the community is converging on controlled reclaim rather than blind cache dropping, but it remains a single-project configuration with workload and latency trade-offs. NVIDIA has not published recommended values.
 
 The utility exposes current swappiness, page-cluster, swap, and zswap state as read-only diagnostics. It does not resize swap, change page-cluster, redesign zswap, or apply user-cgroup reclaim policy automatically. Those are promising experimental/fleet-policy candidates, not universal one-click defaults.
 
@@ -520,11 +522,11 @@ CPU isolation and IRQ affinity evidence conflicts: one guide favours keeping OS/
 The interface follows these practical rules from established CLI guidance:
 
 - Human-first defaults: common recommendations are preselected, but consequential choices state the trade-off before application.
-- Prompt only for real choices: low-impact `time` and `storage` are baseline; clock caps, memory policy, EFI display memory, headless boot, services, and dashboard behavior are explicit. Experimental techniques are progressively disclosed behind a separate clearly labelled menu instead of being mixed into stable recommendations.
+- Prompt only for real choices: low-impact `time` and `storage` are baseline; clock caps, memory policy, EFI display memory, headless boot, services, and dashboard behaviour are explicit. Experimental techniques are progressively disclosed behind a separate clearly labelled menu instead of being mixed into stable recommendations.
 - Never require prompting: `--yes`, `--skip`, `--keep-desktop`, `--keep-dashboard`, and the tuning value flags provide a complete noninteractive path.
 - Detect interactivity: the TUI is used only when stdin/stdout are terminals; small terminals fall back to plain yes/no prompts; non-TTY use fails safely unless `--yes` is supplied. Application progress stays inside the TUI with indeterminate braille spinners, semantic step states, current cluster-host context, and bounded live output rather than dropping the user into raw command output.
 - Make the irreversible point explicit: Enter opens a review of exact target hosts, selected steps, and principal warnings before mutation. During apply, the footer explains that Ctrl+C stops after the current step and invokes rollback handling.
-- Avoid startup friction: trusted SSH peer discovery runs in the background, target-entry mistakes produce visible notices rather than silent failure, `?` opens key help, and bare `sparktuner` opens the same guided setup as `sparktuner setup`.
+- Avoid startup friction: trusted SSH peer discovery runs in the background, target-entry mistakes produce visible notices rather than silent failure, `?` opens key help, and bare `systemoptimiser` opens the same guided setup as `systemoptimiser setup`.
 - Plain output remains useful: colour is optional and honours `NO_COLOR`; the underlying commands are simple, stable verbs (`setup`, `apply`, `status`, `undo`, `clean`, `firmware`).
 
 Sources:
@@ -540,7 +542,7 @@ Sources:
 After applying the selected setup on a real GB10 machine:
 
 ```bash
-sparktuner status
+systemoptimiser status
 chronyc tracking
 nvidia-smi
 systemctl status dgxgb10-gpu.service --no-pager
