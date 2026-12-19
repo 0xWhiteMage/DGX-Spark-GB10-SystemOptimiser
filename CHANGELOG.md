@@ -187,6 +187,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Changed
 
+- **Guided-interface redesign**: the splash is now the whitemage face alone with progressive detection lines, and the main menu drops the art entirely in favour of a single scannable recommendation column with full-width rows. The detail section sits below a divider as a two-column panel — classification (Class/Why/Benefit) left, impact (Effect/Trade-off) right — with blank-row separation between entries, adaptive wrap clamping so nothing can overflow into the footer at any terminal height, and a graceful single-column fallback on compact terminals. Effect descriptions are rewritten in consistent plain language ("Applies immediately; persists across reboots") with exact managed file paths moved to the review screen where pre-mutation audit detail belongs, and capitalisation is standardised across the guided screens.
+- **Standard measurement prompt**: harness measurements now use one fixed composite prompt exercising maths, coding, and prose in a single generation — no user prompting needed — with engine token budgets raised so the prose section is not truncated.
 - v0.4 branding/versioning now identifies the utility as Local AI System Optimiser `0.4`; internal compatibility names and rollback-state paths remain unchanged so existing v0.2/v0.3 installations continue to work.
 - PCIe NVIDIA stable choices hide GB10 dashboard/display/memory concepts; the TUI baseline line, fallback wizard, target validation, and experimental menu adapt to the detected platform.
 - PCIe clock tuning accepts a broader 300–4000 MHz validation range and offers broader TUI presets, while GB10 keeps the 1800–3003 MHz bounds and 2200 MHz maintainer-directed default.
