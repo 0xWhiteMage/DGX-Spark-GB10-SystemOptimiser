@@ -5101,6 +5101,9 @@ yes
         self.assertFalse(tui_specs["dashboard"]["enabled"])
 
     def test_plain_wizard_asks_headless_before_display_memory(self):
+        display_patch = mock.patch.object(mod, "display_supported", return_value=True)
+        display_patch.start()
+        self.addCleanup(display_patch.stop)
         args = self.wizard_args(remote_hardware_kind="gb10", display="0.5")
         keys = [spec["key"] for spec in mod.choice_specs(args)]
         self.assertLess(keys.index("headless"), keys.index("display"))
@@ -5463,7 +5466,50 @@ yes
         self.assertEqual((args.min_free_mb, args.watermark), (512, 100))
         self.assertIn("invalid value", output.getvalue())
 
+    def test_tui_footer_labels_space_toggle(self):
+        self.assertIn("Space Toggle", mod.tui_footer(110))
+        self.assertIn("Space Toggle", mod.tui_footer(100))
+        self.assertLessEqual(len(mod.tui_footer(100)), 100)
+
+    def test_review_wrap_hanging_indents_continuations(self):
+        lines = mod.review_wrap_hanging("• alpha beta gamma delta epsilon zeta", 18)
+        self.assertGreater(len(lines), 1)
+        self.assertTrue(lines[1].startswith("  "))
+        self.assertFalse(lines[0].startswith("  "))
+
+    def test_display_row_hidden_when_firmware_lacks_efi_variables(self):
+        args = self.wizard_args()
+        with mock.patch.object(mod, "display_supported", return_value=False):
+            keys = [spec["key"] for spec in mod.choice_specs(args)]
+        self.assertNotIn("display", keys)
+
+    def test_display_row_present_when_firmware_exposes_efi_variables(self):
+        args = self.wizard_args()
+        with mock.patch.object(mod, "display_supported", return_value=True):
+            keys = [spec["key"] for spec in mod.choice_specs(args)]
+        self.assertIn("display", keys)
+
+    def test_detection_probe_lines_report_platform_and_tailoring(self):
+        args = self.wizard_args()
+        with mock.patch.object(mod, "display_supported", return_value=True):
+            specs = mod.tui_choice_specs(args, set())
+            lines = mod.detection_probe_lines(args, specs)
+        self.assertTrue(any("GB10" in line for line in lines))
+        self.assertTrue(any("tailored to this machine" in line for line in lines))
+        self.assertFalse(any(line.startswith(" ") for line in lines))
+
+    def test_detection_probe_lines_generic_linux_without_vendor_gpu(self):
+        args = self.wizard_args(remote_hardware_kind="linux-generic")
+        with mock.patch.object(mod, "amd_gpu_inventory", return_value=[]), mock.patch.object(mod, "intel_gpu_inventory", return_value=[]):
+            specs = mod.tui_choice_specs(args, set())
+            lines = mod.detection_probe_lines(args, specs)
+        self.assertTrue(any("generic Linux" in line for line in lines))
+        self.assertTrue(any("no vendor GPU tuning interface" in line for line in lines))
+
     def test_interactive_defaults_select_full_setup(self):
+        display_patch = mock.patch.object(mod, "display_supported", return_value=True)
+        display_patch.start()
+        self.addCleanup(display_patch.stop)
         args = self.wizard_args()
         output = io.StringIO()
         with mock.patch("builtins.input", side_effect=lambda prompt="": "y" if "Apply this setup now?" in prompt else ""), contextlib.redirect_stdout(output):
@@ -5531,6 +5577,9 @@ yes
         self.assertIsNone(args.benchmark_command)
 
     def test_interactive_can_explicitly_enable_oom(self):
+        display_patch = mock.patch.object(mod, "display_supported", return_value=True)
+        display_patch.start()
+        self.addCleanup(display_patch.stop)
         args = self.wizard_args()
 
         def answer(prompt=""):
@@ -5657,7 +5706,7 @@ yes
     def test_target_switch_disables_confirmed_experiments_until_reselected(self):
         class Screen:
             def __init__(self):
-                self.keys = iter([ord("x"), ord("t"), ord("x"), ord("q")])
+                self.keys = iter([ord("x"), ord("t"), ord("x"), ord("q"), ord("q")])
 
             def erase(self):
                 pass
@@ -5703,7 +5752,7 @@ yes
 
         class Screen:
             def __init__(self):
-                self.keys = iter([curses.KEY_DOWN, curses.KEY_DOWN, curses.KEY_DOWN, curses.KEY_DOWN, ord(" "), ord("t"), ord("t"), ord("\n"), ord("q")])
+                self.keys = iter([curses.KEY_DOWN, curses.KEY_DOWN, curses.KEY_DOWN, curses.KEY_DOWN, ord(" "), ord("t"), ord("t"), ord("\n"), ord("q"), ord("q")])
 
             def erase(self):
                 pass
@@ -6558,6 +6607,9 @@ yes
         self.assertEqual(args.display, "0.5")
 
     def test_tui_display_spec_refreshes_after_headless_changes_default(self):
+        display_patch = mock.patch.object(mod, "display_supported", return_value=True)
+        display_patch.start()
+        self.addCleanup(display_patch.stop)
         args = self.wizard_args(display="0.5", display_explicit=False, display_touched=False)
         specs = mod.tui_choice_specs(args, set())
         args.display = "auto"

@@ -9324,6 +9324,10 @@ def choice_specs(args):
     ]
     specs = [spec for spec in specs if spec["key"] != "wifi" or wifi_tuning_available(args)]
     kind = planned_hardware_kind(args)
+    if kind == "gb10" and not getattr(args, "host", None) and not display_supported():
+        # Firmware without NvidiaDispFrm variables cannot apply the reservation at all;
+        # offering the row would be noise. doctor still reports the absence explicitly.
+        specs = [spec for spec in specs if spec["key"] != "display"]
     if kind == "nvidia-pcie":
         pcie_specs = [
             {
@@ -9860,7 +9864,12 @@ def interactive_setup(args):
     if args.keep_desktop:
         skipped.add("headless")
     wizard_intro(args)
+    for line in detection_probe_lines(args, tui_choice_specs(args, skipped)):
+        print("  detected: " + line)
     configure_interactive_target(args)
+    if getattr(args, "host", None):
+        for line in detection_probe_lines(args, tui_choice_specs(args, skipped)):
+            print("  detected: " + line)
     wizard_target_line(args)
     baseline_available = bool(baseline_choice_keys(args) - skipped)
     normal_available = any(spec["key"] not in skipped for spec in choice_specs(args))
@@ -10120,8 +10129,10 @@ def recommendation_row_widths(right_width, natural_title_width):
 
 
 def tui_footer(width):
+    if width >= 104:
+        return "↑↓ Move · ←→ Tune · Space Toggle · X Exp · I Host · C Cluster · B Bench · P Sudo · Enter Review · ? Help"
     if width >= 100:
-        return "↑↓ Move · ←→ Tune · Space · X Exp · I Host · C Cluster · B Bench · P Sudo · Enter Review · ? Help"
+        return "↑↓ · ←→ · Space Toggle · X Exp · I Host · C Cluster · B Bench · P Sudo · Enter Review · ? Help"
     return "↑↓←→ Space · X Exp · I Host · C Cluster · B Bench · P Sudo · Enter · ? Help"
 
 
@@ -10732,6 +10743,11 @@ def review_wrap(text, width):
     return textwrap.wrap(str(text), width=max(12, width), break_long_words=False, break_on_hyphens=False) or [""]
 
 
+def review_wrap_hanging(text, width):
+    """Bullet wrap whose continuation lines are indented under the text rather than the bullet."""
+    return textwrap.wrap(str(text), width=max(12, width), break_long_words=False, break_on_hyphens=False, subsequent_indent="  ") or [""]
+
+
 def tui_confirm_apply(stdscr, args, targets, ssh_targets, scan_status=None):
     import curses
 
@@ -10794,7 +10810,7 @@ def tui_confirm_apply(stdscr, args, targets, ssh_targets, scan_status=None):
         add("", attrs["muted"])
         add("Steps", attrs["accent"] | attrs["bold"])
         for target in targets:
-            for line in review_wrap("• " + review_step_detail(target, args), content_width - 4):
+            for line in review_wrap_hanging("• " + review_step_detail(target, args), content_width - 4):
                 add(line, attrs["primary"], 2)
 
         warnings = review_messages(targets, args, cluster_mode=cluster_mode)
@@ -10802,7 +10818,7 @@ def tui_confirm_apply(stdscr, args, targets, ssh_targets, scan_status=None):
             add("", attrs["muted"])
             add("Before you continue", attrs["warn"] | attrs["bold"])
             for kind, warning in warnings:
-                for line in review_wrap("• " + warning, content_width - 4):
+                for line in review_wrap_hanging("• " + warning, content_width - 4):
                     add(line, attrs["warn"] if kind == "warning" else attrs["muted"], 2)
 
         first_row = y + 4
@@ -11034,6 +11050,8 @@ def tui_loop(stdscr, args, specs, ssh_targets, scan_status=None):
     probed_host_kinds = {args.host: args.remote_hardware_kind} if args.host and getattr(args, "remote_hardware_kind", None) else {}
     probed_host_infos = {args.host: args.remote_probe_info} if args.host and getattr(args, "remote_probe_info", None) else {}
 
+    quit_armed = {"armed": False, "dirty": False}
+
     def set_notice(text, error=False, seconds=3.0):
         notice["text"] = text
         notice["error"] = error
@@ -11240,16 +11258,25 @@ def tui_loop(stdscr, args, specs, ssh_targets, scan_status=None):
         elif key in (curses.KEY_LEFT, curses.KEY_RIGHT, ord("h"), ord("l")):
             direction = -1 if key in (curses.KEY_LEFT, ord("h")) else 1
             current_key = specs[selected]["key"]
-            if not tui_spec_disabled(specs[selected], enabled, args) and adjust_setting(args, current_key, direction) and current_key == "display":
-                args.display_touched = True
+            if not tui_spec_disabled(specs[selected], enabled, args) and adjust_setting(args, current_key, direction):
+                quit_armed["dirty"] = True
+                quit_armed["armed"] = False
+                if current_key == "display":
+                    args.display_touched = True
         elif key == ord(" "):
             current = specs[selected]["key"]
             disabled = tui_spec_disabled(specs[selected], enabled, args)
             if current == "experimental":
+                before_experimental = dict(enabled)
                 if tui_experimental_menu(stdscr, args, enabled, confirmed_experimental) == "fallback":
                     return "fallback"
+                if enabled != before_experimental:
+                    quit_armed["dirty"] = True
+                    quit_armed["armed"] = False
             elif not disabled:
                 enabled[current] = not enabled[current]
+                quit_armed["dirty"] = True
+                quit_armed["armed"] = False
                 if current == "headless" and not getattr(args, "display_explicit", False) and not getattr(args, "display_touched", False):
                     if enabled[current] and display_value(args.display) == "auto":
                         args.display = "0.5"
@@ -11434,8 +11461,12 @@ def tui_loop(stdscr, args, specs, ssh_targets, scan_status=None):
                     set_notice("benchmarks on with inference command" if command else "benchmarks on: memory/telemetry only")
         elif key in (ord("x"), ord("X")):
             if experimental_choice_specs(args):
+                before_experimental = dict(enabled)
                 if tui_experimental_menu(stdscr, args, enabled, confirmed_experimental) == "fallback":
                     return "fallback"
+                if enabled != before_experimental:
+                    quit_armed["dirty"] = True
+                    quit_armed["armed"] = False
             else:
                 set_notice("no experimental options on the detected platform", error=True)
         elif key in (ord("?"), curses.KEY_F1):
@@ -11453,7 +11484,11 @@ def tui_loop(stdscr, args, specs, ssh_targets, scan_status=None):
             elif tui_confirm_apply(stdscr, args, review_targets, ssh_targets, scan_status):
                 return enabled
         elif key in (ord("q"), ord("Q"), 27):
-            return None
+            if quit_armed["dirty"] and not quit_armed["armed"]:
+                quit_armed["armed"] = True
+                set_notice("press q again to quit; your tuned choices are not saved", error=False, seconds=4.0)
+            else:
+                return None
 
 
 class LineWriter:
@@ -11630,12 +11665,131 @@ def tui_apply_screen(stdscr, args, targets):
             continue
 
 
+def detection_probe_lines(args, specs):
+    """Honest platform/OS/capability lines describing what was detected and tailored."""
+    kind = planned_hardware_kind(args)
+    remote = getattr(args, "host", None)
+    lines = []
+    if remote:
+        lines.append("remote target: " + str(remote))
+    if kind == "gb10":
+        lines.append("NVIDIA GB10 unified-memory platform (DGX Spark class)")
+    elif kind == "nvidia-pcie":
+        names = ""
+        if not remote:
+            try:
+                rows = nvidia_gpu_inventory()
+                names = " / ".join(dict.fromkeys(row.get("name", "").strip() for row in rows if row.get("name")))
+            except Exception:  # noqa: BLE001 - cosmetic detection detail
+                names = ""
+        lines.append((names or "PCIe NVIDIA GPU") + " — PCIe NVIDIA Linux")
+    elif kind == "apple-silicon":
+        lines.append("Apple Silicon macOS — unified-memory platform")
+    elif kind == "linux-generic":
+        extras = []
+        if not remote:
+            try:
+                if amd_gpu_inventory():
+                    extras.append("AMD graphics")
+                if intel_gpu_inventory():
+                    extras.append("Intel graphics")
+            except Exception:  # noqa: BLE001 - cosmetic detection detail
+                extras = []
+        suffix = " + ".join(extras) if extras else "no vendor GPU tuning interface detected"
+        lines.append("generic Linux — " + suffix)
+    else:
+        lines.append("no supported tuning platform detected")
+    if platform.system() == "Darwin":
+        version = platform.mac_ver()[0]
+        lines.append(("macOS " + version) if version else "macOS")
+    elif platform.system() == "Linux":
+        lines.append(os_release_pretty() + " · " + (platform.machine() or "unknown arch"))
+    experiment_count = len(experimental_choice_specs(args))
+    normal_count = len([spec for spec in specs if not spec.get("menu")])
+    if normal_count or experiment_count:
+        parts = []
+        if normal_count:
+            parts.append(f"{normal_count} recommendation" + ("s" if normal_count != 1 else ""))
+        if experiment_count:
+            parts.append(f"{experiment_count} experimental choice" + ("s" if experiment_count != 1 else ""))
+        lines.append("tailored to this machine: " + " + ".join(parts))
+    else:
+        lines.append("no mutations offered here; read-only status/doctor remain available")
+    return lines
+
+
+def tui_detection_splash(stdscr, args, specs, attrs):
+    """Brief skippable detection splash: shows what was probed and how the menu was tailored."""
+    import curses
+
+    art_colors = ansi_color_attrs(curses, (KEARUGA_LABS_ART,))
+    events = queue.Queue(maxsize=1)
+
+    def detect():
+        try:
+            events.put(detection_probe_lines(args, specs))
+        except Exception:  # noqa: BLE001 - splash must never break setup
+            events.put([])
+
+    worker = threading.Thread(target=detect, daemon=True)
+    worker.start()
+    frame = 0
+    started = time.monotonic()
+    stdscr.timeout(70)
+    while worker.is_alive() and time.monotonic() - started < 1.6:
+        draw_update_screen(stdscr, attrs, art_colors, frame, "Detecting this machine", ("platform, GPU, operating system, capabilities",), "any key skips")
+        if stdscr.getch() != -1 and time.monotonic() - started > 0.3:
+            return
+        frame += 1
+    try:
+        lines = events.get_nowait()
+    except queue.Empty:
+        lines = []
+    if not lines:
+        return
+    reveal = 0
+    total = len(lines)
+    dwell_until = None
+    while True:
+        stdscr.erase()
+        height, width = stdscr.getmaxyx()
+        art = KEARUGA_LABS_ART
+        art_width = max(len(row) for row in art)
+        top = max(1, (height - len(art) - 10) // 2)
+        draw_ansi_art(stdscr, top, max(1, (width - art_width) // 2), art, art_colors)
+        row = top + len(art) + 1
+        tui_center(stdscr, row, f"{BRAND_NAME}  v{VERSION}", attrs["accent"] | attrs["bold"])
+        title = "Detection complete" if reveal >= total else SPINNER_FRAMES[frame % len(SPINNER_FRAMES)] + " Detecting this machine"
+        tui_center(stdscr, row + 2, title, attrs["secondary"] | attrs["bold"])
+        block_width = min(max((len(line) for line in lines), default=0) + 3, width - 8)
+        block_x = max(2, (width - block_width) // 2)
+        for index in range(min(reveal, total)):
+            line = lines[index]
+            attr = attrs["primary"] if index < total - 1 else attrs["accent"] | attrs["bold"]
+            tui_write(stdscr, row + 4 + index, block_x, ellipsize("✓ " + line, width - block_x - 2), attr)
+        tui_center(stdscr, height - 1, "any key continues", attrs["muted"])
+        stdscr.refresh()
+        key = stdscr.getch()
+        if key != -1:
+            return
+        now = time.monotonic()
+        if reveal < total:
+            if now - started > 0.35 + reveal * 0.16:
+                reveal += 1
+        elif dwell_until is None:
+            dwell_until = now + 1.15
+        elif now >= dwell_until:
+            return
+        frame += 1
+
+
 def tui_session(stdscr, args, specs):
     import curses
 
     attrs = init_tui_colors(curses)
     if tui_update_gate(stdscr, args, attrs) == "updated":
         return "updated"
+    tui_detection_splash(stdscr, args, specs, attrs)
     ssh_targets, scan_status, _scan_worker = start_tui_target_scan(args)
     result = tui_loop(stdscr, args, specs, ssh_targets, scan_status)
     if result is None or result == "fallback":
