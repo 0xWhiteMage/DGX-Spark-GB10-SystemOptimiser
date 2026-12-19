@@ -16,9 +16,9 @@
     "fetched_via": "local path (copied)",
     "mode": "docker (--network none, read-only)",
     "profile": "balanced",
-    "files": 20,
-    "seconds": 13.5,
-    "scanned_at": "2026-12-19T03:19:41Z",
+    "files": 23,
+    "seconds": 15.0,
+    "scanned_at": "2026-12-19T03:24:17Z",
     "tools": {
       "gitleaks": {
         "findings": 0,
@@ -28,7 +28,7 @@
       },
       "semgrep": {
         "findings": 0,
-        "seconds": 2.1,
+        "seconds": 2.2,
         "ok": true,
         "version": "1.188.0"
       },
@@ -40,15 +40,15 @@
       },
       "bandit": {
         "findings": 34,
-        "seconds": 1.8,
+        "seconds": 1.9,
         "ok": true,
         "version": "1.9.4"
       },
       "agent-checks": {
-        "findings": 16,
-        "seconds": 4.5,
+        "findings": 17,
+        "seconds": 4.6,
         "ok": true,
-        "files": 20
+        "files": 23
       },
       "osv-scanner": {
         "findings": 0,
@@ -57,7 +57,7 @@
         "version": "2.7.0"
       }
     },
-    "suppressed": 9,
+    "suppressed": 10,
     "suppressions": [
       {
         "rule": "pii-email",
@@ -111,13 +111,13 @@
       }
     },
     "capabilities": {
-      "files": 20,
+      "files": 23,
       "network": [
         {
           "value": "github.com",
           "file": "CHANGELOG.md",
           "line": 279,
-          "count": 91,
+          "count": 103,
           "doc": true,
           "test": false,
           "verified": false,
@@ -165,9 +165,9 @@
         },
         {
           "value": "x.com",
-          "file": "README.md",
-          "line": 16,
-          "count": 8,
+          "file": "CHANGELOG.md",
+          "line": 482,
+          "count": 9,
           "doc": true,
           "test": false,
           "verified": false,
@@ -526,7 +526,7 @@
         {
           "value": "clig.dev",
           "file": "docs/research.md",
-          "line": 508,
+          "line": 537,
           "count": 1,
           "doc": true,
           "test": false,
@@ -576,7 +576,7 @@
         {
           "value": "git.harivan.sh",
           "file": "docs/research.md",
-          "line": 325,
+          "line": 347,
           "count": 1,
           "doc": true,
           "test": false,
@@ -586,7 +586,7 @@
         {
           "value": "graphwiz.ai",
           "file": "docs/research.md",
-          "line": 256,
+          "line": 266,
           "count": 1,
           "doc": true,
           "test": false,
@@ -773,11 +773,11 @@
       "storage": []
     },
     "coverage": {
-      "files_total": 20,
-      "files_scanned": 11,
-      "bytes_total": 2150793,
-      "bytes_scanned": 969338,
-      "bytes_scanned_pct": 45.1,
+      "files_total": 23,
+      "files_scanned": 14,
+      "bytes_total": 2182034,
+      "bytes_scanned": 1000579,
+      "bytes_scanned_pct": 45.9,
       "skipped": {
         "archive": 0,
         "binary": 0,
@@ -840,7 +840,7 @@
     "checks": {
       "gha-curl-pipe-shell": {
         "evaluated": true,
-        "files": 20,
+        "files": 23,
         "hits": 0,
         "suppressed": 0,
         "negative": "no workflow pipes a downloaded script into a shell",
@@ -849,7 +849,7 @@
       },
       "gha-unpinned-action": {
         "evaluated": true,
-        "files": 20,
+        "files": 23,
         "hits": 0,
         "suppressed": 0,
         "negative": "no action is referenced by a moving tag/branch instead of a commit SHA",
@@ -858,7 +858,7 @@
       },
       "gha-pwn-request": {
         "evaluated": true,
-        "files": 20,
+        "files": 23,
         "hits": 0,
         "suppressed": 0,
         "negative": "no pull_request_target/workflow_run workflow checks out the PR head with secrets",
@@ -867,7 +867,7 @@
       },
       "npm lifecycle script 'postinstall' runs automatically on install": {
         "evaluated": true,
-        "files": 20,
+        "files": 23,
         "hits": 0,
         "suppressed": 0,
         "negative": "no npm lifecycle hook runs automatically on install",
@@ -876,7 +876,7 @@
       },
       "Download-and-execute": {
         "evaluated": true,
-        "files": 20,
+        "files": 23,
         "hits": 0,
         "suppressed": 0,
         "negative": "no installer/script is downloaded and executed",
@@ -885,7 +885,7 @@
       },
       "gguf-chat-template-command": {
         "evaluated": true,
-        "files": 20,
+        "files": 23,
         "hits": 0,
         "suppressed": 0,
         "negative": "no GGUF chat template makes the model print a shell command",
@@ -894,7 +894,7 @@
       },
       "Code reads secrets/credentials near a network call": {
         "evaluated": true,
-        "files": 20,
+        "files": 23,
         "hits": 0,
         "suppressed": 0,
         "negative": "no credential file is read next to a network sink",
@@ -903,7 +903,7 @@
       },
       "import-time-network": {
         "evaluated": true,
-        "files": 20,
+        "files": 23,
         "hits": 0,
         "suppressed": 0,
         "negative": "no network call runs at module scope",
@@ -912,7 +912,7 @@
       },
       "third-party-script": {
         "evaluated": true,
-        "files": 20,
+        "files": 23,
         "hits": 0,
         "suppressed": 0,
         "negative": "no script is loaded from a third-party host",
@@ -921,7 +921,7 @@
       },
       "cookie-flags": {
         "evaluated": true,
-        "files": 20,
+        "files": 23,
         "hits": 0,
         "suppressed": 0,
         "negative": "no cookie is written without Secure/SameSite where it matters",
@@ -930,7 +930,7 @@
       },
       "pii-in-url": {
         "evaluated": true,
-        "files": 20,
+        "files": 23,
         "hits": 0,
         "suppressed": 0,
         "negative": "no PII is placed in URL query parameters",
@@ -941,9 +941,9 @@
     "image_ref": "ghcr.io/javierbits/repobeagle:v1.205.0",
     "image_digest": "ghcr.io/javierbits/repobeagle@sha256:3c8d2d88be8508a71d4c941e9fcf4b911150b5bd13423e9f95b361ec6f0528f2",
     "toolchain_ref": "04f272460f6c36b5debb90ce8a03b927800a9bae",
-    "run_url": "https://github.com/0xWhiteMage/DGX-Spark-GB10-SystemOptimiser/actions/runs/50436852551",
+    "run_url": "https://github.com/0xWhiteMage/DGX-Spark-GB10-SystemOptimiser/actions/runs/50437308553",
     "scanned_repo": "0xWhiteMage/DGX-Spark-GB10-SystemOptimiser",
-    "scanned_sha": "321023b50e7dfaf11895d30a6d7562737ae63c4c"
+    "scanned_sha": "84364f2421eac332fc176dfb94b7ffea13610022"
   },
   "privacy_summary": {
     "pii": [
@@ -1425,8 +1425,8 @@
       "rule": "Coverage-low",
       "file": "(repo)",
       "line": 0,
-      "title": "Coverage-low: only 45.1% of source bytes were inspected",
-      "snippet": "11/20 files",
+      "title": "Coverage-low: only 45.9% of source bytes were inspected",
+      "snippet": "14/23 files",
       "meaning": "Large or unsupported files are skipped, so a GREEN verdict over them is not evidence of safety.",
       "evidence": "static",
       "remediation": "inspect the large or unsupported files manually; the verdict does not cover them",
@@ -1644,6 +1644,27 @@
       "tool": "privacy",
       "severity": "info",
       "rule": "pii-email",
+      "file": "SECURITY.md",
+      "line": 1,
+      "title": "pii-email: docs: 1 address(es) in SECURITY.md",
+      "snippet": "m***@kearugalabs.com",
+      "meaning": "Docs publish these email addresses (contact/maintainer info); confirm they are meant to be public.",
+      "evidence": "static",
+      "remediation": "move the value to config/env, or mark it as an example so the rule can ignore it",
+      "owner": "unowned",
+      "suppressed": true,
+      "suppression": {
+        "rule": "pii-email",
+        "reason": "intentional public maintainer contact, not collected user data",
+        "until": "2027-12-10",
+        "line": 2,
+        "status": "active"
+      }
+    },
+    {
+      "tool": "privacy",
+      "severity": "info",
+      "rule": "pii-email",
       "file": "tests/test_sparktuner.py",
       "line": 1,
       "title": "pii-email: docs: 2 address(es) in tests/test_sparktuner.py",
@@ -1683,10 +1704,10 @@
       }
     }
   ],
-  "raw_findings_count": 51,
+  "raw_findings_count": 52,
   "notes": [
     "guarddog: no python/npm package manifest at repo root (skipped)",
-    "suppressed 9 finding(s) via .repobeagleignore: data-retention, gha-write-permissions, pii-email, referrer-policy, upload-limit",
+    "suppressed 10 finding(s) via .repobeagleignore: data-retention, gha-write-permissions, pii-email, referrer-policy, upload-limit",
     "AI review skipped (set BEAGLE_LLM_URL to enable; REPO_GUARD_LLM_URL also accepted)",
     "owners: no CODEOWNERS found; every finding is unowned"
   ],
