@@ -9588,7 +9588,7 @@ def memmap_choice_spec():
         "title": "Memory Map Ceiling",
         "tier": "Recommended",
         "tier_icon": "●",
-        "why": "upstream-endorsed Linux default; serving mmap headroom",
+        "why": "Upstream-endorsed Linux default; serving mmap headroom",
         "benefit": "vLLM-class serving stops hitting the old 65530 mmap wall; costs nothing",
         "tradeoff": "None known: it is a ceiling that allocates no memory until used",
         "question": f"Raise vm.max_map_count to {MEMMAP_CEILING}?",
@@ -9602,7 +9602,7 @@ def choice_specs(args):
             "title": "CPU P-Core Cap",
             "tier": "Recommended",
             "tier_icon": "●",
-            "why": "reversible GB10 baseline",
+            "why": "Reversible GB10 baseline",
             "benefit": "Maximum speed; more heat" if str(args.cpu).lower() == "uncapped" else f"{args.cpu} MHz selected; less heat",
             "tradeoff": "Higher power and thermals" if str(args.cpu).lower() == "uncapped" else "Below 2808 MHz, threads use E-cores",
             "question": "Remove the CPU P-core cap?" if str(args.cpu).lower() == "uncapped" else f"Cap Cortex-X925 P-cores at {args.cpu} MHz with {args.governor}?",
@@ -9624,7 +9624,7 @@ def choice_specs(args):
             "title": "Memory Watermarks",
             "tier": "Recommended",
             "tier_icon": "●",
-            "why": "pressure mitigation; reversible",
+            "why": "Pressure mitigation; reversible",
             "benefit": "GPU-spike reserve plus fragmentation watchdog",
             "tradeoff": "Apps get less free memory; compaction can briefly stall",
             "question": f"Reserve {args.min_free_mb} MiB with watermark scale {args.watermark}?",
@@ -9635,7 +9635,7 @@ def choice_specs(args):
             "title": "Headless Boot",
             "tier": "Optional access",
             "tier_icon": "○",
-            "why": "server/SSH only",
+            "why": "For server and SSH use",
             "benefit": "Frees memory and reduces idle power",
             "tradeoff": "No graphical desktop; local terminal/SSH remain available",
             "question": "Run headless?",
@@ -9647,7 +9647,7 @@ def choice_specs(args):
             "title": "Display Memory",
             "tier": "Recommended boot",
             "tier_icon": "●",
-            "why": "boot-time firmware capacity",
+            "why": "Boot-time firmware capacity",
             "benefit": ("Auto adapts; best with monitor" if display_value(args.display) == "auto" else f"{args.display} GB selected; frees unified memory"),
             "tradeoff": "Next boot; old firmware may ignore" + ("; text console only" if display_value(args.display) == "0.5" else ""),
             "question": f"Set display memory to {args.display}?",
@@ -9658,7 +9658,7 @@ def choice_specs(args):
             "title": "Idle Service Reduction",
             "tier": "Optional convenience",
             "tier_icon": "○",
-            "why": "saves memory/idle power",
+            "why": "Saves memory and idle power",
             "benefit": {"basic": "Lowest risk; least savings", "standard": "Balanced debloat; firmware checks stay", "extended": "Maximum debloat; more breakage"}.get(args.services, "Balanced debloat; firmware checks stay"),
             "tradeoff": services_affected_text(args) + " stop; firmware metadata refresh stays enabled",
             "question": "Disable idle services?",
@@ -9670,7 +9670,7 @@ def choice_specs(args):
             "title": "Wi-Fi Power Policy",
             "tier": "Optional efficiency",
             "tier_icon": "○",
-            "why": "latency versus idle energy",
+            "why": "Latency versus idle energy",
             "benefit": wifi_power_copy(parse_wifi_power(getattr(args, "wifi_power", "off")))[0],
             "tradeoff": wifi_power_copy(parse_wifi_power(getattr(args, "wifi_power", "off")))[1],
             "question": wifi_power_copy(parse_wifi_power(getattr(args, "wifi_power", "off")))[2],
@@ -9819,7 +9819,7 @@ def experimental_choice_specs(args):
             "default": False,
             "experimental": True,
             "evidence": "Kernel/community evidence; workload-dependent; not hardware-validated here",
-            "short_evidence": "workload-dependent",
+            "short_evidence": "Workload-dependent",
             "risk": "Immediate memory-behaviour change; benchmark before keeping it",
         },
         {
@@ -9832,7 +9832,7 @@ def experimental_choice_specs(args):
             "default": False,
             "experimental": True,
             "evidence": "New GB10 userspace mitigation; physically unvalidated in this repository",
-            "short_evidence": "new mitigation",
+            "short_evidence": "New mitigation",
             "risk": "Can terminate a workload if memory pressure crosses the guard thresholds",
         },
         {
@@ -9845,7 +9845,7 @@ def experimental_choice_specs(args):
             "default": False,
             "experimental": True,
             "evidence": "Community-reported workaround; exact kernel/driver validation required",
-            "short_evidence": "community workaround",
+            "short_evidence": "Community workaround",
             "risk": "Reboot required; rollback restores the driver default but needs another reboot",
         },
         {
@@ -9858,7 +9858,7 @@ def experimental_choice_specs(args):
             "default": False,
             "experimental": True,
             "evidence": "Hardware-specific workaround; requires DGX OS/kernel validation",
-            "short_evidence": "hardware-specific",
+            "short_evidence": "Hardware-specific",
             "risk": "Reboot required; unsupported kernels are skipped rather than forced",
         },
         {
@@ -9871,7 +9871,7 @@ def experimental_choice_specs(args):
             "default": False,
             "experimental": True,
             "evidence": "Vendor-supported mechanism; measured LLM evidence is real but conflicting across RTX boards/workloads",
-            "short_evidence": "measured, conflicting",
+            "short_evidence": "Measured, conflicting",
             "risk": "Immediate plus boot-persistent power/performance change until reset; benchmark before keeping it",
         },
     ]
@@ -9934,7 +9934,7 @@ def experimental_choice_specs(args):
                     "default": False,
                     "experimental": True,
                     "evidence": "Apple-documented power mode; independent local-LLM measurements show large low-versus-high power differences on supported hardware",
-                    "short_evidence": "vendor + measured",
+                    "short_evidence": "Vendor + measured",
                     "risk": "Persistent charger power preference; rollback restores the recorded mode",
                 }
             )
@@ -9951,7 +9951,7 @@ def experimental_choice_specs(args):
             "default": False,
             "experimental": True,
             "evidence": "Vendor-supported mechanism; local-LLM benefit evidence is measured but conflicting",
-            "short_evidence": "measured, conflicting",
+            "short_evidence": "Measured, conflicting",
             "risk": "Immediate plus boot-persistent clock/performance change until reset; benchmark before keeping it",
         }
         if remote_info:
@@ -9981,7 +9981,7 @@ def experimental_choice_specs(args):
                 "default": False,
                 "experimental": True,
                 "evidence": "NVIDIA kernel patches expose energy_perf as a performance/energy-saving preference; independent idle-power measurements are still limited",
-                "short_evidence": "vendor mechanism, limited measurement",
+                "short_evidence": "Vendor mechanism, limited measurement",
                 "risk": "Immediate CPU frequency-policy change; rollback restores recorded per-CPU values but reboot also resets them",
             }
         )
@@ -9999,7 +9999,7 @@ def experimental_choice_specs(args):
                 "default": False,
                 "experimental": True,
                 "evidence": "Reproducible Linux/local-LLM and platform-profile measurements; exact gain is hardware/workload-specific",
-                "short_evidence": "measured, specific",
+                "short_evidence": "Measured, specific",
                 "risk": "System-wide power-policy change; rollback restores the recorded profile",
             }
         )
@@ -10015,7 +10015,7 @@ def experimental_choice_specs(args):
                 "default": False,
                 "experimental": True,
                 "evidence": "Kernel-documented xe power1_max interface; Intel-specific local-AI benefit evidence is still limited",
-                "short_evidence": "vendor mechanism",
+                "short_evidence": "Vendor mechanism",
                 "risk": "Immediate GPU power/performance change; Intel may clamp arbitrary values and rollback restores the recorded limit",
             }
         )
@@ -10033,7 +10033,7 @@ def experimental_choice_specs(args):
                 "default": False,
                 "experimental": True,
                 "evidence": "Kernel-documented interface plus reproducible llama.cpp Strix Point measurements; hardware-specific",
-                "short_evidence": "measured, specific",
+                "short_evidence": "Measured, specific",
                 "risk": "Immediate GPU power/thermal change; normally resets at reboot",
             }
         )
@@ -10049,7 +10049,7 @@ def experimental_choice_specs(args):
                 "default": False,
                 "experimental": True,
                 "evidence": "Kernel-documented power1_cap plus reproducible RX 7900 XTX measurement logs; one card/workload, not a universal preset",
-                "short_evidence": "measured, one card",
+                "short_evidence": "Measured, one card",
                 "risk": "Immediate GPU power/performance change; benchmark prompt processing and generation separately",
             }
         )
@@ -11066,35 +11066,56 @@ def cluster_review_hosts(args, ssh_targets):
 
 
 TARGET_EFFECT_TAGS = {
-    "time": "applies now + persists /etc/chrony/chrony.conf + service state",
-    "cpu": "applies now + persists /etc/systemd/system/dgxgb10-cpu.service at boot",
-    "gpu": "applies now + persists /etc/systemd/system/dgxgb10-gpu.service at boot",
-    "memory": "applies now + persists /etc/sysctl.d/99-dgxgb10-memory.conf + memory watchdog service",
-    "memmap": "applies now + persists /etc/sysctl.d/99-systemoptimiser-memmap.conf",
-    "storage": "applies now + persists /etc/udev/rules.d/99-dgxgb10-readahead.rules",
-    "display": "persistent UEFI request; next boot + reboot to undo",
-    "headless": "persistent systemd default target; next boot + reboot/reset to undo",
-    "services": "applies now + persists systemd service states + fwupd refresh schedule drop-in",
-    "firmware": "irreversible firmware update; reboot possible",
-    "docker": "applies now + persists /etc/docker/daemon.json; may restart Docker",
-    "wifi": "persists /etc/NetworkManager/conf.d/99-sparktuner-wifi-powersave.conf; best-effort immediate reapply, reconnect/reboot may be needed",
-    "persistence": "starts now + persists nvidia-persistenced service state",
-    "kdump": "stops service now + persistent GRUB/service state; reboot to reclaim memory/undo",
-    "protect": "persists systemd resource-weight drop-ins",
-    "driver": "persists /etc/modprobe.d config + initramfs; reboot to apply/undo",
-    "cppc": "persists /etc/modprobe.d config + initramfs; reboot to apply/undo",
-    "cppcepp": "runtime only; normally resets at reboot",
-    "power": "applies now + persists /etc/systemd/system/systemoptimiser-gpu-power.service at boot",
-    "thp": "applies now + persists /etc/tmpfiles.d/sparktuner-thp.conf at boot",
-    "oom": "applies now + persists /etc/default/earlyoom + memory watchdog/drop-in policy",
-    "macgpu": "applies now + persists /Library/LaunchDaemons/com.systemoptimiser.macgpu-wired-limit.plist at boot",
-    "macpower": "applies now + persists charger power preference",
-    "macheadless": "applies now + persists charger wake/power-return preferences",
-    "amdpower": "runtime only; resets at reboot",
-    "amdpowercap": "runtime only; resets at reboot",
-    "amdmem": "persists /etc/modprobe.d/ttm.conf + initramfs; reboot to apply/undo",
-    "linuxpower": "applies now + persists power-profile policy",
-    "intelpowercap": "runtime only; resets at reboot/driver reload",
+    "time": "Applies immediately; persists across reboots",
+    "cpu": "Applies immediately; persists across reboots",
+    "gpu": "Applies immediately; persists across reboots",
+    "memory": "Applies immediately; persists across reboots",
+    "memmap": "Applies immediately; persists across reboots",
+    "storage": "Applies immediately; persists across reboots",
+    "display": "Persists in firmware settings; takes effect at next boot, reboot to undo",
+    "headless": "Persists as the boot default; takes effect at next boot",
+    "services": "Applies immediately; persists across reboots",
+    "firmware": "Irreversible firmware update; reboot may follow",
+    "docker": "Applies immediately and persists; may restart Docker",
+    "wifi": "Persists across reboots; reconnect/reboot may be needed to apply",
+    "persistence": "Starts now; persists across reboots",
+    "kdump": "Stops the service now; reboot to reclaim memory or undo",
+    "protect": "Persists across reboots as systemd resource policy",
+    "driver": "Persists; initramfs regenerated, reboot to apply or undo",
+    "cppc": "Persists; initramfs regenerated, reboot to apply or undo",
+    "cppcepp": "Runtime only; resets at reboot",
+    "power": "Applies immediately; persists across reboots",
+    "thp": "Applies immediately; persists across reboots",
+    "oom": "Applies immediately; persists across reboots",
+    "macgpu": "Applies immediately; re-applied at boot by a LaunchDaemon",
+    "macpower": "Applies immediately; persists across reboots",
+    "macheadless": "Applies immediately; persists across reboots",
+    "amdpower": "Runtime only; resets at reboot",
+    "amdpowercap": "Runtime only; resets at reboot",
+    "amdmem": "Persists; initramfs regenerated, reboot to apply or undo",
+    "linuxpower": "Applies immediately; persists across reboots",
+    "intelpowercap": "Runtime only; resets at reboot",
+}
+
+
+TARGET_EFFECT_PATHS = {
+    "time": "/etc/chrony/chrony.conf + service state",
+    "cpu": "/etc/systemd/system/dgxgb10-cpu.service",
+    "gpu": "/etc/systemd/system/dgxgb10-gpu.service",
+    "memory": "/etc/sysctl.d/99-dgxgb10-memory.conf + memory watchdog service",
+    "memmap": "/etc/sysctl.d/99-systemoptimiser-memmap.conf",
+    "storage": "/etc/udev/rules.d/99-dgxgb10-readahead.rules",
+    "services": "systemd service states + fwupd refresh schedule drop-in",
+    "docker": "/etc/docker/daemon.json",
+    "wifi": "/etc/NetworkManager/conf.d/99-sparktuner-wifi-powersave.conf",
+    "driver": "/etc/modprobe.d config + initramfs",
+    "cppc": "/etc/modprobe.d config + initramfs",
+    "power": "/etc/systemd/system/systemoptimiser-gpu-power.service",
+    "thp": "/etc/tmpfiles.d/sparktuner-thp.conf",
+    "oom": "/etc/default/earlyoom + memory watchdog/drop-in policy",
+    "macgpu": "/Library/LaunchDaemons/com.systemoptimiser.macgpu-wired-limit.plist",
+    "amdmem": "/etc/modprobe.d/ttm.conf + initramfs",
+    "protect": "systemd resource-weight drop-ins",
 }
 
 
@@ -11103,7 +11124,11 @@ def target_effect_tag(target):
 
 
 def review_step_detail(target, args):
-    return review_step_label(target, args) + " — " + target_effect_tag(target)
+    detail = review_step_label(target, args) + " — " + target_effect_tag(target)
+    paths = TARGET_EFFECT_PATHS.get(target)
+    if paths:
+        detail += " · " + paths
+    return detail
 
 
 def review_step_details(targets, args):
@@ -11322,7 +11347,7 @@ def tui_confirm_experimental(stdscr, spec, attrs, value=None):
         x = max(2, (width - content_width) // 2)
         y = max(1, height // 2 - 8)
         tui_center(stdscr, y, "Experimental selection", attrs["warn"] | attrs["bold"])
-        tui_center(stdscr, y + 1, "evidence emerging — off by default", attrs["warn"])
+        tui_center(stdscr, y + 1, "Evidence emerging — off by default", attrs["warn"])
         row = y + 3
         tui_write(stdscr, row, x, spec["title"], attrs["primary"] | attrs["bold"])
         row += 2
@@ -11366,8 +11391,8 @@ def tui_experimental_menu(stdscr, args, enabled, confirmed):
         x = max(2, (width - content_width) // 2)
         y = 2
         tui_center(stdscr, y, "Experimental optimisations", attrs["warn"] | attrs["bold"])
-        tui_center(stdscr, y + 1, "promising techniques, not commonly proven", attrs["warn"])
-        tui_center(stdscr, y + 2, "off by default · values are starting points · rollback is not a snapshot", attrs["muted"])
+        tui_center(stdscr, y + 1, "Promising techniques, not commonly proven", attrs["warn"])
+        tui_center(stdscr, y + 2, "Off by default · values are starting points · rollback is not a snapshot", attrs["muted"])
         row = y + 4
         tui_write(stdscr, row, x, "Use  Experiment", attrs["muted"])
         tui_write(stdscr, row, x + content_width - 27, "Start", attrs["muted"])
@@ -11568,11 +11593,19 @@ def tui_loop(stdscr, args, specs, ssh_targets, scan_status=None):
         tui_write(stdscr, body_y, count_x, count_text, curses.A_BOLD | accent)
 
         natural_title_width = max(len(spec["title"]) for spec in specs)
-        title_width, value_width = recommendation_row_widths(right_width, natural_title_width)
-        tui_write(stdscr, body_y + 1, right_x, "Use  Recommendation", muted)
-        tui_write(stdscr, body_y + 1, right_x + right_width - 5, "Value", muted)
+        cols = 1
+        rows_per_col = (len(specs) + cols - 1) // cols
+        col_gap = 4
+        col_width = (right_width - (cols - 1) * col_gap) // cols
+        title_width, value_width = recommendation_row_widths(col_width, natural_title_width)
+        for col in range(cols):
+            header_x = right_x + col * (col_width + col_gap)
+            tui_write(stdscr, body_y + 1, header_x, "Use  Recommendation", muted)
+            tui_write(stdscr, body_y + 1, header_x + col_width - 5, "Value", muted)
         for index, spec in enumerate(specs):
-            row = body_y + index + 2
+            col = index // rows_per_col
+            row = body_y + index % rows_per_col + 2
+            row_x = right_x + col * (col_width + col_gap)
             key = spec["key"]
             state = "Yes" if enabled[key] else "No "
             dashboard_unavailable = key == "dashboard" and (not enabled.get("services", False) or args.services == "basic")
@@ -11595,10 +11628,10 @@ def tui_loop(stdscr, args, specs, ssh_targets, scan_status=None):
                 value = ellipsize(short_value(spec, args, value_width), value_width)
             tier_icon = spec.get("tier_icon", " ")
             line = f"{marker} [{state}] {tier_icon} {title:<{title_width}} {value:>{value_width}}"
-            tui_write(stdscr, row, right_x, line, attr)
+            tui_write(stdscr, row, row_x, line, attr)
 
         profile = recommendation_profile(args)
-        profile_y = body_y + len(specs) + 2
+        profile_y = body_y + rows_per_col + 2
         profile_lines = []
         for profile_part in profile["compact"].splitlines():
             profile_lines.extend(clipped_wrap(profile_part, right_width, 1))
@@ -11608,32 +11641,50 @@ def tui_loop(stdscr, args, specs, ssh_targets, scan_status=None):
             tui_write(stdscr, profile_y + profile_index, right_x, line, profile_attr)
 
         spec = dynamic_spec_copy(specs[selected], args)
-        class_y = profile_y + len(profile_lines)
-        benefit_estimate = class_y + 1
-        detail_limit = 2 if height - 2 - benefit_estimate >= 6 else 1
-        tier_text = spec.get("tier", "Optional")
-        class_lines = write_labeled(stdscr, class_y, right_x, "Class", tier_text, right_width, curses.A_BOLD | accent, limit=1)
-        detail_y = class_y + class_lines
+        base_y = profile_y + len(profile_lines)
+        detail_limit = 2 if height - 2 - base_y >= 10 else 1
+        class_y = base_y
         if detail_limit == 2:
-            detail_y += write_labeled(stdscr, detail_y, right_x, "Why", spec.get("why", "choose deliberately"), right_width, curses.A_BOLD | accent, limit=1)
-        benefit_y = detail_y
-        benefit_lines = write_labeled(stdscr, benefit_y, right_x, "Benefit", spec["benefit"], right_width, curses.A_BOLD | good, limit=detail_limit)
-        compact_full_width = detail_limit == 1
-        full_y = benefit_y + benefit_lines
-        available = height - 2 - full_y
-        if compact_full_width and available >= 2:
-            effect_limit = 2 if available >= 4 else 1
-            effect_lines = 0
+            divider_width = min(right_width, width - right_x - 1)
+            tui_write(stdscr, base_y, right_x, "─" * divider_width, muted)
+            class_y = base_y + 2
+        tier_text = spec.get("tier", "Optional")
+        if detail_limit == 2 and right_width >= 64:
+            detail_col_gap = 3
+            detail_col_width = (right_width - detail_col_gap) // 2
+            left_x = right_x
+            right_col_x = right_x + detail_col_width + detail_col_gap
+            left_lines = write_labeled(stdscr, class_y, left_x, "Class", tier_text, detail_col_width, curses.A_BOLD | accent, limit=1)
+            left_lines += write_labeled(stdscr, class_y + left_lines, left_x, "Why", spec.get("why", "choose deliberately"), detail_col_width, curses.A_BOLD | accent, limit=2)
+            write_labeled(stdscr, class_y + left_lines, left_x, "Benefit", spec["benefit"], detail_col_width, curses.A_BOLD | good, limit=3)
+            right_lines = 0
             if spec["key"] in TARGET_EFFECT_TAGS:
-                effect_lines = write_labeled(stdscr, full_y, content_x, "Effect", target_effect_tag(spec["key"]), content_width, curses.A_BOLD | accent, limit=effect_limit)
-            tradeoff_y = full_y + effect_lines
-            if tradeoff_y < height - 2:
-                write_labeled(stdscr, tradeoff_y, content_x, "Trade-off", spec["tradeoff"], content_width, curses.A_BOLD | warn, limit=1)
+                right_lines = write_labeled(stdscr, class_y, right_col_x, "Effect", target_effect_tag(spec["key"]), detail_col_width, curses.A_BOLD | accent, limit=3)
+            tradeoff_y = class_y + right_lines + (1 if right_lines else 0)
+            write_labeled(stdscr, tradeoff_y, right_col_x, "Trade-off", spec["tradeoff"], detail_col_width, curses.A_BOLD | warn, limit=3)
         else:
-            effect_lines = 0
-            if spec["key"] in TARGET_EFFECT_TAGS:
-                effect_lines = write_labeled(stdscr, benefit_y + benefit_lines, right_x, "Effect", target_effect_tag(spec["key"]), right_width, curses.A_BOLD | accent, limit=detail_limit)
-            write_labeled(stdscr, benefit_y + benefit_lines + effect_lines, right_x, "Trade-off", spec["tradeoff"], right_width, curses.A_BOLD | warn, limit=detail_limit)
+            class_lines = write_labeled(stdscr, class_y, right_x, "Class", tier_text, right_width, curses.A_BOLD | accent, limit=1)
+            detail_y = class_y + class_lines
+            if detail_limit == 2:
+                detail_y += write_labeled(stdscr, detail_y, right_x, "Why", spec.get("why", "choose deliberately"), right_width, curses.A_BOLD | accent, limit=1)
+            benefit_y = detail_y
+            benefit_lines = write_labeled(stdscr, benefit_y, right_x, "Benefit", spec["benefit"], right_width, curses.A_BOLD | good, limit=detail_limit)
+            compact_full_width = detail_limit == 1
+            full_y = benefit_y + benefit_lines
+            available = height - 2 - full_y
+            if compact_full_width and available >= 2:
+                effect_limit = 2 if available >= 4 else 1
+                effect_lines = 0
+                if spec["key"] in TARGET_EFFECT_TAGS:
+                    effect_lines = write_labeled(stdscr, full_y, content_x, "Effect", target_effect_tag(spec["key"]), content_width, curses.A_BOLD | accent, limit=effect_limit)
+                tradeoff_y = full_y + effect_lines
+                if tradeoff_y < height - 2:
+                    write_labeled(stdscr, tradeoff_y, content_x, "Trade-off", spec["tradeoff"], content_width, curses.A_BOLD | warn, limit=1)
+            else:
+                effect_lines = 0
+                if spec["key"] in TARGET_EFFECT_TAGS:
+                    effect_lines = write_labeled(stdscr, benefit_y + benefit_lines, right_x, "Effect", target_effect_tag(spec["key"]), right_width, curses.A_BOLD | accent, limit=detail_limit)
+                write_labeled(stdscr, benefit_y + benefit_lines + effect_lines, right_x, "Trade-off", spec["tradeoff"], right_width, curses.A_BOLD | warn, limit=detail_limit)
 
         footer = tui_footer(width)
         if notice["text"] and time.monotonic() < notice["until"]:

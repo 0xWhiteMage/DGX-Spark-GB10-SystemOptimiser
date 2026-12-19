@@ -3987,7 +3987,7 @@ autorestartatconnect
         self.assertEqual(specs["headless"]["tier"], "Optional access")
         self.assertEqual(specs["services"]["tier_icon"], "○")
         self.assertEqual(specs["experimental"]["tier"], "Experimental")
-        self.assertIn("reversible", specs["cpu"]["why"])
+        self.assertIn("Reversible", specs["cpu"]["why"])
 
     def test_remote_nvidia_persistence_recommendation_requires_detected_unit(self):
         args = self.wizard_args(host="user@rtx", remote_hardware_kind="nvidia-pcie", remote_probe_info={"nv_persistence": False})
@@ -4140,12 +4140,12 @@ autorestartatconnect
         self.assertIn("99-dgxgb10-readahead.rules", details["storage"])
         self.assertIn("reboot to undo", details["display"])
         self.assertIn("sparktuner-thp.conf", details["thp"])
-        self.assertIn("runtime only", details["intelpowercap"])
-        self.assertIn("irreversible firmware update", details["firmware"])
+        self.assertIn("Runtime only", details["intelpowercap"])
+        self.assertIn("Irreversible firmware update", details["firmware"])
         for target in ("memory", "linuxpower"):
-            self.assertIn("applies now", details[target])
+            self.assertIn("Applies immediately", details[target])
         self.assertIn("reconnect/reboot may be needed", details["wifi"])
-        self.assertIn("starts now", details["persistence"])
+        self.assertIn("Starts now", details["persistence"])
 
     def test_nvidia_power_fan_metrics_parse_optional_fields(self):
         smi = "/usr/bin/nvidia-smi"
@@ -9113,7 +9113,7 @@ class PlatformCorrectnessRegressionTests(unittest.TestCase):
 
     def test_wifi_effect_tag_is_truthful_about_reapply(self):
         tag = mod.target_effect_tag("wifi")
-        self.assertNotIn("applies now", tag)
+        self.assertNotIn("Applies immediately", tag)
         self.assertIn("reconnect/reboot", tag)
 
     def test_earlyoom_combined_refresh_flag_is_rewritten_once(self):
