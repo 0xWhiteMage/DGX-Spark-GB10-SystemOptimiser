@@ -76,6 +76,7 @@ Evidence, measurements, exclusions, and source links live in [docs/research.md](
 - 🔬 **Per-change evidence** — apply measures before/after every target and stores the deltas; `doctor` shows them in plain numbers
 - ⚖️ **Honest by design** — it warns that sequential measurements are noisy rather than overselling causation
 - 🧰 **Engine-agnostic** — works with llama.cpp, Ollama, vLLM, MLX, or anything that prints tokens/s; the optimiser never touches your engine, only the OS and hardware underneath it
+- 🔄 **Automatic rollback of unproven changes** — pass `--rollback-unproven PCT` and any target whose tokens/s regresses beyond your threshold is reverted on the spot, before the next one applies: the optimiser keeps only what earned its place
 - 🙋 **Community-driven promotion** — experimental tweaks graduate to recommended only when real hardware measurements prove them (see *Validate on your hardware* below)
 
 ## 🆕 What is new in v0.4

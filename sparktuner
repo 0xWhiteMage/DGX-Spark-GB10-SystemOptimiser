@@ -8767,6 +8767,14 @@ def validate_benchmark_options(args):
         raise SystemExit("error: --benchmark-command must be a single shell command line")
     if command and "\x00" in command:
         raise SystemExit("error: --benchmark-command must not contain NUL bytes")
+    rollback_pct = getattr(args, "rollback_unproven", None)
+    if rollback_pct is not None:
+        if not (0 < float(rollback_pct) <= 100):
+            raise SystemExit("error: --rollback-unproven must be a positive percentage up to 100")
+        if not benchmark_requested(args):
+            raise SystemExit("error: --rollback-unproven requires benchmark measurement (--benchmark or --benchmark-command)")
+        if not command:
+            print("note: --rollback-unproven only acts on tokens/s regressions; without --benchmark-command no target can be auto-reverted")
 
 
 def benchmark_metric_values(measurement):
@@ -12350,6 +12358,32 @@ def _apply_targets_unlocked(targets, args):
                     benchmark_report["targets"].append(entry)
                     print_benchmark_target_result(entry)
                     save_benchmark_report(benchmark_report, replace=True)
+                    rollback_pct = getattr(args, "rollback_unproven", None)
+                    if (rollback_pct is not None and not args.dry_run and result is not False
+                            and entry.get("status") not in {"skipped", "delayed"}
+                            and numeric_field(before.get("tokens_per_second")) is not None
+                            and numeric_field(after.get("tokens_per_second")) is not None):
+                        before_tps = numeric_field(before.get("tokens_per_second"))
+                        after_tps = numeric_field(after.get("tokens_per_second"))
+                        regression = (before_tps - after_tps) / before_tps * 100 if before_tps and before_tps > 0 else 0.0
+                        if regression > rollback_pct:
+                            if args.host:
+                                entry["auto_rollback"] = "skipped: regression beyond threshold, but automatic rollback is not performed over SSH; run reset on the target after reviewing the evidence"
+                                print(f"auto-rollback {target}: tokens/s regressed {regression:.1f}% (threshold {rollback_pct}%); remote targets are not rolled back automatically — review and reset manually")
+                            else:
+                                print(f"auto-rollback {target}: tokens/s regressed {regression:.1f}% (threshold {rollback_pct}%); reverting this target")
+                                undo_args = copy.copy(args)
+                                undo_args.targets = [target]
+                                undo_args.interrupted_rollback = False
+                                try:
+                                    _undo_unlocked(undo_args)
+                                    entry["auto_rollback"] = f"reverted: tokens/s regressed {regression:.1f}% beyond the {rollback_pct}% threshold"
+                                    print(f"auto-rollback {target}: reverted; the change did not earn its place")
+                                except Exception as exc:  # noqa: BLE001 - rollback failure must not break the apply run
+                                    entry["auto_rollback"] = f"failed: {exception_text(exc)}; run systemoptimiser reset {target} manually"
+                                    print(f"warning: auto-rollback of {target} failed: {exception_text(exc)}; run systemoptimiser reset {target} manually", file=sys.stderr)
+                                current_measurement = None
+                                save_benchmark_report(benchmark_report, replace=True)
             finally:
                 save_state(state, args.dry_run)
         if benchmark_report is not None:
@@ -15061,6 +15095,7 @@ def add_benchmark_options(parser, include_enable=False):
     parser.add_argument("--benchmark-runs", type=int, default=1, help="inference benchmark repetitions per measurement, 1-5 (default: 1)")
     parser.add_argument("--benchmark-timeout", type=int, default=180, help="inference benchmark timeout in seconds, 10-900 (default: 180)")
     parser.add_argument("--benchmark-memory-mib", type=int, default=64, help="built-in memory-copy benchmark size in MiB, 16-512 (default: 64)")
+    parser.add_argument("--rollback-unproven", type=float, metavar="PCT", help="after measuring, automatically undo any target whose tokens/s regresses by more than PCT percent versus before it applied")
     parser.add_argument("--benchmark-report-id", default=None, help=argparse.SUPPRESS)
     parser.add_argument("--benchmark-final", action="store_true", help=argparse.SUPPRESS)
 
