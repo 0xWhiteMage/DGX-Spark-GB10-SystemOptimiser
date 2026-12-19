@@ -1571,7 +1571,7 @@ def recommendation_profile(args=None):
         return {
             "label": "Generic Linux",
             "compact": "Auto storage+memmap · no universal preset\nKernel/power evidence is system-specific",
-            "detail": "Only the generic reversible storage baseline is automatic. AMD, Intel, THP, and power-profile choices appear separately as hardware-gated experiments.",
+            "detail": "Only the generic reversible storage and memory-map baselines are automatic. AMD, Intel, THP, and power-profile choices appear separately as hardware-gated experiments.",
         }
     if kind == "apple-silicon":
         return {
@@ -6320,6 +6320,19 @@ WantedBy=multi-user.target
 """
 
 
+def refuse_unmanaged_existing_file(path, dry_run=False):
+    """Refuse to overwrite a pre-existing non-empty file we did not write.
+
+    module configuration, fwupd drop-ins, Docker daemon.json, amdmem, and macgpu
+    already enforce this; sysctl/udev targets must behave consistently.
+    """
+    if dry_run or not path_lexists(path):
+        return
+    existing = require_text_capture(capture_file_original(path)[0], path) or ""
+    if existing.strip() and not managed_by_optimiser(existing):
+        raise SystemExit(f"error: {path} already exists and is not managed by this utility; refusing to overwrite user configuration")
+
+
 def managed_text_file_matches(path, content, mode=0o644):
     try:
         if path.is_symlink() or not path.is_file():
@@ -6410,6 +6423,7 @@ def apply_memory(min_free_mb, watermark, dry_run, state, strict_validation=False
     if originals:
         remember(state, "memory_sysctls", originals)
     remember_file_original(state, MEMORY_SYSCTL)
+    refuse_unmanaged_existing_file(MEMORY_SYSCTL, dry_run)
     desired_conf = memory_sysctl_text(min_free_mb, watermark)
     conf_changed = not managed_text_file_matches(MEMORY_SYSCTL, desired_conf)
     sysctls_changed = any(originals.get(key) != value for key, value in settings.items())
@@ -6459,6 +6473,7 @@ def apply_memmap(dry_run, state):
     desired = str(MEMMAP_CEILING)
     remember(state, "memmap_sysctl", current)
     remember_file_original(state, MEMMAP_SYSCTL)
+    refuse_unmanaged_existing_file(MEMMAP_SYSCTL, dry_run)
     conf_changed = not managed_text_file_matches(MEMMAP_SYSCTL, memmap_sysctl_text())
     runtime_changed = int(float(current)) < MEMMAP_CEILING
     if not conf_changed and not runtime_changed:
@@ -7054,6 +7069,7 @@ def apply_storage(kb, device, dry_run, state, strict=False):
         f'ACTION=="add|change", SUBSYSTEM=="block", KERNEL=="{name}", ATTR{{queue/read_ahead_kb}}="{kb}"\n'
     )
     remember_file_original(state, READAHEAD_RULE)
+    refuse_unmanaged_existing_file(READAHEAD_RULE, dry_run)
     conf_changed = not managed_text_file_matches(READAHEAD_RULE, content)
     runtime_changed = current != kb
     if not conf_changed and not runtime_changed:
@@ -11878,6 +11894,9 @@ def tui_detection_splash(stdscr, args, specs, attrs):
         return
     reveal = 0
     total = len(lines)
+    # Reveal pacing starts when the detection lines are ready; anchoring it to the
+    # probe start would fast-forward the staggered reveal whenever probing is slow.
+    lines_ready = time.monotonic()
     dwell_until = None
     while True:
         stdscr.erase()
@@ -11916,7 +11935,7 @@ def tui_detection_splash(stdscr, args, specs, attrs):
             return
         now = time.monotonic()
         if reveal < total:
-            if now - started > 0.35 + reveal * 0.16:
+            if now - lines_ready > 0.35 + reveal * 0.16:
                 reveal += 1
         elif dwell_until is None:
             dwell_until = now + 1.15
