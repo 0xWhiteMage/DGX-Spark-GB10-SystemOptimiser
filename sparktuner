@@ -13666,6 +13666,7 @@ def print_apple_ai_guidance():
     print("  power: independent local-LLM measurements show large throughput losses in Low Power mode and major gains in High Power mode on supported Macs; explicit macpower low can reduce charger energy/heat/noise but can cost substantial throughput, so measure plugged-in sustained runs")
     print("  memory: raising iogpu.wired_limit_mb is a capacity unlock, not a speed tweak. It can keep larger models GPU-resident, but it takes memory from macOS/applications when used; macgpu re-applies it at boot until reset; leave headroom and reload the inference server")
     print("  memory caution: GPU-wired memory bypasses macOS jetsam/memory-pressure protection, so an unbounded inference process can panic the kernel regardless of the ceiling; bound KV-cache growth in the inference software itself")
+    print("  latency: macOS can unwire GPU memory after a few idle seconds, so the first inference request after idle can page gigabytes back in; Apple has acknowledged this as a macOS bug, so keep macOS patched rather than disabling the kernel wired collector")
     metal_debug = sorted(key for key in ("MTL_DEBUG_LAYER", "MTL_SHADER_VALIDATION", "MTL_SHADER_VALIDATION_DEFAULT_STATE", "MTL_CAPTURE_ENABLED", "MTL_HUD_ENABLED") if os.environ.get(key))
     if metal_debug:
         print("  warning: Metal debug/validation environment is set (" + ", ".join(metal_debug) + "); these silently tax inference performance and should not be exported for serving")
