@@ -13578,6 +13578,13 @@ def print_linux_ai_guidance():
     memory_policy = linux_memory_policy_summary()
     if memory_policy and hardware_kind() != "linux-generic":
         print("  memory policy: " + memory_policy)
+    map_count_text = sysfs_text(Path("/proc/sys/vm/max_map_count"))
+    map_count = numeric_field(map_count_text or "")
+    if map_count is not None:
+        line = f"  vm.max_map_count: {int(map_count)}"
+        if map_count < MEMMAP_CEILING:
+            line += f" — below the upstream-endorsed {MEMMAP_CEILING} ceiling; the default memmap recommendation raises it at zero cost"
+        print(line)
     print("  memory opportunities:")
     for line in linux_memory_opportunity_lines():
         print("    - " + line)
@@ -13669,6 +13676,7 @@ def print_apple_ai_guidance():
         print("  gpu wired limit: iogpu.wired_limit_mb unavailable on this macOS release")
     else:
         print(f"  gpu wired limit: {wired} MiB" if wired else "  gpu wired limit: automatic macOS default")
+    print("  gpu wired persistence: managed LaunchDaemon installed" if path_lexists(MACGPU_LAUNCHD) else "  gpu wired persistence: none; the limit resets at reboot")
     if mode is not None:
         print("  charger power mode: " + {0: "automatic", 1: "low", 2: "high"}.get(mode, str(mode)))
     print("  headless power: " + mac_headless_status_text(mac_headless_status()))
