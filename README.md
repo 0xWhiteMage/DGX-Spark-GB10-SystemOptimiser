@@ -2,7 +2,8 @@
   <h1>⚡ Local AI System Optimiser</h1>
   <p>
     <strong>by thewhitemage.</strong> · <strong>v0.4</strong><br>
-    Tune NVIDIA GB10/DGX Spark, RTX-powered Linux, Apple Silicon Macs, and AMD Radeon/Ryzen systems for local AI — hardware-aware, evidence-labelled, reversible, and guided.
+    <strong>Your hardware is faster than its defaults.</strong><br>
+    One guided command finds what your DGX Spark, RTX box, Apple Silicon Mac, or AMD/Linux machine is leaving on the table for local AI — detects exactly what you run, applies only what is proven safe for it, measures the difference, and lets you undo every single change.
   </p>
   <p>
     <a href="https://github.com/0xWhiteMage/DGX-Spark-GB10-SystemOptimiser/actions/workflows/test.yml"><img src="https://github.com/0xWhiteMage/DGX-Spark-GB10-SystemOptimiser/actions/workflows/test.yml/badge.svg" alt="CI"></a>
@@ -40,7 +41,7 @@
   <img src="docs/screenshots/tui-usage.gif" width="88%" alt="TUI optimisation demo">
 </p>
 <p align="center">
-  <sub>Tune for a cooler, cleaner local-AI machine: detect the hardware, choose the trade-offs, watch each step, and revert anytime.</sub>
+  <sub>Watch it work: the optimiser detects your hardware, shows only what is relevant to it, explains every trade-off before anything changes — and everything reversible stays reversible.</sub>
 </p>
 <details>
 <summary>View the compact 80×24 layout</summary>
@@ -53,23 +54,25 @@
 
 ## ✨ What you get
 
-| You want | This utility gives you |
+| Hook | What you actually get |
 | --- | --- |
-| 🚀 A faster path to a tuned local-AI machine | Hardware detection plus one guided setup instead of copying commands from scattered posts. |
-| 🎛️ Hardware-aware recommendations | GB10/DGX Spark keeps its UMA-specific memory, display, thermal, and firmware logic; PCIe NVIDIA systems get RTX-safe persistence, storage, headless/service, clock, and power choices; generic Linux receives a storage and memory-map-ceiling automatic baseline plus clearly optional headless/service choices; Apple Silicon receives an optional vendor-documented always-on headless power choice, the recommended opt-in GPU memory ceiling, and explicit experimental controls; AMD Radeon/Ryzen and Intel graphics receive only their own explicit experimental controls plus read-only diagnostics. |
-| 🧠 More memory headroom on GB10 | Headless boot and a 0.5 GB display reservation; a production eight-Spark baseline measured about +2.0 GiB versus the stock desktop setup, with steadier memory watermarks on top. |
-| 🌡️ Lower heat and wasted power | Balanced GB10 GPU/CPU caps plus explicit, reversible RTX power-limit and clock experiments — never a claim that one wattage fits every card. |
-| 📦 Easier large-model loading | Persistent storage read-ahead, NVIDIA persistence mode where available, PCIe link diagnostics, and application-level datatype/NUMA guidance. |
-| 🧹 Fewer background interruptions | Safe reduction of idle desktop and background services without purging packages. |
-| 🌐 Control across your network | Run locally or target machines by name/IP over SSH with keys, agent, or optional password authentication; existing SSH host-key trust is required for safety. |
-| 🛟 Confidence to experiment | Dry-run mode, evidence labels, visible trade-offs, live in-TUI progress, safe value bounds, `uncapped`, and best-effort `reset`. |
-| 📈 Evidence instead of guesswork | Optional per-target memory/telemetry and user-supplied tokens/s measurements, saved for read-only review in `doctor`. |
+| 🚀 **Bigger models on the same machine** | Raise the memory-map and Apple GPU memory ceilings that quietly decide what fits — vLLM-class serving hits the old defaults long before your RAM runs out. |
+| ⚡ **Throughput your OS was hiding** | Independent measurement shows power mode alone swings 1.4–3.8× tokens/s on Apple Silicon; the optimiser detects and surfaces exactly these levers. |
+| 🧠 **+2 GiB memory headroom, measured** | A production eight-Spark baseline measured about +2.0 GiB versus the stock desktop setup — more room for weights and KV cache. |
+| 🌡️ **Cooler and quieter at the same speed** | Clock caps tuned where thermal throttling was wasting power anyway; never a claim that one wattage fits every card. |
+| 🎯 **Only what fits your exact machine** | The optimiser detects your hardware first and shows only the settings relevant to it — nothing sprayed generically, nothing misapplied. |
+| 🛟 **Undo anything, anytime** | Dry-run preview first, exact before-values recorded per change, best-effort `reset` for everything reversible. |
+| 📈 **Proof, not vibes** | Optional per-target before/after measurements — memory bandwidth, telemetry, even your own tokens/s command — saved for review in `doctor`. |
+| 🌐 **Your whole fleet from one terminal** | Target machines over SSH or roll out to a cluster; each host adapts to its own detected hardware. |
 
 Evidence, measurements, exclusions, and source links live in [docs/research.md](docs/research.md) and the [v0.4 evidence matrix](docs/v0.4-local-ai-evidence.md).
 
 <a id="whats-new-v04"></a>
 
 ## 🆕 What is new in v0.4
+
+<details>
+<summary><strong>📦 Everything that changed in v0.4 — full notes</strong></summary>
 
 > **Status:** v0.4.0 is the stable release on `main`; it generalises the v0.3 GB10 work across local-AI hardware. The full, versioned notes are in [CHANGELOG.md](CHANGELOG.md).
 
@@ -89,7 +92,12 @@ Evidence, measurements, exclusions, and source links live in [docs/research.md](
 
 <a id="rtx-support"></a>
 
+</details>
+
 ## 🎮 RTX series support matrix
+
+<details>
+<summary><strong>🎮 RTX 20/30/40/50 support matrix — per-generation datatype and driver detail</strong></summary>
 
 The optimiser does **not** invent per-series magic settings. The evidence shows that model datatype, batching, engine choice, cooling, board power limits, and workload phase usually matter more than universal operating-system presets. v0.4 therefore detects capability, applies only reversible system actions, and gives advice where the decision belongs to the application.
 
@@ -107,7 +115,12 @@ The detailed evidence labels, measurements, conflicting results, and excluded te
 
 <a id="mac-linux-support"></a>
 
+</details>
+
 ## 🍎 Apple Silicon, AMD/Intel graphics, and generic Linux
+
+<details>
+<summary><strong>🍎 Apple Silicon, AMD/Intel, generic Linux — platform-by-platform detail</strong></summary>
 
 | Platform | What v0.4 detects | What it can change | Evidence posture |
 | --- | --- | --- | --- |
@@ -182,6 +195,8 @@ It changes the current daemon profile and records the original profile for rollb
 `doctor` now adds the evidence-safe diagnostics that are useful before any mutation: kernel PCI Resizable BAR exposure, NVIDIA kernel-module/userspace version mismatches, Intel xe/i915 topology and power-limit exposure, swappiness/swap/zswap/zram memory policy, multi-node GPU NUMA topology, AMD `vddnb`/hidden-discrete topology safeguards, active power-policy daemon conflicts, AMD RDNA3.5 kernel-support checks, Linux 7.4 PerfOpt expectations, unsafe `amd_iommu=off`/explicit PerfOpt-disable warnings, deprecated `amdgpu.gttsize`, permanently reserved `ttm.page_pool_size`, TTM ceiling as a percentage of RAM, NVIDIA power draw versus configured cap, zero-fan/high-power suspicion, Apple Low Power Mode/swap pressure, cgroup `dmem` device-memory registration, Linux core-dump readiness, and GB10 CPPC feedback-counter delivered-frequency samples. These are read-only detections, not proof that a tuning change will help.
 
 <a id="quick-start"></a>
+
+</details>
 
 ## 🚀 Quick start
 
@@ -404,6 +419,9 @@ Use `--benchmark-runs 3` when the inference command is short enough; noisy singl
 
 ## 🧪 Experimental optimisations
 
+<details>
+<summary><strong>🧪 Experimental optimisations — evidence, risks, and acknowledgement flow</strong></summary>
+
 Experimental techniques are **separated from the stable setup** and are always off by default. In the TUI, open them with `X` or the `Experimental…` row; each selection shows its evidence level and risk before it is added, and the final review repeats the warning before anything is applied. Small-terminal fallback mode first asks whether you want to review experiments rather than forcing you through them.
 
 The evidence rule is explicit: vendor documentation or reproducible cross-system evidence can support a normal recommendation; weaker, single-system, version-sensitive, or incomplete evidence stays experimental; read-only diagnosis may arrive earlier because it does not mutate the machine.
@@ -488,7 +506,12 @@ Higher-risk research leads are still **not automated**: alternative 64 KiB kerne
 
 <a id="tuning-reference"></a>
 
+</details>
+
 ## 🎛️ Optimisation breakdown
+
+<details>
+<summary><strong>🎛️ Every optimisation, one dropdown each — what, benefit, trade-offs, restore</strong></summary>
 
 Platform gating is deliberate: `time`, `cpu`, `memory`, `oom`, `display`, `driver`, `cppc`, and `cppcepp` are GB10/UMA-specific and are refused elsewhere. PCIe RTX systems use `storage`, `memmap`, `persistence`, `headless`, and `services` as the stable plan; `gpu` clock ceilings and `power` remain explicit experiments there. Generic Linux receives `storage` and `memmap` as stable defaults plus clearly generic experiments/capabilities such as `linuxpower` when supported. Apple Silicon accepts only optional `macheadless` and explicit `macgpu`/`macpower`; AMD systems expose `amdpower` and `amdpowercap` only when the relevant AMD sysfs capabilities exist; `amdpower` additionally requires positive integrated-memory topology unless `--force` is explicit, and `amdmem` requires detected unified-memory integrated-GPU topology plus established RDNA3.5 kernel support unless forced.
 
@@ -885,8 +908,12 @@ Expand your platform, then the individual optimisation. Every entry names its be
 
 Read-only `doctor` diagnostics cover everything above plus PCIe Resizable BAR exposure, driver/kernel-module consistency, swappiness/zswap/zram memory policy, GPU NUMA topology, AMD/Intel topology safeguards, power-policy daemon conflicts, cgroup `dmem` device-memory registration, core-dump readiness, ConnectX-7 hotplug power state, and GB10 CPPC delivered-frequency samples — none of it mutates the machine.
 
+</details>
 
 ## ↔️ Value presets and safe ranges
+
+<details>
+<summary><strong>↔️ Value presets and safe ranges — every tunable boundary</strong></summary>
 
 TUI ←/→ presets:
 
@@ -935,6 +962,8 @@ For RTX power/clock experiments, benchmark one variable at a time. Start from th
 Memory-clock locking deserves special caution. The dramatic multi-GPU low-P-state evidence is primarily Windows/WDDM-specific; on Linux, treat `nvidia-smi -lmc` as a temporary diagnostic only when memory clocks remain low during active decode, benchmark it, then reset with `-rmc`. Do not persist it blindly because idle power can rise materially and support varies by GPU/driver.
 
 <a id="restore-or-uncap"></a>
+
+</details>
 
 ## ↩️ Restore or uncap
 
@@ -986,6 +1015,9 @@ systemoptimiser reset cpu gpu --host user@spark
 | `cppcepp` | `sudo systemoptimiser reset cppcepp` | Restores exact recorded per-CPU CPPC energy-preference values; reboot also resets this runtime-only setting. |
 
 ## 🧰 Common customisations
+
+<details>
+<summary><strong>🧰 Common customisations — copy-paste commands for frequent tweaks</strong></summary>
 
 ```bash
 # Everything, but keep the graphical desktop and DGX Dashboard.
@@ -1055,6 +1087,8 @@ Service modes:
 `extended` intentionally avoids boot/storage/logging-critical services such as multipathd and rsyslog.
 
 `fwupd-refresh.timer` is kept enabled so firmware metadata does not become stale. It is already a non-resident systemd timer: it starts a `Type=oneshot` refresh service, which exits after checking. The optimiser schedules that timer daily at 06:00 by default; use `--firmware-refresh-time HH:MM` to choose the local time or `--firmware-refresh-time vendor` to keep the distro schedule.
+
+</details>
 
 ## 🔁 What needs a reboot?
 
@@ -1133,6 +1167,9 @@ Important caveats:
 
 ## 🙏 Optimisation credits
 
+<details>
+<summary><strong>🙏 Optimisation credits — who discovered what</strong></summary>
+
 This utility packages community research; it does not claim those discoveries as its own. X handles are linked only when confirmed. Where no individual is publicly known, the source project or documentation is credited instead.
 
 | Optimisation | Credit | Primary sources |
@@ -1162,6 +1199,8 @@ This utility packages community research; it does not claim those discoveries as
 † The `trevtravtrev` X account appears likely to belong to the sparktuner author, but that attribution is not confirmed, so only the GitHub source is linked.
 
 <a id="release-notes"></a>
+
+</details>
 
 ## 📝 Release notes
 
