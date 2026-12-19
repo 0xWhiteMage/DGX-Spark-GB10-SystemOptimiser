@@ -531,6 +531,20 @@ class UtilityTests(unittest.TestCase):
         self.assertEqual(written, [str(mod.MEMORY_SYSCTL)])
 
 
+    def test_memmap_apply_never_pins_below_higher_existing_value(self):
+        state = {"originals": {}}
+        written = []
+
+        def fake_probe(command, **kwargs):
+            return subprocess.CompletedProcess(command, 0, "2097152\n", "")
+
+        with mock.patch.object(mod, "probe", side_effect=fake_probe), mock.patch.object(mod, "remember_file_original"), mock.patch.object(mod, "write_change", side_effect=lambda path, content, dry: written.append(str(path))), mock.patch.object(mod, "run_change") as run, mock.patch.object(mod, "managed_text_file_matches", return_value=False), contextlib.redirect_stdout(io.StringIO()) as buf:
+            changed = mod.apply_memmap(False, state)
+        self.assertFalse(changed)
+        self.assertEqual(written, [])
+        run.assert_not_called()
+        self.assertIn("above", buf.getvalue())
+
     def test_memmap_apply_writes_ceiling_and_records_original(self):
         state = {}
         calls = []

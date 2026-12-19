@@ -6476,6 +6476,11 @@ def apply_memmap(dry_run, state):
     refuse_unmanaged_existing_file(MEMMAP_SYSCTL, dry_run)
     conf_changed = not managed_text_file_matches(MEMMAP_SYSCTL, memmap_sysctl_text())
     runtime_changed = int(float(current)) < MEMMAP_CEILING
+    if int(float(current)) > MEMMAP_CEILING:
+        # Never pin a ceiling below the existing higher value: the sysctl.d file is
+        # applied at boot and would silently lower a deliberately raised ceiling.
+        print(f"skip memmap: {key} is already {current}, above {desired}; leaving it unmanaged")
+        return False
     if not conf_changed and not runtime_changed:
         print(f"skip memmap: {key} already at least {desired} and persistent")
         return False
@@ -12276,9 +12281,9 @@ def _apply_targets_unlocked(targets, args):
                     result = apply_linux_power(args.dry_run, state, args)
                 elif target == "memory":
                     result = apply_memory(args.min_free_mb, args.watermark, args.dry_run, state, getattr(args, "strict_validation", False))
+                    watchdog_planned = True
                 elif target == "memmap":
                     result = apply_memmap(args.dry_run, state)
-                    watchdog_planned = True
                 elif target == "thp":
                     result = apply_thp(args.dry_run, state, args)
                 elif target == "oom":
@@ -14172,9 +14177,6 @@ def clear_completed_undo_originals(state, target):
     elif target == "memory":
         exact.add("memory_sysctls")
         exact.update(file_keys(MEMORY_SYSCTL))
-    elif target == "memmap":
-        exact.add("memmap_sysctl")
-        exact.update(file_keys(MEMMAP_SYSCTL))
         oom_still_applied = (
             "earlyoom_default" in originals
             or file_original_key(MEMORY_WATCHDOG_GUARD_DROPIN) in originals
@@ -14183,6 +14185,9 @@ def clear_completed_undo_originals(state, target):
         if not oom_still_applied:
             exact.add(f"service.{MEMORY_WATCHDOG_UNIT.name}")
             exact.update(file_keys(MEMORY_WATCHDOG, MEMORY_WATCHDOG_UNIT))
+    elif target == "memmap":
+        exact.add("memmap_sysctl")
+        exact.update(file_keys(MEMMAP_SYSCTL))
     elif target == "oom":
         exact.update({"earlyoom_default", "earlyoom_default_meta", "service.earlyoom.service"})
         exact.update(file_keys(EARLYOOM_DEFAULT, MEMORY_WATCHDOG_GUARD_DROPIN))
@@ -14737,14 +14742,17 @@ def _undo_unlocked(args):
                 else:
                     print(f"no recorded memmap apply for {MEMMAP_SYSCTL}; leaving current file unchanged")
                 recorded = originals.get("memmap_sysctl")
-                if recorded is None or numeric_field(recorded) is None or float(recorded) < 0:
+                if recorded is None:
+                    print("no recorded memmap sysctl value; nothing to restore")
+                elif numeric_field(recorded) is None or float(recorded) < 0:
                     raise RuntimeError("invalid recorded memmap sysctl value")
-                desired = str(int(float(recorded)))
-                run_change(["sysctl", "-w", f"vm.max_map_count={desired}"], args.dry_run)
-                if not args.dry_run:
-                    verify = probe(["sysctl", "-n", "vm.max_map_count"])
-                    if verify.returncode or verify.stdout.strip() != desired:
-                        raise RuntimeError(f"memmap undo incomplete: kernel reported {verify.stdout.strip()!r} after restoring {desired}")
+                else:
+                    desired = str(int(float(recorded)))
+                    run_change(["sysctl", "-w", f"vm.max_map_count={desired}"], args.dry_run)
+                    if not args.dry_run:
+                        verify = probe(["sysctl", "-n", "vm.max_map_count"])
+                        if verify.returncode or verify.stdout.strip() != desired:
+                            raise RuntimeError(f"memmap undo incomplete: kernel reported {verify.stdout.strip()!r} after restoring {desired}")
             elif target == "oom":
                 oom_recorded = (
                     "earlyoom_default" in originals
