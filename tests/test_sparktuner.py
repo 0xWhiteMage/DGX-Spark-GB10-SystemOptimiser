@@ -437,6 +437,29 @@ class UtilityTests(unittest.TestCase):
                 with mock.patch.object(mod, "probe", fake_probe), mock.patch.dict(mod._NVIDIA_LOAD_QUERY_KEYS, clear=True):
                     self.assertEqual(list(call()), [expected])
 
+    def test_apple_guidance_warns_about_metal_debug_env_and_jetsam(self):
+        patches = {
+            "mac_total_memory_mb": lambda: 65536,
+            "mac_wired_limit_mb": lambda: 0,
+            "mac_charger_power_mode": lambda: None,
+            "mac_headless_status_text": lambda status: "unsupported",
+            "mac_headless_status": dict,
+            "mac_low_power_mode": lambda: None,
+            "mac_swap_usage_mb": lambda: None,
+            "mac_vm_stat_memory_mb": dict,
+        }
+        with mock.patch.multiple(mod, **patches), mock.patch.dict(mod.os.environ, {"MTL_DEBUG_LAYER": "1"}), contextlib.redirect_stdout(io.StringIO()) as out:
+            mod.print_apple_ai_guidance()
+        text = out.getvalue()
+        self.assertIn("MTL_DEBUG_LAYER", text)
+        self.assertIn("silently tax inference", text)
+        self.assertIn("jetsam", text)
+        self.assertIn("panic the kernel", text)
+        with mock.patch.multiple(mod, **patches), mock.patch.dict(mod.os.environ, {}, clear=True), contextlib.redirect_stdout(io.StringIO()) as clean:
+            mod.print_apple_ai_guidance()
+        self.assertNotIn("MTL_DEBUG_LAYER", clean.getvalue())
+
+
     def test_memmap_apply_writes_ceiling_and_records_original(self):
         state = {}
         calls = []

@@ -13629,6 +13629,10 @@ def print_apple_ai_guidance():
         print(f"  memory headroom guidance: leave roughly {reserve // 1024} GiB or more for macOS/applications; measured default GPU ceilings vary from about 74% of 24 GB systems to about 90% of 512 GB systems")
     print("  power: independent local-LLM measurements show large throughput losses in Low Power mode and major gains in High Power mode on supported Macs; explicit macpower low can reduce charger energy/heat/noise but can cost substantial throughput, so measure plugged-in sustained runs")
     print("  memory: raising iogpu.wired_limit_mb is a capacity unlock, not a speed tweak. It can keep larger models GPU-resident, but it takes memory from macOS/applications and resets at reboot; leave headroom and reload the inference server")
+    print("  memory caution: GPU-wired memory bypasses macOS jetsam/memory-pressure protection, so an unbounded inference process can panic the kernel regardless of the ceiling; bound KV-cache growth in the inference software itself")
+    metal_debug = sorted(key for key in ("MTL_DEBUG_LAYER", "MTL_SHADER_VALIDATION", "MTL_SHADER_VALIDATION_DEFAULT_STATE", "MTL_CAPTURE_ENABLED", "MTL_HUD_ENABLED") if os.environ.get(key))
+    if metal_debug:
+        print("  warning: Metal debug/validation environment is set (" + ", ".join(metal_debug) + "); these silently tax inference performance and should not be exported for serving")
     print("  headless: macOS has no supported true headless mode and macheadless saves no memory because the graphical stack remains installed; explicit macheadless only configures vendor pmset sleep/network-wake/power-return behaviour, while FileVault/login and SSH access remain user-owned")
     print("  runtimes: Metal/MLX, llama.cpp, Ollama, LM Studio, and model-specific engines have different kernel/quantisation/speculative-decoding behaviour; engine choice is application-owned")
     print("  not automated: SIP weakening, kernel patches, undocumented persistence hacks, runtime model/quantisation selection, or forcing memory limits that leave unsafe headroom")
