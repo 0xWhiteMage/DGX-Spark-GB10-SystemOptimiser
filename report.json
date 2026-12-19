@@ -17,18 +17,18 @@
     "mode": "docker (--network none, read-only)",
     "profile": "balanced",
     "files": 26,
-    "seconds": 12.9,
-    "scanned_at": "2026-12-19T11:04:12Z",
+    "seconds": 13.5,
+    "scanned_at": "2026-12-19T11:05:56Z",
     "tools": {
       "gitleaks": {
         "findings": 0,
-        "seconds": 0.5,
+        "seconds": 0.8,
         "ok": true,
         "version": "8.30.1"
       },
       "semgrep": {
         "findings": 0,
-        "seconds": 2.2,
+        "seconds": 2.3,
         "ok": true,
         "version": "1.188.0"
       },
@@ -40,7 +40,7 @@
       },
       "bandit": {
         "findings": 34,
-        "seconds": 1.8,
+        "seconds": 1.7,
         "ok": true,
         "version": "1.9.4"
       },
@@ -456,7 +456,7 @@
         {
           "value": "arxiv.org",
           "file": "docs/v0.4-local-ai-evidence.md",
-          "line": 205,
+          "line": 213,
           "count": 1,
           "doc": true,
           "test": false,
@@ -476,7 +476,7 @@
         {
           "value": "blog.mfilipe.eu",
           "file": "docs/v0.4-local-ai-evidence.md",
-          "line": 236,
+          "line": 244,
           "count": 1,
           "doc": true,
           "test": false,
@@ -486,7 +486,7 @@
         {
           "value": "blog.saikirans.com",
           "file": "docs/v0.4-local-ai-evidence.md",
-          "line": 184,
+          "line": 192,
           "count": 1,
           "doc": true,
           "test": false,
@@ -496,7 +496,7 @@
         {
           "value": "bugs.launchpad.net",
           "file": "docs/v0.4-local-ai-evidence.md",
-          "line": 263,
+          "line": 271,
           "count": 1,
           "doc": true,
           "test": false,
@@ -516,7 +516,7 @@
         {
           "value": "chrystianschutz.com",
           "file": "docs/v0.4-local-ai-evidence.md",
-          "line": 196,
+          "line": 204,
           "count": 1,
           "doc": true,
           "test": false,
@@ -536,7 +536,7 @@
         {
           "value": "derflounder.wordpress.com",
           "file": "docs/v0.4-local-ai-evidence.md",
-          "line": 230,
+          "line": 238,
           "count": 1,
           "doc": true,
           "test": false,
@@ -546,7 +546,7 @@
         {
           "value": "docs.pytorch.org",
           "file": "docs/v0.4-local-ai-evidence.md",
-          "line": 179,
+          "line": 187,
           "count": 1,
           "doc": true,
           "test": false,
@@ -566,7 +566,7 @@
         {
           "value": "doug.sh",
           "file": "docs/v0.4-local-ai-evidence.md",
-          "line": 211,
+          "line": 219,
           "count": 1,
           "doc": true,
           "test": false,
@@ -596,7 +596,7 @@
         {
           "value": "insiderllm.com",
           "file": "docs/v0.4-local-ai-evidence.md",
-          "line": 194,
+          "line": 202,
           "count": 1,
           "doc": true,
           "test": false,
@@ -606,7 +606,7 @@
         {
           "value": "jeanfbrito.github.io",
           "file": "docs/v0.4-local-ai-evidence.md",
-          "line": 193,
+          "line": 201,
           "count": 1,
           "doc": true,
           "test": false,
@@ -646,7 +646,7 @@
         {
           "value": "networkmanager.dev",
           "file": "docs/v0.4-local-ai-evidence.md",
-          "line": 266,
+          "line": 274,
           "count": 1,
           "doc": true,
           "test": false,
@@ -676,7 +676,7 @@
         {
           "value": "racksandwatts.com",
           "file": "docs/v0.4-local-ai-evidence.md",
-          "line": 188,
+          "line": 196,
           "count": 1,
           "doc": true,
           "test": false,
@@ -686,7 +686,7 @@
         {
           "value": "ratatoskr.run",
           "file": "docs/v0.4-local-ai-evidence.md",
-          "line": 261,
+          "line": 269,
           "count": 1,
           "doc": true,
           "test": false,
@@ -706,7 +706,7 @@
         {
           "value": "reddit.sentinel-team.org",
           "file": "docs/v0.4-local-ai-evidence.md",
-          "line": 189,
+          "line": 197,
           "count": 1,
           "doc": true,
           "test": false,
@@ -775,9 +775,9 @@
     "coverage": {
       "files_total": 26,
       "files_scanned": 14,
-      "bytes_total": 2605293,
-      "bytes_scanned": 1034921,
-      "bytes_scanned_pct": 39.7,
+      "bytes_total": 2607618,
+      "bytes_scanned": 1036983,
+      "bytes_scanned_pct": 39.8,
       "skipped": {
         "archive": 0,
         "binary": 0,
@@ -941,9 +941,9 @@
     "image_ref": "ghcr.io/javierbits/repobeagle:v1.205.0",
     "image_digest": "ghcr.io/javierbits/repobeagle@sha256:3c8d2d88be8508a71d4c941e9fcf4b911150b5bd13423e9f95b361ec6f0528f2",
     "toolchain_ref": "04f272460f6c36b5debb90ce8a03b927800a9bae",
-    "run_url": "https://github.com/0xWhiteMage/DGX-Spark-GB10-SystemOptimiser/actions/runs/50479488522",
+    "run_url": "https://github.com/0xWhiteMage/DGX-Spark-GB10-SystemOptimiser/actions/runs/50479675984",
     "scanned_repo": "0xWhiteMage/DGX-Spark-GB10-SystemOptimiser",
-    "scanned_sha": "be58e300ba936e34532665f43cb05040526bd217"
+    "scanned_sha": "728adf9f32bb95aa54621746dc88df13579d185a"
   },
   "privacy_summary": {
     "pii": [
@@ -1398,7 +1398,7 @@
       "severity": "low",
       "rule": "pii-log",
       "file": "sparktuner",
-      "line": 13704,
+      "line": 13705,
       "title": "pii-log: log line with PII",
       "snippet": "print(\" platform: mobile/workstation cards may reject `nvidia-smi -pl` depending on driver/VBIOS/platform design; use the vendor platform profile instead of for",
       "meaning": "A log/print statement names personal data: it can end up in log files, log shippers and crash reports.",
@@ -1425,7 +1425,7 @@
       "rule": "Coverage-low",
       "file": "(repo)",
       "line": 0,
-      "title": "Coverage-low: only 39.7% of source bytes were inspected",
+      "title": "Coverage-low: only 39.8% of source bytes were inspected",
       "snippet": "14/26 files",
       "meaning": "Large or unsupported files are skipped, so a GREEN verdict over them is not evidence of safety.",
       "evidence": "static",
