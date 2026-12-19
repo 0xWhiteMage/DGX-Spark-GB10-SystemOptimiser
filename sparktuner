@@ -8350,6 +8350,24 @@ def detect_inference_harnesses(probe_models=True):
             "ready": False,
             "detail": "installed; needs a model in the command",
         })
+    if shutil.which("lms"):
+        found.append({
+            "id": "lmstudio",
+            "label": "LM Studio",
+            "binary": shutil.which("lms"),
+            "models": [],
+            "ready": False,
+            "detail": "installed; needs a model in the command",
+        })
+    if shutil.which("exo"):
+        found.append({
+            "id": "exo",
+            "label": "exo",
+            "binary": shutil.which("exo"),
+            "models": [],
+            "ready": False,
+            "detail": "installed; cluster inference is interactive — prefer a custom command",
+        })
     return found
 
 
@@ -8368,10 +8386,18 @@ def harness_benchmark_command(harness):
 def harness_command_template(harness):
     templates = {
         "llama.cpp": f"llama-cli -m /path/to/model.gguf -p '{HARNESS_BENCHMARK_PROMPT}' -n 128 --no-display-prompt",
-        "vllm": "vllm serve is long-running; prefer a custom command that prints tokens/s",
         "mlx": f"mlx_lm.generate --model MODEL --prompt '{HARNESS_BENCHMARK_PROMPT}' --max-tokens 128",
     }
     return templates.get(harness.get("id"), "")
+
+
+def harness_command_guidance(harness):
+    guidance = {
+        "vllm": "vllm serve is long-running; write a custom command that prints tokens/s",
+        "lmstudio": "lms serves models; write a custom command that prints tokens/s",
+        "exo": "exo is interactive/clustered; write a custom command that prints tokens/s",
+    }
+    return guidance.get(harness.get("id"), "")
 
 
 def parse_explicit_tokens_per_second(text):
@@ -8860,7 +8886,8 @@ def resolve_benchmark_harness(args):
     generated = harness_benchmark_command(harness)
     if not generated:
         template = harness_command_template(harness)
-        hint = f"; a starting point is: {template}" if template else ""
+        guidance = harness_command_guidance(harness)
+        hint = f"; a starting point is: {template}" if template else (f"; {guidance}" if guidance else "")
         raise SystemExit(f"error: {harness['label']} needs your model in the command — pass --benchmark-command directly{hint}")
     if getattr(args, "benchmark_command", None):
         print(f"note: --benchmark-command takes precedence over --benchmark-harness {harness['id']}")
@@ -10595,19 +10622,28 @@ def tui_write_segments(stdscr, y, x, segments):
 
 
 def draw_input_panel(stdscr, prompt, attrs):
+    import textwrap
+
     height, width = stdscr.getmaxyx()
     box_width = min(max(68, len(prompt) + 4), width - 8)
-    x = max(2, (width - box_width) // 2)
-    y = max(1, height - 7)
     inner = box_width - 4
+    prompt_lines = textwrap.wrap(prompt, inner)[:2] or [""]
+    box_height = 5 + len(prompt_lines) - 1
+    x = max(2, (width - box_width) // 2)
+    y = max(1, height - (box_height + 2))
+    blank = " " * (box_width + 2)
+    for clear_row in range(max(0, y - 1), min(height, y + box_height + 1)):
+        tui_write(stdscr, clear_row, max(0, x - 1), blank, attrs["primary"])
     border = attrs["muted"]
     tui_write(stdscr, y, x, "╭" + "─" * (box_width - 2) + "╮", border)
-    for offset in (1, 2, 3):
+    for offset in range(1, box_height - 1):
         tui_write(stdscr, y + offset, x, "│" + " " * (box_width - 2) + "│", border)
-    tui_write(stdscr, y + 4, x, "╰" + "─" * (box_width - 2) + "╯", border)
-    tui_write(stdscr, y + 1, x + 2, prompt[:inner], attrs["accent"] | attrs["bold"])
-    tui_write(stdscr, y + 3, x + 2, "Enter accept · Esc cancel", attrs["muted"])
-    return y + 2, x + 2, inner
+    tui_write(stdscr, y + box_height - 1, x, "╰" + "─" * (box_width - 2) + "╯", border)
+    for index, line in enumerate(prompt_lines):
+        tui_write(stdscr, y + 1 + index, x + 2, line, attrs["accent"] | attrs["bold"])
+    input_row = y + 1 + len(prompt_lines)
+    tui_write(stdscr, input_row + 1, x + 2, "Enter accept · Esc cancel", attrs["muted"])
+    return input_row, x + 2, inner
 
 
 def set_tui_cursor(curses, visible):
@@ -11742,10 +11778,7 @@ def tui_loop(stdscr, args, specs, ssh_targets, scan_status=None):
                         lines.append(f"{index}) {harness['label']} — {ready}")
                         if command_hint:
                             ready_ids.append(index)
-                    chooser_prompt = (
-                        "Detected inference harnesses: " + " · ".join(lines)
-                        + " — enter a number to use it, or blank for a custom command"
-                    )
+                    chooser_prompt = "Harness detected: " + " · ".join(lines) + " — number to use, blank for custom"
                     choice = tui_text_input(stdscr, chooser_prompt)
                     if choice is None:
                         set_notice("benchmarks unchanged")
@@ -11753,14 +11786,26 @@ def tui_loop(stdscr, args, specs, ssh_targets, scan_status=None):
                     choice = choice.strip()
                     if choice.isdigit() and 1 <= int(choice) <= len(harnesses):
                         harness = harnesses[int(choice) - 1]
+                        if harness.get("id") == "ollama" and len(harness.get("models", [])) > 1:
+                            model_lines = " · ".join(f"{i}) {name}" for i, name in enumerate(harness["models"], 1))
+                            model_choice = tui_text_input(stdscr, f"Which model? {model_lines} — enter a number")
+                            if model_choice is not None and model_choice.strip().isdigit():
+                                picked = int(model_choice.strip())
+                                if 1 <= picked <= len(harness["models"]):
+                                    harness = dict(harness, models=[harness["models"][picked - 1]])
                         generated = harness_benchmark_command(harness)
                         if generated:
                             initial = generated
                             set_notice(f"using {harness['label']}; review the command next", seconds=3.0)
                         else:
                             template = harness_command_template(harness)
-                            initial = template or initial
-                            set_notice(f"{harness['label']} needs your model in the command; edit it next", seconds=3.0)
+                            if template:
+                                initial = template
+                            hint = harness_command_guidance(harness)
+                            notice = f"{harness['label']} needs your model in the command; edit it next"
+                            if hint and not template:
+                                notice = hint
+                            set_notice(notice, seconds=3.5)
                 command = tui_text_input(stdscr, "Inference benchmark command; no secrets (blank = memory/telemetry only)", initial=initial)
                 if command is None:
                     set_notice("benchmarks unchanged")
@@ -11852,8 +11897,8 @@ def draw_apply_frame(stdscr, args, targets, statuses, log_lines, spinner, finish
     error_attr = attrs["error"]
 
     mode = "Dry run" if args.dry_run else "Applying"
-    running_index = next((index for index, target in enumerate(targets) if statuses[target] == "running"), None)
-    complete_count = sum(1 for target in targets if statuses[target] == "done")
+    running_index = next((index for index, target in enumerate(targets) if statuses[target] in {"running", "applying", "measuring"}), None)
+    complete_count = sum(1 for target in targets if statuses[target] in {"done", "kept", "reverted", "skipped", "delayed"})
     step_text = f"Step {running_index + 1}/{len(targets)}" if running_index is not None else f"{complete_count}/{len(targets)} steps"
     complete_text = "Dry run complete" if args.dry_run else "Apply complete"
     state_text = "Failed" if error else (complete_text if finished else f"{spinner} {mode}")
@@ -11879,13 +11924,19 @@ def draw_apply_frame(stdscr, args, targets, statuses, log_lines, spinner, finish
     tui_write(stdscr, top, content_x, "Steps", curses.A_BOLD | secondary)
     tui_write(stdscr, top, log_x, "Live output", curses.A_BOLD | secondary)
 
-    icons = {"pending": ("•", muted), "running": (spinner, accent), "done": ("✓", good), "error": ("✗", error_attr)}
+    icons = {"pending": ("•", muted), "running": (spinner, accent), "measuring": ("◌", accent), "applying": (spinner, accent), "done": ("✓", good), "kept": ("✓", good), "reverted": ("↩", warn), "skipped": ("⊘", muted), "delayed": ("◷", warn), "error": ("✗", error_attr)}
+    details = getattr(args, "_apply_details", {}) or {}
     for index, target in enumerate(targets):
         row = top + 1 + index
         if row >= height - 3:
             break
-        icon, attr = icons[statuses[target]]
-        tui_write(stdscr, row, content_x, f"{icon} {target}", attr | (curses.A_BOLD if statuses[target] == "running" else 0))
+        state = statuses[target]
+        icon, attr = icons.get(state, icons["pending"])
+        label = f"{icon} {target}"
+        detail = details.get(target, "")
+        if detail and width >= 88:
+            label += "  " + detail
+        tui_write(stdscr, row, content_x, ellipsize(label, steps_width + 6), attr | (curses.A_BOLD if state in {"running", "applying", "measuring"} else 0))
 
     visible_log = ["".join(ch if ch.isprintable() else "?" for ch in ANSI_SGR_RE.sub("", line)) for line in log_lines if line.strip()]
     log_rows = max(3, height - top - 4)
@@ -11940,6 +11991,9 @@ def tui_apply_screen(stdscr, args, targets):
             writer.flush()
             publish(("error", str(exc) or exc.__class__.__name__))
 
+    progress = ApplyProgress(targets)
+    args.progress = progress
+    args._apply_details = {}
     worker = threading.Thread(target=work, daemon=True)
     args.cancel_apply = threading.Event()
     args.apply_worker = worker
@@ -11967,21 +12021,34 @@ def tui_apply_screen(stdscr, args, targets):
                     current_cluster_host = peer_match.group(1)
                 match = re.fullmatch(r"== ([a-z-]+) ==", line.strip())
                 if match and match.group(1) in statuses:
-                    if current and statuses.get(current) == "running":
+                    if current and statuses.get(current) in {"running", "applying", "measuring"}:
                         statuses[current] = "done"
                     current = match.group(1)
-                    statuses[current] = "running"
+                    if statuses.get(current) in {"pending", "done"}:
+                        statuses[current] = "running"
             elif kind == "done":
-                if current and statuses.get(current) == "running":
-                    statuses[current] = "done"
+                for target in targets:
+                    if statuses.get(target) in {"running", "applying", "measuring"}:
+                        statuses[target] = "done"
                 finished = True
             elif kind == "error":
-                if current and statuses.get(current) == "running":
+                if current and statuses.get(current) in {"running", "applying", "measuring"}:
                     statuses[current] = "error"
                 error = payload
                 log_lines.extend(payload.splitlines())
                 finished = True
 
+        for prow in progress.rows:
+            state = prow["state"]
+            target = prow["target"]
+            if target not in statuses:
+                continue
+            terminal = {"done", "kept", "reverted", "skipped", "delayed", "error"}
+            verdict = state in {"kept", "reverted", "skipped", "delayed"}
+            inflight = state in {"measuring", "applying"} and statuses[target] not in terminal
+            if verdict or inflight:
+                statuses[target] = state
+                args._apply_details[target] = prow["detail"]
         spinner = SPINNER_FRAMES[frame % len(SPINNER_FRAMES)]
         draw_apply_frame(stdscr, args, targets, statuses, log_lines, spinner, finished, error, attrs, current_cluster_host)
         frame += 1
@@ -12377,6 +12444,40 @@ def target_was_applied(state, target):
     return target in state.get("applied_targets", [])
 
 
+class ApplyProgress:
+    """Thread-safe-ish progress tracker for the guided apply dashboard.
+
+    The apply loop updates this in the worker thread; the curses dashboard
+    reads it in the UI thread. CPython attribute assignment is atomic enough
+    for this single-writer design.
+    """
+
+    def __init__(self, targets):
+        self.rows = [{"target": t, "state": "pending", "detail": ""} for t in targets]
+        self.done = False
+        self.error = None
+        self.current = -1
+
+    def begin(self, target, state, detail=""):
+        for index, row in enumerate(self.rows):
+            if row["target"] == target and row["state"] in {"pending", "measuring", "applying"}:
+                row["state"] = state
+                row["detail"] = detail
+                self.current = index
+                return
+
+    def verdict(self, target, state, detail=""):
+        for row in self.rows:
+            if row["target"] == target and row["state"] not in {"kept", "reverted", "skipped", "delayed", "failed"}:
+                row["state"] = state
+                row["detail"] = detail
+                return
+
+
+def apply_progress(args):
+    return getattr(args, "progress", None)
+
+
 def _apply_targets_unlocked(targets, args):
     validate_targets_for_platform(targets, args)
     state = load_planning_state(args.dry_run)
@@ -12426,9 +12527,15 @@ def _apply_targets_unlocked(targets, args):
             if cancel is not None and cancel.is_set():
                 raise KeyboardInterrupt
             if benchmark_report is not None and current_measurement is None:
+                progress = apply_progress(args)
+                if progress is not None:
+                    progress.begin(target, "measuring", "before")
                 current_measurement = execute_benchmark(args)
                 print_benchmark_measurement(f"before {target}", current_measurement)
             print(f"\n== {target} ==")
+            progress = apply_progress(args)
+            if progress is not None:
+                progress.begin(target, "applying")
             snapshot_managed_files(state, target)
             journal.append(target)
             save_state(state, args.dry_run)
@@ -12514,6 +12621,9 @@ def _apply_targets_unlocked(targets, args):
                         entry["status"] = "delayed"
                         current_measurement = None
                     else:
+                        progress = apply_progress(args)
+                        if progress is not None:
+                            progress.begin(target, "measuring", "after")
                         measurement = execute_benchmark(args)
                         after = benchmark_metric_values(measurement)
                         entry["after"] = after
@@ -12529,6 +12639,14 @@ def _apply_targets_unlocked(targets, args):
                     benchmark_report["targets"].append(entry)
                     print_benchmark_target_result(entry)
                     save_benchmark_report(benchmark_report, replace=True)
+                    progress = apply_progress(args)
+                    if progress is not None:
+                        if entry.get("status") == "skipped":
+                            progress.verdict(target, "skipped")
+                        elif entry.get("status") == "delayed":
+                            progress.verdict(target, "delayed", "reboot/restart needed")
+                        else:
+                            progress.verdict(target, "kept", entry.get("delta_text", ""))
                     rollback_pct = getattr(args, "rollback_unproven", None)
                     if (rollback_pct is not None and not args.dry_run and result is not False
                             and entry.get("status") not in {"skipped", "delayed"}
@@ -12550,6 +12668,9 @@ def _apply_targets_unlocked(targets, args):
                                     _undo_unlocked(undo_args)
                                     entry["auto_rollback"] = f"reverted: tokens/s regressed {regression:.1f}% beyond the {rollback_pct}% threshold"
                                     print(f"auto-rollback {target}: reverted; the change did not earn its place")
+                                    progress = apply_progress(args)
+                                    if progress is not None:
+                                        progress.verdict(target, "reverted", f"tokens/s -{regression:.1f}%")
                                 except Exception as exc:  # noqa: BLE001 - rollback failure must not break the apply run
                                     entry["auto_rollback"] = f"failed: {exception_text(exc)}; run systemoptimiser reset {target} manually"
                                     print(f"warning: auto-rollback of {target} failed: {exception_text(exc)}; run systemoptimiser reset {target} manually", file=sys.stderr)
@@ -12563,6 +12684,9 @@ def _apply_targets_unlocked(targets, args):
             save_benchmark_report(benchmark_report, replace=True)
             args.benchmark_report = benchmark_report
         completed = True
+        progress = apply_progress(args)
+        if progress is not None:
+            progress.done = True
     finally:
         ACTIVE_CANCEL_EVENT = previous_cancel_event
         if completed:
