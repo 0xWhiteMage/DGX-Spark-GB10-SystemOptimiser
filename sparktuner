@@ -1166,7 +1166,7 @@ def nvidia_gpu_inventory(smi=None):
         if len(parts) != len(keys):
             continue
         row = {}
-        for key, part in zip(keys, parts):
+        for key, part in zip(keys, parts, strict=True):
             row[canonical.get(key, key)] = part.strip()
         index = numeric_field(row.get("index"))
         if index is None:
@@ -8775,6 +8775,8 @@ def validate_benchmark_options(args):
             raise SystemExit("error: --rollback-unproven requires benchmark measurement (--benchmark or --benchmark-command)")
         if not command:
             print("note: --rollback-unproven only acts on tokens/s regressions; without --benchmark-command no target can be auto-reverted")
+        if getattr(args, "host", None):
+            print("note: --rollback-unproven is not forwarded to SSH targets; remote regressions are reported in the evidence for manual review instead")
 
 
 def benchmark_metric_values(measurement):
