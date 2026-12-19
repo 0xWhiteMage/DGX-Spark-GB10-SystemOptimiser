@@ -17,18 +17,18 @@
     "mode": "docker (--network none, read-only)",
     "profile": "balanced",
     "files": 27,
-    "seconds": 13.1,
-    "scanned_at": "2026-12-19T13:51:54Z",
+    "seconds": 16.1,
+    "scanned_at": "2026-12-19T14:00:59Z",
     "tools": {
       "gitleaks": {
         "findings": 0,
-        "seconds": 0.6,
+        "seconds": 0.8,
         "ok": true,
         "version": "8.30.1"
       },
       "semgrep": {
         "findings": 0,
-        "seconds": 2.0,
+        "seconds": 3.0,
         "ok": true,
         "version": "1.188.0"
       },
@@ -40,19 +40,19 @@
       },
       "bandit": {
         "findings": 34,
-        "seconds": 1.6,
+        "seconds": 2.7,
         "ok": true,
         "version": "1.9.4"
       },
       "agent-checks": {
         "findings": 18,
-        "seconds": 4.6,
+        "seconds": 6.2,
         "ok": true,
         "files": 27
       },
       "osv-scanner": {
         "findings": 0,
-        "seconds": 0.0,
+        "seconds": 0.1,
         "ok": true,
         "version": "2.7.0"
       }
@@ -775,9 +775,9 @@
     "coverage": {
       "files_total": 27,
       "files_scanned": 15,
-      "bytes_total": 2888975,
+      "bytes_total": 2895051,
       "bytes_scanned": 1064910,
-      "bytes_scanned_pct": 36.9,
+      "bytes_scanned_pct": 36.8,
       "skipped": {
         "archive": 0,
         "binary": 0,
@@ -941,9 +941,9 @@
     "image_ref": "ghcr.io/javierbits/repobeagle:v1.205.0",
     "image_digest": "ghcr.io/javierbits/repobeagle@sha256:3c8d2d88be8508a71d4c941e9fcf4b911150b5bd13423e9f95b361ec6f0528f2",
     "toolchain_ref": "04f272460f6c36b5debb90ce8a03b927800a9bae",
-    "run_url": "https://github.com/0xWhiteMage/DGX-Spark-GB10-SystemOptimiser/actions/runs/50495303161",
+    "run_url": "https://github.com/0xWhiteMage/DGX-Spark-GB10-SystemOptimiser/actions/runs/50496130109",
     "scanned_repo": "0xWhiteMage/DGX-Spark-GB10-SystemOptimiser",
-    "scanned_sha": "bc5312db2b8165362d64c8c4c17d97a41a3a629a"
+    "scanned_sha": "21c1a19acf3a7aed056a35c59e4ca10c4a7f757a"
   },
   "privacy_summary": {
     "pii": [
@@ -1398,7 +1398,7 @@
       "severity": "low",
       "rule": "pii-log",
       "file": "sparktuner",
-      "line": 13942,
+      "line": 14066,
       "title": "pii-log: log line with PII",
       "snippet": "print(\" platform: mobile/workstation cards may reject `nvidia-smi -pl` depending on driver/VBIOS/platform design; use the vendor platform profile instead of for",
       "meaning": "A log/print statement names personal data: it can end up in log files, log shippers and crash reports.",
@@ -1425,7 +1425,7 @@
       "rule": "Coverage-low",
       "file": "(repo)",
       "line": 0,
-      "title": "Coverage-low: only 36.9% of source bytes were inspected",
+      "title": "Coverage-low: only 36.8% of source bytes were inspected",
       "snippet": "15/27 files",
       "meaning": "Large or unsupported files are skipped, so a GREEN verdict over them is not evidence of safety.",
       "evidence": "static",
