@@ -38,7 +38,7 @@ import warnings
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 
-VERSION = "0.4-dev"
+VERSION = "0.4"
 BRAND_NAME = "Local AI System Optimiser"
 BRAND_BYLINE = "by thewhitemage"
 X_URL = "https://x.com/0xWhiteMage"

@@ -1,13 +1,13 @@
 <div align="center">
   <h1>⚡ Local AI System Optimiser</h1>
   <p>
-    <strong>by thewhitemage.</strong> · <strong>v0.4-dev</strong><br>
+    <strong>by thewhitemage.</strong> · <strong>v0.4</strong><br>
     Tune NVIDIA GB10/DGX Spark, RTX-powered Linux, Apple Silicon Macs, and AMD Radeon/Ryzen systems for local AI — hardware-aware, evidence-labelled, reversible, and guided.
   </p>
   <p>
     <a href="https://github.com/0xWhiteMage/DGX-Spark-GB10-SystemOptimiser/actions/workflows/test.yml"><img src="https://github.com/0xWhiteMage/DGX-Spark-GB10-SystemOptimiser/actions/workflows/test.yml/badge.svg" alt="CI"></a>
     <a href="https://github.com/0xWhiteMage/DGX-Spark-GB10-SystemOptimiser/tree/repobeagle"><img src="https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/0xWhiteMage/DGX-Spark-GB10-SystemOptimiser/repobeagle/badge.json" alt="RepoBeagle security scan"></a>
-    <a href="README.md"><img src="https://img.shields.io/badge/version-v0.4--dev-111111?style=for-the-badge" alt="Version"></a>
+    <a href="README.md"><img src="https://img.shields.io/badge/version-v0.4-111111?style=for-the-badge" alt="Version"></a>
     <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-green?style=for-the-badge" alt="License: MIT"></a>
     <a href="sparktuner"><img src="https://img.shields.io/badge/python-stdlib%20only-blue?style=for-the-badge&logo=python&logoColor=white" alt="Python stdlib"></a>
   </p>
@@ -71,7 +71,7 @@ Evidence, measurements, exclusions, and source links live in [docs/research.md](
 
 ## 🆕 What is new in v0.4
 
-> **Status:** v0.4 is the development branch and is not yet the stable release. Current `main` is v0.3.0; v0.4 generalises that GB10 work across local-AI hardware. The full, versioned notes are in [CHANGELOG.md](CHANGELOG.md).
+> **Status:** v0.4.0 is the stable release on `main`; it generalises the v0.3 GB10 work across local-AI hardware. The full, versioned notes are in [CHANGELOG.md](CHANGELOG.md).
 
 | Area | What changes in v0.4 | Why it helps |
 | --- | --- | --- |
@@ -188,7 +188,7 @@ It changes the current daemon profile and records the original profile for rollb
 > **Target machine:** Linux with a supported NVIDIA GB10/DGX Spark or RTX GPU, generic Linux for safe baseline/storage guidance, AMD Radeon/Ryzen Linux for explicit `amdpower`/`amdpowercap`/`amdmem`, or Apple Silicon macOS for optional `macheadless` and explicit `macgpu`/`macpower`. Windows and Intel Macs are not tuning targets.
 
 ```bash
-git clone --branch v0.4 https://github.com/0xWhiteMage/DGX-Spark-GB10-SystemOptimiser.git
+git clone https://github.com/0xWhiteMage/DGX-Spark-GB10-SystemOptimiser.git
 cd DGX-Spark-GB10-SystemOptimiser
 
 # 1. Inspect the exact plan first. Nothing is written.
@@ -209,7 +209,7 @@ sudo systemoptimiser setup --yes --skip headless,services     # customise nonint
 
 `systemoptimiser` is the primary installed command. `aituner`, `sparktuner`, `sparktweak`, and `dgxgb10tweak` remain compatibility aliases.
 
-Stable interactive builds open with a brief branded update check against the GitHub `main` commit. If the installed build differs, they ask before downloading the exact approved commit, syntax-checking it, and installing it transactionally. Update payloads are not cryptographically signed yet because no maintainer release-signing key exists; use a manual verified checkout if you require that stronger supply-chain guarantee. Development builds such as `0.4-dev` skip that check because they intentionally differ from stable `main`. Noninteractive `--yes` and dry runs skip it; use `--no-update-check` or `SYSTEMOPTIMISER_NO_UPDATE_CHECK=1` to opt out; legacy `SPARKTUNER_NO_UPDATE_CHECK=1` is also honoured.
+Stable interactive builds open with a brief branded update check against the GitHub `main` commit. If the installed build differs, they ask before downloading the exact approved commit, syntax-checking it, and installing it transactionally. Update payloads are not cryptographically signed yet because no maintainer release-signing key exists; use a manual verified checkout if you require that stronger supply-chain guarantee. Development builds whose version contains `dev` skip that check because they intentionally differ from stable `main`. Noninteractive `--yes` and dry runs skip it; use `--no-update-check` or `SYSTEMOPTIMISER_NO_UPDATE_CHECK=1` to opt out; legacy `SPARKTUNER_NO_UPDATE_CHECK=1` is also honoured.
 
 <a id="safety-first"></a>
 
@@ -793,12 +793,12 @@ This utility packages community research; it does not claim those discoveries as
 
 | Release | Status | Notes |
 | --- | --- | --- |
-| v0.4 | Development branch | Generic local-AI positioning, `systemoptimiser` naming, RTX 20/30/40/50 capability detection, PCIe power/clock experiments, multi-GPU rollback, hardware-adaptive plans, and evidence-matrix documentation. See [CHANGELOG.md](CHANGELOG.md#unreleased). |
-| v0.3 | Stable release on `main` | Adaptive preflight detection, UMA-aware memory guarding, cross-Spark sync, friction-reduced TUI review/apply flow, `doctor`, hardware guards, and opt-in driver/CPPC/protect targets. See the [v0.3.0 release](https://github.com/0xWhiteMage/DGX-Spark-GB10-SystemOptimiser/releases/tag/v0.3.0). |
-| v0.2 | Previous stable release | Guided TUI, reversible tuning, SSH targets, update checks, rollback hardening, firmware scheduling, and polished documentation. See [CHANGELOG.md](CHANGELOG.md#020---2026-12-10). |
+| v0.4 | Stable release on `main` | Generic local-AI positioning, `systemoptimiser` naming, RTX 20/30/40/50 capability detection, PCIe power/clock experiments, multi-GPU rollback, hardware-adaptive plans, cross-platform memory/idle-power guidance, benchmark evidence, and evidence-matrix documentation. See the [v0.4.0 release](https://github.com/0xWhiteMage/DGX-Spark-GB10-SystemOptimiser/releases/tag/v0.4.0). |
+| v0.3 | Previous stable release | Adaptive preflight detection, UMA-aware memory guarding, cross-Spark sync, friction-reduced TUI review/apply flow, `doctor`, hardware guards, and opt-in driver/CPPC/protect targets. See the [v0.3.0 release](https://github.com/0xWhiteMage/DGX-Spark-GB10-SystemOptimiser/releases/tag/v0.3.0). |
+| v0.2 | Earlier stable release | Guided TUI, reversible tuning, SSH targets, update checks, rollback hardening, firmware scheduling, and polished documentation. See [CHANGELOG.md](CHANGELOG.md#020---2026-12-10). |
 | v0.1 | Initial release | Dependency-free CLI baseline for clock, memory, display, storage, service, and firmware tuning. See [CHANGELOG.md](CHANGELOG.md#010---2026-12-09). |
 
-The changelog follows the [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) structure. v0.4 entries remain under **Unreleased** until the branch is validated on physical systems and promoted; v0.3.0 is the current stable release on `main`.
+The changelog follows the [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) structure. v0.4.0 is the current stable release on `main`; physical-hardware validation gaps remain documented in [CHANGELOG.md](CHANGELOG.md#040---2026-12-19).
 
 ## 🧪 Development
 
