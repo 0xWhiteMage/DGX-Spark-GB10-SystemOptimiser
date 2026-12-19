@@ -17,18 +17,18 @@
     "mode": "docker (--network none, read-only)",
     "profile": "balanced",
     "files": 27,
-    "seconds": 17.2,
-    "scanned_at": "2026-12-19T13:05:19Z",
+    "seconds": 14.5,
+    "scanned_at": "2026-12-19T13:16:19Z",
     "tools": {
       "gitleaks": {
         "findings": 0,
-        "seconds": 0.7,
+        "seconds": 0.6,
         "ok": true,
         "version": "8.30.1"
       },
       "semgrep": {
         "findings": 0,
-        "seconds": 2.7,
+        "seconds": 2.5,
         "ok": true,
         "version": "1.188.0"
       },
@@ -40,13 +40,13 @@
       },
       "bandit": {
         "findings": 34,
-        "seconds": 2.5,
+        "seconds": 2.1,
         "ok": true,
         "version": "1.9.4"
       },
       "agent-checks": {
         "findings": 18,
-        "seconds": 7.1,
+        "seconds": 6.4,
         "ok": true,
         "files": 27
       },
@@ -126,7 +126,7 @@
         {
           "value": "forums.developer.nvidia.com",
           "file": "README.md",
-          "line": 1140,
+          "line": 1177,
           "count": 28,
           "doc": true,
           "test": false,
@@ -136,7 +136,7 @@
         {
           "value": "docs.nvidia.com",
           "file": "README.md",
-          "line": 420,
+          "line": 438,
           "count": 24,
           "doc": true,
           "test": false,
@@ -146,7 +146,7 @@
         {
           "value": "docs.kernel.org",
           "file": "README.md",
-          "line": 422,
+          "line": 440,
           "count": 13,
           "doc": true,
           "test": false,
@@ -156,7 +156,7 @@
         {
           "value": "img.shields.io",
           "file": "README.md",
-          "line": 9,
+          "line": 10,
           "count": 10,
           "doc": true,
           "test": false,
@@ -176,7 +176,7 @@
         {
           "value": "support.apple.com",
           "file": "README.md",
-          "line": 424,
+          "line": 442,
           "count": 7,
           "doc": true,
           "test": false,
@@ -186,7 +186,7 @@
         {
           "value": "www.phoronix.com",
           "file": "README.md",
-          "line": 428,
+          "line": 446,
           "count": 6,
           "doc": true,
           "test": false,
@@ -196,7 +196,7 @@
         {
           "value": "al-engr.com",
           "file": "README.md",
-          "line": 1143,
+          "line": 1180,
           "count": 4,
           "doc": true,
           "test": false,
@@ -206,7 +206,7 @@
         {
           "value": "learn.microsoft.com",
           "file": "README.md",
-          "line": 481,
+          "line": 499,
           "count": 4,
           "doc": true,
           "test": false,
@@ -216,7 +216,7 @@
         {
           "value": "rocm.docs.amd.com",
           "file": "README.md",
-          "line": 427,
+          "line": 445,
           "count": 4,
           "doc": true,
           "test": false,
@@ -226,7 +226,7 @@
         {
           "value": "technotim.com",
           "file": "README.md",
-          "line": 1150,
+          "line": 1187,
           "count": 4,
           "doc": true,
           "test": false,
@@ -236,7 +236,7 @@
         {
           "value": "www.junczys.net",
           "file": "README.md",
-          "line": 1152,
+          "line": 1189,
           "count": 4,
           "doc": true,
           "test": false,
@@ -246,7 +246,7 @@
         {
           "value": "www.kernel.org",
           "file": "README.md",
-          "line": 421,
+          "line": 439,
           "count": 4,
           "doc": true,
           "test": false,
@@ -256,7 +256,7 @@
         {
           "value": "blog.cuttle.af",
           "file": "README.md",
-          "line": 480,
+          "line": 498,
           "count": 3,
           "doc": true,
           "test": false,
@@ -276,7 +276,7 @@
         {
           "value": "huggingface.co",
           "file": "README.md",
-          "line": 17,
+          "line": 18,
           "count": 3,
           "doc": true,
           "test": false,
@@ -286,7 +286,7 @@
         {
           "value": "omarchylinux.org",
           "file": "README.md",
-          "line": 428,
+          "line": 446,
           "count": 3,
           "doc": true,
           "test": false,
@@ -296,7 +296,7 @@
         {
           "value": "tensward.com",
           "file": "README.md",
-          "line": 422,
+          "line": 440,
           "count": 3,
           "doc": true,
           "test": false,
@@ -306,7 +306,7 @@
         {
           "value": "adithya-rajendran.com",
           "file": "README.md",
-          "line": 1143,
+          "line": 1180,
           "count": 2,
           "doc": true,
           "test": false,
@@ -326,7 +326,7 @@
         {
           "value": "dgpu-docs.intel.com",
           "file": "README.md",
-          "line": 421,
+          "line": 439,
           "count": 2,
           "doc": true,
           "test": false,
@@ -336,7 +336,7 @@
         {
           "value": "eunomia.dev",
           "file": "README.md",
-          "line": 483,
+          "line": 501,
           "count": 2,
           "doc": true,
           "test": false,
@@ -346,7 +346,7 @@
         {
           "value": "geetachauhan.substack.com",
           "file": "README.md",
-          "line": 1146,
+          "line": 1183,
           "count": 2,
           "doc": true,
           "test": false,
@@ -366,7 +366,7 @@
         {
           "value": "kearugalabs.com",
           "file": "README.md",
-          "line": 1200,
+          "line": 1239,
           "count": 2,
           "doc": true,
           "test": false,
@@ -386,7 +386,7 @@
         {
           "value": "kernel.org",
           "file": "README.md",
-          "line": 480,
+          "line": 498,
           "count": 2,
           "doc": true,
           "test": false,
@@ -396,7 +396,7 @@
         {
           "value": "kernelsparks.com",
           "file": "README.md",
-          "line": 1153,
+          "line": 1190,
           "count": 2,
           "doc": true,
           "test": false,
@@ -406,7 +406,7 @@
         {
           "value": "ml-explore.github.io",
           "file": "README.md",
-          "line": 423,
+          "line": 441,
           "count": 2,
           "doc": true,
           "test": false,
@@ -416,7 +416,7 @@
         {
           "value": "nvidia.github.io",
           "file": "README.md",
-          "line": 483,
+          "line": 501,
           "count": 2,
           "doc": true,
           "test": false,
@@ -436,7 +436,7 @@
         {
           "value": "sparkrun.dev",
           "file": "README.md",
-          "line": 1153,
+          "line": 1190,
           "count": 2,
           "doc": true,
           "test": false,
@@ -446,7 +446,7 @@
         {
           "value": "0xwhitemage.github.io",
           "file": "README.md",
-          "line": 15,
+          "line": 16,
           "count": 1,
           "doc": true,
           "test": false,
@@ -616,7 +616,7 @@
         {
           "value": "ko-fi.com",
           "file": "README.md",
-          "line": 19,
+          "line": 20,
           "count": 1,
           "doc": true,
           "test": false,
@@ -636,7 +636,7 @@
         {
           "value": "modelscope.ai",
           "file": "README.md",
-          "line": 18,
+          "line": 19,
           "count": 1,
           "doc": true,
           "test": false,
@@ -696,7 +696,7 @@
         {
           "value": "raw.githubusercontent.com",
           "file": "README.md",
-          "line": 9,
+          "line": 10,
           "count": 1,
           "doc": true,
           "test": false,
@@ -718,7 +718,7 @@
         {
           "value": "$HOME",
           "file": "README.md",
-          "line": 399,
+          "line": 414,
           "count": 1,
           "doc": true,
           "test": false,
@@ -775,9 +775,9 @@
     "coverage": {
       "files_total": 27,
       "files_scanned": 15,
-      "bytes_total": 2625029,
-      "bytes_scanned": 1052259,
-      "bytes_scanned_pct": 40.1,
+      "bytes_total": 2865120,
+      "bytes_scanned": 1052913,
+      "bytes_scanned_pct": 36.7,
       "skipped": {
         "archive": 0,
         "binary": 0,
@@ -941,9 +941,9 @@
     "image_ref": "ghcr.io/javierbits/repobeagle:v1.205.0",
     "image_digest": "ghcr.io/javierbits/repobeagle@sha256:3c8d2d88be8508a71d4c941e9fcf4b911150b5bd13423e9f95b361ec6f0528f2",
     "toolchain_ref": "04f272460f6c36b5debb90ce8a03b927800a9bae",
-    "run_url": "https://github.com/0xWhiteMage/DGX-Spark-GB10-SystemOptimiser/actions/runs/50490814393",
+    "run_url": "https://github.com/0xWhiteMage/DGX-Spark-GB10-SystemOptimiser/actions/runs/50491897065",
     "scanned_repo": "0xWhiteMage/DGX-Spark-GB10-SystemOptimiser",
-    "scanned_sha": "9bb07e932d18321216282cea40df4a08c5705a3c"
+    "scanned_sha": "a7263acc476c246bed0e728046da7ae70f2c8b20"
   },
   "privacy_summary": {
     "pii": [
@@ -1425,7 +1425,7 @@
       "rule": "Coverage-low",
       "file": "(repo)",
       "line": 0,
-      "title": "Coverage-low: only 40.1% of source bytes were inspected",
+      "title": "Coverage-low: only 36.7% of source bytes were inspected",
       "snippet": "15/27 files",
       "meaning": "Large or unsupported files are skipped, so a GREEN verdict over them is not evidence of safety.",
       "evidence": "static",
