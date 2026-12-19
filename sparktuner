@@ -1577,7 +1577,7 @@ def recommendation_profile(args=None):
         return {
             "label": "Apple Silicon",
             "compact": "No automatic tuning\nOptional headless; rec GPU ceiling; macpower experiment",
-            "detail": "Vendor-documented always-on headless power behaviour is optional and capability-gated; charger power and GPU wired-memory controls remain explicit validation-limited experiments.",
+            "detail": "Vendor-documented always-on headless power behaviour is optional and capability-gated; the Apple-MLX-documented GPU wired-memory ceiling is a recommended explicit opt-in, and charger power remains a validation-limited experiment.",
         }
     return {
         "label": "Unrecognised / unsupported",

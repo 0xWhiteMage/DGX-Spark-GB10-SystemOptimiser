@@ -796,7 +796,7 @@ Expand your platform, then the individual optimisation. Every entry names its be
 
 - **What it does:** Raises `vm.max_map_count` to 1048576 — the default upstream Linux itself adopted after the Valve/kernel-mm discussion — applying immediately and persisting through `/etc/sysctl.d/99-systemoptimiser-memmap.conf`.
 - **Benefit:** vLLM-class serving stops hitting the older 65530 mmap ceiling still shipped by LTS kernels; the raise costs nothing because a ceiling allocates no memory until used.
-- **Trade-offs:** None known; systems already at or above the value are left unchanged.
+- **Trade-offs:** None known; systems already above the value are left unchanged.
 - **Customise:** Included automatically in guided/noninteractive setup on Linux.
 - **Restore:** `sudo systemoptimiser reset memmap` restores the exact recorded value and removes the managed configuration.
 
