@@ -17,8 +17,8 @@
     "mode": "docker (--network none, read-only)",
     "profile": "balanced",
     "files": 27,
-    "seconds": 13.8,
-    "scanned_at": "2026-12-19T12:31:28Z",
+    "seconds": 14.1,
+    "scanned_at": "2026-12-19T12:41:05Z",
     "tools": {
       "gitleaks": {
         "findings": 0,
@@ -28,7 +28,7 @@
       },
       "semgrep": {
         "findings": 0,
-        "seconds": 2.1,
+        "seconds": 2.4,
         "ok": true,
         "version": "1.188.0"
       },
@@ -40,19 +40,19 @@
       },
       "bandit": {
         "findings": 34,
-        "seconds": 1.7,
+        "seconds": 2.0,
         "ok": true,
         "version": "1.9.4"
       },
       "agent-checks": {
         "findings": 18,
-        "seconds": 4.6,
+        "seconds": 4.8,
         "ok": true,
         "files": 27
       },
       "osv-scanner": {
         "findings": 0,
-        "seconds": 0.0,
+        "seconds": 0.1,
         "ok": true,
         "version": "2.7.0"
       }
@@ -116,7 +116,7 @@
         {
           "value": "github.com",
           "file": "CHANGELOG.md",
-          "line": 282,
+          "line": 283,
           "count": 103,
           "doc": true,
           "test": false,
@@ -166,7 +166,7 @@
         {
           "value": "x.com",
           "file": "CHANGELOG.md",
-          "line": 485,
+          "line": 486,
           "count": 9,
           "doc": true,
           "test": false,
@@ -775,8 +775,8 @@
     "coverage": {
       "files_total": 27,
       "files_scanned": 15,
-      "bytes_total": 2624243,
-      "bytes_scanned": 1051531,
+      "bytes_total": 2625029,
+      "bytes_scanned": 1052259,
       "bytes_scanned_pct": 40.1,
       "skipped": {
         "archive": 0,
@@ -941,9 +941,9 @@
     "image_ref": "ghcr.io/javierbits/repobeagle:v1.205.0",
     "image_digest": "ghcr.io/javierbits/repobeagle@sha256:3c8d2d88be8508a71d4c941e9fcf4b911150b5bd13423e9f95b361ec6f0528f2",
     "toolchain_ref": "04f272460f6c36b5debb90ce8a03b927800a9bae",
-    "run_url": "https://github.com/0xWhiteMage/DGX-Spark-GB10-SystemOptimiser/actions/runs/50487627684",
+    "run_url": "https://github.com/0xWhiteMage/DGX-Spark-GB10-SystemOptimiser/actions/runs/50488533176",
     "scanned_repo": "0xWhiteMage/DGX-Spark-GB10-SystemOptimiser",
-    "scanned_sha": "fe02ea2a44221dd961ce541d059256a1d198512b"
+    "scanned_sha": "cefaec0a2227d87b486756fcbd9ad69bf120ecde"
   },
   "privacy_summary": {
     "pii": [
