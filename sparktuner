@@ -65,6 +65,8 @@ LEGACY_GPU_UNIT = Path("/etc/systemd/system/dgxgb10-gpu-clock-cap.service")
 CPU_HELPER = Path("/usr/local/libexec/dgxgb10-cpu-cap")
 CPU_UNIT = Path("/etc/systemd/system/dgxgb10-cpu.service")
 MEMORY_SYSCTL = Path("/etc/sysctl.d/99-dgxgb10-memory.conf")
+MEMMAP_SYSCTL = Path("/etc/sysctl.d/99-systemoptimiser-memmap.conf")
+MEMMAP_CEILING = 1048576
 MEMORY_WATCHDOG = Path("/usr/local/libexec/dgxgb10-memory-watchdog")
 MEMORY_WATCHDOG_UNIT = Path("/etc/systemd/system/dgxgb10-memory-watchdog.service")
 MEMORY_WATCHDOG_GUARD_DROPIN = Path("/etc/systemd/system/dgxgb10-memory-watchdog.service.d/10-sparktuner-guard.conf")
@@ -110,6 +112,7 @@ MANAGED_FILES = {
     "thp": (THP_CONF,),
     "oom": (EARLYOOM_DEFAULT, MEMORY_WATCHDOG, MEMORY_WATCHDOG_UNIT, MEMORY_WATCHDOG_GUARD_DROPIN, *OOM_PROTECT_DROPINS.values()),
     "storage": (READAHEAD_RULE,),
+    "memmap": (MEMMAP_SYSCTL,),
     "services": (FWUPD_REFRESH_DROPIN,),
     "docker": (DOCKER_DAEMON_JSON,),
     "wifi": (WIFI_POWERSAVE_CONF,),
@@ -128,12 +131,12 @@ MANAGED_UNITS = {
     "persistence": (PERSISTENCE_UNIT,),
 }
 
-SETUP = ["time", "cpu", "gpu", "memory", "storage", "display", "headless", "services"]
-INTERACTIVE_SETUP = ["time", "cpu", "gpu", "memory", "oom", "storage", "display", "headless", "services"]
+SETUP = ["time", "cpu", "gpu", "memory", "memmap", "storage", "display", "headless", "services"]
+INTERACTIVE_SETUP = ["time", "cpu", "gpu", "memory", "memmap", "oom", "storage", "display", "headless", "services"]
 EXPERIMENTAL_TARGETS = ["thp", "driver", "cppc", "cppcepp", "power", "macgpu", "macpower", "amdpower", "amdpowercap", "amdmem", "linuxpower", "intelpowercap"]
-TUI_TARGET_ORDER = ["time", "cpu", "gpu", "memory", "thp", "oom", "storage", "display", "headless", "services", "wifi", "persistence", "driver", "cppc", "cppcepp", "power", "macgpu", "macpower", "macheadless", "amdpower", "amdpowercap", "amdmem", "linuxpower", "intelpowercap"]
+TUI_TARGET_ORDER = ["time", "cpu", "gpu", "memory", "memmap", "thp", "oom", "storage", "display", "headless", "services", "wifi", "persistence", "driver", "cppc", "cppcepp", "power", "macgpu", "macpower", "macheadless", "amdpower", "amdpowercap", "amdmem", "linuxpower", "intelpowercap"]
 CORE = ["time", "cpu", "gpu", "memory", "storage", "display"]
-SIMPLE_TWEAKS = {"time", "cpu", "gpu", "memory", "thp", "oom", "storage", "display", "headless", "services", "firmware", "docker", "wifi", "persistence", "kdump", "protect", "driver", "cppc", "cppcepp", "power", "macgpu", "macpower", "macheadless", "amdpower", "amdpowercap", "amdmem", "linuxpower", "intelpowercap"}
+SIMPLE_TWEAKS = {"time", "cpu", "gpu", "memory", "memmap", "thp", "oom", "storage", "display", "headless", "services", "firmware", "docker", "wifi", "persistence", "kdump", "protect", "driver", "cppc", "cppcepp", "power", "macgpu", "macpower", "macheadless", "amdpower", "amdpowercap", "amdmem", "linuxpower", "intelpowercap"}
 ALIASES = {
     "time-sync": "time",
     "gpu-clock-cap": "gpu",
@@ -1476,10 +1479,10 @@ def hardware_kind(refresh=False):
 GB10_ONLY_TARGETS = {"time", "cpu", "memory", "oom", "display", "driver", "cppc", "cppcepp", "firmware"}
 APPLE_ONLY_TARGETS = {"macgpu", "macpower", "macheadless"}
 LINUX_ONLY_TARGETS = {
-    "time", "cpu", "gpu", "memory", "thp", "oom", "storage", "display", "headless", "services", "firmware", "docker", "wifi", "persistence", "kdump", "protect", "driver", "cppc", "cppcepp", "power", "amdpower", "amdpowercap", "amdmem", "linuxpower", "intelpowercap",
+    "time", "cpu", "gpu", "memory", "memmap", "thp", "oom", "storage", "display", "headless", "services", "firmware", "docker", "wifi", "persistence", "kdump", "protect", "driver", "cppc", "cppcepp", "power", "amdpower", "amdpowercap", "amdmem", "linuxpower", "intelpowercap",
 }
-PCIE_SETUP = ["storage", "persistence", "headless", "services"]
-LINUX_GENERIC_SETUP = ["storage"]
+PCIE_SETUP = ["storage", "memmap", "persistence", "headless", "services"]
+LINUX_GENERIC_SETUP = ["storage", "memmap"]
 
 
 def planned_hardware_kind(args=None):
@@ -1539,10 +1542,10 @@ def validate_targets_for_platform(targets, args=None):
 def baseline_choice_keys(args=None):
     kind = planned_hardware_kind(args)
     if kind in {"nvidia-pcie", "linux-generic"}:
-        return {"storage"}
+        return {"storage", "memmap"}
     if kind in {"apple-silicon", "mac-intel", "unknown"}:
         return set()
-    return {"time", "storage"}
+    return {"time", "storage", "memmap"}
 
 
 def recommendation_profile(args=None):
@@ -1551,7 +1554,7 @@ def recommendation_profile(args=None):
     if kind == "gb10":
         return {
             "label": "GB10 / DGX Spark",
-            "compact": "Auto time+storage · display next boot\nRec CPU 3000 · GPU 2200 · mem 512/100",
+            "compact": "Auto time+storage+memmap · display next boot\nRec CPU 3000 · GPU 2200 · mem 512/100",
             "detail": "Established reversible GB10 baseline; access-saving headless/service choices stay optional. Measure important workloads with Bench because physical systems differ.",
         }
     if kind == "nvidia-pcie":
@@ -1559,13 +1562,13 @@ def recommendation_profile(args=None):
         persistence_line = "Rec NVIDIA persistence" if persistence_available else "No persistence daemon detected"
         return {
             "label": "PCIe NVIDIA",
-            "compact": "Auto storage · " + persistence_line + "\nClocks/power are experiments",
+            "compact": "Auto storage+memmap · " + persistence_line + "\nClocks/power are experiments",
             "detail": "Vendor-documented persistence and generic storage are the low-risk baseline when the driver daemon exists. Power and clock ceilings are explicit experiments because board/workload evidence conflicts.",
         }
     if kind == "linux-generic":
         return {
             "label": "Generic Linux",
-            "compact": "Auto storage only · no universal preset\nKernel/power evidence is system-specific",
+            "compact": "Auto storage+memmap · no universal preset\nKernel/power evidence is system-specific",
             "detail": "Only the generic reversible storage baseline is automatic. AMD, Intel, THP, and power-profile choices appear separately as hardware-gated experiments.",
         }
     if kind == "apple-silicon":
@@ -6395,6 +6398,49 @@ def apply_memory(min_free_mb, watermark, dry_run, state, strict_validation=False
     return True
 
 
+def memmap_sysctl_text():
+    return (
+        "# Managed by systemoptimiser. Remove with: systemoptimiser undo memmap\n"
+        f"vm.max_map_count={MEMMAP_CEILING}\n"
+    )
+
+
+def apply_memmap(dry_run, state):
+    """Raise the per-process memory-map ceiling to the upstream-endorsed Linux default.
+
+    Evidence: kernel-documented mechanism; upstream mm raised the default to 1048576
+    after the Valve/kernel discussion, and vLLM-class serving hits the older 65530
+    ceiling under load. The ceiling allocates nothing, so the downside is bounded at
+    zero; the exact original value is recorded and restored on undo.
+    """
+    key = "vm.max_map_count"
+    current_result = probe(["sysctl", "-n", key])
+    current = current_result.stdout.strip()
+    if current_result.returncode or not current:
+        raise RuntimeError(f"could not read {key}; rollback would be incomplete")
+    if numeric_field(current) is None or float(current) < 0:
+        raise RuntimeError(f"could not parse {key} value {current!r}; rollback would be incomplete")
+    desired = str(MEMMAP_CEILING)
+    remember(state, "memmap_sysctl", current)
+    remember_file_original(state, MEMMAP_SYSCTL)
+    conf_changed = not managed_text_file_matches(MEMMAP_SYSCTL, memmap_sysctl_text())
+    runtime_changed = int(float(current)) < MEMMAP_CEILING
+    if not conf_changed and not runtime_changed:
+        print(f"skip memmap: {key} already at least {desired} and persistent")
+        return False
+    if conf_changed:
+        write_change(MEMMAP_SYSCTL, memmap_sysctl_text(), dry_run)
+    if runtime_changed:
+        run_change(["sysctl", "-w", f"{key}={desired}"], dry_run)
+        if not dry_run:
+            verify = probe(["sysctl", "-n", key])
+            if verify.returncode or verify.stdout.strip() != desired:
+                raise RuntimeError(f"memmap sysctl verification incomplete: kernel reported {verify.stdout.strip()!r} after writing {desired}")
+    else:
+        print(f"note: {key} is already {current}; only persistence needed")
+    return True
+
+
 DEFAULT_OOM_PREFER = ""
 DEFAULT_OOM_AVOID = "systemd|sshd|dockerd|containerd|dbus|NetworkManager|pipewire|wireplumber"
 DEFAULT_GUARD_PROTECT = "systemd|sshd|dockerd|containerd|dbus|NetworkManager|pipewire|wireplumber|Xorg|Xwayland|gnome-shell|dgxgb10-memory"
@@ -9239,6 +9285,20 @@ def wifi_tuning_available(args):
     return available
 
 
+
+def memmap_choice_spec():
+    return {
+        "key": "memmap",
+        "title": "Memory Map Ceiling",
+        "tier": "Recommended",
+        "tier_icon": "●",
+        "why": "upstream-endorsed Linux default; serving mmap headroom",
+        "benefit": "vLLM-class serving stops hitting the old 65530 mmap wall; costs nothing",
+        "tradeoff": "None known: it is a ceiling that allocates no memory until used",
+        "question": f"Raise vm.max_map_count to {MEMMAP_CEILING}?",
+        "value": f"{MEMMAP_CEILING}",
+    }
+
 def choice_specs(args):
     specs = [
         {
@@ -9345,9 +9405,9 @@ def choice_specs(args):
         if not nvidia_persistence_available(args):
             pcie_specs = []
         pcie_specs.extend(spec for spec in specs if spec["key"] in {"headless", "services", "wifi"})
-        return pcie_specs
+        return [memmap_choice_spec()] + pcie_specs
     if kind == "linux-generic":
-        return [spec for spec in specs if spec["key"] in {"headless", "services", "wifi"}]
+        return [memmap_choice_spec()] + [spec for spec in specs if spec["key"] in {"headless", "services", "wifi"}]
     if kind == "apple-silicon":
         remote_info = getattr(args, "remote_probe_info", {}) if getattr(args, "host", None) else {}
         available = bool(remote_info.get("mac_headless")) if getattr(args, "host", None) else mac_headless_supported()
@@ -9369,7 +9429,7 @@ def choice_specs(args):
         ]
     if kind != "gb10":
         return []
-    return specs
+    return specs + [memmap_choice_spec()]
 
 
 def thp_mode_copy(mode):
@@ -10705,6 +10765,7 @@ TARGET_EFFECT_TAGS = {
     "cpu": "applies now + persists /etc/systemd/system/dgxgb10-cpu.service at boot",
     "gpu": "applies now + persists /etc/systemd/system/dgxgb10-gpu.service at boot",
     "memory": "applies now + persists /etc/sysctl.d/99-dgxgb10-memory.conf + memory watchdog service",
+    "memmap": "applies now + persists /etc/sysctl.d/99-systemoptimiser-memmap.conf",
     "storage": "applies now + persists /etc/udev/rules.d/99-dgxgb10-readahead.rules",
     "display": "persistent UEFI request; next boot + reboot to undo",
     "headless": "persistent systemd default target; next boot + reboot/reset to undo",
@@ -12160,6 +12221,8 @@ def _apply_targets_unlocked(targets, args):
                     result = apply_linux_power(args.dry_run, state, args)
                 elif target == "memory":
                     result = apply_memory(args.min_free_mb, args.watermark, args.dry_run, state, getattr(args, "strict_validation", False))
+                elif target == "memmap":
+                    result = apply_memmap(args.dry_run, state)
                     watchdog_planned = True
                 elif target == "thp":
                     result = apply_thp(args.dry_run, state, args)
@@ -14048,6 +14111,9 @@ def clear_completed_undo_originals(state, target):
     elif target == "memory":
         exact.add("memory_sysctls")
         exact.update(file_keys(MEMORY_SYSCTL))
+    elif target == "memmap":
+        exact.add("memmap_sysctl")
+        exact.update(file_keys(MEMMAP_SYSCTL))
         oom_still_applied = (
             "earlyoom_default" in originals
             or file_original_key(MEMORY_WATCHDOG_GUARD_DROPIN) in originals
@@ -14596,6 +14662,23 @@ def _undo_unlocked(args):
                 run_change(["systemctl", "daemon-reload"], args.dry_run, check=False)
                 if not oom_still_applied and watchdog_prior:
                     restore_services_or_raise([(MEMORY_WATCHDOG_UNIT.name, watchdog_prior)], args.dry_run)
+            elif target == "memmap":
+                sysctl_key = file_original_key(MEMMAP_SYSCTL)
+                if sysctl_key in originals:
+                    restore_file_original(originals, MEMMAP_SYSCTL, args.dry_run)
+                elif "memmap_sysctl" in originals:
+                    remove_path(MEMMAP_SYSCTL, args.dry_run)
+                else:
+                    print(f"no recorded memmap apply for {MEMMAP_SYSCTL}; leaving current file unchanged")
+                recorded = originals.get("memmap_sysctl")
+                if recorded is None or numeric_field(recorded) is None or float(recorded) < 0:
+                    raise RuntimeError("invalid recorded memmap sysctl value")
+                desired = str(int(float(recorded)))
+                run_change(["sysctl", "-w", f"vm.max_map_count={desired}"], args.dry_run)
+                if not args.dry_run:
+                    verify = probe(["sysctl", "-n", "vm.max_map_count"])
+                    if verify.returncode or verify.stdout.strip() != desired:
+                        raise RuntimeError(f"memmap undo incomplete: kernel reported {verify.stdout.strip()!r} after restoring {desired}")
             elif target == "oom":
                 oom_recorded = (
                     "earlyoom_default" in originals

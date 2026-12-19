@@ -792,6 +792,17 @@ Expand your platform, then the individual optimisation. Every entry names its be
 <summary><strong>🐧 Cross-platform Linux — power profile, hugepages, access, hardening</strong></summary>
 
 <details>
+<summary><strong>`memmap` — memory-map ceiling raise (recommended, default-on)</strong></summary>
+
+- **What it does:** Raises `vm.max_map_count` to 1048576 — the default upstream Linux itself adopted after the Valve/kernel-mm discussion — applying immediately and persisting through `/etc/sysctl.d/99-systemoptimiser-memmap.conf`.
+- **Benefit:** vLLM-class serving stops hitting the older 65530 mmap ceiling still shipped by LTS kernels; the raise costs nothing because a ceiling allocates no memory until used.
+- **Trade-offs:** None known; systems already at or above the value are left unchanged.
+- **Customise:** Included automatically in guided/noninteractive setup on Linux.
+- **Restore:** `sudo systemoptimiser reset memmap` restores the exact recorded value and removes the managed configuration.
+
+</details>
+
+<details>
 <summary><strong>`linuxpower` — power-profiles-daemon profile (experimental)</strong></summary>
 
 - **What it does:** Sets the current power-profiles-daemon profile (`performance`/`balanced`/`power-saver`) and restores the first recorded profile on rollback. Refused on Omarchy and when TuneD, auto-cpufreq, or TLP actively owns policy.

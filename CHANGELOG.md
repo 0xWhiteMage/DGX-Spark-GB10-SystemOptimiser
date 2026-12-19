@@ -12,6 +12,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 #### v0.4 local-AI generalisation
 
+- **Upstream-endorsed memory-map ceiling raise** through `memmap`: raises `vm.max_map_count` to 1048576 (the default upstream Linux adopted after the Valve/kernel-mm discussion; vLLM-class serving hits the older 65530 ceiling still shipped by LTS kernels). Default-on Recommended on GB10, PCIe NVIDIA, and generic Linux — the ceiling allocates nothing, systems already at or above it are left unchanged, applies immediately plus persists `/etc/sysctl.d/99-systemoptimiser-memmap.conf`, and rollback restores the exact recorded value. Refused on macOS where the sysctl does not exist.
 - **Harness-agnostic benchmark evidence workflow**:
   - new `systemoptimiser bench` command runs a lightweight memory-copy benchmark while sampling available temperature, fan, memory-headroom, and NVIDIA/AMD GPU power/utilisation/clock/memory telemetry;
   - optional `--benchmark-command` wraps the user's own inference benchmark without choosing llama.cpp/Ollama/vLLM/MLX/ROCm for them, parsing explicit `tokens_per_second`/JSON/bare-number output;

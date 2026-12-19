@@ -166,7 +166,7 @@ class UtilityTests(unittest.TestCase):
     def test_default_is_one_shot_setup(self):
         self.assertEqual(
             mod.expand_targets([], types.SimpleNamespace(remote_hardware_kind="gb10")),
-            ["time", "cpu", "gpu", "memory", "storage", "display", "headless", "services"],
+            ["time", "cpu", "gpu", "memory", "memmap", "storage", "display", "headless", "services"],
         )
 
     def test_legacy_names_map_to_simple_names(self):
@@ -436,6 +436,88 @@ class UtilityTests(unittest.TestCase):
                     return subprocess.CompletedProcess(command, 1, "", "unsupported")
                 with mock.patch.object(mod, "probe", fake_probe), mock.patch.dict(mod._NVIDIA_LOAD_QUERY_KEYS, clear=True):
                     self.assertEqual(list(call()), [expected])
+
+    def test_memmap_apply_writes_ceiling_and_records_original(self):
+        state = {}
+        calls = []
+
+        written = []
+
+        def fake_probe(command, **kwargs):
+            if command == ["sysctl", "-n", "vm.max_map_count"]:
+                value = str(mod.MEMMAP_CEILING) if written else "65530"
+                return subprocess.CompletedProcess(command, 0, value + "\n", "")
+            return subprocess.CompletedProcess(command, 1, "", "")
+
+        def fake_run(command, dry):
+            calls.append(command)
+            written.append(command)
+
+        with mock.patch.object(mod, "probe", fake_probe), mock.patch.object(mod, "write_change") as write, mock.patch.object(mod, "run_change", side_effect=fake_run), mock.patch.object(mod, "remember_file_original"), mock.patch.object(mod, "managed_text_file_matches", return_value=False), contextlib.redirect_stdout(io.StringIO()):
+            changed = mod.apply_memmap(False, state)
+        self.assertTrue(changed)
+        self.assertEqual(state["originals"]["memmap_sysctl"], "65530")
+        self.assertIn(["sysctl", "-w", f"vm.max_map_count={mod.MEMMAP_CEILING}"], calls)
+        args, _ = write.call_args
+        self.assertEqual(str(args[0]), str(mod.MEMMAP_SYSCTL))
+        self.assertIn(f"vm.max_map_count={mod.MEMMAP_CEILING}", args[1])
+
+    def test_memmap_apply_skips_when_already_raised_and_persistent(self):
+        state = {}
+
+        def fake_probe(command, **kwargs):
+            return subprocess.CompletedProcess(command, 0, "1048576\n", "")
+
+        with mock.patch.object(mod, "probe", fake_probe), mock.patch.object(mod, "write_change") as write, mock.patch.object(mod, "run_change") as run, mock.patch.object(mod, "remember_file_original"), mock.patch.object(mod, "managed_text_file_matches", return_value=True), contextlib.redirect_stdout(io.StringIO()) as out:
+            changed = mod.apply_memmap(False, state)
+        self.assertFalse(changed)
+        write.assert_not_called()
+        run.assert_not_called()
+        self.assertIn("skip memmap", out.getvalue())
+
+    def test_memmap_apply_refuses_when_value_unreadable(self):
+        state = {}
+        with mock.patch.object(mod, "probe", return_value=subprocess.CompletedProcess(["sysctl"], 1, "", "denied")):
+            with self.assertRaises(RuntimeError):
+                mod.apply_memmap(False, state)
+
+    def test_memmap_apply_verifies_kernel_write(self):
+        state = {}
+        responses = iter(["65530\n", "999\n"])
+
+        def fake_probe(command, **kwargs):
+            return subprocess.CompletedProcess(command, 0, next(responses), "")
+
+        with mock.patch.object(mod, "probe", fake_probe), mock.patch.object(mod, "write_change"), mock.patch.object(mod, "run_change"), mock.patch.object(mod, "remember_file_original"), mock.patch.object(mod, "managed_text_file_matches", return_value=True), contextlib.redirect_stdout(io.StringIO()):
+            with self.assertRaises(RuntimeError, msg="verification must fail when the kernel reports a different value"):
+                mod.apply_memmap(False, state)
+
+    def test_memmap_choice_spec_is_recommended_default_on_for_linux(self):
+        for kind in ("gb10", "nvidia-pcie", "linux-generic"):
+            with self.subTest(kind=kind):
+                args = self.wizard_args(remote_hardware_kind=kind)
+                keys = [spec["key"] for spec in mod.choice_specs(args)]
+                self.assertIn("memmap", keys)
+                spec = next(item for item in mod.choice_specs(args) if item["key"] == "memmap")
+                self.assertEqual(spec["tier"], "Recommended")
+                self.assertTrue(spec.get("default", True))
+        apple = self.wizard_args(remote_hardware_kind="apple-silicon")
+        self.assertNotIn("memmap", [spec["key"] for spec in mod.choice_specs(apple)])
+        with self.assertRaises(SystemExit):
+            mod.validate_targets_for_platform(["memmap"], apple)
+
+    def test_memmap_apply_only_repairs_persistence_when_runtime_already_high(self):
+        state = {}
+        calls = []
+
+        def fake_probe(command, **kwargs):
+            return subprocess.CompletedProcess(command, 0, "1048576\n", "")
+
+        with mock.patch.object(mod, "probe", fake_probe), mock.patch.object(mod, "write_change"), mock.patch.object(mod, "run_change", side_effect=lambda cmd, dry: calls.append(cmd)), mock.patch.object(mod, "remember_file_original"), mock.patch.object(mod, "managed_text_file_matches", return_value=False), contextlib.redirect_stdout(io.StringIO()) as out:
+            changed = mod.apply_memmap(False, state)
+        self.assertTrue(changed)
+        self.assertEqual(calls, [])
+        self.assertIn("only persistence needed", out.getvalue())
 
     def test_storage_apply_warns_when_kernel_clamps_readahead_write(self):
         state = {}
@@ -2294,13 +2376,13 @@ class UtilityTests(unittest.TestCase):
 
     def test_pcie_default_undo_covers_pcie_setup_targets(self):
         args = types.SimpleNamespace(remote_hardware_kind="nvidia-pcie")
-        self.assertEqual(set(mod.undo_expand_targets([], args)), {"services", "headless", "persistence", "storage"})
+        self.assertEqual(set(mod.undo_expand_targets([], args)), {"services", "headless", "persistence", "storage", "memmap"})
 
     def test_mac_and_generic_linux_default_undo_are_platform_scoped(self):
         mac = types.SimpleNamespace(remote_hardware_kind="apple-silicon")
         generic = types.SimpleNamespace(remote_hardware_kind="linux-generic")
         self.assertEqual(set(mod.undo_expand_targets([], mac)), {"macgpu", "macpower", "macheadless"})
-        self.assertEqual(mod.undo_expand_targets([], generic), ["storage"])
+        self.assertEqual(mod.undo_expand_targets([], generic), ["memmap", "storage"])
 
     def test_amdmem_requires_supported_rdna35_kernel_without_force(self):
         args = types.SimpleNamespace(amd_memory_limit="65%", dry_run=False, strict_validation=False, force=False)
@@ -2328,7 +2410,7 @@ class UtilityTests(unittest.TestCase):
         args = self.wizard_args(remote_hardware_kind="nvidia-pcie")
         with mock.patch.object(mod, "hardware_kind", return_value="nvidia-pcie"):
             self.assertEqual(mod.default_setup_targets(args), mod.PCIE_SETUP)
-            self.assertEqual([spec["key"] for spec in mod.choice_specs(args)], ["persistence", "headless", "services"])
+            self.assertEqual([spec["key"] for spec in mod.choice_specs(args)], ["memmap", "persistence", "headless", "services"])
             experimental = {spec["key"] for spec in mod.experimental_choice_specs(args)}
             self.assertEqual(experimental, {"gpu", "thp", "power"})
             with self.assertRaisesRegex(SystemExit, "GB10/UMA-specific"):
@@ -3539,15 +3621,19 @@ autorestartatconnect
 
     def test_generic_linux_defaults_and_gb10_targets_are_gated(self):
         args = self.wizard_args(remote_hardware_kind="linux-generic")
-        self.assertEqual(mod.default_setup_targets(args), ["storage"])
+        self.assertEqual(mod.default_setup_targets(args), ["storage", "memmap"])
         for target in ("time", "cpu", "memory", "oom", "display", "driver", "cppc", "cppcepp", "firmware", "gpu", "power", "macgpu", "macpower", "macheadless"):
             with self.assertRaises(SystemExit, msg=target):
                 mod.validate_targets_for_platform([target], args)
         mod.validate_targets_for_platform(["storage", "thp", "amdpower"], args)
         optional_keys = [spec["key"] for spec in mod.choice_specs(args)]
-        self.assertEqual(optional_keys, ["headless", "services"])
-        self.assertTrue(all(not spec.get("default", True) for spec in mod.choice_specs(args)))
-        self.assertTrue(all(spec.get("tier", "").startswith("Optional") for spec in mod.choice_specs(args)))
+        self.assertEqual(optional_keys, ["memmap", "headless", "services"])
+        memmap_spec = next(spec for spec in mod.choice_specs(args) if spec["key"] == "memmap")
+        self.assertEqual(memmap_spec["tier"], "Recommended")
+        self.assertTrue(memmap_spec.get("default", True))
+        optional_only = [spec for spec in mod.choice_specs(args) if spec["key"] != "memmap"]
+        self.assertTrue(all(not spec.get("default", True) for spec in optional_only))
+        self.assertTrue(all(spec.get("tier", "").startswith("Optional") for spec in optional_only))
         headless = next(spec for spec in mod.choice_specs(args) if spec["key"] == "headless")
         self.assertEqual(headless["benefit"], "Frees memory and reduces idle power")
         self.assertEqual([spec["key"] for spec in mod.experimental_choice_specs(args)], ["thp"])
@@ -4365,7 +4451,7 @@ yes
         self.assertEqual(set(experimental), {"thp", "oom", "driver", "cppc"})
         self.assertTrue(all(spec["experimental"] for spec in experimental.values()))
         enabled = {"cpu": True, "memory": True, "display": True, "headless": True, "services": True, "thp": True, "oom": True, "driver": True, "cppc": True, "cppcepp": True, "experimental": False}
-        self.assertEqual(mod.targets_from_tui_enabled(args, enabled), ["time", "cpu", "memory", "thp", "oom", "storage", "display", "headless", "services", "driver", "cppc", "cppcepp"])
+        self.assertEqual(mod.targets_from_tui_enabled(args, enabled), ["time", "cpu", "memory", "memmap", "thp", "oom", "storage", "display", "headless", "services", "driver", "cppc", "cppcepp"])
 
 
 
@@ -4404,7 +4490,7 @@ yes
     def test_tui_experimental_selection_still_honours_skip(self):
         args = self.wizard_args(skip="thp,oom")
         enabled = {"time": True, "storage": True, "thp": True, "oom": True, "driver": True, "cppc": True}
-        self.assertEqual(mod.targets_from_tui_enabled(args, enabled), ["time", "storage", "driver", "cppc"])
+        self.assertEqual(mod.targets_from_tui_enabled(args, enabled), ["time", "memmap", "storage", "driver", "cppc"])
 
     def test_experimental_confirmation_ignores_timeout_before_keypress(self):
         import curses
@@ -5111,7 +5197,7 @@ yes
     def test_tui_target_selection_preserves_low_impact_baseline(self):
         args = self.wizard_args(skip=None)
         enabled = {"cpu": True, "gpu": False, "memory": True, "oom": False, "display": False, "headless": False, "services": False, "dashboard": False}
-        self.assertEqual(mod.targets_from_tui_enabled(args, enabled), ["time", "cpu", "memory", "storage"])
+        self.assertEqual(mod.targets_from_tui_enabled(args, enabled), ["time", "cpu", "memory", "memmap", "storage"])
 
     def test_local_real_apply_needs_root_but_remote_and_dry_run_do_not(self):
         self.assertTrue(mod.local_apply_needs_root(self.wizard_args(host=None, dry_run=False)))
@@ -5514,7 +5600,7 @@ yes
         output = io.StringIO()
         with mock.patch("builtins.input", side_effect=lambda prompt="": "y" if "Apply this setup now?" in prompt else ""), contextlib.redirect_stdout(output):
             targets = mod.interactive_setup(args)
-        self.assertEqual(targets, ["time", "cpu", "gpu", "memory", "storage", "display"])
+        self.assertEqual(targets, ["time", "cpu", "gpu", "memory", "memmap", "storage", "display"])
         self.assertIn("Low-impact baseline", output.getvalue())
         self.assertIn("Recommendation: Auto time+storage", output.getvalue())
         self.assertIn("Evidence: Established reversible GB10 baseline", output.getvalue())
@@ -5592,7 +5678,7 @@ yes
         with mock.patch.object(mod, "terminal_print_width", return_value=120), mock.patch("builtins.input", side_effect=answer), contextlib.redirect_stdout(io.StringIO()) as output:
             targets = mod.interactive_setup(args)
         self.assertIn("oom", targets)
-        self.assertEqual(targets, ["time", "cpu", "gpu", "memory", "oom", "storage", "display"])
+        self.assertEqual(targets, ["time", "cpu", "gpu", "memory", "memmap", "oom", "storage", "display"])
         self.assertIn("Experimental — evidence emerging", output.getvalue())
 
     def test_plain_wizard_wraps_long_question_on_narrow_terminal(self):
@@ -5618,10 +5704,10 @@ yes
         args = self.wizard_args(skip=["cpu,gpu,memory,oom,display,headless,services"])
         with mock.patch("builtins.input", side_effect=lambda prompt="": "y" if "Apply this setup now?" in prompt else ""), contextlib.redirect_stdout(io.StringIO()):
             targets = mod.interactive_setup(args)
-        self.assertEqual(targets, ["time", "storage"])
+        self.assertEqual(targets, ["time", "memmap", "storage"])
 
     def test_interactive_explicit_skip_can_remove_baseline(self):
-        args = self.wizard_args(skip=["time,storage,cpu,gpu,memory,oom,display,headless,services"])
+        args = self.wizard_args(skip=["time,memmap,storage,cpu,gpu,memory,oom,display,headless,services"])
         with mock.patch("builtins.input", return_value=""), contextlib.redirect_stdout(io.StringIO()), self.assertRaises(SystemExit):
             mod.interactive_setup(args)
 
