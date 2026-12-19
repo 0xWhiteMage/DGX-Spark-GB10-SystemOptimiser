@@ -17,18 +17,18 @@
     "mode": "docker (--network none, read-only)",
     "profile": "balanced",
     "files": 26,
-    "seconds": 13.5,
-    "scanned_at": "2026-12-19T11:05:56Z",
+    "seconds": 17.4,
+    "scanned_at": "2026-12-19T11:10:18Z",
     "tools": {
       "gitleaks": {
         "findings": 0,
-        "seconds": 0.8,
+        "seconds": 0.9,
         "ok": true,
         "version": "8.30.1"
       },
       "semgrep": {
         "findings": 0,
-        "seconds": 2.3,
+        "seconds": 2.8,
         "ok": true,
         "version": "1.188.0"
       },
@@ -40,13 +40,13 @@
       },
       "bandit": {
         "findings": 34,
-        "seconds": 1.7,
+        "seconds": 2.2,
         "ok": true,
         "version": "1.9.4"
       },
       "agent-checks": {
         "findings": 17,
-        "seconds": 5.4,
+        "seconds": 7.1,
         "ok": true,
         "files": 26
       },
@@ -456,7 +456,7 @@
         {
           "value": "arxiv.org",
           "file": "docs/v0.4-local-ai-evidence.md",
-          "line": 213,
+          "line": 225,
           "count": 1,
           "doc": true,
           "test": false,
@@ -476,7 +476,7 @@
         {
           "value": "blog.mfilipe.eu",
           "file": "docs/v0.4-local-ai-evidence.md",
-          "line": 244,
+          "line": 256,
           "count": 1,
           "doc": true,
           "test": false,
@@ -486,7 +486,7 @@
         {
           "value": "blog.saikirans.com",
           "file": "docs/v0.4-local-ai-evidence.md",
-          "line": 192,
+          "line": 204,
           "count": 1,
           "doc": true,
           "test": false,
@@ -496,7 +496,7 @@
         {
           "value": "bugs.launchpad.net",
           "file": "docs/v0.4-local-ai-evidence.md",
-          "line": 271,
+          "line": 283,
           "count": 1,
           "doc": true,
           "test": false,
@@ -516,7 +516,7 @@
         {
           "value": "chrystianschutz.com",
           "file": "docs/v0.4-local-ai-evidence.md",
-          "line": 204,
+          "line": 216,
           "count": 1,
           "doc": true,
           "test": false,
@@ -536,7 +536,7 @@
         {
           "value": "derflounder.wordpress.com",
           "file": "docs/v0.4-local-ai-evidence.md",
-          "line": 238,
+          "line": 250,
           "count": 1,
           "doc": true,
           "test": false,
@@ -546,7 +546,7 @@
         {
           "value": "docs.pytorch.org",
           "file": "docs/v0.4-local-ai-evidence.md",
-          "line": 187,
+          "line": 199,
           "count": 1,
           "doc": true,
           "test": false,
@@ -566,7 +566,7 @@
         {
           "value": "doug.sh",
           "file": "docs/v0.4-local-ai-evidence.md",
-          "line": 219,
+          "line": 231,
           "count": 1,
           "doc": true,
           "test": false,
@@ -596,7 +596,7 @@
         {
           "value": "insiderllm.com",
           "file": "docs/v0.4-local-ai-evidence.md",
-          "line": 202,
+          "line": 214,
           "count": 1,
           "doc": true,
           "test": false,
@@ -606,7 +606,7 @@
         {
           "value": "jeanfbrito.github.io",
           "file": "docs/v0.4-local-ai-evidence.md",
-          "line": 201,
+          "line": 213,
           "count": 1,
           "doc": true,
           "test": false,
@@ -646,7 +646,7 @@
         {
           "value": "networkmanager.dev",
           "file": "docs/v0.4-local-ai-evidence.md",
-          "line": 274,
+          "line": 286,
           "count": 1,
           "doc": true,
           "test": false,
@@ -676,7 +676,7 @@
         {
           "value": "racksandwatts.com",
           "file": "docs/v0.4-local-ai-evidence.md",
-          "line": 196,
+          "line": 208,
           "count": 1,
           "doc": true,
           "test": false,
@@ -686,7 +686,7 @@
         {
           "value": "ratatoskr.run",
           "file": "docs/v0.4-local-ai-evidence.md",
-          "line": 269,
+          "line": 281,
           "count": 1,
           "doc": true,
           "test": false,
@@ -706,7 +706,7 @@
         {
           "value": "reddit.sentinel-team.org",
           "file": "docs/v0.4-local-ai-evidence.md",
-          "line": 197,
+          "line": 209,
           "count": 1,
           "doc": true,
           "test": false,
@@ -775,8 +775,8 @@
     "coverage": {
       "files_total": 26,
       "files_scanned": 14,
-      "bytes_total": 2607618,
-      "bytes_scanned": 1036983,
+      "bytes_total": 2610648,
+      "bytes_scanned": 1040013,
       "bytes_scanned_pct": 39.8,
       "skipped": {
         "archive": 0,
@@ -941,9 +941,9 @@
     "image_ref": "ghcr.io/javierbits/repobeagle:v1.205.0",
     "image_digest": "ghcr.io/javierbits/repobeagle@sha256:3c8d2d88be8508a71d4c941e9fcf4b911150b5bd13423e9f95b361ec6f0528f2",
     "toolchain_ref": "04f272460f6c36b5debb90ce8a03b927800a9bae",
-    "run_url": "https://github.com/0xWhiteMage/DGX-Spark-GB10-SystemOptimiser/actions/runs/50479675984",
+    "run_url": "https://github.com/0xWhiteMage/DGX-Spark-GB10-SystemOptimiser/actions/runs/50480077983",
     "scanned_repo": "0xWhiteMage/DGX-Spark-GB10-SystemOptimiser",
-    "scanned_sha": "728adf9f32bb95aa54621746dc88df13579d185a"
+    "scanned_sha": "4a69287f6fc382f732713171105b57e2215877da"
   },
   "privacy_summary": {
     "pii": [
