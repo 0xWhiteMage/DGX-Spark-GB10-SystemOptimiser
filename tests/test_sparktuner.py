@@ -477,9 +477,8 @@ class UtilityTests(unittest.TestCase):
 
     def test_memmap_apply_refuses_when_value_unreadable(self):
         state = {}
-        with mock.patch.object(mod, "probe", return_value=subprocess.CompletedProcess(["sysctl"], 1, "", "denied")):
-            with self.assertRaises(RuntimeError):
-                mod.apply_memmap(False, state)
+        with mock.patch.object(mod, "probe", return_value=subprocess.CompletedProcess(["sysctl"], 1, "", "denied")), self.assertRaises(RuntimeError):
+            mod.apply_memmap(False, state)
 
     def test_memmap_apply_verifies_kernel_write(self):
         state = {}
@@ -488,9 +487,8 @@ class UtilityTests(unittest.TestCase):
         def fake_probe(command, **kwargs):
             return subprocess.CompletedProcess(command, 0, next(responses), "")
 
-        with mock.patch.object(mod, "probe", fake_probe), mock.patch.object(mod, "write_change"), mock.patch.object(mod, "run_change"), mock.patch.object(mod, "remember_file_original"), mock.patch.object(mod, "managed_text_file_matches", return_value=True), contextlib.redirect_stdout(io.StringIO()):
-            with self.assertRaises(RuntimeError, msg="verification must fail when the kernel reports a different value"):
-                mod.apply_memmap(False, state)
+        with mock.patch.object(mod, "probe", fake_probe), mock.patch.object(mod, "write_change"), mock.patch.object(mod, "run_change"), mock.patch.object(mod, "remember_file_original"), mock.patch.object(mod, "managed_text_file_matches", return_value=True), contextlib.redirect_stdout(io.StringIO()), self.assertRaises(RuntimeError, msg="verification must fail when the kernel reports a different value"):
+            mod.apply_memmap(False, state)
 
     def test_memmap_choice_spec_is_recommended_default_on_for_linux(self):
         for kind in ("gb10", "nvidia-pcie", "linux-generic"):
