@@ -69,6 +69,15 @@ Evidence, measurements, exclusions, and source links live in [docs/research.md](
 
 <a id="whats-new-v04"></a>
 
+## 📏 Prove it on your own machine
+
+**No vibes — every change is measured before and after, on your hardware, with your own inference workload.** Give the optimiser one benchmark command and it becomes a testing harness: each optimisation is applied, measured, and the delta is recorded — tokens per second, memory bandwidth, and power behaviour — so you can see exactly which tweaks earned their place and roll back the ones that did not.
+
+- 🔬 **Per-change evidence** — apply measures before/after every target and stores the deltas; `doctor` shows them in plain numbers
+- ⚖️ **Honest by design** — it warns that sequential measurements are noisy rather than overselling causation
+- 🧰 **Engine-agnostic** — works with llama.cpp, Ollama, vLLM, MLX, or anything that prints tokens/s; the optimiser never touches your engine, only the OS and hardware underneath it
+- 🙋 **Community-driven promotion** — experimental tweaks graduate to recommended only when real hardware measurements prove them (see *Validate on your hardware* below)
+
 ## 🆕 What is new in v0.4
 
 <details>
@@ -230,6 +239,9 @@ Stable interactive builds open with a brief branded update check against the Git
 
 ## 🛡️ Safety first
 
+<details>
+<summary><strong>🛡️ Safety guarantees, rollback model, and what is never touched</strong></summary>
+
 This utility is designed to tune, not damage. The guardrails are:
 
 | Guardrail | What it means |
@@ -253,6 +265,8 @@ This utility is designed to tune, not damage. The guardrails are:
 Still read the trade-offs. `headless`, service reduction, the OOM guard, firmware, display memory, GPU clocks, and power limits can change how you access, cool, or use the machine.
 
 <a id="guided-tui"></a>
+
+</details>
 
 ## 🖥️ Guided TUI
 
@@ -294,6 +308,9 @@ The same profile appears in the TUI, fallback wizard, final review, and noninter
 <a id="linux-and-ssh-targets"></a>
 
 ## 🌐 Linux and SSH targets
+
+<details>
+<summary><strong>🌐 Linux platforms and remote SSH targets — full detail</strong></summary>
 
 Run as your normal user for remote control so OpenSSH uses your keys/agent, not root's:
 
@@ -351,6 +368,8 @@ The relay is green-lit first, then every target is probed through it. `systemopt
 
 <a id="verify-with-an-agent-first"></a>
 
+</details>
+
 ## 🤖 Verify with an agent first
 
 If you do not want to install or run the executable directly, give the whole repository to your coding agent and ask it to follow [AGENTS.md](AGENTS.md). Copy this prompt:
@@ -362,6 +381,9 @@ Audit https://github.com/0xWhiteMage/DGX-Spark-GB10-SystemOptimiser as a safety 
 The agent should stop after verification unless you explicitly approve an apply plan. This path does not require installing `systemoptimiser`.
 
 ## 📋 Commands
+
+<details>
+<summary><strong>📋 Full command reference</strong></summary>
 
 | Command | Meaning |
 | --- | --- |
@@ -382,7 +404,12 @@ Rollback is baseline restoration rather than generation-by-generation undo: reap
 
 <a id="benchmark-evidence"></a>
 
+</details>
+
 ## 📈 Benchmark evidence
+
+<details>
+<summary><strong>📈 How the measure-everything evidence loop works — before/after proof per change</strong></summary>
 
 `bench` is a separate lightweight measurement workflow rather than part of read-only `doctor`. It always runs a small memory-copy test and samples available telemetry such as system temperature, fan speed, memory headroom, and NVIDIA/AMD GPU power/temperature/utilisation/clock/memory use when the driver exposes them. It does not pretend that memory-copy bandwidth is LLM decode throughput.
 
@@ -416,6 +443,8 @@ Use `--benchmark-runs 3` when the inference command is short enough; noisy singl
 <p align="center">
   <img src="docs/screenshots/doctor-evidence.png" width="76%" alt="doctor showing saved before-and-after benchmark evidence">
 </p>
+
+</details>
 
 ## 🧪 Experimental optimisations
 
@@ -967,6 +996,9 @@ Memory-clock locking deserves special caution. The dramatic multi-GPU low-P-stat
 
 ## ↩️ Restore or uncap
 
+<details>
+<summary><strong>↩️ Restore, undo, and uncap — exact rollback commands</strong></summary>
+
 Fast clock restoration:
 
 ```bash
@@ -1013,6 +1045,8 @@ systemoptimiser reset cpu gpu --host user@spark
 | `driver` | `sudo systemoptimiser reset driver` | Restores the prior coherent-memory module configuration and regenerates initramfs; reboot required. |
 | `cppc` | `sudo systemoptimiser reset cppc` | Restores the prior CPPC module configuration and regenerates initramfs; reboot required. |
 | `cppcepp` | `sudo systemoptimiser reset cppcepp` | Restores exact recorded per-CPU CPPC energy-preference values; reboot also resets this runtime-only setting. |
+
+</details>
 
 ## 🧰 Common customisations
 
@@ -1092,6 +1126,9 @@ Service modes:
 
 ## 🔁 What needs a reboot?
 
+<details>
+<summary><strong>🔁 Which changes need a reboot</strong></summary>
+
 - `display`: UEFI consumes the request and applies it at the next boot.
 - `headless`: takes effect at the next boot.
 - `kdump`: crashkernel memory already reserved by the current boot is reclaimed only after reboot.
@@ -1115,6 +1152,7 @@ The machine is usually recoverable without reinstalling:
 4. If rollback fails, copy the exact error before experimenting; `/var/lib/dgxgb10tweak/state.json` contains the recorded originals.
 5. As a last resort for a one-off desktop boot, edit the kernel line in GRUB and append `systemd.unit=graphical.target`, then run the rollback after logging in.
 
+</details>
 
 ## 🧯 Firmware, cache cleaning, and caveats
 
