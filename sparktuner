@@ -8426,16 +8426,25 @@ def engine_benchmark_command(engine):
     prompt = HARNESS_BENCHMARK_PROMPT
     if engine["id"] == "ollama":
         extractor = "import sys,json;r=json.load(sys.stdin);d=r.get('eval_duration',0);c=r.get('eval_count',0);print(str(round(c/(d/1e9),2))+' tokens/s' if d else '0')"
-        body = json.dumps({"model": model, "prompt": prompt, "stream": False, "options": {"num_predict": 128}})
+        body = json.dumps({"model": model, "prompt": prompt, "stream": False, "options": {"num_predict": 256}})
         return "curl -s http://127.0.0.1:{}/api/generate -d {} | python3 -c {}".format(engine["port"], shlex.quote(body), shlex.quote(extractor))
     if engine["id"] == "llama-server":
         extractor = "import sys,json;print(str(round(json.load(sys.stdin).get('timings',{}).get('predicted_per_second',0),2))+' tokens/s')"
-        body = json.dumps({"prompt": prompt, "n_predict": 128})
+        body = json.dumps({"prompt": prompt, "n_predict": 256})
         return "curl -s http://127.0.0.1:{}/completion -d {} | python3 -c {}".format(engine["port"], shlex.quote(body), shlex.quote(extractor))
     return None
 
 
-HARNESS_BENCHMARK_PROMPT = "Write one short paragraph about the ocean."
+# Standard measurement workload: one composite prompt that forces reasoning across
+# maths, coding, and prose in a single generation. Decode throughput is governed by
+# the memory/compute path rather than the content, so a representative mixed
+# workload measures the same tokens/s a domain suite would, with one simple command.
+HARNESS_BENCHMARK_PROMPT = (
+    "Answer all three parts, keeping each part brief. "
+    "1) Maths: work out 347 times 89 step by step. "
+    "2) Coding: write a Python function that reverses a linked list, with a one-line explanation. "
+    "3) Prose: explain in one short paragraph why the sky is blue."
+)
 
 
 def harness_benchmark_command(harness):
@@ -8449,8 +8458,8 @@ def harness_benchmark_command(harness):
 
 def harness_command_template(harness):
     templates = {
-        "llama.cpp": f"llama-cli -m /path/to/model.gguf -p '{HARNESS_BENCHMARK_PROMPT}' -n 128 --no-display-prompt",
-        "mlx": f"mlx_lm.generate --model MODEL --prompt '{HARNESS_BENCHMARK_PROMPT}' --max-tokens 128",
+        "llama.cpp": f"llama-cli -m /path/to/model.gguf -p '{HARNESS_BENCHMARK_PROMPT}' -n 256 --no-display-prompt",
+        "mlx": f"mlx_lm.generate --model MODEL --prompt '{HARNESS_BENCHMARK_PROMPT}' --max-tokens 256",
     }
     return templates.get(harness.get("id"), "")
 
@@ -11465,7 +11474,6 @@ def tui_loop(stdscr, args, specs, ssh_targets, scan_status=None):
         selected = min(selected, len(specs) - 1)
         confirmed_experimental.clear()
 
-    art_colors = ansi_color_attrs(curses, (WHITEMAGE_ART_MINI, WHITEMAGE_ART_MEDIUM))
 
     while True:
         if not specs:
@@ -11482,18 +11490,14 @@ def tui_loop(stdscr, args, specs, ssh_targets, scan_status=None):
         warn = attrs["warn"]
         inverse = attrs["inverse"]
 
-        art = WHITEMAGE_ART_MEDIUM if width >= 96 else WHITEMAGE_ART_MINI
-        art_width = max(len(row) for row in art)
-        art_height = len(art)
-        gap = 4 if width >= 96 else 3
-        right_width = min(54, width - art_width - gap - 4)
+        right_width = min(76, width - 8)
         if right_width < 38:
             return "fallback"
-        content_width = art_width + gap + right_width
+        content_width = right_width
         content_x = max(1, (width - content_width) // 2)
-        right_x = content_x + art_width + gap
+        right_x = content_x
         compact_body = height < 30
-        body_height = max(15 if compact_body else 17, art_height)
+        body_height = 15 if compact_body else 17
         header_height = 3
         block_height = header_height + body_height
         top = max(0, (height - block_height - 1) // 2)
@@ -11503,9 +11507,6 @@ def tui_loop(stdscr, args, specs, ssh_targets, scan_status=None):
         tui_center(stdscr, top + 1, f"{BRAND_BYLINE}  ·  x.com/0xWhiteMage  ·  Kearuga Labs", secondary)
         rule_width = min(width - 8, 72)
         tui_center(stdscr, top + 2, "─" * rule_width, muted)
-
-        art_y = body_y + max(0, (body_height - art_height) // 2)
-        draw_ansi_art(stdscr, art_y, content_x, art, art_colors)
 
         selectable_count = sum(1 for spec in specs if not spec.get("menu") and not tui_spec_disabled(spec, enabled, args))
         selected_count = sum(1 for spec in specs if not spec.get("menu") and enabled[spec["key"]] and not tui_spec_disabled(spec, enabled, args))
@@ -11618,12 +11619,16 @@ def tui_loop(stdscr, args, specs, ssh_targets, scan_status=None):
         benefit_y = detail_y
         benefit_lines = write_labeled(stdscr, benefit_y, right_x, "Benefit", spec["benefit"], right_width, curses.A_BOLD | good, limit=detail_limit)
         compact_full_width = detail_limit == 1
-        full_y = max(art_y + art_height + 1, benefit_y + benefit_lines)
-        if compact_full_width and full_y + 2 < height - 1:
+        full_y = benefit_y + benefit_lines
+        available = height - 2 - full_y
+        if compact_full_width and available >= 2:
+            effect_limit = 2 if available >= 4 else 1
             effect_lines = 0
             if spec["key"] in TARGET_EFFECT_TAGS:
-                effect_lines = write_labeled(stdscr, full_y, content_x, "Effect", target_effect_tag(spec["key"]), content_width, curses.A_BOLD | accent, limit=2)
-            write_labeled(stdscr, full_y + effect_lines, content_x, "Trade-off", spec["tradeoff"], content_width, curses.A_BOLD | warn, limit=1)
+                effect_lines = write_labeled(stdscr, full_y, content_x, "Effect", target_effect_tag(spec["key"]), content_width, curses.A_BOLD | accent, limit=effect_limit)
+            tradeoff_y = full_y + effect_lines
+            if tradeoff_y < height - 2:
+                write_labeled(stdscr, tradeoff_y, content_x, "Trade-off", spec["tradeoff"], content_width, curses.A_BOLD | warn, limit=1)
         else:
             effect_lines = 0
             if spec["key"] in TARGET_EFFECT_TAGS:
@@ -12199,7 +12204,7 @@ def tui_detection_splash(stdscr, args, specs, attrs):
     """Brief skippable detection splash: shows what was probed and how the menu was tailored."""
     import curses
 
-    art_colors = ansi_color_attrs(curses, (KEARUGA_LABS_ART,))
+    art_colors = ansi_color_attrs(curses, (WHITEMAGE_ART_MINI, WHITEMAGE_ART_MEDIUM))
     events = queue.Queue(maxsize=1)
 
     def detect():
@@ -12233,13 +12238,7 @@ def tui_detection_splash(stdscr, args, specs, attrs):
     while True:
         stdscr.erase()
         height, width = stdscr.getmaxyx()
-        # Full-size wordmark when the terminal has room; the scaled variant keeps real
-        # breathing room above and around the logo on smaller terminals.
-        art = KEARUGA_LABS_ART
-        if width < 92 or height < 28:
-            art = KEARUGA_LABS_ART_SMALL
-        if width < 84 or height < 26:
-            art = KEARUGA_LABS_ART_TINY
+        art = WHITEMAGE_ART_MEDIUM if width >= 96 else WHITEMAGE_ART_MINI
         art_width = max(len(row) for row in art)
         # Gaps compress on short terminals so the block keeps real margins instead of
         # touching the top or colliding with the footer row.
