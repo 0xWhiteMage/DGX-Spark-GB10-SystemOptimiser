@@ -925,6 +925,96 @@ class UtilityTests(unittest.TestCase):
         undo.assert_not_called()
         self.assertIn("not rolled back automatically", output.getvalue())
 
+    def test_ollama_model_listing_parses_names(self):
+        sample = "NAME                            ID              SIZE    MODIFIED\nllama3.1:latest                 abc123          4.9 GB  2 days ago\nqwen3:8b                        def456          5.2 GB  3 days ago\n"
+        completed = types.SimpleNamespace(returncode=0, stdout=sample, stderr="")
+        with mock.patch.object(mod.shutil, "which", return_value="/usr/bin/ollama"), mock.patch.object(mod.subprocess, "run", return_value=completed):
+            self.assertEqual(mod.ollama_installed_models(), ["llama3.1:latest", "qwen3:8b"])
+
+    def test_ollama_harness_command_quotes_model_and_prompt(self):
+        command = mod.harness_benchmark_command({"id": "ollama", "models": ["llama3.1:latest"]})
+        self.assertIn("ollama run llama3.1:latest", command)
+        self.assertIn("--verbose", command)
+        self.assertIsNone(mod.harness_benchmark_command({"id": "ollama", "models": []}))
+        self.assertIsNone(mod.harness_benchmark_command({"id": "llama.cpp", "models": []}))
+
+    def test_detected_harnesses_are_read_only_and_reported(self):
+        def fake_which(name):
+            return "/usr/bin/ollama" if name == "ollama" else None
+        with mock.patch.object(mod.shutil, "which", side_effect=fake_which), mock.patch.object(mod, "ollama_installed_models", return_value=["m:1"]):
+            found = mod.detect_inference_harnesses()
+        self.assertEqual([h["id"] for h in found], ["ollama"])
+        self.assertTrue(found[0]["ready"])
+
+    def test_resolve_benchmark_harness_constructs_ready_command(self):
+        args = types.SimpleNamespace(benchmark_harness="ollama", benchmark_command=None, benchmark=False)
+        detected = [{"id": "ollama", "label": "Ollama", "models": ["llama3.1:latest"], "ready": True}]
+        with mock.patch.object(mod, "detect_inference_harnesses", return_value=detected):
+            mod.resolve_benchmark_harness(args)
+        self.assertTrue(args.benchmark)
+        self.assertIn("ollama run llama3.1:latest", args.benchmark_command)
+
+    def test_resolve_benchmark_harness_refuses_missing_or_unready(self):
+        with mock.patch.object(mod, "detect_inference_harnesses", return_value=[]):
+            with self.assertRaisesRegex(SystemExit, "no ready-to-measure harness"):
+                mod.resolve_benchmark_harness(types.SimpleNamespace(benchmark_harness="auto", benchmark_command=None))
+        unready = [{"id": "llama.cpp", "label": "llama.cpp", "models": [], "ready": False}]
+        with mock.patch.object(mod, "detect_inference_harnesses", return_value=unready):
+            with self.assertRaisesRegex(SystemExit, "needs your model"):
+                mod.resolve_benchmark_harness(types.SimpleNamespace(benchmark_harness="llama.cpp", benchmark_command=None))
+
+    def test_ollama_verbose_output_parses_eval_rate(self):
+        sample = "some generation text\ntotal duration: 3.2s\neval rate: 20.66 tokens/s\n"
+        self.assertAlmostEqual(mod.parse_explicit_tokens_per_second(sample), 20.66)
+        llama_sample = "eval time = 2210 ms / 127 runs (17.4 ms per token, 57.47 tokens per second)"
+        self.assertAlmostEqual(mod.parse_explicit_tokens_per_second(llama_sample), 57.47)
+
+    def test_running_engine_detection_parses_openai_and_ollama_model_lists(self):
+        def fake_probe(url, timeout=1.2):
+            if ":11434" in url:
+                return {"models": [{"name": "llama3.1:latest"}]}
+            if ":8080" in url:
+                return {"data": [{"id": "local-model"}]}
+            return None
+        with mock.patch.object(mod, "probe_json_endpoint", side_effect=fake_probe):
+            engines = mod.detect_running_engines()
+        ids = {e["id"] for e in engines}
+        self.assertEqual(ids, {"ollama", "llama-server"})
+        self.assertEqual(engines[0]["models"], ["llama3.1:latest"])
+
+    def test_engine_commands_extract_server_side_tokens_per_second(self):
+        ollama_cmd = mod.engine_benchmark_command({"id": "ollama", "port": 11434, "models": ["m:1"]})
+        self.assertIn("/api/generate", ollama_cmd)
+        llama_cmd = mod.engine_benchmark_command({"id": "llama-server", "port": 8080, "models": ["m"]})
+        self.assertIn("/completion", llama_cmd)
+        self.assertIsNone(mod.engine_benchmark_command({"id": "vllm", "port": 8000, "models": ["m"]}))
+        self.assertIsNone(mod.engine_benchmark_command({"id": "ollama", "port": 11434, "models": []}))
+
+    def test_engine_commands_survive_real_shell_execution(self):
+        import shutil as real_shutil
+        import stat as real_stat
+        with tempfile.TemporaryDirectory() as td:
+            curl = Path(td) / "curl"
+            curl.write_text("#!/bin/sh\nprintf '%s' '{\"eval_count\":100,\"eval_duration\":5000000000,\"timings\":{\"predicted_per_second\":42.5}}'\n")
+            curl.chmod(curl.stat().st_mode | real_stat.S_IXUSR)
+            env = dict(os.environ, PATH=td + os.pathsep + os.environ.get("PATH", ""))
+            cases = (
+                ("ollama", 11434, 20.0),
+                ("llama-server", 8080, 42.5),
+            )
+            for engine_id, port, expected in cases:
+                command = mod.engine_benchmark_command({"id": engine_id, "port": port, "models": ["m"]})
+                completed = subprocess.run(["bash", "-c", command], capture_output=True, text=True, env=env, timeout=15)
+                parsed = mod.parse_explicit_tokens_per_second(completed.stdout)
+                self.assertAlmostEqual(parsed, expected, places=1, msg=f"{engine_id} shell pipeline broken: {completed.stderr[:120]}")
+
+    def test_auto_harness_prefers_a_running_engine(self):
+        args = types.SimpleNamespace(benchmark_harness="auto", benchmark_command=None, benchmark=False)
+        engine = {"id": "ollama", "label": "Ollama", "port": 11434, "models": ["m:1"]}
+        with mock.patch.object(mod, "detect_running_engines", return_value=[engine]), mock.patch.object(mod, "detect_inference_harnesses", return_value=[]):
+            mod.resolve_benchmark_harness(args)
+        self.assertIn("/api/generate", args.benchmark_command)
+
     def test_remote_benchmark_report_continues_instead_of_replacing_prior_targets(self):
         with tempfile.TemporaryDirectory() as td:
             path = Path(td) / "benchmarks.json"
@@ -3897,7 +3987,7 @@ autorestartatconnect
         self.assertEqual(specs["headless"]["tier"], "Optional access")
         self.assertEqual(specs["services"]["tier_icon"], "○")
         self.assertEqual(specs["experimental"]["tier"], "Experimental")
-        self.assertIn("reversible", specs["cpu"]["why"])
+        self.assertIn("Reversible", specs["cpu"]["why"])
 
     def test_remote_nvidia_persistence_recommendation_requires_detected_unit(self):
         args = self.wizard_args(host="user@rtx", remote_hardware_kind="nvidia-pcie", remote_probe_info={"nv_persistence": False})
@@ -4050,12 +4140,12 @@ autorestartatconnect
         self.assertIn("99-dgxgb10-readahead.rules", details["storage"])
         self.assertIn("reboot to undo", details["display"])
         self.assertIn("sparktuner-thp.conf", details["thp"])
-        self.assertIn("runtime only", details["intelpowercap"])
-        self.assertIn("irreversible firmware update", details["firmware"])
+        self.assertIn("Runtime only", details["intelpowercap"])
+        self.assertIn("Irreversible firmware update", details["firmware"])
         for target in ("memory", "linuxpower"):
-            self.assertIn("applies now", details[target])
+            self.assertIn("Applies immediately", details[target])
         self.assertIn("reconnect/reboot may be needed", details["wifi"])
-        self.assertIn("starts now", details["persistence"])
+        self.assertIn("Starts now", details["persistence"])
 
     def test_nvidia_power_fan_metrics_parse_optional_fields(self):
         smi = "/usr/bin/nvidia-smi"
@@ -9023,7 +9113,7 @@ class PlatformCorrectnessRegressionTests(unittest.TestCase):
 
     def test_wifi_effect_tag_is_truthful_about_reapply(self):
         tag = mod.target_effect_tag("wifi")
-        self.assertNotIn("applies now", tag)
+        self.assertNotIn("Applies immediately", tag)
         self.assertIn("reconnect/reboot", tag)
 
     def test_earlyoom_combined_refresh_flag_is_rewritten_once(self):

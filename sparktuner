@@ -8286,6 +8286,193 @@ def token_rate_numeric_field(value):
     return numeric_field(str(value).replace(",", ""))
 
 
+def ollama_installed_models(timeout=5):
+    if not shutil.which("ollama"):
+        return []
+    try:
+        completed = subprocess.run(["ollama", "list"], text=True, capture_output=True, timeout=timeout, check=False)
+    except (OSError, subprocess.TimeoutExpired):
+        return []
+    if completed.returncode != 0:
+        return []
+    models = []
+    for line in (completed.stdout or "").splitlines()[1:]:
+        parts = line.split()
+        if parts and parts[0] and ":" in parts[0] + ":":
+            models.append(parts[0])
+    return models
+
+
+def detect_inference_harnesses(probe_models=True):
+    """Read-only detection of installed inference harnesses for benchmark measurement.
+
+    Detection never downloads models, never starts servers, and never tunes the
+    harness: it only constructs a measurement command the user can edit.
+    """
+    found = []
+    ollama = shutil.which("ollama")
+    if ollama:
+        models = ollama_installed_models() if probe_models else []
+        found.append({
+            "id": "ollama",
+            "label": "Ollama",
+            "binary": ollama,
+            "models": models,
+            "ready": bool(models),
+            "detail": f"{len(models)} model(s) installed" if models else "installed; no local models found",
+        })
+    llama_cli = shutil.which("llama-cli") or shutil.which("llama-bench")
+    if llama_cli:
+        found.append({
+            "id": "llama.cpp",
+            "label": "llama.cpp",
+            "binary": llama_cli,
+            "models": [],
+            "ready": False,
+            "detail": "installed; needs a model path in the command",
+        })
+    if shutil.which("vllm"):
+        found.append({
+            "id": "vllm",
+            "label": "vLLM",
+            "binary": shutil.which("vllm"),
+            "models": [],
+            "ready": False,
+            "detail": "installed; needs a model in the command",
+        })
+    mlx = shutil.which("mlx_lm.generate") or shutil.which("mlx_lm")
+    if mlx:
+        found.append({
+            "id": "mlx",
+            "label": "MLX (Apple Silicon)",
+            "binary": mlx,
+            "models": [],
+            "ready": False,
+            "detail": "installed; needs a model in the command",
+        })
+    if shutil.which("lms"):
+        found.append({
+            "id": "lmstudio",
+            "label": "LM Studio",
+            "binary": shutil.which("lms"),
+            "models": [],
+            "ready": False,
+            "detail": "installed; needs a model in the command",
+        })
+    if shutil.which("exo"):
+        found.append({
+            "id": "exo",
+            "label": "exo",
+            "binary": shutil.which("exo"),
+            "models": [],
+            "ready": False,
+            "detail": "installed; cluster inference is interactive — prefer a custom command",
+        })
+    return found
+
+
+def probe_json_endpoint(url, timeout=1.2):
+    import urllib.request
+
+    try:
+        with urllib.request.urlopen(url, timeout=timeout) as response:
+            if response.status == 200:
+                return json.loads(response.read().decode("utf-8", "replace"))
+    except (OSError, ValueError, json.JSONDecodeError):
+        return None
+    return None
+
+
+RUNNING_ENGINE_PORTS = (
+    ("ollama", "Ollama", 11434, "/api/tags"),
+    ("llama-server", "llama.cpp server", 8080, "/v1/models"),
+    ("lmstudio", "LM Studio", 1234, "/v1/models"),
+    ("vllm", "vLLM", 8000, "/v1/models"),
+)
+
+
+def detect_running_engines(timeout=1.2):
+    """Read-only detection of inference engines serving right now on default ports."""
+    engines_found = []
+    for engine_id, label, port, path in RUNNING_ENGINE_PORTS:
+        payload = probe_json_endpoint(f"http://127.0.0.1:{port}{path}", timeout=timeout)
+        if payload is None:
+            continue
+        models = []
+        if engine_id == "ollama":
+            models = [m.get("name", "") for m in payload.get("models", []) if isinstance(m, dict) and m.get("name")]
+        elif isinstance(payload.get("data"), list):
+            models = [m.get("id", "") for m in payload["data"] if isinstance(m, dict) and m.get("id")]
+        engines_found.append({
+            "id": engine_id,
+            "label": label,
+            "port": port,
+            "models": models,
+            "running": True,
+            "detail": f"serving on port {port}" + (f" — {len(models)} model(s)" if models else ""),
+        })
+    return engines_found
+
+
+def engine_benchmark_command(engine):
+    """Measurement command through the running engine's own API.
+
+    Only engines whose responses carry server-side tokens/s are constructible;
+    timing a curl externally would measure network and parsing noise, not decode.
+    """
+    model = (engine.get("models") or [""])[0]
+    if not model:
+        return None
+    prompt = HARNESS_BENCHMARK_PROMPT
+    if engine["id"] == "ollama":
+        extractor = "import sys,json;r=json.load(sys.stdin);d=r.get('eval_duration',0);c=r.get('eval_count',0);print(str(round(c/(d/1e9),2))+' tokens/s' if d else '0')"
+        body = json.dumps({"model": model, "prompt": prompt, "stream": False, "options": {"num_predict": 256}})
+        return "curl -s http://127.0.0.1:{}/api/generate -d {} | python3 -c {}".format(engine["port"], shlex.quote(body), shlex.quote(extractor))
+    if engine["id"] == "llama-server":
+        extractor = "import sys,json;print(str(round(json.load(sys.stdin).get('timings',{}).get('predicted_per_second',0),2))+' tokens/s')"
+        body = json.dumps({"prompt": prompt, "n_predict": 256})
+        return "curl -s http://127.0.0.1:{}/completion -d {} | python3 -c {}".format(engine["port"], shlex.quote(body), shlex.quote(extractor))
+    return None
+
+
+# Standard measurement workload: one composite prompt that forces reasoning across
+# maths, coding, and prose in a single generation. Decode throughput is governed by
+# the memory/compute path rather than the content, so a representative mixed
+# workload measures the same tokens/s a domain suite would, with one simple command.
+HARNESS_BENCHMARK_PROMPT = (
+    "Answer all three parts, keeping each part brief. "
+    "1) Maths: work out 347 times 89 step by step. "
+    "2) Coding: write a Python function that reverses a linked list, with a one-line explanation. "
+    "3) Prose: explain in one short paragraph why the sky is blue."
+)
+
+
+def harness_benchmark_command(harness):
+    """Construct a measurement command for a detected harness, or None when the
+    harness needs information only the user has (a model path/name)."""
+    if harness.get("id") == "ollama" and harness.get("models"):
+        model = harness["models"][0]
+        return f"ollama run {shlex.quote(model)} --verbose {shlex.quote(HARNESS_BENCHMARK_PROMPT)}"
+    return None
+
+
+def harness_command_template(harness):
+    templates = {
+        "llama.cpp": f"llama-cli -m /path/to/model.gguf -p '{HARNESS_BENCHMARK_PROMPT}' -n 256 --no-display-prompt",
+        "mlx": f"mlx_lm.generate --model MODEL --prompt '{HARNESS_BENCHMARK_PROMPT}' --max-tokens 256",
+    }
+    return templates.get(harness.get("id"), "")
+
+
+def harness_command_guidance(harness):
+    guidance = {
+        "vllm": "vllm serve is long-running; write a custom command that prints tokens/s",
+        "lmstudio": "lms serves models; write a custom command that prints tokens/s",
+        "exo": "exo is interactive/clustered; write a custom command that prints tokens/s",
+    }
+    return guidance.get(harness.get("id"), "")
+
+
 def parse_explicit_tokens_per_second(text):
     lines = [line.strip() for line in str(text or "").splitlines() if line.strip()]
     for line in reversed(lines):
@@ -8753,7 +8940,49 @@ def benchmark_requested(args):
     return bool(getattr(args, "benchmark", False) or getattr(args, "benchmark_command", None))
 
 
+def resolve_benchmark_harness(args):
+    requested = getattr(args, "benchmark_harness", None)
+    if not requested:
+        return
+    harnesses = detect_inference_harnesses()
+    engines = detect_running_engines()
+    if requested.strip().lower() == "auto":
+        engine_ready = [e for e in engines if engine_benchmark_command(e)]
+        if engine_ready:
+            engine = engine_ready[0]
+            if getattr(args, "benchmark_command", None):
+                print("note: --benchmark-command takes precedence over --benchmark-harness auto")
+                return
+            args.benchmark_command = engine_benchmark_command(engine)
+            args.benchmark = True
+            print(f"benchmark engine: {engine['label']} running on port {engine['port']} — measuring through its API")
+            return
+        ready = [h for h in harnesses if harness_benchmark_command(h)]
+        if not ready:
+            installed = ", ".join(h["label"] for h in harnesses) or "none"
+            raise SystemExit(f"error: --benchmark-harness auto found no ready-to-measure harness (detected: {installed}); install one or pass --benchmark-command")
+        harness = ready[0]
+    else:
+        harness = next((h for h in harnesses if h["id"].lower() == requested.strip().lower()), None)
+        if harness is None:
+            installed = ", ".join(h["id"] for h in harnesses) or "none"
+            raise SystemExit(f"error: harness '{requested}' was not detected on this machine (detected: {installed})")
+    generated = harness_benchmark_command(harness)
+    if not generated:
+        template = harness_command_template(harness)
+        guidance = harness_command_guidance(harness)
+        hint = f"; a starting point is: {template}" if template else (f"; {guidance}" if guidance else "")
+        raise SystemExit(f"error: {harness['label']} needs your model in the command — pass --benchmark-command directly{hint}")
+    if getattr(args, "benchmark_command", None):
+        print(f"note: --benchmark-command takes precedence over --benchmark-harness {harness['id']}")
+        return
+    args.benchmark_command = generated
+    args.benchmark = True
+    print(f"benchmark harness: {harness['label']} — measuring with: {generated}")
+
+
 def validate_benchmark_options(args):
+    resolve_benchmark_harness(args)
     if not (1 <= int(getattr(args, "benchmark_runs", 1)) <= 5):
         raise SystemExit("error: --benchmark-runs must be between 1 and 5")
     if not (10 <= int(getattr(args, "benchmark_timeout", 180)) <= 900):
@@ -9359,7 +9588,7 @@ def memmap_choice_spec():
         "title": "Memory Map Ceiling",
         "tier": "Recommended",
         "tier_icon": "●",
-        "why": "upstream-endorsed Linux default; serving mmap headroom",
+        "why": "Upstream-endorsed Linux default; serving mmap headroom",
         "benefit": "vLLM-class serving stops hitting the old 65530 mmap wall; costs nothing",
         "tradeoff": "None known: it is a ceiling that allocates no memory until used",
         "question": f"Raise vm.max_map_count to {MEMMAP_CEILING}?",
@@ -9373,7 +9602,7 @@ def choice_specs(args):
             "title": "CPU P-Core Cap",
             "tier": "Recommended",
             "tier_icon": "●",
-            "why": "reversible GB10 baseline",
+            "why": "Reversible GB10 baseline",
             "benefit": "Maximum speed; more heat" if str(args.cpu).lower() == "uncapped" else f"{args.cpu} MHz selected; less heat",
             "tradeoff": "Higher power and thermals" if str(args.cpu).lower() == "uncapped" else "Below 2808 MHz, threads use E-cores",
             "question": "Remove the CPU P-core cap?" if str(args.cpu).lower() == "uncapped" else f"Cap Cortex-X925 P-cores at {args.cpu} MHz with {args.governor}?",
@@ -9395,7 +9624,7 @@ def choice_specs(args):
             "title": "Memory Watermarks",
             "tier": "Recommended",
             "tier_icon": "●",
-            "why": "pressure mitigation; reversible",
+            "why": "Pressure mitigation; reversible",
             "benefit": "GPU-spike reserve plus fragmentation watchdog",
             "tradeoff": "Apps get less free memory; compaction can briefly stall",
             "question": f"Reserve {args.min_free_mb} MiB with watermark scale {args.watermark}?",
@@ -9406,7 +9635,7 @@ def choice_specs(args):
             "title": "Headless Boot",
             "tier": "Optional access",
             "tier_icon": "○",
-            "why": "server/SSH only",
+            "why": "For server and SSH use",
             "benefit": "Frees memory and reduces idle power",
             "tradeoff": "No graphical desktop; local terminal/SSH remain available",
             "question": "Run headless?",
@@ -9418,7 +9647,7 @@ def choice_specs(args):
             "title": "Display Memory",
             "tier": "Recommended boot",
             "tier_icon": "●",
-            "why": "boot-time firmware capacity",
+            "why": "Boot-time firmware capacity",
             "benefit": ("Auto adapts; best with monitor" if display_value(args.display) == "auto" else f"{args.display} GB selected; frees unified memory"),
             "tradeoff": "Next boot; old firmware may ignore" + ("; text console only" if display_value(args.display) == "0.5" else ""),
             "question": f"Set display memory to {args.display}?",
@@ -9429,7 +9658,7 @@ def choice_specs(args):
             "title": "Idle Service Reduction",
             "tier": "Optional convenience",
             "tier_icon": "○",
-            "why": "saves memory/idle power",
+            "why": "Saves memory and idle power",
             "benefit": {"basic": "Lowest risk; least savings", "standard": "Balanced debloat; firmware checks stay", "extended": "Maximum debloat; more breakage"}.get(args.services, "Balanced debloat; firmware checks stay"),
             "tradeoff": services_affected_text(args) + " stop; firmware metadata refresh stays enabled",
             "question": "Disable idle services?",
@@ -9441,7 +9670,7 @@ def choice_specs(args):
             "title": "Wi-Fi Power Policy",
             "tier": "Optional efficiency",
             "tier_icon": "○",
-            "why": "latency versus idle energy",
+            "why": "Latency versus idle energy",
             "benefit": wifi_power_copy(parse_wifi_power(getattr(args, "wifi_power", "off")))[0],
             "tradeoff": wifi_power_copy(parse_wifi_power(getattr(args, "wifi_power", "off")))[1],
             "question": wifi_power_copy(parse_wifi_power(getattr(args, "wifi_power", "off")))[2],
@@ -9590,7 +9819,7 @@ def experimental_choice_specs(args):
             "default": False,
             "experimental": True,
             "evidence": "Kernel/community evidence; workload-dependent; not hardware-validated here",
-            "short_evidence": "workload-dependent",
+            "short_evidence": "Workload-dependent",
             "risk": "Immediate memory-behaviour change; benchmark before keeping it",
         },
         {
@@ -9603,7 +9832,7 @@ def experimental_choice_specs(args):
             "default": False,
             "experimental": True,
             "evidence": "New GB10 userspace mitigation; physically unvalidated in this repository",
-            "short_evidence": "new mitigation",
+            "short_evidence": "New mitigation",
             "risk": "Can terminate a workload if memory pressure crosses the guard thresholds",
         },
         {
@@ -9616,7 +9845,7 @@ def experimental_choice_specs(args):
             "default": False,
             "experimental": True,
             "evidence": "Community-reported workaround; exact kernel/driver validation required",
-            "short_evidence": "community workaround",
+            "short_evidence": "Community workaround",
             "risk": "Reboot required; rollback restores the driver default but needs another reboot",
         },
         {
@@ -9629,7 +9858,7 @@ def experimental_choice_specs(args):
             "default": False,
             "experimental": True,
             "evidence": "Hardware-specific workaround; requires DGX OS/kernel validation",
-            "short_evidence": "hardware-specific",
+            "short_evidence": "Hardware-specific",
             "risk": "Reboot required; unsupported kernels are skipped rather than forced",
         },
         {
@@ -9642,7 +9871,7 @@ def experimental_choice_specs(args):
             "default": False,
             "experimental": True,
             "evidence": "Vendor-supported mechanism; measured LLM evidence is real but conflicting across RTX boards/workloads",
-            "short_evidence": "measured, conflicting",
+            "short_evidence": "Measured, conflicting",
             "risk": "Immediate plus boot-persistent power/performance change until reset; benchmark before keeping it",
         },
     ]
@@ -9705,7 +9934,7 @@ def experimental_choice_specs(args):
                     "default": False,
                     "experimental": True,
                     "evidence": "Apple-documented power mode; independent local-LLM measurements show large low-versus-high power differences on supported hardware",
-                    "short_evidence": "vendor + measured",
+                    "short_evidence": "Vendor + measured",
                     "risk": "Persistent charger power preference; rollback restores the recorded mode",
                 }
             )
@@ -9722,7 +9951,7 @@ def experimental_choice_specs(args):
             "default": False,
             "experimental": True,
             "evidence": "Vendor-supported mechanism; local-LLM benefit evidence is measured but conflicting",
-            "short_evidence": "measured, conflicting",
+            "short_evidence": "Measured, conflicting",
             "risk": "Immediate plus boot-persistent clock/performance change until reset; benchmark before keeping it",
         }
         if remote_info:
@@ -9752,7 +9981,7 @@ def experimental_choice_specs(args):
                 "default": False,
                 "experimental": True,
                 "evidence": "NVIDIA kernel patches expose energy_perf as a performance/energy-saving preference; independent idle-power measurements are still limited",
-                "short_evidence": "vendor mechanism, limited measurement",
+                "short_evidence": "Vendor mechanism, limited measurement",
                 "risk": "Immediate CPU frequency-policy change; rollback restores recorded per-CPU values but reboot also resets them",
             }
         )
@@ -9770,7 +9999,7 @@ def experimental_choice_specs(args):
                 "default": False,
                 "experimental": True,
                 "evidence": "Reproducible Linux/local-LLM and platform-profile measurements; exact gain is hardware/workload-specific",
-                "short_evidence": "measured, specific",
+                "short_evidence": "Measured, specific",
                 "risk": "System-wide power-policy change; rollback restores the recorded profile",
             }
         )
@@ -9786,7 +10015,7 @@ def experimental_choice_specs(args):
                 "default": False,
                 "experimental": True,
                 "evidence": "Kernel-documented xe power1_max interface; Intel-specific local-AI benefit evidence is still limited",
-                "short_evidence": "vendor mechanism",
+                "short_evidence": "Vendor mechanism",
                 "risk": "Immediate GPU power/performance change; Intel may clamp arbitrary values and rollback restores the recorded limit",
             }
         )
@@ -9804,7 +10033,7 @@ def experimental_choice_specs(args):
                 "default": False,
                 "experimental": True,
                 "evidence": "Kernel-documented interface plus reproducible llama.cpp Strix Point measurements; hardware-specific",
-                "short_evidence": "measured, specific",
+                "short_evidence": "Measured, specific",
                 "risk": "Immediate GPU power/thermal change; normally resets at reboot",
             }
         )
@@ -9820,7 +10049,7 @@ def experimental_choice_specs(args):
                 "default": False,
                 "experimental": True,
                 "evidence": "Kernel-documented power1_cap plus reproducible RX 7900 XTX measurement logs; one card/workload, not a universal preset",
-                "short_evidence": "measured, one card",
+                "short_evidence": "Measured, one card",
                 "risk": "Immediate GPU power/performance change; benchmark prompt processing and generation separately",
             }
         )
@@ -10477,19 +10706,28 @@ def tui_write_segments(stdscr, y, x, segments):
 
 
 def draw_input_panel(stdscr, prompt, attrs):
+    import textwrap
+
     height, width = stdscr.getmaxyx()
     box_width = min(max(68, len(prompt) + 4), width - 8)
-    x = max(2, (width - box_width) // 2)
-    y = max(1, height - 7)
     inner = box_width - 4
+    prompt_lines = textwrap.wrap(prompt, inner)[:2] or [""]
+    box_height = 5 + len(prompt_lines) - 1
+    x = max(2, (width - box_width) // 2)
+    y = max(1, height - (box_height + 2))
+    blank = " " * (box_width + 2)
+    for clear_row in range(max(0, y - 1), min(height, y + box_height + 1)):
+        tui_write(stdscr, clear_row, max(0, x - 1), blank, attrs["primary"])
     border = attrs["muted"]
     tui_write(stdscr, y, x, "╭" + "─" * (box_width - 2) + "╮", border)
-    for offset in (1, 2, 3):
+    for offset in range(1, box_height - 1):
         tui_write(stdscr, y + offset, x, "│" + " " * (box_width - 2) + "│", border)
-    tui_write(stdscr, y + 4, x, "╰" + "─" * (box_width - 2) + "╯", border)
-    tui_write(stdscr, y + 1, x + 2, prompt[:inner], attrs["accent"] | attrs["bold"])
-    tui_write(stdscr, y + 3, x + 2, "Enter accept · Esc cancel", attrs["muted"])
-    return y + 2, x + 2, inner
+    tui_write(stdscr, y + box_height - 1, x, "╰" + "─" * (box_width - 2) + "╯", border)
+    for index, line in enumerate(prompt_lines):
+        tui_write(stdscr, y + 1 + index, x + 2, line, attrs["accent"] | attrs["bold"])
+    input_row = y + 1 + len(prompt_lines)
+    tui_write(stdscr, input_row + 1, x + 2, "Enter accept · Esc cancel", attrs["muted"])
+    return input_row, x + 2, inner
 
 
 def set_tui_cursor(curses, visible):
@@ -10499,14 +10737,14 @@ def set_tui_cursor(curses, visible):
         pass
 
 
-def tui_text_input(stdscr, prompt, echo=True):
+def tui_text_input(stdscr, prompt, echo=True, initial=""):
     import curses
 
     attrs = init_tui_colors(curses)
     row, column, max_length = draw_input_panel(stdscr, prompt, attrs)
     set_tui_cursor(curses, True)
     stdscr.timeout(-1)
-    text = ""
+    text = str(initial or "")
     try:
         if echo:
             curses.echo()
@@ -10828,35 +11066,56 @@ def cluster_review_hosts(args, ssh_targets):
 
 
 TARGET_EFFECT_TAGS = {
-    "time": "applies now + persists /etc/chrony/chrony.conf + service state",
-    "cpu": "applies now + persists /etc/systemd/system/dgxgb10-cpu.service at boot",
-    "gpu": "applies now + persists /etc/systemd/system/dgxgb10-gpu.service at boot",
-    "memory": "applies now + persists /etc/sysctl.d/99-dgxgb10-memory.conf + memory watchdog service",
-    "memmap": "applies now + persists /etc/sysctl.d/99-systemoptimiser-memmap.conf",
-    "storage": "applies now + persists /etc/udev/rules.d/99-dgxgb10-readahead.rules",
-    "display": "persistent UEFI request; next boot + reboot to undo",
-    "headless": "persistent systemd default target; next boot + reboot/reset to undo",
-    "services": "applies now + persists systemd service states + fwupd refresh schedule drop-in",
-    "firmware": "irreversible firmware update; reboot possible",
-    "docker": "applies now + persists /etc/docker/daemon.json; may restart Docker",
-    "wifi": "persists /etc/NetworkManager/conf.d/99-sparktuner-wifi-powersave.conf; best-effort immediate reapply, reconnect/reboot may be needed",
-    "persistence": "starts now + persists nvidia-persistenced service state",
-    "kdump": "stops service now + persistent GRUB/service state; reboot to reclaim memory/undo",
-    "protect": "persists systemd resource-weight drop-ins",
-    "driver": "persists /etc/modprobe.d config + initramfs; reboot to apply/undo",
-    "cppc": "persists /etc/modprobe.d config + initramfs; reboot to apply/undo",
-    "cppcepp": "runtime only; normally resets at reboot",
-    "power": "applies now + persists /etc/systemd/system/systemoptimiser-gpu-power.service at boot",
-    "thp": "applies now + persists /etc/tmpfiles.d/sparktuner-thp.conf at boot",
-    "oom": "applies now + persists /etc/default/earlyoom + memory watchdog/drop-in policy",
-    "macgpu": "applies now + persists /Library/LaunchDaemons/com.systemoptimiser.macgpu-wired-limit.plist at boot",
-    "macpower": "applies now + persists charger power preference",
-    "macheadless": "applies now + persists charger wake/power-return preferences",
-    "amdpower": "runtime only; resets at reboot",
-    "amdpowercap": "runtime only; resets at reboot",
-    "amdmem": "persists /etc/modprobe.d/ttm.conf + initramfs; reboot to apply/undo",
-    "linuxpower": "applies now + persists power-profile policy",
-    "intelpowercap": "runtime only; resets at reboot/driver reload",
+    "time": "Applies immediately; persists across reboots",
+    "cpu": "Applies immediately; persists across reboots",
+    "gpu": "Applies immediately; persists across reboots",
+    "memory": "Applies immediately; persists across reboots",
+    "memmap": "Applies immediately; persists across reboots",
+    "storage": "Applies immediately; persists across reboots",
+    "display": "Persists in firmware settings; takes effect at next boot, reboot to undo",
+    "headless": "Persists as the boot default; takes effect at next boot",
+    "services": "Applies immediately; persists across reboots",
+    "firmware": "Irreversible firmware update; reboot may follow",
+    "docker": "Applies immediately and persists; may restart Docker",
+    "wifi": "Persists across reboots; reconnect/reboot may be needed to apply",
+    "persistence": "Starts now; persists across reboots",
+    "kdump": "Stops the service now; reboot to reclaim memory or undo",
+    "protect": "Persists across reboots as systemd resource policy",
+    "driver": "Persists; initramfs regenerated, reboot to apply or undo",
+    "cppc": "Persists; initramfs regenerated, reboot to apply or undo",
+    "cppcepp": "Runtime only; resets at reboot",
+    "power": "Applies immediately; persists across reboots",
+    "thp": "Applies immediately; persists across reboots",
+    "oom": "Applies immediately; persists across reboots",
+    "macgpu": "Applies immediately; re-applied at boot by a LaunchDaemon",
+    "macpower": "Applies immediately; persists across reboots",
+    "macheadless": "Applies immediately; persists across reboots",
+    "amdpower": "Runtime only; resets at reboot",
+    "amdpowercap": "Runtime only; resets at reboot",
+    "amdmem": "Persists; initramfs regenerated, reboot to apply or undo",
+    "linuxpower": "Applies immediately; persists across reboots",
+    "intelpowercap": "Runtime only; resets at reboot",
+}
+
+
+TARGET_EFFECT_PATHS = {
+    "time": "/etc/chrony/chrony.conf + service state",
+    "cpu": "/etc/systemd/system/dgxgb10-cpu.service",
+    "gpu": "/etc/systemd/system/dgxgb10-gpu.service",
+    "memory": "/etc/sysctl.d/99-dgxgb10-memory.conf + memory watchdog service",
+    "memmap": "/etc/sysctl.d/99-systemoptimiser-memmap.conf",
+    "storage": "/etc/udev/rules.d/99-dgxgb10-readahead.rules",
+    "services": "systemd service states + fwupd refresh schedule drop-in",
+    "docker": "/etc/docker/daemon.json",
+    "wifi": "/etc/NetworkManager/conf.d/99-sparktuner-wifi-powersave.conf",
+    "driver": "/etc/modprobe.d config + initramfs",
+    "cppc": "/etc/modprobe.d config + initramfs",
+    "power": "/etc/systemd/system/systemoptimiser-gpu-power.service",
+    "thp": "/etc/tmpfiles.d/sparktuner-thp.conf",
+    "oom": "/etc/default/earlyoom + memory watchdog/drop-in policy",
+    "macgpu": "/Library/LaunchDaemons/com.systemoptimiser.macgpu-wired-limit.plist",
+    "amdmem": "/etc/modprobe.d/ttm.conf + initramfs",
+    "protect": "systemd resource-weight drop-ins",
 }
 
 
@@ -10865,7 +11124,11 @@ def target_effect_tag(target):
 
 
 def review_step_detail(target, args):
-    return review_step_label(target, args) + " — " + target_effect_tag(target)
+    detail = review_step_label(target, args) + " — " + target_effect_tag(target)
+    paths = TARGET_EFFECT_PATHS.get(target)
+    if paths:
+        detail += " · " + paths
+    return detail
 
 
 def review_step_details(targets, args):
@@ -11084,7 +11347,7 @@ def tui_confirm_experimental(stdscr, spec, attrs, value=None):
         x = max(2, (width - content_width) // 2)
         y = max(1, height // 2 - 8)
         tui_center(stdscr, y, "Experimental selection", attrs["warn"] | attrs["bold"])
-        tui_center(stdscr, y + 1, "evidence emerging — off by default", attrs["warn"])
+        tui_center(stdscr, y + 1, "Evidence emerging — off by default", attrs["warn"])
         row = y + 3
         tui_write(stdscr, row, x, spec["title"], attrs["primary"] | attrs["bold"])
         row += 2
@@ -11128,8 +11391,8 @@ def tui_experimental_menu(stdscr, args, enabled, confirmed):
         x = max(2, (width - content_width) // 2)
         y = 2
         tui_center(stdscr, y, "Experimental optimisations", attrs["warn"] | attrs["bold"])
-        tui_center(stdscr, y + 1, "promising techniques, not commonly proven", attrs["warn"])
-        tui_center(stdscr, y + 2, "off by default · values are starting points · rollback is not a snapshot", attrs["muted"])
+        tui_center(stdscr, y + 1, "Promising techniques, not commonly proven", attrs["warn"])
+        tui_center(stdscr, y + 2, "Off by default · values are starting points · rollback is not a snapshot", attrs["muted"])
         row = y + 4
         tui_write(stdscr, row, x, "Use  Experiment", attrs["muted"])
         tui_write(stdscr, row, x + content_width - 27, "Start", attrs["muted"])
@@ -11236,7 +11499,6 @@ def tui_loop(stdscr, args, specs, ssh_targets, scan_status=None):
         selected = min(selected, len(specs) - 1)
         confirmed_experimental.clear()
 
-    art_colors = ansi_color_attrs(curses, (WHITEMAGE_ART_MINI, WHITEMAGE_ART_MEDIUM))
 
     while True:
         if not specs:
@@ -11253,18 +11515,14 @@ def tui_loop(stdscr, args, specs, ssh_targets, scan_status=None):
         warn = attrs["warn"]
         inverse = attrs["inverse"]
 
-        art = WHITEMAGE_ART_MEDIUM if width >= 96 else WHITEMAGE_ART_MINI
-        art_width = max(len(row) for row in art)
-        art_height = len(art)
-        gap = 4 if width >= 96 else 3
-        right_width = min(54, width - art_width - gap - 4)
+        right_width = min(76, width - 8)
         if right_width < 38:
             return "fallback"
-        content_width = art_width + gap + right_width
+        content_width = right_width
         content_x = max(1, (width - content_width) // 2)
-        right_x = content_x + art_width + gap
+        right_x = content_x
         compact_body = height < 30
-        body_height = max(15 if compact_body else 17, art_height)
+        body_height = 15 if compact_body else 17
         header_height = 3
         block_height = header_height + body_height
         top = max(0, (height - block_height - 1) // 2)
@@ -11274,9 +11532,6 @@ def tui_loop(stdscr, args, specs, ssh_targets, scan_status=None):
         tui_center(stdscr, top + 1, f"{BRAND_BYLINE}  ·  x.com/0xWhiteMage  ·  Kearuga Labs", secondary)
         rule_width = min(width - 8, 72)
         tui_center(stdscr, top + 2, "─" * rule_width, muted)
-
-        art_y = body_y + max(0, (body_height - art_height) // 2)
-        draw_ansi_art(stdscr, art_y, content_x, art, art_colors)
 
         selectable_count = sum(1 for spec in specs if not spec.get("menu") and not tui_spec_disabled(spec, enabled, args))
         selected_count = sum(1 for spec in specs if not spec.get("menu") and enabled[spec["key"]] and not tui_spec_disabled(spec, enabled, args))
@@ -11338,11 +11593,19 @@ def tui_loop(stdscr, args, specs, ssh_targets, scan_status=None):
         tui_write(stdscr, body_y, count_x, count_text, curses.A_BOLD | accent)
 
         natural_title_width = max(len(spec["title"]) for spec in specs)
-        title_width, value_width = recommendation_row_widths(right_width, natural_title_width)
-        tui_write(stdscr, body_y + 1, right_x, "Use  Recommendation", muted)
-        tui_write(stdscr, body_y + 1, right_x + right_width - 5, "Value", muted)
+        cols = 1
+        rows_per_col = (len(specs) + cols - 1) // cols
+        col_gap = 4
+        col_width = (right_width - (cols - 1) * col_gap) // cols
+        title_width, value_width = recommendation_row_widths(col_width, natural_title_width)
+        for col in range(cols):
+            header_x = right_x + col * (col_width + col_gap)
+            tui_write(stdscr, body_y + 1, header_x, "Use  Recommendation", muted)
+            tui_write(stdscr, body_y + 1, header_x + col_width - 5, "Value", muted)
         for index, spec in enumerate(specs):
-            row = body_y + index + 2
+            col = index // rows_per_col
+            row = body_y + index % rows_per_col + 2
+            row_x = right_x + col * (col_width + col_gap)
             key = spec["key"]
             state = "Yes" if enabled[key] else "No "
             dashboard_unavailable = key == "dashboard" and (not enabled.get("services", False) or args.services == "basic")
@@ -11365,10 +11628,10 @@ def tui_loop(stdscr, args, specs, ssh_targets, scan_status=None):
                 value = ellipsize(short_value(spec, args, value_width), value_width)
             tier_icon = spec.get("tier_icon", " ")
             line = f"{marker} [{state}] {tier_icon} {title:<{title_width}} {value:>{value_width}}"
-            tui_write(stdscr, row, right_x, line, attr)
+            tui_write(stdscr, row, row_x, line, attr)
 
         profile = recommendation_profile(args)
-        profile_y = body_y + len(specs) + 2
+        profile_y = body_y + rows_per_col + 2
         profile_lines = []
         for profile_part in profile["compact"].splitlines():
             profile_lines.extend(clipped_wrap(profile_part, right_width, 1))
@@ -11378,28 +11641,57 @@ def tui_loop(stdscr, args, specs, ssh_targets, scan_status=None):
             tui_write(stdscr, profile_y + profile_index, right_x, line, profile_attr)
 
         spec = dynamic_spec_copy(specs[selected], args)
-        class_y = profile_y + len(profile_lines)
-        benefit_estimate = class_y + 1
-        detail_limit = 2 if height - 2 - benefit_estimate >= 6 else 1
-        tier_text = spec.get("tier", "Optional")
-        class_lines = write_labeled(stdscr, class_y, right_x, "Class", tier_text, right_width, curses.A_BOLD | accent, limit=1)
-        detail_y = class_y + class_lines
+        base_y = profile_y + len(profile_lines)
+        detail_limit = 2 if height - 2 - base_y >= 10 else 1
+        class_y = base_y
         if detail_limit == 2:
-            detail_y += write_labeled(stdscr, detail_y, right_x, "Why", spec.get("why", "choose deliberately"), right_width, curses.A_BOLD | accent, limit=1)
-        benefit_y = detail_y
-        benefit_lines = write_labeled(stdscr, benefit_y, right_x, "Benefit", spec["benefit"], right_width, curses.A_BOLD | good, limit=detail_limit)
-        compact_full_width = detail_limit == 1
-        full_y = max(art_y + art_height + 1, benefit_y + benefit_lines)
-        if compact_full_width and full_y + 2 < height - 1:
-            effect_lines = 0
+            divider_width = min(right_width, width - right_x - 1)
+            tui_write(stdscr, base_y, right_x, "─" * divider_width, muted)
+            class_y = base_y + 2
+        tier_text = spec.get("tier", "Optional")
+        if detail_limit == 2 and right_width >= 64:
+            detail_col_gap = 3
+            detail_col_width = (right_width - detail_col_gap) // 2
+            left_x = right_x
+            right_col_x = right_x + detail_col_width + detail_col_gap
+            bottom = height - 3
+            left_lines = write_labeled(stdscr, class_y, left_x, "Class", tier_text, detail_col_width, curses.A_BOLD | accent, limit=1)
+            left_lines += 1
+            why_limit = max(1, min(2, bottom - (class_y + left_lines)))
+            left_lines += write_labeled(stdscr, class_y + left_lines, left_x, "Why", spec.get("why", "choose deliberately"), detail_col_width, curses.A_BOLD | accent, limit=why_limit)
+            left_lines += 1
+            benefit_limit = max(1, min(3, bottom - (class_y + left_lines) + 1))
+            write_labeled(stdscr, class_y + left_lines, left_x, "Benefit", spec["benefit"], detail_col_width, curses.A_BOLD | good, limit=benefit_limit)
+            right_lines = 0
             if spec["key"] in TARGET_EFFECT_TAGS:
-                effect_lines = write_labeled(stdscr, full_y, content_x, "Effect", target_effect_tag(spec["key"]), content_width, curses.A_BOLD | accent, limit=2)
-            write_labeled(stdscr, full_y + effect_lines, content_x, "Trade-off", spec["tradeoff"], content_width, curses.A_BOLD | warn, limit=1)
+                effect_limit = max(1, min(3, bottom - class_y + 1))
+                right_lines = write_labeled(stdscr, class_y, right_col_x, "Effect", target_effect_tag(spec["key"]), detail_col_width, curses.A_BOLD | accent, limit=effect_limit)
+            tradeoff_y = class_y + right_lines + (1 if right_lines else 0)
+            tradeoff_limit = max(1, min(3, bottom - tradeoff_y + 1))
+            write_labeled(stdscr, tradeoff_y, right_col_x, "Trade-off", spec["tradeoff"], detail_col_width, curses.A_BOLD | warn, limit=tradeoff_limit)
         else:
-            effect_lines = 0
-            if spec["key"] in TARGET_EFFECT_TAGS:
-                effect_lines = write_labeled(stdscr, benefit_y + benefit_lines, right_x, "Effect", target_effect_tag(spec["key"]), right_width, curses.A_BOLD | accent, limit=detail_limit)
-            write_labeled(stdscr, benefit_y + benefit_lines + effect_lines, right_x, "Trade-off", spec["tradeoff"], right_width, curses.A_BOLD | warn, limit=detail_limit)
+            class_lines = write_labeled(stdscr, class_y, right_x, "Class", tier_text, right_width, curses.A_BOLD | accent, limit=1)
+            detail_y = class_y + class_lines
+            if detail_limit == 2:
+                detail_y += write_labeled(stdscr, detail_y, right_x, "Why", spec.get("why", "choose deliberately"), right_width, curses.A_BOLD | accent, limit=1)
+            benefit_y = detail_y
+            benefit_lines = write_labeled(stdscr, benefit_y, right_x, "Benefit", spec["benefit"], right_width, curses.A_BOLD | good, limit=detail_limit)
+            compact_full_width = detail_limit == 1
+            full_y = benefit_y + benefit_lines
+            available = height - 2 - full_y
+            if compact_full_width and available >= 2:
+                effect_limit = 2 if available >= 4 else 1
+                effect_lines = 0
+                if spec["key"] in TARGET_EFFECT_TAGS:
+                    effect_lines = write_labeled(stdscr, full_y, content_x, "Effect", target_effect_tag(spec["key"]), content_width, curses.A_BOLD | accent, limit=effect_limit)
+                tradeoff_y = full_y + effect_lines
+                if tradeoff_y < height - 2:
+                    write_labeled(stdscr, tradeoff_y, content_x, "Trade-off", spec["tradeoff"], content_width, curses.A_BOLD | warn, limit=1)
+            else:
+                effect_lines = 0
+                if spec["key"] in TARGET_EFFECT_TAGS:
+                    effect_lines = write_labeled(stdscr, benefit_y + benefit_lines, right_x, "Effect", target_effect_tag(spec["key"]), right_width, curses.A_BOLD | accent, limit=detail_limit)
+                write_labeled(stdscr, benefit_y + benefit_lines + effect_lines, right_x, "Trade-off", spec["tradeoff"], right_width, curses.A_BOLD | warn, limit=detail_limit)
 
         footer = tui_footer(width)
         if notice["text"] and time.monotonic() < notice["until"]:
@@ -11610,15 +11902,81 @@ def tui_loop(stdscr, args, specs, ssh_targets, scan_status=None):
             if benchmark_requested(args):
                 args.benchmark = False
                 args.benchmark_command = None
-                set_notice("benchmarks off")
+                args.rollback_unproven = None
+                set_notice("benchmarks and auto-rollback off")
             else:
-                command = tui_text_input(stdscr, "Inference benchmark command; no secrets (blank = memory/telemetry only)")
+                harnesses = detect_inference_harnesses()
+                running = detect_running_engines()
+                for engine in running:
+                    engine["engine"] = True
+                    engine["label"] = engine["label"] + " (running)"
+                harnesses = running + harnesses
+                initial = getattr(args, "benchmark_command", None) or ""
+                if harnesses:
+                    lines = []
+                    ready_ids = []
+                    for index, harness in enumerate(harnesses, 1):
+                        command_hint = engine_benchmark_command(harness) if harness.get("engine") else harness_benchmark_command(harness)
+                        ready = "running now" if command_hint and harness.get("engine") else ("ready" if command_hint else harness.get("detail", ""))
+                        lines.append(f"{index}) {harness['label']} — {ready}")
+                        if command_hint:
+                            ready_ids.append(index)
+                    chooser_prompt = "Harness detected: " + " · ".join(lines) + " — number to use, blank for custom"
+                    choice = tui_text_input(stdscr, chooser_prompt)
+                    if choice is None:
+                        set_notice("benchmarks unchanged")
+                        continue
+                    choice = choice.strip()
+                    if choice.isdigit() and 1 <= int(choice) <= len(harnesses):
+                        harness = harnesses[int(choice) - 1]
+                        if harness.get("id") == "ollama" and len(harness.get("models", [])) > 1:
+                            model_lines = " · ".join(f"{i}) {name}" for i, name in enumerate(harness["models"], 1))
+                            model_choice = tui_text_input(stdscr, f"Which model? {model_lines} — enter a number")
+                            if model_choice is not None and model_choice.strip().isdigit():
+                                picked = int(model_choice.strip())
+                                if 1 <= picked <= len(harness["models"]):
+                                    harness = dict(harness, models=[harness["models"][picked - 1]])
+                        generated = engine_benchmark_command(harness) if harness.get("engine") else harness_benchmark_command(harness)
+                        if generated:
+                            initial = generated
+                            tag = "running engine" if harness.get("engine") else harness['label']
+                            set_notice(f"using {tag}; review the command next", seconds=3.0)
+                        else:
+                            template = harness_command_template(harness)
+                            if template:
+                                initial = template
+                            hint = harness_command_guidance(harness)
+                            notice = f"{harness['label']} needs your model in the command; edit it next"
+                            if hint and not template:
+                                notice = hint
+                            set_notice(notice, seconds=3.5)
+                command = tui_text_input(stdscr, "Inference benchmark command; no secrets (blank = memory/telemetry only)", initial=initial)
                 if command is None:
                     set_notice("benchmarks unchanged")
                 else:
                     args.benchmark = True
                     args.benchmark_command = command or None
-                    set_notice("benchmarks on with inference command" if command else "benchmarks on: memory/telemetry only")
+                    if command:
+                        threshold = tui_text_input(stdscr, "Auto-rollback threshold % (blank = measure only, keep everything)", initial=str(getattr(args, "rollback_unproven", None) or ""))
+                        if threshold is not None:
+                            threshold = threshold.strip()
+                            if not threshold:
+                                args.rollback_unproven = None
+                            else:
+                                try:
+                                    value = float(threshold)
+                                    if 0 < value <= 100:
+                                        args.rollback_unproven = value
+                                    else:
+                                        set_notice("threshold must be a positive percentage up to 100; auto-rollback off", error=True, seconds=4.0)
+                                        args.rollback_unproven = None
+                                except ValueError:
+                                    set_notice("threshold must be a number; auto-rollback off", error=True, seconds=4.0)
+                                    args.rollback_unproven = None
+                    parts = "benchmarks on with inference command" if command else "benchmarks on: memory/telemetry only"
+                    if command and getattr(args, "rollback_unproven", None):
+                        parts += f"; auto-rollback beyond {args.rollback_unproven}% tokens/s regression"
+                    set_notice(parts)
         elif key in (ord("x"), ord("X")):
             if experimental_choice_specs(args):
                 before_experimental = dict(enabled)
@@ -11683,8 +12041,8 @@ def draw_apply_frame(stdscr, args, targets, statuses, log_lines, spinner, finish
     error_attr = attrs["error"]
 
     mode = "Dry run" if args.dry_run else "Applying"
-    running_index = next((index for index, target in enumerate(targets) if statuses[target] == "running"), None)
-    complete_count = sum(1 for target in targets if statuses[target] == "done")
+    running_index = next((index for index, target in enumerate(targets) if statuses[target] in {"running", "applying", "measuring"}), None)
+    complete_count = sum(1 for target in targets if statuses[target] in {"done", "kept", "reverted", "skipped", "delayed"})
     step_text = f"Step {running_index + 1}/{len(targets)}" if running_index is not None else f"{complete_count}/{len(targets)} steps"
     complete_text = "Dry run complete" if args.dry_run else "Apply complete"
     state_text = "Failed" if error else (complete_text if finished else f"{spinner} {mode}")
@@ -11710,13 +12068,19 @@ def draw_apply_frame(stdscr, args, targets, statuses, log_lines, spinner, finish
     tui_write(stdscr, top, content_x, "Steps", curses.A_BOLD | secondary)
     tui_write(stdscr, top, log_x, "Live output", curses.A_BOLD | secondary)
 
-    icons = {"pending": ("•", muted), "running": (spinner, accent), "done": ("✓", good), "error": ("✗", error_attr)}
+    icons = {"pending": ("•", muted), "running": (spinner, accent), "measuring": ("◌", accent), "applying": (spinner, accent), "done": ("✓", good), "kept": ("✓", good), "reverted": ("↩", warn), "skipped": ("⊘", muted), "delayed": ("◷", warn), "error": ("✗", error_attr)}
+    details = getattr(args, "_apply_details", {}) or {}
     for index, target in enumerate(targets):
         row = top + 1 + index
         if row >= height - 3:
             break
-        icon, attr = icons[statuses[target]]
-        tui_write(stdscr, row, content_x, f"{icon} {target}", attr | (curses.A_BOLD if statuses[target] == "running" else 0))
+        state = statuses[target]
+        icon, attr = icons.get(state, icons["pending"])
+        label = f"{icon} {target}"
+        detail = details.get(target, "")
+        if detail and width >= 88:
+            label += "  " + detail
+        tui_write(stdscr, row, content_x, ellipsize(label, steps_width + 6), attr | (curses.A_BOLD if state in {"running", "applying", "measuring"} else 0))
 
     visible_log = ["".join(ch if ch.isprintable() else "?" for ch in ANSI_SGR_RE.sub("", line)) for line in log_lines if line.strip()]
     log_rows = max(3, height - top - 4)
@@ -11771,6 +12135,9 @@ def tui_apply_screen(stdscr, args, targets):
             writer.flush()
             publish(("error", str(exc) or exc.__class__.__name__))
 
+    progress = ApplyProgress(targets)
+    args.progress = progress
+    args._apply_details = {}
     worker = threading.Thread(target=work, daemon=True)
     args.cancel_apply = threading.Event()
     args.apply_worker = worker
@@ -11798,21 +12165,34 @@ def tui_apply_screen(stdscr, args, targets):
                     current_cluster_host = peer_match.group(1)
                 match = re.fullmatch(r"== ([a-z-]+) ==", line.strip())
                 if match and match.group(1) in statuses:
-                    if current and statuses.get(current) == "running":
+                    if current and statuses.get(current) in {"running", "applying", "measuring"}:
                         statuses[current] = "done"
                     current = match.group(1)
-                    statuses[current] = "running"
+                    if statuses.get(current) in {"pending", "done"}:
+                        statuses[current] = "running"
             elif kind == "done":
-                if current and statuses.get(current) == "running":
-                    statuses[current] = "done"
+                for target in targets:
+                    if statuses.get(target) in {"running", "applying", "measuring"}:
+                        statuses[target] = "done"
                 finished = True
             elif kind == "error":
-                if current and statuses.get(current) == "running":
+                if current and statuses.get(current) in {"running", "applying", "measuring"}:
                     statuses[current] = "error"
                 error = payload
                 log_lines.extend(payload.splitlines())
                 finished = True
 
+        for prow in progress.rows:
+            state = prow["state"]
+            target = prow["target"]
+            if target not in statuses:
+                continue
+            terminal = {"done", "kept", "reverted", "skipped", "delayed", "error"}
+            verdict = state in {"kept", "reverted", "skipped", "delayed"}
+            inflight = state in {"measuring", "applying"} and statuses[target] not in terminal
+            if verdict or inflight:
+                statuses[target] = state
+                args._apply_details[target] = prow["detail"]
         spinner = SPINNER_FRAMES[frame % len(SPINNER_FRAMES)]
         draw_apply_frame(stdscr, args, targets, statuses, log_lines, spinner, finished, error, attrs, current_cluster_host)
         frame += 1
@@ -11882,7 +12262,7 @@ def tui_detection_splash(stdscr, args, specs, attrs):
     """Brief skippable detection splash: shows what was probed and how the menu was tailored."""
     import curses
 
-    art_colors = ansi_color_attrs(curses, (KEARUGA_LABS_ART,))
+    art_colors = ansi_color_attrs(curses, (WHITEMAGE_ART_MINI, WHITEMAGE_ART_MEDIUM))
     events = queue.Queue(maxsize=1)
 
     def detect():
@@ -11916,13 +12296,7 @@ def tui_detection_splash(stdscr, args, specs, attrs):
     while True:
         stdscr.erase()
         height, width = stdscr.getmaxyx()
-        # Full-size wordmark when the terminal has room; the scaled variant keeps real
-        # breathing room above and around the logo on smaller terminals.
-        art = KEARUGA_LABS_ART
-        if width < 92 or height < 28:
-            art = KEARUGA_LABS_ART_SMALL
-        if width < 84 or height < 26:
-            art = KEARUGA_LABS_ART_TINY
+        art = WHITEMAGE_ART_MEDIUM if width >= 96 else WHITEMAGE_ART_MINI
         art_width = max(len(row) for row in art)
         # Gaps compress on short terminals so the block keeps real margins instead of
         # touching the top or colliding with the footer row.
@@ -12208,6 +12582,40 @@ def target_was_applied(state, target):
     return target in state.get("applied_targets", [])
 
 
+class ApplyProgress:
+    """Thread-safe-ish progress tracker for the guided apply dashboard.
+
+    The apply loop updates this in the worker thread; the curses dashboard
+    reads it in the UI thread. CPython attribute assignment is atomic enough
+    for this single-writer design.
+    """
+
+    def __init__(self, targets):
+        self.rows = [{"target": t, "state": "pending", "detail": ""} for t in targets]
+        self.done = False
+        self.error = None
+        self.current = -1
+
+    def begin(self, target, state, detail=""):
+        for index, row in enumerate(self.rows):
+            if row["target"] == target and row["state"] in {"pending", "measuring", "applying"}:
+                row["state"] = state
+                row["detail"] = detail
+                self.current = index
+                return
+
+    def verdict(self, target, state, detail=""):
+        for row in self.rows:
+            if row["target"] == target and row["state"] not in {"kept", "reverted", "skipped", "delayed", "failed"}:
+                row["state"] = state
+                row["detail"] = detail
+                return
+
+
+def apply_progress(args):
+    return getattr(args, "progress", None)
+
+
 def _apply_targets_unlocked(targets, args):
     validate_targets_for_platform(targets, args)
     state = load_planning_state(args.dry_run)
@@ -12257,9 +12665,15 @@ def _apply_targets_unlocked(targets, args):
             if cancel is not None and cancel.is_set():
                 raise KeyboardInterrupt
             if benchmark_report is not None and current_measurement is None:
+                progress = apply_progress(args)
+                if progress is not None:
+                    progress.begin(target, "measuring", "before")
                 current_measurement = execute_benchmark(args)
                 print_benchmark_measurement(f"before {target}", current_measurement)
             print(f"\n== {target} ==")
+            progress = apply_progress(args)
+            if progress is not None:
+                progress.begin(target, "applying")
             snapshot_managed_files(state, target)
             journal.append(target)
             save_state(state, args.dry_run)
@@ -12345,6 +12759,9 @@ def _apply_targets_unlocked(targets, args):
                         entry["status"] = "delayed"
                         current_measurement = None
                     else:
+                        progress = apply_progress(args)
+                        if progress is not None:
+                            progress.begin(target, "measuring", "after")
                         measurement = execute_benchmark(args)
                         after = benchmark_metric_values(measurement)
                         entry["after"] = after
@@ -12360,6 +12777,14 @@ def _apply_targets_unlocked(targets, args):
                     benchmark_report["targets"].append(entry)
                     print_benchmark_target_result(entry)
                     save_benchmark_report(benchmark_report, replace=True)
+                    progress = apply_progress(args)
+                    if progress is not None:
+                        if entry.get("status") == "skipped":
+                            progress.verdict(target, "skipped")
+                        elif entry.get("status") == "delayed":
+                            progress.verdict(target, "delayed", "reboot/restart needed")
+                        else:
+                            progress.verdict(target, "kept", entry.get("delta_text", ""))
                     rollback_pct = getattr(args, "rollback_unproven", None)
                     if (rollback_pct is not None and not args.dry_run and result is not False
                             and entry.get("status") not in {"skipped", "delayed"}
@@ -12381,6 +12806,9 @@ def _apply_targets_unlocked(targets, args):
                                     _undo_unlocked(undo_args)
                                     entry["auto_rollback"] = f"reverted: tokens/s regressed {regression:.1f}% beyond the {rollback_pct}% threshold"
                                     print(f"auto-rollback {target}: reverted; the change did not earn its place")
+                                    progress = apply_progress(args)
+                                    if progress is not None:
+                                        progress.verdict(target, "reverted", f"tokens/s -{regression:.1f}%")
                                 except Exception as exc:  # noqa: BLE001 - rollback failure must not break the apply run
                                     entry["auto_rollback"] = f"failed: {exception_text(exc)}; run systemoptimiser reset {target} manually"
                                     print(f"warning: auto-rollback of {target} failed: {exception_text(exc)}; run systemoptimiser reset {target} manually", file=sys.stderr)
@@ -12394,6 +12822,9 @@ def _apply_targets_unlocked(targets, args):
             save_benchmark_report(benchmark_report, replace=True)
             args.benchmark_report = benchmark_report
         completed = True
+        progress = apply_progress(args)
+        if progress is not None:
+            progress.done = True
     finally:
         ACTIVE_CANCEL_EVENT = previous_cancel_event
         if completed:
@@ -15097,6 +15528,7 @@ def add_benchmark_options(parser, include_enable=False):
     parser.add_argument("--benchmark-runs", type=int, default=1, help="inference benchmark repetitions per measurement, 1-5 (default: 1)")
     parser.add_argument("--benchmark-timeout", type=int, default=180, help="inference benchmark timeout in seconds, 10-900 (default: 180)")
     parser.add_argument("--benchmark-memory-mib", type=int, default=64, help="built-in memory-copy benchmark size in MiB, 16-512 (default: 64)")
+    parser.add_argument("--benchmark-harness", metavar="NAME", help="use a detected inference harness for measurement: auto, ollama, llama.cpp, vllm, or mlx; the constructed command is printed before use")
     parser.add_argument("--rollback-unproven", type=float, metavar="PCT", help="after measuring, automatically undo any target whose tokens/s regresses by more than PCT percent versus before it applied")
     parser.add_argument("--benchmark-report-id", default=None, help=argparse.SUPPRESS)
     parser.add_argument("--benchmark-final", action="store_true", help=argparse.SUPPRESS)
